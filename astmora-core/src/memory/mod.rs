@@ -1,14 +1,25 @@
 pub mod embed;
+pub mod relations;
+pub mod rerank;
 pub mod store;
+pub mod temporal;
 pub mod vault;
 pub mod vec_index;
 
 pub use embed::{
-    cosine_similarity, decode_vec_f32_le, encode_vec_f32_le, l2_normalize, MemoryEmbedder,
+    cosine_similarity, decode_vec_f32_le, encode_vec_f32_le, l2_normalize,
+    normalize_embed_model_key, MemoryEmbedder,
 };
+pub use relations::{extract_memory_triples, extract_query_anchors, MemoryTriple};
+pub use rerank::{apply_rerank_scores, MemoryReranker};
 pub use store::{
-    MemoryDistillWatermark, MemoryHotBudget, MemoryKind, MemoryMaintenanceReport, MemoryRecord,
-    MemoryScope, MemoryStats, MemoryStore, MemoryTier, MemoryWriteOptions, SimilarMemoryHint,
+    MemoryConsolidationCandidate, MemoryConsolidationReport, MemoryDistillWatermark,
+    MemoryHotBudget, MemoryKind, MemoryMaintenanceReport, MemoryRecord, MemoryScope, MemoryStats,
+    MemoryStore, MemoryTier, MemoryWriteOptions, SimilarMemoryHint,
+};
+pub use temporal::{
+    contextualize_recall_query, detect_user_correction_intent, parse_temporal_query,
+    strip_injected_memory_blocks, TemporalFilter,
 };
 pub use vault::{
     extract_hot_markdown, infer_scope_from_rel_path, memory_vault_dir, normalize_memory_tags,

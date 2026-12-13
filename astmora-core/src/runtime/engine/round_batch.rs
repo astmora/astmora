@@ -35,6 +35,7 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) friction: &'a mut crate::runtime::steering::TurnFrictionTracker,
     pub(super) trace_collector: &'a TraceCollector,
     pub(super) turn_span_id: &'a str,
+    pub(super) allowed_tools: &'a HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,6 +627,7 @@ impl Runtime {
                             } else {
                                 &pending_lsp_paths
                             },
+                            Some(state.allowed_tools),
                         )
                         .await;
                     let tool_elapsed_ms = TraceCollector::elapsed_ms(tool_started);
@@ -685,6 +687,7 @@ impl Runtime {
                     let cwd_ref = state.base_cwd;
                     let trace_ref = state.collab_trace;
                     let fork_depth = state.fork_depth;
+                    let allowed_ref = state.allowed_tools;
                     let futs = slice.iter().enumerate().map(|(batch_pos, call)| {
                         let pre_exec = if class == ToolSafetyClass::ReadOnlySpeculative {
                             take_matching_speculative(&speculative_map, call)
@@ -721,9 +724,18 @@ impl Runtime {
                             let out = match pre_out {
                                 Some(out) => out,
                                 None => {
-                                    Box::pin(self.dispatch_tool(
-                                        agent_ref, sess_ref, call, cwd_ref, ev_clone, &mut c_rx,
-                                        fork_depth, trace_ref,
+                                    Box::pin(self.dispatch_tool_with_lsp(
+                                        agent_ref,
+                                        sess_ref,
+                                        call,
+                                        cwd_ref,
+                                        ev_clone,
+                                        &mut c_rx,
+                                        fork_depth,
+                                        trace_ref,
+                                        false,
+                                        &[],
+                                        Some(allowed_ref),
                                     ))
                                     .await
                                 }

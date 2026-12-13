@@ -39,7 +39,12 @@ fn effective_security_policy_for_turn(
             "read-only" | "read_only" | "readonly" | "plan"
         )
     });
-    if session_read_only {
+    let fork_read_only = crate::domain::HubForkRole::from_capability(session.capability.as_deref())
+        .is_some_and(crate::domain::HubForkRole::denies_workspace_fs_write);
+    let hub_readonly_bg = agent.is_hub
+        && (crate::domain::is_hub_mind_session_id(&session.id)
+            || session.kind == SessionKind::Background);
+    if session_read_only || fork_read_only || hub_readonly_bg {
         policy.mode = PermissionMode::ReadOnly;
         policy.protect_runtime_data = true;
         policy.protect_sensitive_paths = true;
@@ -210,15 +215,36 @@ impl Runtime {
                     ));
                 }
 
-                let (req, rx) = self.approvals.create_request(
-                    &agent.id,
-                    &session.id,
-                    tool_name,
+                let inferred_category = if approval_key
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("credential:")
+                {
+                    Some("credential".to_owned())
+                } else {
+                    None
+                };
+                let (req, rx) = self.approvals.create_review_request(ApprovalRequest {
+                    id: String::new(),
+                    agent_id: agent.id.clone(),
+                    session_id: session.id.clone(),
+                    tool_name: tool_name.to_owned(),
                     risk,
-                    reason.clone(),
-                    summary.clone(),
-                    approval_key.clone(),
-                );
+                    reason: reason.clone(),
+                    summary: summary.clone(),
+                    approval_key: approval_key.clone(),
+                    created_at: Utc::now(),
+                    source: None,
+                    category: inferred_category.clone(),
+                    title: None,
+                    flow: None,
+                    stage_index: None,
+                    stage_total: None,
+                    stage_label: None,
+                    details: None,
+                    allowed_decisions: Vec::new(),
+                    downgrade_label: None,
+                });
                 let _ = self.archive.record_event(
                     &agent.id,
                     &session.id,
@@ -228,6 +254,7 @@ impl Runtime {
                         "approval_id": req.id,
                         "tool_name": tool_name,
                         "risk": risk,
+                        "category": inferred_category,
                         "approval_key": approval_key,
                         "reason": reason,
                         "summary": summary,
@@ -245,7 +272,7 @@ impl Runtime {
                         summary: summary.clone(),
                         approval_key: approval_key.clone(),
                         source: None,
-                        category: None,
+                        category: inferred_category,
                         title: None,
                         flow: None,
                         stage_index: None,
@@ -1135,5 +1162,69 @@ mod tests {
             ),
             GuardVerdict::Allow { .. }
         ));
+    }
+
+    #[test]
+    fn hub_brain_ops_and_background_gatekeeper_enforce_read_only_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let hub = AgentConfig::default_hub();
+        let mut ops_sess = HotSession::new_main(&hub.id);
+        ops_sess.id = crate::domain::BRAIN_OPS_SESSION_ID.to_owned();
+        ops_sess.kind = SessionKind::Background;
+
+        let mut gk_sess = HotSession::new_main(&hub.id);
+        gk_sess.id = "bg-gatekeeper-approval-12345678".to_owned();
+        gk_sess.kind = SessionKind::Background;
+        gk_sess.capability = Some("hub_gatekeeper".to_owned());
+
+        for sess in [&ops_sess, &gk_sess] {
+            let eff = effective_security_policy_for_turn(
+                SecurityPolicy::workspace_write(),
+                &hub,
+                sess,
+            );
+            assert_eq!(eff.mode, PermissionMode::ReadOnly);
+            assert!(eff.read_only_git_guard);
+            // Strictly read-only diagnostic commands stay allowed.
+            assert!(matches!(
+                evaluate_tool_security(
+                    &eff,
+                    "bash",
+                    &json!({"command": "git status"}),
+                    &ws,
+                    &ws,
+                    &data,
+                ),
+                GuardVerdict::Allow { .. }
+            ));
+            // Mutating shell commands and file writes are denied at the kernel boundary.
+            assert!(matches!(
+                evaluate_tool_security(
+                    &eff,
+                    "bash",
+                    &json!({"command": "touch pwned.txt"}),
+                    &ws,
+                    &ws,
+                    &data,
+                ),
+                GuardVerdict::Deny { .. }
+            ));
+            assert!(matches!(
+                evaluate_tool_security(
+                    &eff,
+                    "write",
+                    &json!({"path": "foo.rs", "content": "x"}),
+                    &ws,
+                    &ws,
+                    &data,
+                ),
+                GuardVerdict::Deny { .. }
+            ));
+        }
     }
 }

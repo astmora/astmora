@@ -205,31 +205,64 @@ pub(crate) async fn run_claude_stream_json_turn(
     let mut usage: Option<AcpUsage> = None;
     let mut stop_reason = "end_turn".to_owned();
     let mut error_text: Option<String> = None;
+    let mut saw_result = false;
+    let mut saw_any_event = false;
+    let startup_timeout = spec.handshake_timeout;
+    let idle_timeout = super::codex_cli::acp_idle_timeout();
 
     loop {
+        let step_timeout = if saw_any_event {
+            idle_timeout
+        } else {
+            startup_timeout
+        };
         let next = if let Some(rx) = cancel.as_deref_mut() {
             if *rx.borrow() {
                 let _ = child.start_kill();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
                 return Err(AcpError::Stopped);
             }
             tokio::select! {
                 biased;
                 () = wait_cancel(rx) => {
                     let _ = child.start_kill();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
                     return Err(AcpError::Stopped);
                 }
-                line = lines.next_line() => line,
+                line = tokio::time::timeout(step_timeout, lines.next_line()) => line,
             }
         } else {
-            lines.next_line().await
+            tokio::time::timeout(step_timeout, lines.next_line()).await
         };
 
         let line = match next {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
                 return Err(AcpError::Process(format!(
                     "claude stdout read failed: {error}"
+                )));
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+                let stderr_text = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let suffix = if stderr_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_text}")
+                };
+                return Err(AcpError::Process(format!(
+                    "claude timed out waiting for {} after {}s{}",
+                    if saw_any_event {
+                        "next output"
+                    } else {
+                        "startup output"
+                    },
+                    step_timeout.as_secs(),
+                    suffix
                 )));
             }
         };
@@ -237,6 +270,7 @@ pub(crate) async fn run_claude_stream_json_turn(
         if trimmed.is_empty() {
             continue;
         }
+        saw_any_event = true;
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
@@ -363,11 +397,14 @@ pub(crate) async fn run_claude_stream_json_turn(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or_else(|| Some("Claude execution returned an error".to_owned()));
-                } else if content.trim().is_empty() {
-                    if let Some(text) = msg.get("result").and_then(Value::as_str) {
-                        if !text.trim().is_empty() {
-                            content = text.to_owned();
-                            emit(&events, AcpEvent::AnswerDelta(content.clone()));
+                } else {
+                    saw_result = true;
+                    if content.trim().is_empty() {
+                        if let Some(text) = msg.get("result").and_then(Value::as_str) {
+                            if !text.trim().is_empty() {
+                                content = text.to_owned();
+                                emit(&events, AcpEvent::AnswerDelta(content.clone()));
+                            }
                         }
                     }
                 }
@@ -414,7 +451,7 @@ pub(crate) async fn run_claude_stream_json_turn(
     if let Some(err) = error_text {
         return Err(AcpError::Protocol(err));
     }
-    if !status.success() && content.trim().is_empty() {
+    if !status.success() && (!saw_result || content.trim().is_empty()) {
         let stderr_text = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         return Err(AcpError::Process(if stderr_text.is_empty() {
             format!("claude exited with status {status}")

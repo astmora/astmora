@@ -23,8 +23,8 @@ pub struct MemoryVaultFile {
     pub updated_at: String,
 }
 
-/// One parsed active memory entry decoded from a `memory-vault/scopes/*.md` file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One parsed active memory entry decoded from a `_ai/memory/*.md` scope file.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParsedVaultMemory {
     pub id: Option<String>,
     pub kind: MemoryKind,
@@ -33,6 +33,12 @@ pub struct ParsedVaultMemory {
     pub origin: String,
     pub content: String,
     pub tags: Vec<String>,
+    pub confidence: Option<f32>,
+    pub hit_count: Option<u64>,
+    pub useful_count: Option<u64>,
+    pub negative_count: Option<u64>,
+    pub source_session_id: Option<String>,
+    pub source_seq: Option<i64>,
 }
 
 /// Result of syncing one or all `memory-vault/scopes/*.md` files back into the SQLite index.
@@ -224,16 +230,14 @@ pub fn extract_hot_markdown(raw: &str) -> String {
         if !include_section || t.starts_with("# ") || t.starts_with('>') {
             continue;
         }
-        if t.starts_with("- ") || t.starts_with("* ") {
-            if !t.starts_with("- ~~") {
-                has_bullet = true;
-                // Strip internal HTML metadata comments to keep prompt tokens clean.
-                let clean = match line.rfind("<!--") {
-                    Some(idx) if line[idx..].contains("-->") => line[..idx].trim_end(),
-                    _ => line,
-                };
-                out_lines.push(clean.to_owned());
-            }
+        if (t.starts_with("- ") || t.starts_with("* ")) && !t.starts_with("- ~~") {
+            has_bullet = true;
+            // Strip internal HTML metadata comments to keep prompt tokens clean.
+            let clean = match line.rfind("<!--") {
+                Some(idx) if line[idx..].contains("-->") => line[..idx].trim_end(),
+                _ => line,
+            };
+            out_lines.push(clean.to_owned());
         }
     }
     if !has_bullet {
@@ -273,22 +277,42 @@ pub fn normalize_memory_tags(raw_tags: &[String]) -> Vec<String> {
     out
 }
 
+pub fn markdown_fingerprint(text: &str) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (text.len(), hash)
+}
+
 /// Materialize clean, human-editable Markdown files into `vault/` (zero JSONL & zero duplicate
 /// memory files):
-/// - `vault/memory/INDEX.md`
-/// - `vault/memory/user.md`
-/// - `vault/memory/agents/<agent>.md`
-/// - `vault/projects/<project>/memory.md`
+/// - `_ai/memory/INDEX.md`
+/// - `_ai/memory/user.md`
+/// - `_ai/memory/agents/<agent>.md`
+/// - `_ai/memory/projects/<project>.md`
 pub fn materialize_memory_vault(
     paths: &DataPaths,
     records: &[MemoryRecord],
 ) -> Result<Vec<MemoryVaultFile>, DomainError> {
+    let (files, _) = materialize_memory_vault_with_fingerprints(paths, records)?;
+    Ok(files)
+}
+
+pub type VaultFileFingerprints = BTreeMap<String, (usize, u64)>;
+
+pub fn materialize_memory_vault_with_fingerprints(
+    paths: &DataPaths,
+    records: &[MemoryRecord],
+) -> Result<(Vec<MemoryVaultFile>, VaultFileFingerprints), DomainError> {
     let vault_root = paths.vault_dir();
     let mem_dir = memory_vault_dir(paths);
     std::fs::create_dir_all(&mem_dir)?;
 
     let now_iso = Utc::now().to_rfc3339();
     let mut files = Vec::new();
+    let mut fingerprints: BTreeMap<String, (usize, u64)> = BTreeMap::new();
 
     let mut by_scope: BTreeMap<String, Vec<&MemoryRecord>> = BTreeMap::new();
     let mut total_active = 0usize;
@@ -338,6 +362,7 @@ pub fn materialize_memory_vault(
             std::fs::create_dir_all(parent)?;
         }
         atomic_write_bytes(&abs, md.as_bytes())?;
+        fingerprints.insert(rel_path.clone(), markdown_fingerprint(&md));
 
         let wiki_target = rel_path.trim_end_matches(".md");
         scope_summary_rows.push(format!(
@@ -370,6 +395,10 @@ pub fn materialize_memory_vault(
     }
 
     atomic_write_bytes(&mem_dir.join("INDEX.md"), index_md.as_bytes())?;
+    fingerprints.insert(
+        "_ai/memory/INDEX.md".to_owned(),
+        markdown_fingerprint(&index_md),
+    );
     files.insert(
         0,
         MemoryVaultFile {
@@ -382,7 +411,7 @@ pub fn materialize_memory_vault(
         },
     );
 
-    Ok(files)
+    Ok((files, fingerprints))
 }
 
 /// Forgiving bidirectional parser for a `memory-vault/scopes/<safe>.md` file.
@@ -482,8 +511,14 @@ fn parse_memory_bullet_line(
     let mut origin = "manual".to_owned();
     let mut pinned = default_pinned;
     let mut kind = MemoryKind::Fact;
+    let mut confidence: Option<f32> = None;
+    let mut hit_count: Option<u64> = None;
+    let mut useful_count: Option<u64> = None;
+    let mut negative_count: Option<u64> = None;
+    let mut source_session_id: Option<String> = None;
+    let mut source_seq: Option<i64> = None;
 
-    // 1. Extract trailing HTML metadata comment: `<!-- id:mem_xxx origin:agent -->`
+    // 1. Extract trailing HTML metadata comment: `<!-- id:mem_xxx origin:agent conf:0.85 hits:3 useful:2 neg:1 src:main seq:42 -->`
     if let Some(start) = s.rfind("<!--") {
         if let Some(end_rel) = s[start..].find("-->") {
             let comment = s[start + 4..start + end_rel].trim();
@@ -497,6 +532,33 @@ fn parse_memory_bullet_line(
                     let v = v.trim();
                     if !v.is_empty() {
                         origin = v.to_owned();
+                    }
+                } else if let Some(v) = token.strip_prefix("conf:") {
+                    if let Ok(c) = v.trim().parse::<f32>() {
+                        if c.is_finite() {
+                            confidence = Some(c.clamp(0.0, 1.0));
+                        }
+                    }
+                } else if let Some(v) = token.strip_prefix("hits:") {
+                    if let Ok(h) = v.trim().parse::<u64>() {
+                        hit_count = Some(h);
+                    }
+                } else if let Some(v) = token.strip_prefix("useful:") {
+                    if let Ok(u) = v.trim().parse::<u64>() {
+                        useful_count = Some(u);
+                    }
+                } else if let Some(v) = token.strip_prefix("neg:") {
+                    if let Ok(n) = v.trim().parse::<u64>() {
+                        negative_count = Some(n);
+                    }
+                } else if let Some(v) = token.strip_prefix("src:") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        source_session_id = Some(v.to_owned());
+                    }
+                } else if let Some(v) = token.strip_prefix("seq:") {
+                    if let Ok(sq) = v.trim().parse::<i64>() {
+                        source_seq = Some(sq);
                     }
                 }
             }
@@ -569,6 +631,12 @@ fn parse_memory_bullet_line(
         origin,
         content: clean_content,
         tags,
+        confidence,
+        hit_count,
+        useful_count,
+        negative_count,
+        source_session_id,
+        source_seq,
     })
 }
 
@@ -774,15 +842,42 @@ fn format_record_md_line(r: &MemoryRecord) -> String {
         let joined: Vec<String> = r.tags.iter().map(|t| format!("#{t}")).collect();
         format!(" {}", joined.join(" "))
     };
+    let hits_meta = if r.hit_count > 0 {
+        format!(" hits:{}", r.hit_count)
+    } else {
+        String::new()
+    };
+    let useful_meta = if r.useful_count > 0 {
+        format!(" useful:{}", r.useful_count)
+    } else {
+        String::new()
+    };
+    let neg_meta = if r.negative_count > 0 {
+        format!(" neg:{}", r.negative_count)
+    } else {
+        String::new()
+    };
+    let src_meta = r
+        .source_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
+        .map(|s| format!(" src:{s}"))
+        .unwrap_or_default();
+    let seq_meta = r
+        .source_seq
+        .map(|sq| format!(" seq:{sq}"))
+        .unwrap_or_default();
     format!(
-        "- {pin}**[{}]** {}{tags_suffix} <!-- id:{} origin:{} -->\n",
+        "- {pin}**[{}]** {}{tags_suffix} <!-- id:{} origin:{} conf:{:.2}{hits_meta}{useful_meta}{neg_meta}{src_meta}{seq_meta} -->\n",
         r.kind,
         escape_md_inline(&r.content),
         r.id,
-        r.origin
+        r.origin,
+        r.confidence.clamp(0.0, 1.0),
     )
 }
 
-fn escape_md_inline(s: &str) -> String {
-    s.replace('\r', " ").replace('\n', " ").trim().to_owned()
+pub fn escape_md_inline(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_owned()
 }

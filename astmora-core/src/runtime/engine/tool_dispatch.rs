@@ -24,6 +24,7 @@ impl Runtime {
             collab_trace,
             false,
             &[],
+            None,
         )
         .await
     }
@@ -41,7 +42,34 @@ impl Runtime {
         collab_trace: &CollabTrace,
         defer_lsp: bool,
         extra_lsp_paths: &[PathBuf],
+        allowed_tools: Option<&HashSet<String>>,
     ) -> ToolExecutionOutput {
+        if let Some(allowed) = allowed_tools {
+            if !allowed.contains(&call.name) {
+                let workspace_device = crate::domain::agent::normalize_device_id(
+                    agent
+                        .device_id
+                        .as_deref()
+                        .or(session.target_device.as_deref()),
+                );
+                if workspace_device.is_some() {
+                    if call.name == "symbols" {
+                        return ToolExecutionOutput::err(
+                            "`symbols` is only available on the local host workspace; use `grep`, `read`, or `bash` on the bound remote device instead.",
+                        );
+                    }
+                    if call.name == "pty" {
+                        return ToolExecutionOutput::err(
+                            "`pty` is only available on the local host; use `bash` to run commands on the bound remote device instead.",
+                        );
+                    }
+                }
+                return ToolExecutionOutput::err(format!(
+                    "tool `{}` is not allowed for this session role/mode",
+                    call.name
+                ));
+            }
+        }
         let tool_ctx = ToolContext {
             agent: agent.clone(),
             session_id: session.id.clone(),
@@ -234,7 +262,7 @@ impl Runtime {
             ));
         }
         // P2P Device Hands: when the agent (or legacy session) is bound to a peer device,
-        // transparently route workspace file & shell tools to that device over MoraLink / P2P
+        // transparently route workspace file & shell tools to that device over Astmora Mesh / P2P
         // while keeping memory, board, orchestration, and capability tools local.
         let workspace_device = crate::domain::agent::normalize_device_id(
             agent

@@ -280,8 +280,23 @@ impl Runtime {
                 );
             }
 
+            if let Some(correction_hint) = self.apply_user_correction_feedback(
+                &agent.id,
+                &session.id,
+                user_message,
+            ) {
+                turn_board_notes = self.append_session_turn_note(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    user_seq,
+                    &correction_hint,
+                );
+            }
+
             let mut mind_recall_ms: u64 = 0;
             let mut mind_hits: usize = 0;
+            let mut pre_turn_recalled_mems: Vec<(String, String)> = Vec::new();
             if !skip_recall_for_fast_path
                 && (matches!(session.kind, SessionKind::Main | SessionKind::Background)
                     || (session.kind == SessionKind::Fork && has_kb_provider))
@@ -291,11 +306,32 @@ impl Runtime {
                     || has_kb_provider)
                 && !user_message.trim().is_empty()
             {
-                let (recall_opt, elapsed_ms, hits) = self
-                    .load_pre_turn_recall_with_stats(agent, &scope_ctx, user_message)
+                let recent_turn_texts: Vec<String> = session
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|e| {
+                        e.seq < user_seq
+                            && matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                            && !e.content.trim().is_empty()
+                    })
+                    .take(4)
+                    .map(|e| e.content.chars().take(600).collect())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let (recall_opt, elapsed_ms, hits, recalled_pairs) = self
+                    .load_pre_turn_recall_with_history(
+                        agent,
+                        &scope_ctx,
+                        user_message,
+                        &recent_turn_texts,
+                    )
                     .await;
                 mind_recall_ms = elapsed_ms;
                 mind_hits = hits;
+                pre_turn_recalled_mems = recalled_pairs;
                 if let Some(recall_tail) = recall_opt {
                     turn_board_notes = self.append_session_turn_note(
                         &agent.id,
@@ -446,27 +482,26 @@ impl Runtime {
                 // Refresh hot session snapshot at round boundary so any concurrent completed
                 // hub compaction hot-patch takes effect immediately.
                 session = self.sessions.get(&agent.id, &session.id).await?;
-                if round > 0 {
-                    if self
+                if round > 0
+                    && self
                         .drain_and_persist_steering(agent, &mut session, &events)
                         .await?
-                    {
-                        trace_collector.record_span(
-                            events.as_ref(),
-                            None,
-                            Some(&turn_span_id),
-                            round,
-                            TraceSpanKind::Steer,
-                            "steer_applied",
-                            TraceSpanStatus::Ok,
-                            TraceCollector::now_ms(),
-                            0,
-                            "",
-                            json!({ "phase": "round_start" }),
-                            json!({ "applied": true }),
-                            json!({}),
-                        );
-                    }
+                {
+                    trace_collector.record_span(
+                        events.as_ref(),
+                        None,
+                        Some(&turn_span_id),
+                        round,
+                        TraceSpanKind::Steer,
+                        "steer_applied",
+                        TraceSpanStatus::Ok,
+                        TraceCollector::now_ms(),
+                        0,
+                        "",
+                        json!({ "phase": "round_start" }),
+                        json!({ "applied": true }),
+                        json!({}),
+                    );
                 }
                 let current_anchor =
                     self.load_prefix_anchor(&agent.id, &session.id, session.watermark_seq);
@@ -545,6 +580,14 @@ impl Runtime {
                     }
                 }
 
+                let mut allowed_tools: HashSet<String> =
+                    assembled.tools.iter().map(|t| t.name.clone()).collect();
+                for def in self
+                    .context
+                    .acp_bridge_tool_definitions(agent, &session, fork_depth == 0)
+                {
+                    allowed_tools.insert(def.name);
+                }
                 let req = CompletionRequest {
                     model: effective_model.clone(),
                     agent_id: Some(agent.id.clone()),
@@ -573,6 +616,7 @@ impl Runtime {
                 let spec_cwd = base_cwd.clone();
                 let spec_cancel = cancel_rx.clone();
                 let spec_trace = collab_trace.clone();
+                let spec_allowed = Arc::new(allowed_tools.clone());
                 let fwd_handle = tokio::spawn(async move {
                     let mut saw_non_readonly = false;
                     while let Some(ev) = llm_rx.recv().await {
@@ -609,6 +653,7 @@ impl Runtime {
                                 // tools appearing BEFORE any mutating/fork call in the same turn.
                                 if !saw_non_readonly
                                     && !call.id.is_empty()
+                                    && spec_allowed.contains(&call.name)
                                     && spec_runtime
                                         .classify_call_safety(&call.name, &call.arguments)
                                         == ToolSafetyClass::ReadOnlySpeculative
@@ -620,8 +665,9 @@ impl Runtime {
                                     let call_for_task = call.clone();
                                     let mut c_rx = spec_cancel.clone();
                                     let trace_for_task = spec_trace.clone();
+                                    let allowed_for_task = spec_allowed.clone();
                                     let handle = tokio::spawn(async move {
-                                        rt.dispatch_tool(
+                                        rt.dispatch_tool_with_lsp(
                                             &ag,
                                             &sess,
                                             &call_for_task,
@@ -630,6 +676,9 @@ impl Runtime {
                                             &mut c_rx,
                                             fork_depth,
                                             &trace_for_task,
+                                            false,
+                                            &[],
+                                            Some(&allowed_for_task),
                                         )
                                         .await
                                     });
@@ -952,6 +1001,7 @@ impl Runtime {
                         friction: &mut turn_friction,
                         trace_collector: &trace_collector,
                         turn_span_id: &turn_span_id,
+                        allowed_tools: &allowed_tools,
                     };
                     match self
                         .handle_empty_tool_calls_round(&mut state, &resp, &speculative_map)
@@ -993,6 +1043,7 @@ impl Runtime {
                         friction: &mut turn_friction,
                         trace_collector: &trace_collector,
                         turn_span_id: &turn_span_id,
+                        allowed_tools: &allowed_tools,
                     };
                     if let super::round_batch::RoundBatchAction::BreakFinished = self
                         .execute_tool_calls_round(&mut state, &resp, &speculative_map)
@@ -1108,6 +1159,42 @@ impl Runtime {
                 );
             }
 
+            // Zero-token implicit utility feedback: reward pre-turn recalled memories whose
+            // distinctive anchors/terms were genuinely adopted in the assistant's final reply.
+            if !pre_turn_recalled_mems.is_empty() && !final_content.trim().is_empty() {
+                let reply_lower = final_content.to_lowercase();
+                let mut used_ids: Vec<String> = Vec::new();
+                for (mem_id, mem_content) in &pre_turn_recalled_mems {
+                    let anchors = crate::memory::extract_query_anchors(mem_content);
+                    let anchor_hit = anchors
+                        .iter()
+                        .any(|a| reply_lower.contains(&a.to_ascii_lowercase()));
+                    let overlap_toks = if anchor_hit {
+                        2
+                    } else {
+                        crate::domain::tokenize_for_fts(&mem_content.to_lowercase())
+                            .split_whitespace()
+                            .filter(|t| t.chars().count() >= 2 && reply_lower.contains(*t))
+                            .take(3)
+                            .count()
+                    };
+                    if overlap_toks >= 2 {
+                        used_ids.push(mem_id.clone());
+                    }
+                }
+                if !used_ids.is_empty() {
+                    let _ = self.memory.record_useful_hits(&used_ids);
+                }
+            }
+            if let Ok(mut guard) = self.last_turn_recalled_memories.lock() {
+                let key = (agent.id.clone(), session.id.clone());
+                if pre_turn_recalled_mems.is_empty() {
+                    guard.remove(&key);
+                } else {
+                    guard.insert(key, pre_turn_recalled_mems);
+                }
+            }
+
             if !matches!(session.kind, SessionKind::Review | SessionKind::Compact) {
                 for ev in turn_friction.build_events(
                     &agent.id,
@@ -1143,5 +1230,52 @@ impl Runtime {
                 content: final_content,
             })
         })
+    }
+
+    /// Zero-token user correction negative-feedback loop: when the user explicitly corrects
+    /// or invalidates a fact from the immediately preceding turn, down-rank suspect recalled
+    /// memories and return a concise `<memory-correction-hint>` XML block.
+    fn apply_user_correction_feedback(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        user_message: &str,
+    ) -> Option<String> {
+        let prev_recalled: Vec<(String, String)> = self
+            .last_turn_recalled_memories
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(agent_id.to_owned(), session_id.to_owned())).cloned())?;
+        if prev_recalled.is_empty()
+            || !crate::memory::detect_user_correction_intent(user_message)
+        {
+            return None;
+        }
+        let msg_lower = user_message.to_lowercase();
+        let mut matched: Vec<&(String, String)> = prev_recalled
+            .iter()
+            .filter(|(_, content)| {
+                crate::memory::extract_query_anchors(content)
+                    .iter()
+                    .any(|a| msg_lower.contains(&a.to_ascii_lowercase()))
+            })
+            .collect();
+        if matched.is_empty() {
+            matched = prev_recalled.iter().collect();
+        }
+        let suspect_ids: Vec<String> = matched.iter().map(|(id, _)| id.clone()).collect();
+        let _ = self.memory.record_negative_hits(&suspect_ids);
+        let hint_lines: Vec<String> = matched
+            .iter()
+            .take(3)
+            .map(|(id, content)| {
+                let snippet: String = content.trim().chars().take(120).collect();
+                format!("- [{id}] {snippet}")
+            })
+            .collect();
+        Some(format!(
+            "<memory-correction-hint>\n用户刚刚对上一轮信息提出了纠偏；以下刚召回的记忆可能已过时并已自动降权。若确认事实变更，请用 `memory_write(supersede_id=...)` 更新或 `action=\"forget\"` 清理：\n{}\n</memory-correction-hint>",
+            hint_lines.join("\n")
+        ))
     }
 }

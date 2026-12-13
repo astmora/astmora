@@ -429,6 +429,13 @@ impl Runtime {
                     Ok(t) => t,
                     Err(e) => return ToolExecutionOutput::err(e.to_string()),
                 };
+                if self.runtime_mode() == RuntimeMode::ConsumerApp
+                    && transport == McpTransport::Stdio
+                {
+                    return ToolExecutionOutput::err(
+                        "capability_forge(action=\"connect_mcp\") with stdio command is disabled in ConsumerApp mode; use an https MCP endpoint",
+                    );
+                }
                 let spec = McpServerSpec {
                     id: mcp_id.to_owned(),
                     transport,

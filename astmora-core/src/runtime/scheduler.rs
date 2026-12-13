@@ -14,7 +14,7 @@ use crate::{
         format_local_time, is_hub_mind_session_id, parse_run_at, AgentConfig, CreateScheduleRequest,
         DelayUnit, DomainError, HotSession, NewHistoryEntry, Schedule, ScheduleDelay,
         ScheduleTarget, SessionEngine, SessionEntry, SessionKind, SessionStatus, TriggerMode,
-        HUB_AGENT_ID, MAIN_SESSION_ID,
+        MAIN_SESSION_ID,
     },
     llm::MessageRole,
 };
@@ -26,12 +26,13 @@ const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
 const DEFAULT_PULSE_INTERVAL_SECS: u64 = 1_800;
 const DEFAULT_MAINTENANCE_INTERVAL_SECS: u64 = 300;
 const DEFAULT_DISTILL_CHECK_INTERVAL_SECS: u64 = 60;
+const DEFAULT_SLEEP_CONSOLIDATION_INTERVAL_SECS: u64 = 12 * 3_600;
 
 /// Configuration for the host-managed background scheduler loop driving:
 /// 1. Explicit/autonomous `schedules` (all agents regardless of `TriggerMode`);
 /// 2. 0-Token `TriggerMode::ConditionProbe` periodic checks;
 /// 3. Periodic `TriggerMode::ProactivePulse` wake-ups;
-/// 4. Long-running endurance hygiene & idle memory distillation sweeps.
+/// 4. Long-running endurance hygiene, idle memory distillation, and sleep-time consolidation/reflection.
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerConfig {
     pub tick_interval: Duration,
@@ -39,6 +40,7 @@ pub struct SchedulerConfig {
     pub pulse_interval: Duration,
     pub maintenance_interval: Duration,
     pub distill_check_interval: Duration,
+    pub sleep_consolidation_interval: Duration,
 }
 
 impl Default for SchedulerConfig {
@@ -49,6 +51,9 @@ impl Default for SchedulerConfig {
             pulse_interval: Duration::from_secs(DEFAULT_PULSE_INTERVAL_SECS),
             maintenance_interval: Duration::from_secs(DEFAULT_MAINTENANCE_INTERVAL_SECS),
             distill_check_interval: Duration::from_secs(DEFAULT_DISTILL_CHECK_INTERVAL_SECS),
+            sleep_consolidation_interval: Duration::from_secs(
+                DEFAULT_SLEEP_CONSOLIDATION_INTERVAL_SECS,
+            ),
         }
     }
 }
@@ -80,6 +85,11 @@ impl SchedulerConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|s| s.clamp(10, 3_600))
             .unwrap_or(DEFAULT_DISTILL_CHECK_INTERVAL_SECS);
+        let sleep_consolidate_secs = std::env::var("ASTMORA_MEMORY_CONSOLIDATE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|s| s.clamp(300, 7 * 86_400))
+            .unwrap_or(DEFAULT_SLEEP_CONSOLIDATION_INTERVAL_SECS);
 
         Self {
             tick_interval: Duration::from_secs(tick_secs),
@@ -87,6 +97,7 @@ impl SchedulerConfig {
             pulse_interval: Duration::from_secs(pulse_secs),
             maintenance_interval: Duration::from_secs(maintenance_secs),
             distill_check_interval: Duration::from_secs(distill_check_secs),
+            sleep_consolidation_interval: Duration::from_secs(sleep_consolidate_secs),
         }
     }
 }
@@ -99,6 +110,7 @@ struct SchedulerInner {
     active_pulses: HashSet<String>,
     last_maintenance_at: DateTime<Utc>,
     last_distill_check_at: DateTime<Utc>,
+    last_sleep_consolidation_at: DateTime<Utc>,
 }
 
 impl Default for SchedulerInner {
@@ -111,6 +123,7 @@ impl Default for SchedulerInner {
             active_pulses: HashSet::new(),
             last_maintenance_at: now,
             last_distill_check_at: now,
+            last_sleep_consolidation_at: now,
         }
     }
 }
@@ -184,6 +197,17 @@ impl SchedulerState {
         }
     }
 
+    fn sleep_consolidation_due(&self, now: DateTime<Utc>, interval: Duration) -> bool {
+        let mut guard = self.inner.lock().expect("scheduler state poisoned");
+        let elapsed = (now - guard.last_sleep_consolidation_at).num_milliseconds();
+        if elapsed >= interval.as_millis() as i64 {
+            guard.last_sleep_consolidation_at = now;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn prune_missing_agents(&self, live_agents: &HashSet<String>) -> usize {
         let mut guard = self.inner.lock().expect("scheduler state poisoned");
         let before = guard.last_probe_at.len() + guard.last_pulse_at.len();
@@ -236,6 +260,34 @@ impl Runtime {
                 {
                     if let Err(err) = runtime.run_idle_memory_distillation_sweep(now).await {
                         tracing::warn!(%err, "scheduler failed idle memory distillation sweep");
+                    }
+                }
+                if runtime.memory_distill_config().enabled
+                    && !runtime.has_active_turns()
+                    && runtime
+                        .scheduler_state
+                        .sleep_consolidation_due(now, config.sleep_consolidation_interval)
+                {
+                    match runtime.run_sleep_time_consolidation(true).await {
+                        Ok(rep)
+                            if rep.auto_merged > 0
+                                || rep.llm_merged > 0
+                                || rep.llm_superseded > 0
+                                || rep.reflections_created > 0 =>
+                        {
+                            tracing::info!(
+                                auto_merged = rep.auto_merged,
+                                llm_merged = rep.llm_merged,
+                                llm_superseded = rep.llm_superseded,
+                                reflections = rep.reflections_created,
+                                fragments_folded = rep.fragments_folded,
+                                "scheduled sleep-time memory consolidation & reflection completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(%err, "scheduled sleep-time memory consolidation failed");
+                        }
                     }
                 }
             }
@@ -797,7 +849,7 @@ impl Runtime {
     ) -> Result<(), DomainError> {
         let session = if session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
-        } else if agent_id == HUB_AGENT_ID && is_hub_mind_session_id(session_id) {
+        } else if is_hub_mind_session_id(session_id) {
             self.sessions
                 .load_or_create_hub_mind(agent_id, session_id)
                 .await?

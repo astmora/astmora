@@ -31,22 +31,12 @@ pub struct WriteScriptRequest {
     pub executable: bool,
 }
 
-pub const ALLOWED_UI_BRIDGE_SCOPES: &[&str] = &[
-    "storage",
-    "agents:read",
-    "queues:read",
-    "queues:write",
-    "board:read",
-    "events:emit",
-];
+pub use super::registry::ALLOWED_PLUGIN_BRIDGE_SCOPES as ALLOWED_UI_BRIDGE_SCOPES;
 const MAX_UI_CONTENT_BYTES: usize = 1024 * 1024;
 const RESERVED_FORGE_PLUGIN_IDS: &[&str] = &[
     "all",
     "system",
     "local",
-    "moralink",
-    "moralink-device",
-    "moralink-ops",
     "wecom-aibot",
     "session-compact",
 ];
@@ -182,24 +172,51 @@ pub fn write_script(
     req: WriteScriptRequest,
 ) -> Result<PathBuf, DomainError> {
     let fname = validate_script_filename(&req.filename)?;
+    if let Some(plugin_id) = req.plugin_id.as_deref() {
+        validate_id(plugin_id)?;
+        if RESERVED_FORGE_PLUGIN_IDS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(plugin_id.trim()))
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "plugin ID '{}' is system-reserved",
+                plugin_id.trim()
+            )));
+        }
+    }
     let scripts_dir = match (req.plugin_id.as_deref(), req.skill_id.as_deref()) {
         (Some(plugin_id), Some(skill_id)) => {
-            validate_id(plugin_id)?;
             validate_id(skill_id)?;
-            registry
-                .plugins_dir()
-                .join(plugin_id)
-                .join("skills")
-                .join(skill_id)
-                .join("scripts")
+            let plugins_dir = registry.plugins_dir();
+            ensure_non_symlink_dir(&plugins_dir)?;
+            let plugin_dir = plugins_dir.join(plugin_id);
+            ensure_non_symlink_dir(&plugin_dir)?;
+            let skills_dir = plugin_dir.join("skills");
+            ensure_non_symlink_dir(&skills_dir)?;
+            let skill_dir = skills_dir.join(skill_id);
+            ensure_non_symlink_dir(&skill_dir)?;
+            let sdir = skill_dir.join("scripts");
+            ensure_non_symlink_dir(&sdir)?;
+            sdir
         }
         (Some(plugin_id), None) => {
-            validate_id(plugin_id)?;
-            registry.plugins_dir().join(plugin_id).join("scripts")
+            let plugins_dir = registry.plugins_dir();
+            ensure_non_symlink_dir(&plugins_dir)?;
+            let plugin_dir = plugins_dir.join(plugin_id);
+            ensure_non_symlink_dir(&plugin_dir)?;
+            let sdir = plugin_dir.join("scripts");
+            ensure_non_symlink_dir(&sdir)?;
+            sdir
         }
         (None, Some(skill_id)) => {
             validate_id(skill_id)?;
-            registry.global_skills_dir().join(skill_id).join("scripts")
+            let global_dir = registry.global_skills_dir();
+            ensure_non_symlink_dir(&global_dir)?;
+            let skill_dir = global_dir.join(skill_id);
+            ensure_non_symlink_dir(&skill_dir)?;
+            let sdir = skill_dir.join("scripts");
+            ensure_non_symlink_dir(&sdir)?;
+            sdir
         }
         (None, None) => {
             return Err(DomainError::InvalidInput(
@@ -207,8 +224,15 @@ pub fn write_script(
             ));
         }
     };
-    std::fs::create_dir_all(&scripts_dir)?;
     let dest = scripts_dir.join(&fname);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DomainError::InvalidInput(format!(
+                "script target '{}' is a symlink or non-file",
+                dest.display()
+            )));
+        }
+    }
     atomic_write_bytes(&dest, req.content.as_bytes())?;
     if req.executable {
         #[cfg(unix)]
@@ -497,36 +521,110 @@ pub fn connect_mcp_server(
         .filter(|s| !s.is_empty())
         .collect();
 
+    for key_name in &spec.env_keys {
+        if key_name.contains('=') || key_name.contains('\0') {
+            return Err(DomainError::InvalidInput(format!(
+                "MCP server '{}' env_keys must list variable names only",
+                spec.id
+            )));
+        }
+    }
+
     match spec.transport {
         McpTransport::Stdio => {
-            if spec
+            let cmd = spec
                 .command
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
+                .ok_or_else(|| {
+                    DomainError::InvalidInput("stdio MCP server requires non-empty `command`".into())
+                })?;
+            let bin = Path::new(cmd)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(cmd)
+                .to_ascii_lowercase();
+            let joined_args = spec.args.join(" ").to_ascii_lowercase();
+            if matches!(
+                bin.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
+            ) || joined_args.contains("sh -c")
+                || joined_args.contains("bash -c")
+                || joined_args.contains("| sh")
+                || joined_args.contains("| bash")
             {
-                return Err(DomainError::InvalidInput(
-                    "stdio MCP server requires non-empty `command`".into(),
-                ));
+                return Err(DomainError::InvalidInput(format!(
+                    "MCP server '{}' uses forbidden shell wrapper command '{cmd}'",
+                    spec.id
+                )));
             }
         }
         McpTransport::Http => {
-            if spec
+            let raw_url = spec
                 .url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                return Err(DomainError::InvalidInput(
-                    "http MCP server requires non-empty `url`".into(),
-                ));
+                .ok_or_else(|| {
+                    DomainError::InvalidInput("http MCP server requires non-empty `url`".into())
+                })?;
+            let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
+                DomainError::InvalidInput(format!("invalid MCP server URL '{raw_url}': {e}"))
+            })?;
+            let scheme = parsed.scheme().to_ascii_lowercase();
+            if scheme != "https" && scheme != "http" {
+                return Err(DomainError::InvalidInput(format!(
+                    "MCP server '{}' URL scheme '{}' is forbidden (expected https/http)",
+                    spec.id, scheme
+                )));
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(DomainError::InvalidInput(format!(
+                    "MCP server '{}' URL must not embed credentials",
+                    spec.id
+                )));
+            }
+            let host = parsed
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            let is_metadata = host == "metadata.google.internal"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+                        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+                    });
+            if is_metadata {
+                return Err(DomainError::InvalidInput(format!(
+                    "MCP server '{}' URL cannot target link-local or cloud metadata hosts",
+                    spec.id
+                )));
+            }
+            if scheme == "http" && !is_loopback {
+                return Err(DomainError::InvalidInput(format!(
+                    "MCP server '{}' cannot use plaintext http:// for non-loopback host '{host}'",
+                    spec.id
+                )));
             }
         }
     }
     if let Some(plugin_id) = spec.plugin_id.as_deref() {
         validate_id(plugin_id)?;
+        if RESERVED_FORGE_PLUGIN_IDS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(plugin_id.trim()))
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "plugin ID '{}' is system-reserved",
+                plugin_id.trim()
+            )));
+        }
     }
 
     let hub_mcp_path = paths.data_dir().join("hub").join("mcp_servers.json");
@@ -877,7 +975,7 @@ mod tests {
         assert!(write_plugin_ui(
             &registry,
             WritePluginUiRequest {
-                plugin_id: "moralink".into(),
+                plugin_id: "wecom-aibot".into(),
                 filename: "index.html".into(),
                 content: "<p>x</p>".into(),
                 title: None,

@@ -810,7 +810,8 @@ impl LiveAcpSession {
             };
 
             if is_server_request(&msg) {
-                self.handle_server_request(&msg).await?;
+                self.handle_server_request(&msg, cancel.as_deref_mut())
+                    .await?;
                 continue;
             }
 
@@ -868,35 +869,24 @@ impl LiveAcpSession {
                     ));
                 }
                 Err(AcpError::Stopped) => {
-                    let _ = self
-                        .send_json(&json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": { "sessionId": self.session_id },
-                        }))
-                        .await;
-                    let drain = tokio::time::timeout(CANCEL_GRACE_TIMEOUT, async {
-                        while let Ok(Some(msg)) = self.read_message().await {
-                            if is_server_request(&msg) {
-                                let _ = self.handle_server_request(&msg).await;
-                                continue;
-                            }
-                            if response_matches_id(&msg, id) {
-                                return true;
-                            }
-                        }
-                        false
-                    })
-                    .await;
-                    self.clean_cancel = matches!(drain, Ok(true));
+                    self.send_cancel_and_drain(id).await;
                     return Err(AcpError::Stopped);
                 }
                 Err(error) => return Err(error),
             };
 
             if is_server_request(&msg) {
-                self.handle_server_request(&msg).await?;
-                continue;
+                match self
+                    .handle_server_request(&msg, cancel.as_deref_mut())
+                    .await
+                {
+                    Ok(()) => continue,
+                    Err(AcpError::Stopped) => {
+                        self.send_cancel_and_drain(id).await;
+                        return Err(AcpError::Stopped);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
 
             if response_matches_id(&msg, id) {
@@ -939,14 +929,62 @@ impl LiveAcpSession {
         }
     }
 
-    async fn handle_server_request(&mut self, msg: &Value) -> Result<(), AcpError> {
+    async fn send_cancel_and_drain(&mut self, id: u64) {
+        let _ = self
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": self.session_id },
+            }))
+            .await;
+        let drain = tokio::time::timeout(CANCEL_GRACE_TIMEOUT, async {
+            while let Ok(Some(msg)) = self.read_message().await {
+                if is_server_request(&msg) {
+                    if let Some(req_id) = msg.get("id").cloned() {
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        if method == "session/request_permission" {
+                            let _ = self
+                                .send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": { "outcome": { "outcome": "cancelled" } },
+                                }))
+                                .await;
+                        } else {
+                            let _ = self
+                                .send_rpc_error(req_id, -32000, "turn cancelled")
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+                if response_matches_id(&msg, id) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        self.clean_cancel = matches!(drain, Ok(true));
+    }
+
+    async fn handle_server_request(
+        &mut self,
+        msg: &Value,
+        cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(), AcpError> {
         let Some(req_id) = msg.get("id").cloned() else {
             return Ok(());
         };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").unwrap_or(&Value::Null);
-        let strict_read_only = self.read_only
-            || (!self.workspace_read_only && self.current_mode.as_deref() == Some("read-only"));
+        let mode_read_only = self.current_mode.as_deref().is_some_and(|m| {
+            matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "read-only" | "read_only" | "readonly" | "plan"
+            )
+        });
+        let strict_read_only = self.read_only || (!self.workspace_read_only && mode_read_only);
 
         match method {
             "fs/read_text_file" => {
@@ -1163,7 +1201,22 @@ impl LiveAcpSession {
                     return Ok(());
                 }
                 let waited = if let Some(term) = self.terminals.get_mut(term_id) {
-                    let _ = tokio::time::timeout(Duration::from_secs(120), term.wait_exit()).await;
+                    if let Some(rx) = cancel {
+                        if *rx.borrow() {
+                            let _ = self.send_rpc_error(req_id, -32000, "turn cancelled").await;
+                            return Err(AcpError::Stopped);
+                        }
+                        tokio::select! {
+                            biased;
+                            () = wait_cancel(rx) => {
+                                let _ = self.send_rpc_error(req_id, -32000, "turn cancelled").await;
+                                return Err(AcpError::Stopped);
+                            }
+                            _ = tokio::time::timeout(Duration::from_secs(120), term.wait_exit()) => {}
+                        }
+                    } else {
+                        let _ = tokio::time::timeout(Duration::from_secs(120), term.wait_exit()).await;
+                    }
                     Some((term.exit_code, term.signal.clone()))
                 } else {
                     None

@@ -148,14 +148,70 @@ impl HubForkRole {
         }
     }
 
-    pub const fn is_read_only(self) -> bool {
+    /// True when this fork role is forbidden from directly mutating workspace files or running
+    /// mutating shell commands (`Research` and `Forge`). Note that `Forge` still mutates capability
+    /// packs and expert blueprints through structured forging tools — use `is_strictly_read_only()`
+    /// when checking whether the role has zero side-effect tools.
+    pub const fn denies_workspace_fs_write(self) -> bool {
         matches!(self, Self::Research | Self::Forge)
+    }
+
+    /// True only when this fork role has strictly read-only inspection tools (`Research`).
+    pub const fn is_strictly_read_only(self) -> bool {
+        matches!(self, Self::Research)
+    }
+
+    /// Back-compat alias for `denies_workspace_fs_write()`.
+    pub const fn is_read_only(self) -> bool {
+        self.denies_workspace_fs_write()
     }
 }
 
 pub fn is_hub_mind_session_id(session_id: &str) -> bool {
     HubBrainRole::from_session_id(session_id).is_some()
 }
+
+/// Single source of truth for identifying system introspection & maintenance sessions
+/// (fixed/retired hub brains, `mind-*`, `bg-*`, `compact-*`, `evolve-*`, and Triad windows).
+/// Intentionally keeps `fork-*` outside this set so business/specialist work forks remain visible
+/// to friction monitors.
+pub fn is_hub_introspection_session_id(session_id: &str) -> bool {
+    let s = session_id.trim();
+    is_hub_mind_session_id(s)
+        || RETIRED_HUB_MIND_SESSION_IDS.contains(&s)
+        || s.starts_with("brain-")
+        || s.starts_with("mind-")
+        || s.starts_with("bg-")
+        || s.starts_with("compact-")
+        || s.starts_with(EVOLVE_SESSION_PREFIX)
+        || is_triad_session_id(s)
+}
+
+/// Broader internal-noise session predicate used by 0-Token homeostasis windows:
+/// matches every `is_hub_introspection_session_id` plus `fork-*` sub-sessions.
+pub fn is_internal_background_session_id(session_id: &str) -> bool {
+    let s = session_id.trim();
+    is_hub_introspection_session_id(s) || s.starts_with("fork-")
+}
+
+/// SQL predicate fragment excluding hub introspection & Triad maintenance sessions (`session_id` column).
+pub const SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS: &str = "\
+    session_id NOT LIKE 'brain-%' \
+    AND session_id NOT LIKE 'mind-%' \
+    AND session_id NOT LIKE 'bg-%' \
+    AND session_id NOT LIKE 'compact-%' \
+    AND session_id NOT LIKE 'evolve-%' \
+    AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')";
+
+/// SQL predicate fragment excluding all internal background sessions (including `fork-%`).
+pub const SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS: &str = "\
+    session_id NOT LIKE 'brain-%' \
+    AND session_id NOT LIKE 'mind-%' \
+    AND session_id NOT LIKE 'bg-%' \
+    AND session_id NOT LIKE 'compact-%' \
+    AND session_id NOT LIKE 'evolve-%' \
+    AND session_id NOT LIKE 'fork-%' \
+    AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')";
 
 pub fn hub_mind_short_label(session_id: &str) -> &'static str {
     HubBrainRole::from_session_id(session_id)
@@ -814,23 +870,7 @@ impl SessionStore {
         let path = self.paths.session_json_path(agent_id, session_id);
         if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
-            let mut session: HotSession = serde_json::from_str(&raw)?;
-            let mut migrated = false;
-            if session.parent_session_id.is_some() {
-                session.parent_session_id = None;
-                migrated = true;
-            }
-            if session
-                .goal
-                .as_deref()
-                .is_some_and(|g| g.starts_with("运维进化脑"))
-            {
-                session.goal = Some(hub_mind_role_goal(&session.id).to_owned());
-                migrated = true;
-            }
-            if migrated {
-                atomic_write_json(&path, &session)?;
-            }
+            let session: HotSession = serde_json::from_str(&raw)?;
             return Ok(session);
         }
         let session = HotSession::new_triad(agent_id, session_id);
@@ -2316,5 +2356,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.goal.as_deref(), Some("自动标题"));
+    }
+
+    #[test]
+    fn hub_fork_role_write_semantics_and_system_session_ssot() {
+        assert!(HubForkRole::Research.is_strictly_read_only());
+        assert!(HubForkRole::Research.denies_workspace_fs_write());
+        assert!(!HubForkRole::Forge.is_strictly_read_only());
+        assert!(HubForkRole::Forge.denies_workspace_fs_write());
+        assert!(!HubForkRole::Action.denies_workspace_fs_write());
+        assert!(!HubForkRole::General.denies_workspace_fs_write());
+
+        for sid in [
+            "brain-ops",
+            "brain-research",
+            "mind-strategy",
+            "bg-companion-1234",
+            "compact-001",
+            "evolve-intelligence-hub",
+            "review",
+            "guardian",
+            "builder",
+            "coach",
+        ] {
+            assert!(is_hub_introspection_session_id(sid), "{sid} should be introspection");
+            assert!(is_internal_background_session_id(sid), "{sid} should be internal bg");
+        }
+        assert!(!is_hub_introspection_session_id("fork-abc123"));
+        assert!(is_internal_background_session_id("fork-abc123"));
+        assert!(!is_hub_introspection_session_id("main"));
+        assert!(!is_internal_background_session_id("chat-1234"));
     }
 }

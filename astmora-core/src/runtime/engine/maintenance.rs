@@ -170,7 +170,7 @@ impl Runtime {
             return 0;
         };
         let mut updated = 0usize;
-        for ((id, _), vec) in pending.into_iter().zip(vecs.into_iter()) {
+        for ((id, _), vec) in pending.into_iter().zip(vecs) {
             if self.memory.upsert_vector(&id, &model_key, &vec).is_ok() {
                 updated += 1;
             }
@@ -212,6 +212,7 @@ impl Runtime {
         let board_digests_removed = prune_session_map(&self.session_board_digests, &is_live);
         let hot_memory_snapshots_removed =
             prune_session_map(&self.session_hot_memory_snapshots, &is_live);
+        let _ = prune_session_map(&self.last_turn_recalled_memories, &is_live);
         let steering_queues_removed = prune_session_map(&self.steering_queues, &is_live);
 
         let turn_locks_removed = {
@@ -247,6 +248,12 @@ impl Runtime {
         let sweep = self.sweep_stale_in_memory_state();
         let memory = self.memory.run_maintenance(&MemoryHotBudget::from_env())?;
         let backfilled_embeddings = self.backfill_memory_embeddings(16).await;
+        let embedder = self.memory_embedder();
+        if embedder.is_enabled() {
+            let _ = self
+                .memory
+                .consolidate_near_duplicates_zero_token(embedder.model_key(), 12);
+        }
         let telemetry = self
             .archive
             .prune_telemetry(&TelemetryRetentionPolicy::from_env())?;
@@ -362,7 +369,7 @@ impl Runtime {
                 }
                 let seqs = self.archive.append_batch(&batch)?;
                 let mut entries = Vec::with_capacity(dangling.len());
-                for (call, seq) in dangling.iter().zip(seqs.into_iter()) {
+                for (call, seq) in dangling.iter().zip(seqs) {
                     entries.push(SessionEntry {
                         seq,
                         role: MessageRole::Tool,

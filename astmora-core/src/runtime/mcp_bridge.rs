@@ -1,9 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{
-    engine::Runtime,
-    tool_defs::bridge_advertised_tool_definitions_for_context,
-};
+use super::engine::Runtime;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -173,13 +170,16 @@ impl Runtime {
         }
         let req_id = id.unwrap_or(Value::Null);
 
-        if let Err(err) = self.agents().get(agent_id) {
-            return McpBridgeResponse::NotFound(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32004, "message": err.to_string() }
-            }));
-        }
+        let agent = match self.agents().get(agent_id) {
+            Ok(a) => a,
+            Err(err) => {
+                return McpBridgeResponse::NotFound(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32004, "message": err.to_string() }
+                }));
+            }
+        };
 
         let response = match method {
             "initialize" => json!({
@@ -205,9 +205,7 @@ impl Runtime {
                 // Plugins and the rest of the host tool surface stay behind `mcp_call`.
                 // File and terminal calls from an ACP client hit `read` / `bash` directly and
                 // are not advertised as separate tools here.
-                let is_split = ctx.hands_mode != McpHandsMode::None;
-                let defs =
-                    bridge_advertised_tool_definitions_for_context(is_split, ctx.read_only);
+                let defs = self.bridge_advertised_tools_for_session(&agent, ctx).await;
                 let tools: Vec<Value> = defs
                     .into_iter()
                     .map(|def| {

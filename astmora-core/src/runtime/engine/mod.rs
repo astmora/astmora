@@ -26,7 +26,8 @@ use crate::{
         MessageRole, ToolCall,
     },
     memory::{
-        MemoryEmbedder, MemoryHotBudget, MemoryMaintenanceReport, MemoryStore, MemoryWriteOptions,
+        apply_rerank_scores, contextualize_recall_query, MemoryEmbedder, MemoryHotBudget,
+        MemoryMaintenanceReport, MemoryReranker, MemoryStore, MemoryWriteOptions,
     },
 };
 
@@ -147,6 +148,8 @@ pub struct EnduranceMaintenanceReport {
     pub telemetry: TelemetryPruneReport,
 }
 
+type SessionRecalledMemoryMap = Arc<Mutex<HashMap<SessionKey, Vec<(String, String)>>>>;
+
 #[derive(Clone)]
 pub struct Runtime {
     pub(in crate::runtime) llm_client: Arc<dyn LlmClient>,
@@ -192,6 +195,7 @@ pub struct Runtime {
     session_capability_snapshots: Arc<Mutex<HashMap<SessionKey, ResolvedCapabilitySnapshot>>>,
     session_board_digests: Arc<Mutex<HashMap<SessionKey, SessionBoardDigestState>>>,
     session_hot_memory_snapshots: Arc<Mutex<HashMap<SessionKey, SessionHotMemorySnapshot>>>,
+    last_turn_recalled_memories: SessionRecalledMemoryMap,
     steering_queues: Arc<Mutex<HashMap<SessionKey, VecDeque<SteeringMessage>>>>,
     board_context_mode_override: Arc<RwLock<Option<crate::runtime::board_ops::BoardContextMode>>>,
     runtime_mode: Arc<RwLock<RuntimeMode>>,
@@ -200,6 +204,7 @@ pub struct Runtime {
     strict_attention_gate: Arc<AtomicBool>,
     max_turn_tokens_override: Arc<AtomicU64>,
     pub(in crate::runtime) memory_embedder: Arc<RwLock<MemoryEmbedder>>,
+    pub(in crate::runtime) memory_reranker: Arc<RwLock<MemoryReranker>>,
     pub(in crate::runtime) memory_distill_config: Arc<RwLock<MemoryDistillConfig>>,
     pub(in crate::runtime) distill_state: DistillState,
     last_maintenance_report: Arc<Mutex<Option<EnduranceMaintenanceReport>>>,
@@ -241,7 +246,10 @@ impl Runtime {
         let workspace_root = workspace_root.into();
         let extensions = ExtensionRegistry::new();
         let credentials =
-            CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+            CredentialStore::from_shared(agents.paths().data_dir(), memory.shared_db())
+                .or_else(|_| {
+                    CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+                })
                 .unwrap_or_else(|_| {
                     CredentialStore::open_in_memory().expect("in-memory credentials")
                 });
@@ -262,10 +270,14 @@ impl Runtime {
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
         let checkpoints = CheckpointStore::new(agents.paths().data_dir());
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
-        let board = BoardStore::open(agents.paths().db_path())
+        let board = BoardStore::from_shared(memory.shared_db())
+            .or_else(|_| BoardStore::open(agents.paths().db_path()))
             .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
-        let shared_memory = SharedMemoryStore::open(agents.paths().db_path())
-            .unwrap_or_else(|_| SharedMemoryStore::open_in_memory().expect("in-memory shared_memory"));
+        let shared_memory = SharedMemoryStore::from_shared(memory.shared_db())
+            .or_else(|_| SharedMemoryStore::open(agents.paths().db_path()))
+            .unwrap_or_else(|_| {
+                SharedMemoryStore::open_in_memory().expect("in-memory shared_memory")
+            });
         let strict_attention_default = std::env::var("ASTMORA_STRICT_ATTENTION")
             .ok()
             .map(|v| {
@@ -328,6 +340,7 @@ impl Runtime {
             session_capability_snapshots: Arc::new(Mutex::new(HashMap::new())),
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            last_turn_recalled_memories: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
             runtime_mode,
@@ -336,6 +349,7 @@ impl Runtime {
             strict_attention_gate: Arc::new(AtomicBool::new(strict_attention_default)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::from_env())),
+            memory_reranker: Arc::new(RwLock::new(MemoryReranker::from_env())),
             capability_search: crate::capability::CapabilitySearchIndex::new(),
             memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::from_env())),
             distill_state: DistillState::default(),
@@ -360,12 +374,16 @@ impl Runtime {
     ) -> Self {
         let workspace_root = workspace_root.into();
         let extensions = ExtensionRegistry::new();
-        let schedules = ScheduleStore::open(agents.paths().db_path())
+        let shared_db = memory.shared_db();
+        let schedules = ScheduleStore::from_shared(shared_db.clone())
+            .or_else(|_| ScheduleStore::open(agents.paths().db_path()))
             .unwrap_or_else(|_| ScheduleStore::open_in_memory().expect("in-memory schedules"));
-        let collab = CollabStore::open(agents.paths().db_path())
+        let collab = CollabStore::from_shared(shared_db.clone())
+            .or_else(|_| CollabStore::open(agents.paths().db_path()))
             .unwrap_or_else(|_| CollabStore::open_in_memory().expect("in-memory collab"));
         let credentials =
-            CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path())
+            CredentialStore::from_shared(agents.paths().data_dir(), shared_db.clone())
+                .or_else(|_| CredentialStore::open(agents.paths().data_dir(), agents.paths().db_path()))
                 .unwrap_or_else(|_| {
                     CredentialStore::open_in_memory().expect("in-memory credentials")
                 });
@@ -386,10 +404,14 @@ impl Runtime {
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
         let checkpoints = CheckpointStore::new(agents.paths().data_dir());
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
-        let board = BoardStore::open(agents.paths().db_path())
+        let board = BoardStore::from_shared(shared_db.clone())
+            .or_else(|_| BoardStore::open(agents.paths().db_path()))
             .unwrap_or_else(|_| BoardStore::open_in_memory().expect("in-memory board"));
-        let shared_memory = SharedMemoryStore::open(agents.paths().db_path())
-            .unwrap_or_else(|_| SharedMemoryStore::open_in_memory().expect("in-memory shared_memory"));
+        let shared_memory = SharedMemoryStore::from_shared(shared_db)
+            .or_else(|_| SharedMemoryStore::open(agents.paths().db_path()))
+            .unwrap_or_else(|_| {
+                SharedMemoryStore::open_in_memory().expect("in-memory shared_memory")
+            });
         Self {
             llm_client,
             acp,
@@ -432,6 +454,7 @@ impl Runtime {
             session_capability_snapshots: Arc::new(Mutex::new(HashMap::new())),
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            last_turn_recalled_memories: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
             runtime_mode,
@@ -440,6 +463,7 @@ impl Runtime {
             strict_attention_gate: Arc::new(AtomicBool::new(false)),
             max_turn_tokens_override: Arc::new(AtomicU64::new(0)),
             memory_embedder: Arc::new(RwLock::new(MemoryEmbedder::disabled())),
+            memory_reranker: Arc::new(RwLock::new(MemoryReranker::disabled())),
             capability_search: crate::capability::CapabilitySearchIndex::new(),
             memory_distill_config: Arc::new(RwLock::new(MemoryDistillConfig::disabled())),
             distill_state: DistillState::default(),
@@ -597,6 +621,26 @@ impl Runtime {
         }
     }
 
+    pub fn memory_reranker(&self) -> MemoryReranker {
+        self.memory_reranker
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| MemoryReranker::disabled())
+    }
+
+    pub fn set_memory_reranker(&self, reranker: MemoryReranker) {
+        if let Ok(mut guard) = self.memory_reranker.write() {
+            *guard = reranker;
+        }
+    }
+
+    pub(in crate::runtime) fn has_active_turns(&self) -> bool {
+        self.cancel_state
+            .lock()
+            .map(|g| !g.active.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn last_maintenance_report(&self) -> Option<EnduranceMaintenanceReport> {
         self.last_maintenance_report
             .lock()
@@ -625,12 +669,15 @@ impl Runtime {
         agent: &AgentConfig,
         session: &HotSession,
     ) -> bool {
-        agent.is_hub
-            && (crate::domain::is_hub_mind_session_id(&session.id)
-                || session.kind == SessionKind::Fork
-                || (session.kind == SessionKind::Main
-                    && session.id == crate::domain::MAIN_SESSION_ID
-                    && self.runtime_mode() == RuntimeMode::ConsumerApp))
+        // Every agent's dynamic back brain (`brain-ops`) is driven asynchronously by the
+        // directive bus / direct work dispatch and must never be blocked by manual focus gates.
+        // In `ConsumerApp` mode, every agent's front brain (`main`) is also a lightweight
+        // conversation/triage surface exempt from manual focus gating.
+        crate::domain::is_hub_mind_session_id(&session.id)
+            || (agent.is_hub && session.kind == SessionKind::Fork)
+            || (session.kind == SessionKind::Main
+                && session.id == crate::domain::MAIN_SESSION_ID
+                && self.runtime_mode() == RuntimeMode::ConsumerApp)
     }
 
     pub fn set_strict_attention_gate(&self, enabled: bool) {
@@ -880,6 +927,53 @@ impl Runtime {
                 "proactive assistant message cannot be empty".into(),
             ));
         }
+        let turn_lock = self.session_turn_lock(agent_id, session_id);
+        let res = {
+            let _turn_guard = turn_lock.lock().await;
+            self.deliver_proactive_assistant_message_locked(agent_id, session_id, trimmed)
+                .await
+        };
+        self.cleanup_turn_lock_if_idle(agent_id, session_id, &turn_lock);
+        res
+    }
+
+    /// Same as `deliver_proactive_assistant_message`, but skips delivery (`Ok(None)`) when the
+    /// target session is currently mid-turn so organic outreach never interleaves with active chat.
+    pub async fn deliver_proactive_assistant_message_if_idle(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        content: &str,
+    ) -> Result<Option<i64>, DomainError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "proactive assistant message cannot be empty".into(),
+            ));
+        }
+        let turn_lock = self.session_turn_lock(agent_id, session_id);
+        let res = match turn_lock.try_lock() {
+            Ok(_turn_guard) => {
+                if self.is_session_active(agent_id, session_id) {
+                    Ok(None)
+                } else {
+                    self.deliver_proactive_assistant_message_locked(agent_id, session_id, trimmed)
+                        .await
+                        .map(Some)
+                }
+            }
+            Err(_) => Ok(None),
+        };
+        self.cleanup_turn_lock_if_idle(agent_id, session_id, &turn_lock);
+        res
+    }
+
+    async fn deliver_proactive_assistant_message_locked(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        trimmed: &str,
+    ) -> Result<i64, DomainError> {
         let session = if session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
         } else {
@@ -977,9 +1071,6 @@ impl Runtime {
         self.extensions.set_remote_workspace_executor(executor);
     }
 
-    /// Install or clear a host-provided Remote ACP executor for running ACP turns on registered
-    /// remote CLI / desktop nodes while keeping session history & context in the server kernel.
-
     pub fn capabilities(&self) -> &CapabilityRegistry {
         &self.capabilities
     }
@@ -999,8 +1090,6 @@ impl Runtime {
     pub fn checkpoints(&self) -> &CheckpointStore {
         &self.checkpoints
     }
-
-    /// List recorded file-modification checkpoints for `(agent_id, session_id)` (newest first).
 
     /// Subscribe to the runtime-wide real-time event stream (foreground turns, background forks,
     /// callback deliveries, and asynchronous compaction lifecycle).

@@ -3,7 +3,10 @@ use std::collections::HashSet;
 use super::*;
 
 use crate::llm::ToolDefinition;
-use crate::runtime::tool_defs::{bridge_advertised_tool_definitions, bridge_tool_definitions};
+use crate::runtime::tool_defs::{
+    bridge_advertised_tool_definitions, bridge_advertised_tool_definitions_for_context,
+    bridge_tool_definitions,
+};
 use crate::runtime::tools::{classify_tool_safety, ToolSafetyClass};
 
 /// API-engine tools never re-exposed over the ACP MCP bridge: local workspace tools the external
@@ -134,6 +137,50 @@ impl Runtime {
         ctx.read_only || session_read_only || agent_read_only || policy_read_only
     }
 
+    async fn resolve_bridge_session(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+    ) -> Result<HotSession, DomainError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() || trimmed == MAIN_SESSION_ID {
+            return Ok(self
+                .sessions
+                .get(&agent.id, MAIN_SESSION_ID)
+                .await
+                .unwrap_or_else(|_| HotSession::new_main(&agent.id)));
+        }
+        self.sessions.get(&agent.id, trimmed).await
+    }
+
+    pub(crate) async fn bridge_advertised_tools_for_session(
+        &self,
+        agent: &AgentConfig,
+        ctx: &McpBridgeContext,
+    ) -> Vec<ToolDefinition> {
+        let is_split = ctx.hands_mode != McpHandsMode::None;
+        let defs = bridge_advertised_tool_definitions_for_context(is_split, ctx.read_only);
+        if !agent.is_hub {
+            return defs;
+        }
+        let session_id = ctx.session_id.as_deref().unwrap_or(MAIN_SESSION_ID);
+        let Ok(session) = self.resolve_bridge_session(agent, session_id).await else {
+            return Vec::new();
+        };
+        let allowed: HashSet<String> = self
+            .context
+            .acp_bridge_tool_definitions(agent, &session, true)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        defs.into_iter()
+            .filter(|def| def.name == "mcp_call" || allowed.contains(&def.name))
+            .collect()
+    }
+
     /// Executes one bridge tool. Catalog actions call this directly so `mcp_call`
     /// does not recurse through `invoke_bridge_tool_with_context`.
     async fn dispatch_bridge_tool(
@@ -144,13 +191,31 @@ impl Runtime {
         ctx: &McpBridgeContext,
     ) -> Result<ToolExecutionOutput, DomainError> {
         let session_id = ctx.session_id.as_deref().unwrap_or(MAIN_SESSION_ID);
-        let session = self
-            .sessions
-            .get(&agent.id, session_id)
-            .await
-            .ok()
-            .unwrap_or_else(|| HotSession::new_main(&agent.id));
+        let session = self.resolve_bridge_session(agent, session_id).await?;
         let read_only = self.is_bridge_read_only(agent, &session, ctx);
+
+        if agent.is_hub
+            && matches!(
+                tool_name,
+                "memory_recall"
+                    | "memory_write"
+                    | "memory_deep_recall"
+                    | "kb_tree"
+                    | "kb_search"
+                    | "kb_read_section"
+                    | "kb_deep_research"
+                    | "schedule"
+            )
+            && !self
+                .context
+                .acp_bridge_tool_definitions(agent, &session, true)
+                .iter()
+                .any(|def| def.name == tool_name)
+        {
+            return Ok(ToolExecutionOutput::err(format!(
+                "tool `{tool_name}` is not allowed for this session role/mode"
+            )));
+        }
 
         match tool_name {
             "memory_recall" => {
@@ -189,6 +254,17 @@ impl Runtime {
                 return Ok(self.exec_schedule(agent, args, None));
             }
             "collab_send" => {
+                let collab_allowed = !agent.is_hub
+                    && self
+                        .context
+                        .acp_bridge_tool_definitions(agent, &session, true)
+                        .iter()
+                        .any(|def| def.name == "collab_send");
+                if !collab_allowed {
+                    return Ok(ToolExecutionOutput::err(
+                        "`collab_send` is not allowed for this agent or session",
+                    ));
+                }
                 if read_only
                     && classify_tool_safety("collab_send", args)
                         != ToolSafetyClass::ReadOnlySpeculative
@@ -272,7 +348,7 @@ impl Runtime {
         let is_hub_readonly_workspace_session = agent.is_hub
             && (session.kind == SessionKind::Main
                 || matches!(hub_brain, Some(crate::domain::HubBrainRole::Ops))
-                || hub_fork_role.is_some_and(crate::domain::HubForkRole::is_read_only));
+                || hub_fork_role.is_some_and(crate::domain::HubForkRole::denies_workspace_fs_write));
         let guard_mutating_hands = || -> Option<ToolExecutionOutput> {
             if !is_mutating {
                 return None;
@@ -304,6 +380,21 @@ impl Runtime {
                     return Ok(err);
                 }
                 let base_cwd = self.resolve_session_cwd(agent, &session);
+                let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+                if let Err(reason) = self
+                    .enforce_security_policy(
+                        agent,
+                        &session,
+                        canonical,
+                        args,
+                        &base_cwd,
+                        &None,
+                        &mut cancel_rx,
+                    )
+                    .await
+                {
+                    return Ok(ToolExecutionOutput::err(reason));
+                }
                 let tool_ctx = ToolContext {
                     agent: agent.clone(),
                     session_id: session.id.clone(),
@@ -369,12 +460,10 @@ impl Runtime {
             .unwrap_or("list_servers")
             .to_ascii_lowercase();
         let session_id = ctx.session_id.as_deref().unwrap_or(MAIN_SESSION_ID);
-        let session = self
-            .sessions
-            .get(&agent.id, session_id)
-            .await
-            .ok()
-            .unwrap_or_else(|| HotSession::new_main(&agent.id));
+        let session = match self.resolve_bridge_session(agent, session_id).await {
+            Ok(s) => s,
+            Err(err) => return ToolExecutionOutput::err(err.to_string()),
+        };
         match action.as_str() {
             "list_host" => {
                 let tools: Vec<Value> = self
@@ -454,9 +543,7 @@ impl Runtime {
                         "`mcp_call(action=\"call_tool\")` denied: session or agent is in read-only mode",
                     );
                 }
-                let scope = session
-                    .capability
-                    .as_deref()
+                let scope = crate::domain::HubForkRole::plugin_capability(session.capability.as_deref())
                     .and_then(crate::capability::parse_capability_id);
                 let (_cancel_tx, mut cancel_rx) = watch::channel(false);
                 self.exec_mcp_call_scoped(agent, &session, args, &mut cancel_rx, scope)
@@ -472,6 +559,15 @@ impl Runtime {
             .collect();
         let mut defs = bridge_tool_definitions();
         defs.extend(self.bridge_parity_tool_definitions(agent, session));
+        if agent.is_hub {
+            let hub_allowed: HashSet<String> = self
+                .context
+                .acp_bridge_tool_definitions(agent, session, true)
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            defs.retain(|def| hub_allowed.contains(&def.name));
+        }
         defs.retain(|def| !advertised.contains(&def.name));
         defs.sort_by(|left, right| left.name.cmp(&right.name));
         defs.dedup_by(|left, right| left.name == right.name);

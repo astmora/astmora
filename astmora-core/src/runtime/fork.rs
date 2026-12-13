@@ -237,16 +237,24 @@ impl ForkRegistry {
         guard.explicit_branch_merges.remove(session_id)
     }
 
-    pub fn has_other_running_forks(
+    /// Checks whether ANY running fork shares the blackboard scope of `(agent_id, scope_parent)`
+    /// (for Hub, `main` and `brain-ops` share `intelligence-hub:main`).
+    pub fn has_other_running_scope_forks(
         &self,
         agent_id: &str,
-        parent_session_id: &str,
+        scope_parent: &str,
         exclude_branch_sid: &str,
     ) -> bool {
         let guard = self.inner.lock().expect("fork registry poisoned");
         guard.records.values().any(|r| {
+            let same_scope_parent = if agent_id == HUB_AGENT_ID && scope_parent == MAIN_SESSION_ID {
+                r.parent_session_id == MAIN_SESSION_ID
+                    || is_hub_mind_session_id(&r.parent_session_id)
+            } else {
+                r.parent_session_id == scope_parent
+            };
             r.agent_id == agent_id
-                && r.parent_session_id == parent_session_id
+                && same_scope_parent
                 && r.session_id != exclude_branch_sid
                 && r.status == ForkRunStatus::Running
         })
@@ -561,10 +569,13 @@ impl Runtime {
             .get("worktree")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let default_bg = self.runtime_mode() == crate::runtime::RuntimeMode::ConsumerApp
+            && parent.kind == SessionKind::Main
+            && parent.id == MAIN_SESSION_ID;
         let background = args
             .get("background")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(default_bg);
         let callback = args
             .get("callback")
             .and_then(Value::as_bool)
@@ -871,24 +882,19 @@ impl Runtime {
                 }
             }
         };
-        let outcome: Result<String, String> = if let Some(secs) = timeout_secs {
+        let (outcome, timed_out): (Result<String, String>, bool) = if let Some(secs) = timeout_secs
+        {
             match tokio::time::timeout(Duration::from_secs(secs), sync_exec).await {
-                Ok(res) => res,
-                Err(_) => Err(format!("fork timed out after {secs}s")),
+                Ok(res) => (res, false),
+                Err(_) => (Err(format!("fork timed out after {secs}s")), true),
             }
         } else {
-            sync_exec.await
+            (sync_exec.await, false)
         };
         // Timeout teardown: the dropped future never sent a cancel signal and the ACP child
         // process may still be alive. `cancel_rx` here belongs to the PARENT turn, so we must
         // NOT call `stop` (that would kill the parent session); instead force-close the
         // residual ACP child window below even when `keep_open == true`.
-        let timed_out = timeout_secs.is_some()
-            && outcome.is_err()
-            && outcome
-                .as_ref()
-                .map(|e| e.contains("timed out"))
-                .unwrap_or(false);
 
         if keep_open {
             if is_acp && timed_out {
@@ -1450,22 +1456,20 @@ impl Runtime {
                 }
             }
         };
-        let outcome: Result<String, String> = if let Some(secs) = timeout_secs {
+        let (outcome, timed_out): (Result<String, String>, bool) = if let Some(secs) = timeout_secs
+        {
             match tokio::time::timeout(Duration::from_secs(secs), bg_exec).await {
-                Ok(res) => res,
-                Err(_) => Err(format!("background fork timed out after {secs}s")),
+                Ok(res) => (res, false),
+                Err(_) => (
+                    Err(format!("background fork timed out after {secs}s")),
+                    true,
+                ),
             }
         } else {
-            bg_exec.await
+            (bg_exec.await, false)
         };
         // Timeout teardown: signal cancellation to the (possibly still-running) fork turn,
         // then force-close any residual ACP child process below even when `keep_open == true`.
-        let timed_out = timeout_secs.is_some()
-            && outcome.is_err()
-            && outcome
-                .as_ref()
-                .map(|e| e.contains("timed out"))
-                .unwrap_or(false);
 
         if timed_out {
             // The dropped future never observed the deadline; ask the engine to stop now.
@@ -1674,7 +1678,8 @@ impl Runtime {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
         {
-            if tid.contains(':') {
+            let own_prefix = format!("{agent_id}:");
+            if tid.starts_with(&own_prefix) {
                 tid.to_owned()
             } else {
                 format!("{agent_id}:{tid}")
@@ -1684,19 +1689,15 @@ impl Runtime {
         }
     }
 
-    pub(super) fn resolve_shared_scope_parent(agent: &AgentConfig, session: &HotSession) -> String {
-        if agent.is_hub {
-            if session.kind == SessionKind::Fork {
-                match session.parent_session_id.as_deref() {
-                    Some(p) if is_hub_mind_session_id(p) => MAIN_SESSION_ID.to_owned(),
-                    Some(p) => p.to_owned(),
-                    None => MAIN_SESSION_ID.to_owned(),
-                }
-            } else if is_hub_mind_session_id(&session.id) {
-                MAIN_SESSION_ID.to_owned()
-            } else {
-                session.id.clone()
+    pub(super) fn resolve_shared_scope_parent(_agent: &AgentConfig, session: &HotSession) -> String {
+        if session.kind == SessionKind::Fork {
+            match session.parent_session_id.as_deref() {
+                Some(p) if is_hub_mind_session_id(p) => MAIN_SESSION_ID.to_owned(),
+                Some(p) => p.to_owned(),
+                None => MAIN_SESSION_ID.to_owned(),
             }
+        } else if is_hub_mind_session_id(&session.id) {
+            MAIN_SESSION_ID.to_owned()
         } else {
             session
                 .parent_session_id
@@ -1780,12 +1781,11 @@ impl Runtime {
             summary_parts.push(truncate_cold_summary(ps, COLD_ARCHIVE_SUMMARY_MAX_CHARS));
         }
 
-        let scope_parent =
-            if parent.agent_id == HUB_AGENT_ID && is_hub_mind_session_id(&parent.id) {
-                MAIN_SESSION_ID
-            } else {
-                parent.id.as_str()
-            };
+        let scope_parent = if is_hub_mind_session_id(&parent.id) {
+            MAIN_SESSION_ID
+        } else {
+            parent.id.as_str()
+        };
         let base_scope = Self::shared_memory_scope(&parent.agent_id, scope_parent, None);
         let mut fact_lines: Vec<String> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
@@ -2094,14 +2094,18 @@ impl Runtime {
             .unwrap_or_default();
         let promote_memory = explicit.as_ref().is_some_and(|e| e.promote_memory);
 
-        let effective_merge_mode = if status == BranchMergeStatus::Failed {
-            BranchMergeMode::Report
-        } else {
-            explicit
-                .as_ref()
-                .and_then(|e| e.merge_mode)
-                .unwrap_or(default_merge_mode)
-        };
+        let effective_merge_mode =
+            if matches!(
+                status,
+                BranchMergeStatus::Failed | BranchMergeStatus::WaitingDecision
+            ) {
+                BranchMergeMode::Report
+            } else {
+                explicit
+                    .as_ref()
+                    .and_then(|e| e.merge_mode)
+                    .unwrap_or(default_merge_mode)
+            };
 
         if !agent.is_hub {
             return effective_merge_mode;
@@ -2247,7 +2251,7 @@ impl Runtime {
                 .await
                 .map(|s| s.estimated_tokens())
                 .unwrap_or(0)
-        } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
+        } else if is_hub_mind_session_id(parent_session_id) {
             self.sessions
                 .load_or_create_hub_mind(&agent.id, parent_session_id)
                 .await
@@ -2278,37 +2282,32 @@ impl Runtime {
             return (false, None);
         };
 
-        let _ = self.shared_memory.mark_merges_consolidated(
-            &agent.id,
-            parent_session_id,
-            &reason,
-        );
+        let marked = self
+            .shared_memory
+            .mark_merges_consolidated(&agent.id, parent_session_id, &reason)
+            .unwrap_or(0);
+        if marked == 0 {
+            return (false, None);
+        }
 
-        if !self.forks.has_other_running_forks(
+        let scope_parent = if is_hub_mind_session_id(parent_session_id) {
+            MAIN_SESSION_ID
+        } else {
+            parent_session_id
+        };
+        if !self.forks.has_other_running_scope_forks(
             &agent.id,
-            parent_session_id,
+            scope_parent,
             branch_session_id,
         ) {
-            let scope_parent =
-                if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
-                    MAIN_SESSION_ID
-                } else {
-                    parent_session_id
-                };
-            let shared_busy = scope_parent != parent_session_id
-                && self
-                    .forks
-                    .has_other_running_forks(&agent.id, scope_parent, branch_session_id);
-            if !shared_busy {
-                let base_scope = Self::shared_memory_scope(&agent.id, scope_parent, None);
-                let _ = self.shared_memory.prune_ephemeral_facts(&base_scope);
-                if let Some(tid) = dag_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
-                {
-                    let task_scope = Self::shared_memory_scope(&agent.id, scope_parent, Some(tid));
-                    let _ = self.shared_memory.prune_ephemeral_facts(&task_scope);
-                }
+            let base_scope = Self::shared_memory_scope(&agent.id, scope_parent, None);
+            let _ = self.shared_memory.prune_ephemeral_facts(&base_scope);
+            if let Some(tid) = dag_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global"))
+            {
+                let task_scope = Self::shared_memory_scope(&agent.id, scope_parent, Some(tid));
+                let _ = self.shared_memory.prune_ephemeral_facts(&task_scope);
             }
         }
 
@@ -2361,7 +2360,7 @@ impl Runtime {
     ) -> Result<String, DomainError> {
         let session = if parent_session_id == MAIN_SESSION_ID {
             self.sessions.load_or_create_main(agent_id).await?
-        } else if agent_id == HUB_AGENT_ID && is_hub_mind_session_id(parent_session_id) {
+        } else if is_hub_mind_session_id(parent_session_id) {
             self.sessions
                 .load_or_create_hub_mind(agent_id, parent_session_id)
                 .await?
@@ -2476,7 +2475,7 @@ impl Runtime {
 
             let session = if parent_session_id == MAIN_SESSION_ID {
                 self.sessions.load_or_create_main(&agent.id).await
-            } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(&parent_session_id) {
+            } else if is_hub_mind_session_id(&parent_session_id) {
                 self.sessions
                     .load_or_create_hub_mind(&agent.id, &parent_session_id)
                     .await
@@ -2556,8 +2555,7 @@ impl Runtime {
                         let _ = self
                             .maybe_trigger_host_compact(&agent.id, &parent_session_id, None)
                             .await;
-                    } else if agent.id == HUB_AGENT_ID && is_hub_mind_session_id(&parent_session_id)
-                    {
+                    } else if is_hub_mind_session_id(&parent_session_id) {
                         let _ = self
                             .sessions
                             .trim_entries_on_user_boundary(&agent.id, &parent_session_id, 24)
@@ -2658,7 +2656,7 @@ impl Runtime {
             .unwrap_or_else(|_| goal.to_owned());
         let hub_fork_read_only = agent.is_hub
             && HubForkRole::from_capability(capability.or(session.capability.as_deref()))
-                .is_some_and(HubForkRole::is_read_only);
+                .is_some_and(HubForkRole::denies_workspace_fs_write);
         let effective_cap_for_mcp =
             HubForkRole::plugin_capability(capability).or_else(|| HubForkRole::plugin_capability(session.capability.as_deref()));
         let mcp_servers = self.resolve_acp_mcp_servers_for_turn(
@@ -2889,8 +2887,12 @@ impl Runtime {
         // API <-> ACP live parity: hot-sync updated `GUIDE.md`, agent display name, and Hub
         // constitution (`COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter) into already-open
         // ACP sessions once per hash change (zero extra tokens on subsequent unchanged turns).
-        let live_guide_bundle =
-            crate::runtime::guide::build_live_guide_sync_bundle(agent, &self.workspace_root);
+        let live_guide_bundle = crate::runtime::guide::build_live_guide_sync_bundle_for_session(
+            agent,
+            &self.workspace_root,
+            &session.id,
+            session.kind,
+        );
         let live_guide_hash = live_guide_bundle.as_ref().map(|(h, _)| h.clone());
         if let Some((ref hash, ref bundle_md)) = live_guide_bundle {
             if existing_session_id.is_some()
@@ -2976,7 +2978,7 @@ impl Runtime {
         let is_hub_main_session = agent.is_hub && session.kind == SessionKind::Main;
         let workspace_read_only = is_hub_main_session
             || matches!(hub_brain, Some(HubBrainRole::Ops))
-            || hub_fork_role.is_some_and(HubForkRole::is_read_only);
+            || hub_fork_role.is_some_and(HubForkRole::denies_workspace_fs_write);
         if is_hub_main_session {
             incremental_prompt.push_str(
                 "\n\n<hub-main-guard>\n\
@@ -3074,13 +3076,16 @@ impl Runtime {
             .permission_mode
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("read_only"))
-            || effective_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("read-only"));
+            || effective_mode.as_deref().is_some_and(|m| {
+                matches!(
+                    m.trim().to_ascii_lowercase().as_str(),
+                    "read-only" | "read_only" | "readonly" | "plan"
+                )
+            });
         let mcp_servers = self.resolve_acp_mcp_servers_for_turn(
             &agent.id,
             &session.id,
-            session.capability.as_deref(),
+            HubForkRole::plugin_capability(session.capability.as_deref()),
             is_split_hands,
             hands_device.as_deref(),
             session_read_only,

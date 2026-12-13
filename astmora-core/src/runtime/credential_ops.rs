@@ -210,54 +210,10 @@ impl CredentialPromptBroker {
 /// Build smart, ergonomic form fields for a given `system` / `CredentialKind`, pre-populated
 /// with any known `public_fields` defaults (e.g. host/username extracted from user's prompt).
 pub fn default_fields_for_system_and_kind(
-    system: &str,
+    _system: &str,
     kind: CredentialKind,
     public_defaults: &BTreeMap<String, String>,
 ) -> (Vec<CredentialFieldSpec>, BTreeMap<String, String>) {
-    if system.eq_ignore_ascii_case("moralink") {
-        let mut env_mapping = BTreeMap::new();
-        env_mapping.insert("server".into(), "ASTMORA_SERVER".into());
-        env_mapping.insert("access_key".into(), "ASTMORA_KEY".into());
-        env_mapping.insert("releases_url".into(), "MORALINK_RELEASES_URL".into());
-        let mut fields = vec![
-            CredentialFieldSpec {
-                key: "server".into(),
-                label: "MoraLink 服务端地址".into(),
-                secret: false,
-                required: true,
-                multiline: false,
-                default_value: None,
-                placeholder: Some("例如 http://<server>:16880".into()),
-                env_var: Some("ASTMORA_SERVER".into()),
-            },
-            CredentialFieldSpec {
-                key: "access_key".into(),
-                label: "MoraLink 个人访问码 (Access Key)".into(),
-                secret: true,
-                required: true,
-                multiline: false,
-                default_value: None,
-                placeholder: Some("粘贴 MoraLink 个人访问码".into()),
-                env_var: Some("ASTMORA_KEY".into()),
-            },
-            CredentialFieldSpec {
-                key: "releases_url".into(),
-                label: "MoraLink 发布中心地址（可选）".into(),
-                secret: false,
-                required: false,
-                multiline: false,
-                default_value: None,
-                placeholder: Some("可选：用于生成手机/电脑安装包下载引导链接".into()),
-                env_var: Some("MORALINK_RELEASES_URL".into()),
-            },
-        ];
-        for f in &mut fields {
-            if let Some(val) = public_defaults.get(&f.key).filter(|v| !v.trim().is_empty()) {
-                f.default_value = Some(val.trim().to_owned());
-            }
-        }
-        return (fields, env_mapping);
-    }
     default_fields_for_kind(kind, public_defaults)
 }
 
@@ -531,12 +487,6 @@ fn infer_missing_credential_kind_and_system(
         cred_id.to_ascii_lowercase(),
         context_hint.to_ascii_lowercase()
     );
-    if combined.contains("moralink")
-        || combined.contains("astmora-ctl")
-        || combined.contains("link2")
-    {
-        return (CredentialKind::Custom, "moralink".to_owned());
-    }
     if combined.contains("ssh")
         || combined.contains("scp")
         || combined.contains("rsync")

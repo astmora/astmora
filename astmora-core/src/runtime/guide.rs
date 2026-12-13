@@ -204,14 +204,39 @@ fn extract_vision_charter_section(raw: &str) -> String {
 }
 
 /// Hot-load the Hub's living constitution (`COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter)
-/// from `<workspace_root>/_ai/hub-mind/`. Used identically by BOTH API and ACP turns.
+/// from `<workspace_root>/_ai/hub-mind/`. Used for `intelligence-hub/main`.
 pub fn load_hub_constitution(workspace_root: &Path) -> Option<String> {
+    load_hub_constitution_inner(workspace_root, true)
+}
+
+/// Scoped hub constitution loader:
+/// - `main` (`SessionKind::Main`): loads `COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter.
+/// - `brain-ops`: loads ONLY `VISION_ROADMAP.md` Charter (keeps companion persona out of ops).
+/// - All other hub sessions (`Fork`, `bg-evolve-*`, `bg-gatekeeper-*`, `bg-companion-*`,
+///   `Compact`, `Review`): returns `None` (`bg-companion-*` injects `COMPANION_MEMORY.md` itself).
+pub fn load_hub_constitution_for_session(
+    workspace_root: &Path,
+    session_id: &str,
+    session_kind: SessionKind,
+) -> Option<String> {
+    if session_kind == SessionKind::Main && session_id == crate::domain::MAIN_SESSION_ID {
+        load_hub_constitution_inner(workspace_root, true)
+    } else if crate::domain::is_hub_mind_session_id(session_id) {
+        load_hub_constitution_inner(workspace_root, false)
+    } else {
+        None
+    }
+}
+
+fn load_hub_constitution_inner(workspace_root: &Path, include_companion: bool) -> Option<String> {
     let hub_mind_dir = workspace_root.join("_ai").join("hub-mind");
     let mut sections = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(hub_mind_dir.join("COMPANION_MEMORY.md")) {
-        let t = raw.trim();
-        if !t.is_empty() {
-            sections.push(truncate_chars(t, MAX_COMPANION_MEMORY_CHARS));
+    if include_companion {
+        if let Ok(raw) = std::fs::read_to_string(hub_mind_dir.join("COMPANION_MEMORY.md")) {
+            let t = raw.trim();
+            if !t.is_empty() {
+                sections.push(truncate_chars(t, MAX_COMPANION_MEMORY_CHARS));
+            }
         }
     }
     if let Ok(raw) = std::fs::read_to_string(hub_mind_dir.join("VISION_ROADMAP.md")) {
@@ -246,6 +271,20 @@ pub fn build_live_guide_sync_bundle(
     agent: &AgentConfig,
     workspace_root: &Path,
 ) -> Option<(String, String)> {
+    build_live_guide_sync_bundle_for_session(
+        agent,
+        workspace_root,
+        crate::domain::MAIN_SESSION_ID,
+        SessionKind::Main,
+    )
+}
+
+pub fn build_live_guide_sync_bundle_for_session(
+    agent: &AgentConfig,
+    workspace_root: &Path,
+    session_id: &str,
+    session_kind: SessionKind,
+) -> Option<(String, String)> {
     let legacy_empty = agent
         .system_prompt
         .as_deref()
@@ -254,7 +293,7 @@ pub fn build_live_guide_sync_bundle(
         .is_none();
     let guide = load_agent_guide(workspace_root, &agent.id, legacy_empty);
     let hub_constitution = if agent.is_hub {
-        load_hub_constitution(workspace_root)
+        load_hub_constitution_for_session(workspace_root, session_id, session_kind)
     } else {
         None
     };
@@ -321,17 +360,20 @@ fn is_placeholder_clause(bullet: &str) -> bool {
     bullet.contains("由智能中枢进化闭环自动") || bullet.contains("由中枢自进化闭环持续追加")
 }
 
-/// Split a `GUIDE.md` into `(protected_prefix, evolution_clauses)` at `## 已内化进化条款`.
-/// Everything before `EVOLUTION_SECTION_HEADING` is never modified by autonomous evolution.
-fn split_guide_zones(raw: &str) -> (String, Vec<String>) {
+/// Split a `GUIDE.md` into `(protected_prefix, evolution_clauses, trailing_sections)` at
+/// `## 已内化进化条款`. Everything before and after `EVOLUTION_SECTION_HEADING` is preserved
+/// verbatim across autonomous evolution writes.
+fn split_guide_zones(raw: &str) -> (String, Vec<String>, String) {
     if let Some(idx) = raw.find(EVOLUTION_SECTION_HEADING) {
         let protected = raw[..idx].trim_end().to_owned();
         let after = &raw[idx + EVOLUTION_SECTION_HEADING.len()..];
         let mut clauses = Vec::new();
-        for line in after.lines() {
-            let t = line.trim();
+        let mut trailing = String::new();
+        let mut offset = 0usize;
+        for chunk in after.split_inclusive('\n') {
+            let t = chunk.trim();
             if t.starts_with("## ") {
-                // Stop if another top-level section unexpectedly follows.
+                trailing = after[offset..].trim_end().to_owned();
                 break;
             }
             if t.starts_with('-') || t.starts_with('*') {
@@ -341,27 +383,38 @@ fn split_guide_zones(raw: &str) -> (String, Vec<String>) {
                     }
                 }
             }
+            offset += chunk.len();
         }
-        (protected, clauses)
+        (protected, clauses, trailing)
     } else {
-        (raw.trim_end().to_owned(), Vec::new())
+        (raw.trim_end().to_owned(), Vec::new(), String::new())
     }
 }
 
-fn render_guide_zones(protected_prefix: &str, clauses: &[String]) -> String {
+fn render_guide_zones(
+    protected_prefix: &str,
+    clauses: &[String],
+    trailing_sections: &str,
+) -> String {
     let body = if clauses.is_empty() {
         "- （由智能中枢进化闭环自动追加高复用经验条款）".to_owned()
     } else {
         clauses.join("\n")
     };
-    if protected_prefix.trim().is_empty() {
+    let mut out = if protected_prefix.trim().is_empty() {
         format!("{EVOLUTION_SECTION_HEADING}\n{body}\n")
     } else {
         format!(
             "{}\n\n{EVOLUTION_SECTION_HEADING}\n{body}\n",
             protected_prefix.trim_end()
         )
+    };
+    if !trailing_sections.trim().is_empty() {
+        out.push('\n');
+        out.push_str(trailing_sections.trim_end());
+        out.push('\n');
     }
+    out
 }
 
 fn enforce_evolution_zone_budget(clauses: &mut Vec<String>) -> Vec<String> {
@@ -393,7 +446,7 @@ pub fn apply_guide_evolution_op(
 ) -> Result<GuideEvolutionOutcome, String> {
     let path = agent_guide_path(workspace_root, agent_id);
     let previous_content = std::fs::read_to_string(&path).unwrap_or_default();
-    let (protected, mut clauses) = split_guide_zones(&previous_content);
+    let (protected, mut clauses, trailing) = split_guide_zones(&previous_content);
     let mut changed = false;
 
     match op {
@@ -476,7 +529,7 @@ pub fn apply_guide_evolution_op(
         changed = true;
     }
 
-    let new_content = render_guide_zones(&protected, &clauses);
+    let new_content = render_guide_zones(&protected, &clauses, &trailing);
     if changed {
         write_agent_guide(workspace_root, agent_id, &new_content)
             .map_err(|e| format!("write evolved GUIDE.md failed: {e}"))?;
@@ -758,7 +811,7 @@ pub fn generate_default_guide_template(agent: &AgentConfig) -> String {
          ## 1. 岗位职责与边界\n\
          - 身份：`{}`（默认工作目录：`{ws}`）。\n\
          - 所有结论必须基于真实文件内容或命令输出，禁止编造与越界猜测。\n\n\
-         ## 2. 已内化进化条款\n\
+         {EVOLUTION_SECTION_HEADING}\n\
          - （由智能中枢进化闭环自动沉淀高复用经验规则）\n",
         agent.id
     )
@@ -1032,5 +1085,41 @@ mod tests {
         .expect("update companion");
         let (h3, _) = build_live_guide_sync_bundle(&hub, tmp.path()).expect("bundle3");
         assert_ne!(h2, h3, "constitution edit must invalidate ACP synced guide hash");
+
+        // 3. Companion memory MUST stay scoped to `main` and NEVER leak into `brain-ops`,
+        //    ephemeral `bg-*` windows, or Hub `Fork` branches.
+        let mut ops_session = make_session(vec![]);
+        ops_session.id = crate::domain::BRAIN_OPS_SESSION_ID.to_owned();
+        ops_session.kind = SessionKind::Background;
+        let ops_compiled = crate::runtime::prompt::compile_system_prompt(
+            &hub,
+            &ops_session,
+            "",
+            tmp.path(),
+            &[],
+            None,
+        );
+        assert!(
+            !ops_compiled.static_prefix.contains("称呼老板：老板~"),
+            "brain-ops must not load COMPANION_MEMORY.md"
+        );
+        assert!(
+            ops_compiled.static_prefix.contains("Astmora 内核稳定性"),
+            "brain-ops keeps VISION_ROADMAP charter"
+        );
+
+        let mut evolve_session = make_session(vec![]);
+        evolve_session.id = "bg-evolve-proposer-12345678".to_owned();
+        evolve_session.kind = SessionKind::Background;
+        let evolve_compiled = crate::runtime::prompt::compile_system_prompt(
+            &hub,
+            &evolve_session,
+            "",
+            tmp.path(),
+            &[],
+            None,
+        );
+        assert!(!evolve_compiled.static_prefix.contains("称呼老板：老板~"));
+        assert!(!evolve_compiled.static_prefix.contains("Astmora 内核稳定性"));
     }
 }

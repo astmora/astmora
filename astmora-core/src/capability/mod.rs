@@ -19,9 +19,13 @@ pub use model_target::CanonicalModelTarget;
 pub use registry::{
     infer_capability_category, parse_capability_id, parse_skill_file, parse_trained_skill_file,
     CapabilityRegistry, DeclarativeHookSpec, DeclarativeMcpServerSpec, EnvKeyDep, LoadedPlugin,
-    PluginCompatibility, PluginDependsOn, PluginEvalConfig, PluginManifest, PluginPermissions,
-    PluginSummary, ResolvedPluginHook, RuntimeBinDep, SamplingHints, SkillDoc,
-    SkillResolutionTrace, TrainedEvalReport, TrainedSkillFrontmatter, TrainedTargetSpec,
+    PluginActionSpec, PluginCommandContribution, PluginCompatibility,
+    PluginComposerActionContribution, PluginContributes, PluginDependsOn, PluginEvalConfig,
+    PluginManifest, PluginPermissions, PluginRuntimeSpec, PluginSlashCommandContribution,
+    PluginStatusBarContribution, PluginSummary, PluginWorkbenchPanelContribution,
+    ResolvedPluginHook, RuntimeBinDep, SamplingHints, SkillDoc, SkillResolutionTrace,
+    TrainedEvalReport, TrainedSkillFrontmatter, TrainedTargetSpec, ALLOWED_PLUGIN_ACTION_TYPES,
+    ALLOWED_PLUGIN_BRIDGE_SCOPES,
 };
 pub use sanitize::{
     sanitize_text_check, sanitize_text_for_eval, scrub_telemetry_text, SanitizeFinding,

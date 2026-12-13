@@ -590,7 +590,6 @@ impl ContextManager {
             .effective_category()
             .eq_ignore_ascii_case("operations");
         let cap_wants_cred = is_ops_agent
-            || capability_hints.contains("moralink")
             || capability_hints.contains("ssh")
             || capability_hints.contains("ops")
             || capability_hints.contains("cred")

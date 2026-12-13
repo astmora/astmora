@@ -276,7 +276,7 @@ pub struct AgentConfig {
     /// Optional fine-grained standalone skill additions beyond mounted plugins.
     #[serde(default)]
     pub extra_skills: Vec<String>,
-    /// Explicitly mounted plugin IDs authorized for this agent (e.g. `browser`, `web`, `moralink`).
+    /// Explicitly mounted plugin IDs authorized for this agent (e.g. `browser`, `web`, `wecom-aibot`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
     /// Axis 4: Wakeup / background cadence mode.

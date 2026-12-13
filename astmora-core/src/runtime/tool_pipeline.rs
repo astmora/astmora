@@ -108,6 +108,9 @@ fn tail_utf8(text: &str, budget: usize) -> &str {
             }
         } else if start > 16 {
             start -= 16;
+            while start > 0 && !text.is_char_boundary(start) {
+                start -= 1;
+            }
         }
     }
     text[start..].trim()
@@ -304,7 +307,7 @@ pub fn classify_tool_error_code(tool_name: &str, ok: bool, content: &str) -> Opt
         return Some(ToolErrorCode::CmdTimeout);
     }
     if lower.contains("error sending request for url")
-        || (lower.contains("moralink")
+        || ((lower.contains("mesh") || lower.contains("节点") || lower.contains("peer"))
             && (lower.contains("http request error")
                 || lower.contains("connection refused")
                 || lower.contains("connection reset")))
@@ -942,7 +945,7 @@ mod tests {
         let code = classify_tool_error_code(
             "bash",
             false,
-            r#"MoraLink 节点 `ast_01a2` shell 失败: 节点执行超时"#,
+            r#"Mesh 节点 `ast_01a2` shell 失败: 节点执行超时"#,
         );
         assert_eq!(code, Some(ToolErrorCode::CmdTimeout));
         let hint = recovery_hint_for_error(
@@ -1001,10 +1004,10 @@ mod tests {
     }
 
     #[test]
-    fn moralink_transport_failure_maps_to_remote_transport_error() {
+    fn remote_node_transport_failure_maps_to_remote_transport_error() {
         for content in [
-            r#"{"ok":false,"error":"MoraLink 节点 `ast_01a2` shell 失败: HTTP request error: error sending request for url (http://198.51.100.10:16888/api/v1/assets/x/invoke)"}"#,
-            r#"{"ok":false,"error":"MoraLink 节点 shell 失败: HTTP request error: connection refused"}"#,
+            r#"{"ok":false,"error":"Mesh 节点 `ast_01a2` shell 失败: HTTP request error: error sending request for url (http://198.51.100.10:16888/api/v1/assets/x/invoke)"}"#,
+            r#"{"ok":false,"error":"Mesh 节点 shell 失败: HTTP request error: connection refused"}"#,
         ] {
             let code = classify_tool_error_code("bash", false, content);
             assert_eq!(
@@ -1073,7 +1076,7 @@ mod tests {
     #[test]
     fn experience_hint_tail_with_timeout_text_does_not_turn_edit_ambiguous_into_cmd_timeout() {
         let content = format!(
-            r#"{{"error":"MoraLink 节点 ast_xxx edit 失败: old_string_ambiguous: matched 2 times","ok":false}}"#
+            r#"{{"error":"Mesh 节点 ast_xxx edit 失败: old_string_ambiguous: matched 2 times","ok":false}}"#
         ) + HINT_TAIL_TIMEOUT;
         let code = classify_tool_error_code("edit", false, &content);
         assert_eq!(code, Some(ToolErrorCode::EditAmbiguous), "got {code:?}");
@@ -1115,7 +1118,7 @@ mod tests {
 
     #[test]
     fn experience_hint_tail_with_timeout_text_does_not_turn_transport_error_into_cmd_timeout() {
-        let content = r#"{"error":"MoraLink 节点 shell 失败: HTTP request error: error sending request for url (http://x/y)","ok":false}"#.to_owned()
+        let content = r#"{"error":"Mesh 节点 shell 失败: HTTP request error: error sending request for url (http://x/y)","ok":false}"#.to_owned()
             + "\n\n<experience-hints trigger=\"tool-error\">\n- 60s 超时\n</experience-hints>";
         let code = classify_tool_error_code("bash", false, &content);
         assert_eq!(
@@ -1207,5 +1210,20 @@ mod tests {
             "old_text not found after <kb-hints>demo</kb-hints> in docs.md"
         );
         assert!(tail.starts_with("\n\n<experience-hints") && tail.ends_with("</experience-hints>"));
+    }
+
+    #[test]
+    fn tail_utf8_handles_multibyte_text_without_newlines_without_panicking() {
+        let s = "中".repeat(300); // 900 bytes, 3 bytes per char, no '\n'
+        let out = tail_utf8(&s, 512);
+        assert!(!out.is_empty());
+        assert!(out.chars().all(|c| c == '中'));
+
+        // Offset boundary alignment across all remainder modulos (0, 1, 2)
+        for prefix in ["", "a", "ab"] {
+            let text = format!("{prefix}{}", "汉".repeat(250));
+            let sliced = tail_utf8(&text, 512);
+            assert!(sliced.len() <= 512 + 32);
+        }
     }
 }

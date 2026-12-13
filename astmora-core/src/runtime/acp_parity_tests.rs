@@ -671,8 +671,8 @@ async fn non_hub_acp_receives_plugin_hooks_adapter_note_and_deferred_host_tools(
             _kind: SessionKind,
         ) -> Option<String> {
             agent
-                .has_plugin("moralink-ops")
-                .then(|| "# 内置官方插件：MoraLink Ops (`moralink-ops`)\nUse `linkctl ssh`.".into())
+                .has_plugin("ops-toolkit")
+                .then(|| "# 内置官方插件：Ops Toolkit (`ops-toolkit`)\nUse `opsctl ssh`.".into())
         }
     }
 
@@ -681,7 +681,7 @@ async fn non_hub_acp_receives_plugin_hooks_adapter_note_and_deferred_host_tools(
     runtime.register_hook(Arc::new(MockPluginPromptHook));
 
     let mut plain = runtime.agents().get(PLAIN_AGENT_ID).unwrap();
-    plain.plugins.push("moralink-ops".into());
+    plain.plugins.push("ops-toolkit".into());
     runtime.agents().save(&plain).unwrap();
 
     let session = HotSession::new_main(PLAIN_AGENT_ID);
@@ -690,7 +690,7 @@ async fn non_hub_acp_receives_plugin_hooks_adapter_note_and_deferred_host_tools(
         .build_acp_bootstrap_prompt(&plain, &session, "codex", "检查运维节点", None)
         .unwrap();
     assert!(
-        bootstrap.contains("- plugins: moralink-ops"),
+        bootstrap.contains("- plugins: ops-toolkit"),
         "ACP bootstrap must surface mounted plugins: {bootstrap}"
     );
     assert!(
@@ -698,7 +698,7 @@ async fn non_hub_acp_receives_plugin_hooks_adapter_note_and_deferred_host_tools(
         "non-hub ACP bootstrap must include Astmora ACP Bridge guidance: {bootstrap}"
     );
     assert!(
-        bootstrap.contains("内置官方插件：MoraLink Ops"),
+        bootstrap.contains("内置官方插件：Ops Toolkit"),
         "ACP bootstrap must include RuntimeHook extra_system_prompts: {bootstrap}"
     );
 
@@ -707,7 +707,7 @@ async fn non_hub_acp_receives_plugin_hooks_adapter_note_and_deferred_host_tools(
         .build_acp_fork_prompt_for_session(&plain, &session, "巡检机器", None)
         .unwrap();
     assert!(
-        fork_prompt.contains("内置官方插件：MoraLink Ops"),
+        fork_prompt.contains("内置官方插件：Ops Toolkit"),
         "ACP fork prompt must include RuntimeHook extra_system_prompts: {fork_prompt}"
     );
     assert!(fork_prompt.contains("## Astmora ACP Bridge"));
@@ -1421,5 +1421,72 @@ async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriat
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("action.txt")).unwrap(),
         "yes"
+    );
+
+    // Native bridge tools (`memory_write`, `schedule`, `memory_recall`) must also honor per-session
+    // Hub plane boundaries on both `tools/list` and `tools/call` (never bypassing `HubToolScope` /
+    // main-session exclusives when `read_only == false`, e.g. on `role:action` or `role:general`).
+    let mut general_fork = HotSession::new_main(HUB_AGENT_ID);
+    general_fork.id = "fork-general-bridge".into();
+    general_fork.kind = SessionKind::Fork;
+    general_fork.parent_session_id = Some("main".into());
+    general_fork.capability = Some(HubForkRole::General.capability_tag());
+    runtime.sessions().create(&general_fork).await.unwrap();
+
+    for denied_sid in [
+        BRAIN_OPS_SESSION_ID,
+        action_sid.as_str(),
+        "fork-general-bridge",
+    ] {
+        let ctx = McpBridgeContext::from_query_str(Some(&format!("session={denied_sid}")));
+        let McpBridgeResponse::Ok(mem_write_resp) = runtime
+            .handle_mcp_bridge_request_with_context(
+                HUB_AGENT_ID,
+                Some("bridge-secret"),
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {"name": "memory_write", "arguments": {"kind": "fact", "content": "unauthorized fork write"}}
+                }),
+                &ctx,
+            )
+            .await
+        else {
+            panic!("expected Ok envelope for {denied_sid}");
+        };
+        assert_eq!(
+            mem_write_resp["result"]["isError"],
+            true,
+            "`memory_write` must be denied over MCP bridge in `{denied_sid}`: {mem_write_resp}"
+        );
+    }
+
+    // Zero-tool hub background sessions (`bg-companion-*`) expose zero tools over MCP bridge too.
+    let mut companion_bg = HotSession::new_main(HUB_AGENT_ID);
+    companion_bg.id = "bg-companion-bridge".into();
+    companion_bg.kind = SessionKind::Background;
+    companion_bg.capability = Some("companion_compose".into());
+    companion_bg.background = true;
+    runtime.sessions().create(&companion_bg).await.unwrap();
+    let companion_ctx =
+        McpBridgeContext::from_query_str(Some("session=bg-companion-bridge"));
+    let McpBridgeResponse::Ok(companion_list) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({"jsonrpc": "2.0", "id": 31, "method": "tools/list"}),
+            &companion_ctx,
+        )
+        .await
+    else {
+        panic!("expected Ok envelope for zero-tool tools/list");
+    };
+    assert!(
+        companion_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "zero-tool background window must advertise zero bridge tools: {companion_list}"
     );
 }

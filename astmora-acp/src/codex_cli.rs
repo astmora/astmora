@@ -49,7 +49,7 @@ const REMOTE_HANDS_DISABLED_CODEX_FEATURES: &[&str] = &[
     "image_generation",
 ];
 
-fn acp_idle_timeout() -> std::time::Duration {
+pub(crate) fn acp_idle_timeout() -> std::time::Duration {
     let raw = std::env::var("ASTMORA_ACP_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -120,11 +120,16 @@ pub(crate) async fn run_codex_exec_json_turn(
         }
     } else if request.remote_hands_only || request.read_only || request.workspace_read_only {
         cmd.arg("-c").arg("sandbox_mode=\"read-only\"");
-    } else if matches!(
-        effective_mode,
-        Some("full-access" | "full_access" | "danger-full-access" | "yolo")
-    ) {
-        cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+    } else {
+        match effective_mode {
+            Some("read-only" | "plan") => {
+                cmd.arg("-c").arg("sandbox_mode=\"read-only\"");
+            }
+            Some("full-access" | "full_access" | "danger-full-access" | "yolo") => {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            _ => {}
+        }
     }
 
     if request.remote_hands_only {
@@ -235,9 +240,29 @@ pub(crate) async fn run_codex_exec_json_turn(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|error| {
-        AcpError::Process(format!("failed to spawn {}: {error}", program.display()))
-    })?;
+    let mut child = {
+        let mut attempt = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if error.raw_os_error() == Some(26) && attempt < 5 =>
+                {
+                    // Linux ETXTBSY can occur transiently when another thread forks while a
+                    // newly written executable script's fd is being closed.
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)))
+                        .await;
+                }
+                Err(error) => {
+                    return Err(AcpError::Process(format!(
+                        "failed to spawn {}: {error}",
+                        program.display()
+                    )));
+                }
+            }
+        }
+    };
 
     let prompt_text = if reused_session.is_some() {
         request.prompt.clone()
@@ -414,7 +439,7 @@ pub(crate) async fn run_codex_exec_json_turn(
     if let Some(err) = turn_error {
         return Err(AcpError::Process(err));
     }
-    if !status.success() && content.is_empty() {
+    if !status.success() && (!turn_completed || content.is_empty()) {
         let stderr = stderr_buf
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -11,7 +11,10 @@ use serde_json::json;
 use crate::{
     domain::{DomainError, MAIN_SESSION_ID},
     llm::{CompletionRequest, LlmMessage, ResponseFormat},
-    memory::{MemoryKind, MemoryRecord, MemoryScope, MemoryTier, MemoryWriteOptions},
+    memory::{
+        MemoryConsolidationReport, MemoryKind, MemoryRecord, MemoryScope, MemoryTier,
+        MemoryWriteOptions,
+    },
 };
 
 use super::{
@@ -444,7 +447,32 @@ impl Runtime {
         }
 
         let allowed = allowed_memory_scopes(&agent, None).map_err(DomainError::InvalidInput)?;
-        let existing_records = self.memory.list_recent(allowed.as_deref(), 40)?;
+        // Retrieve-then-Reconcile: merge recent memories WITH semantically relevant historical/cold
+        // memories matching this conversation excerpt so the distiller supersedes older facts cleanly.
+        let mut existing_records = self.memory.list_recent(allowed.as_deref(), 25)?;
+        let mut seen_existing: HashSet<String> =
+            existing_records.iter().map(|r| r.id.clone()).collect();
+        let probe_query: String = transcript.chars().take(1_200).collect();
+        let embedder = self.memory_embedder();
+        let model_key = embedder.model_key().to_owned();
+        let qvec = if embedder.is_enabled() && !probe_query.trim().is_empty() {
+            embedder
+                .embed_query_with_timeout(&probe_query, Duration::from_millis(800))
+                .await
+        } else {
+            None
+        };
+        let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
+        if let Ok(recalled_existing) =
+            self.memory
+                .recall_hybrid(&probe_query, qvec_ref, allowed.as_deref(), false, 20)
+        {
+            for rec in recalled_existing {
+                if seen_existing.insert(rec.id.clone()) {
+                    existing_records.push(rec);
+                }
+            }
+        }
         let existing_block = format_existing_memories(&existing_records);
 
         let user_prompt = format!(
@@ -637,6 +665,18 @@ impl Runtime {
                 origin: Some("distiller".to_owned()),
                 confidence: Some(confidence.clamp(0.0, 1.0)),
                 tags: None,
+                source_session_id: Some(session_id.to_owned()),
+                source_seq: Some(max_seq),
+                valid_from: Some(now),
+                evidence_quote: Some(
+                    transcript
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                        .chars()
+                        .take(180)
+                        .collect(),
+                ),
             };
 
             match self
@@ -744,7 +784,7 @@ impl Runtime {
                 eligible.push((updated_at, agent.id.clone(), sid));
             }
         }
-        eligible.sort_by(|a, b| b.0.cmp(&a.0));
+        eligible.sort_by_key(|(updated_at, _, _)| std::cmp::Reverse(*updated_at));
 
         let mut executed_count = 0usize;
         for (_, agent_id, session_id) in eligible {
@@ -761,6 +801,298 @@ impl Runtime {
             }
         }
         Ok(executed_count)
+    }
+
+    /// Sleep-time Memory Consolidation & Topic Reflection:
+    /// 1. Deterministically merges near-identical duplicates (`cosine >= 0.96`, same scope & kind)
+    ///    with zero LLM tokens.
+    /// 2. Optionally inspects moderate-to-high similarity pairs (`0.80 <= cosine < 0.96`) with an
+    ///    LLM reconciler to perform semantic `merge` or `supersede`.
+    /// 3. Optionally synthesizes fragmented topic clusters (`>= 4` unpinned `fact` records) into
+    ///    a concise higher-level `reflection` rule and gently archives the source fragments.
+    pub async fn run_sleep_time_consolidation(
+        &self,
+        use_llm: bool,
+    ) -> Result<MemoryConsolidationReport, DomainError> {
+        let embedder = self.memory_embedder();
+        let mut report = MemoryConsolidationReport::default();
+
+        // Phase 1: Zero-token deterministic near-duplicate folding (`>= 0.96`)
+        let model_key_opt = embedder
+            .is_enabled()
+            .then(|| embedder.model_key().to_owned());
+        if let Some(ref mk) = model_key_opt {
+            report.auto_merged = self.memory.consolidate_near_duplicates_zero_token(mk, 24)?;
+        }
+
+        // Phase 2 & 3 candidate discovery
+        let candidates = if let Some(ref mk) = model_key_opt {
+            self.memory.find_semantic_consolidation_pairs(mk, 0.80, 8)?
+        } else {
+            Vec::new()
+        };
+        report.pairs_scanned = candidates.len();
+
+        let reflection_clusters = if use_llm {
+            self.memory
+                .find_reflection_clusters(model_key_opt.as_deref(), 4, 2)?
+        } else {
+            Vec::new()
+        };
+
+        if !use_llm
+            || (candidates.is_empty() && reflection_clusters.is_empty())
+            || self.is_draining()
+            || self.is_shadow_mode()
+        {
+            return Ok(report);
+        }
+
+        let cfg = self.memory_distill_config();
+        let model = cfg
+            .model_override
+            .as_deref()
+            .unwrap_or(&self.default_model)
+            .to_owned();
+        if model.trim().is_empty() {
+            return Ok(report);
+        }
+
+        report.used_llm = true;
+        self.reconcile_consolidation_pairs(&model, candidates, &mut report)
+            .await;
+        self.reflect_topic_clusters(&model, reflection_clusters, &mut report)
+            .await;
+
+        Ok(report)
+    }
+
+    async fn complete_sleep_json<T: serde::de::DeserializeOwned>(
+        &self,
+        model: &str,
+        window_id: &str,
+        system_prompt: &str,
+        user_prompt: String,
+        temperature: f32,
+    ) -> Option<T> {
+        let req = CompletionRequest {
+            model: model.to_owned(),
+            agent_id: None,
+            window_id: Some(window_id.to_owned()),
+            messages: vec![
+                LlmMessage::system(system_prompt),
+                LlmMessage::user(user_prompt),
+            ],
+            tools: Vec::new(),
+            tool_choice: None,
+            reasoning_effort: Some("low".to_owned()),
+            max_output_tokens: Some(512),
+            temperature: Some(temperature),
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.llm_client.complete_with_response_format(
+                req,
+                Some(ResponseFormat::JsonObject),
+                None,
+                None,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let stripped = strip_llm_wrappers(&resp.content);
+        serde_json::from_str(&stripped).ok().or_else(|| {
+            extract_balanced_json_candidates(&stripped)
+                .into_iter()
+                .find_map(|c| serde_json::from_str(&c).ok())
+        })
+    }
+
+    async fn reconcile_consolidation_pairs(
+        &self,
+        model: &str,
+        candidates: Vec<crate::memory::MemoryConsolidationCandidate>,
+        report: &mut MemoryConsolidationReport,
+    ) {
+        #[derive(Deserialize)]
+        struct ConsolidateDecision {
+            #[serde(default)]
+            action: String,
+            #[serde(default)]
+            merged_content: String,
+            #[serde(default)]
+            keep_id: String,
+        }
+
+        const CONSOLIDATE_SYSTEM: &str = r#"You are Astmora's Sleep-Time Memory Consolidator.
+Given two active memories (A and B) in the same scope, decide ONE action:
+- "keep": they express distinct complementary facts that should both stay.
+- "supersede": they contradict or one updates the other; choose the more accurate/newer `keep_id` ("A" or "B").
+- "merge": they say the same thing with slight detail differences; synthesize ONE concise `merged_content` preserving all concrete values.
+Respond with JSON ONLY: {"action":"keep"|"supersede"|"merge","keep_id":"A"|"B","merged_content":"..."}"#;
+
+        for pair in candidates {
+            let prompt = format!(
+                "Scope: {}\nCosine similarity: {:.3}\n\nMemory A (id={}, kind={}, pinned={}, updated={}):\n{}\n\nMemory B (id={}, kind={}, pinned={}, updated={}):\n{}",
+                pair.keep.scope,
+                pair.similarity,
+                pair.keep.id,
+                pair.keep.kind,
+                pair.keep.pinned,
+                pair.keep.updated_at.to_rfc3339(),
+                pair.keep.content,
+                pair.duplicate.id,
+                pair.duplicate.kind,
+                pair.duplicate.pinned,
+                pair.duplicate.updated_at.to_rfc3339(),
+                pair.duplicate.content,
+            );
+            let Some(dec): Option<ConsolidateDecision> = self
+                .complete_sleep_json(model, "sleep-consolidate", CONSOLIDATE_SYSTEM, prompt, 0.1)
+                .await
+            else {
+                continue;
+            };
+            match dec.action.trim().to_ascii_lowercase().as_str() {
+                "supersede" => {
+                    let drop_id = if dec.keep_id.trim().eq_ignore_ascii_case("B") {
+                        &pair.keep.id
+                    } else {
+                        &pair.duplicate.id
+                    };
+                    if self.memory.forget_memory(drop_id, None).ok().flatten().is_some() {
+                        report.llm_superseded += 1;
+                    }
+                }
+                "merge" => {
+                    let merged = dec.merged_content.trim();
+                    if !(8..=600).contains(&merged.chars().count()) {
+                        report.kept_distinct += 1;
+                        continue;
+                    }
+                    let Ok(parsed_scope) = MemoryScope::parse(&pair.keep.scope) else {
+                        continue;
+                    };
+                    let mut tags = pair.keep.tags.clone();
+                    tags.extend(pair.duplicate.tags.iter().cloned());
+                    let opts = MemoryWriteOptions {
+                        pinned: Some(pair.keep.pinned || pair.duplicate.pinned),
+                        supersede_id: Some(pair.keep.id.clone()),
+                        origin: Some("consolidator".to_owned()),
+                        confidence: Some(pair.keep.confidence.max(pair.duplicate.confidence)),
+                        tags: (!tags.is_empty()).then_some(tags),
+                        source_session_id: pair
+                            .keep
+                            .source_session_id
+                            .clone()
+                            .or_else(|| pair.duplicate.source_session_id.clone()),
+                        ..Default::default()
+                    };
+                    let kind = MemoryKind::parse(&pair.keep.kind);
+                    let tier = MemoryTier::parse(&pair.keep.tier);
+                    if let Ok((new_rec, _, _)) = self.memory.write_memory_with_options(
+                        &parsed_scope,
+                        kind,
+                        merged,
+                        tier,
+                        opts,
+                    ) {
+                        let _ = self.memory.forget_memory(&pair.duplicate.id, None);
+                        self.spawn_embed_memory_record(new_rec.id, new_rec.content);
+                        report.llm_merged += 1;
+                    }
+                }
+                _ => {
+                    report.kept_distinct += 1;
+                }
+            }
+        }
+    }
+
+    async fn reflect_topic_clusters(
+        &self,
+        model: &str,
+        clusters: Vec<(String, String, Vec<MemoryRecord>)>,
+        report: &mut MemoryConsolidationReport,
+    ) {
+        #[derive(Deserialize)]
+        struct ReflectionDecision {
+            #[serde(default)]
+            should_reflect: bool,
+            #[serde(default)]
+            kind: String,
+            #[serde(default)]
+            content: String,
+        }
+
+        const REFLECTION_SYSTEM: &str = r#"You are Astmora's Sleep-Time Memory Reflector.
+Given a cluster of fragmented observations in the same scope and topic, decide if they reveal ONE clear, reusable higher-level principle, architecture invariant, or operational rule.
+- Only synthesize when the fragments genuinely support a reusable takeaway (preserve concrete ports/versions/paths).
+- If the fragments are unrelated or trivial, return {"should_reflect": false}.
+Respond with JSON ONLY: {"should_reflect": true|false, "kind": "rule"|"fact", "content": "..."}"#;
+
+        for (scope_key, topic, members) in clusters {
+            let Ok(parsed_scope) = MemoryScope::parse(&scope_key) else {
+                continue;
+            };
+            let bullets: String = members
+                .iter()
+                .map(|m| format!("- [{}] {}", m.id, m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prompt = format!(
+                "Scope: {scope_key}\nTopic Anchor: {topic}\nFragmented Memories ({}):\n{bullets}",
+                members.len()
+            );
+            let Some(dec): Option<ReflectionDecision> = self
+                .complete_sleep_json(model, "sleep-reflect", REFLECTION_SYSTEM, prompt, 0.15)
+                .await
+            else {
+                continue;
+            };
+            let synthesized = dec.content.trim();
+            if !dec.should_reflect
+                || !(12..=500).contains(&synthesized.chars().count())
+                || is_noisy_distilled_content(synthesized)
+            {
+                continue;
+            }
+            let mut merged_tags: Vec<String> = vec!["reflection".to_owned(), topic.clone()];
+            for m in &members {
+                merged_tags.extend(m.tags.iter().cloned());
+            }
+            let source_ids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
+            let opts = MemoryWriteOptions {
+                pinned: Some(false),
+                origin: Some("reflection".to_owned()),
+                confidence: Some(0.90),
+                tags: Some(merged_tags),
+                evidence_quote: Some(format!("synthesized from {} memories", source_ids.len())),
+                ..Default::default()
+            };
+            let kind = if dec.kind.trim().is_empty() {
+                MemoryKind::Rule
+            } else {
+                MemoryKind::parse(&dec.kind)
+            };
+            if let Ok((new_rec, verdict, _)) = self.memory.write_memory_with_options(
+                &parsed_scope,
+                kind,
+                synthesized,
+                MemoryTier::Hot,
+                opts,
+            ) {
+                if verdict == "ADD" {
+                    self.spawn_embed_memory_record(new_rec.id, new_rec.content);
+                    report.reflections_created += 1;
+                    report.fragments_folded += self
+                        .memory
+                        .demote_records_to_archive(&source_ids)
+                        .unwrap_or(0);
+                }
+            }
+        }
     }
 }
 
@@ -803,7 +1135,7 @@ fn build_sanitized_distill_transcript(
             _ => continue,
         };
 
-        let cleaned = strip_injected_tag_blocks(&row.content);
+        let cleaned = crate::memory::strip_injected_memory_blocks(&row.content);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             continue;
@@ -825,33 +1157,6 @@ fn build_sanitized_distill_transcript(
     }
     kept_rev.reverse();
     (kept_rev.join("\n"), user_turns, non_empty)
-}
-
-fn strip_injected_tag_blocks(raw: &str) -> String {
-    let mut current = raw.to_owned();
-    for tag in ["memory-recall", "kb-hints", "memory-delta", "board-state"] {
-        current = strip_single_tag_block(&current, tag);
-    }
-    current
-}
-
-fn strip_single_tag_block(input: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find(&open) {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + open.len()..];
-        if let Some(end_rel) = after_open.find(&close) {
-            rest = &after_open[end_rel + close.len()..];
-        } else {
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 fn parse_distill_ops(raw: &str) -> Result<Vec<DistillOp>, String> {
@@ -881,6 +1186,7 @@ fn parse_distill_ops(raw: &str) -> Result<Vec<DistillOp>, String> {
 /// - `{"action": ...}` → a single bare op object → `vec![op]`;
 /// - `[...]` → an op array, but ONLY when empty or when EVERY element is an object containing
 ///   an `"action"` key (a `[{"step":1}]` progress array is skipped, scanning continues).
+///
 /// Anything else returns `None` so the caller moves on to the next candidate.
 fn interpret_distill_json(candidate: &str) -> Option<Vec<DistillOp>> {
     let value: serde_json::Value = serde_json::from_str(candidate).ok()?;
@@ -917,10 +1223,7 @@ fn is_object_with_action(v: &serde_json::Value) -> bool {
 /// and ``` / ```json fenced code blocks (wherever they appear, keeping the inner body).
 fn strip_llm_wrappers(raw: &str) -> String {
     let mut current = strip_think_blocks(raw);
-    loop {
-        let Some(open) = current.find("```") else {
-            break;
-        };
+    while let Some(open) = current.find("```") {
         let after_open = open + 3;
         // Skip an optional short language tag (```json, either on its own line or inline
         // before the body on the same line) — never skip content that contains the payload.
@@ -1048,7 +1351,7 @@ fn extract_balanced_json_candidates(text: &str) -> Vec<String> {
 
 fn is_noisy_distilled_content(content: &str) -> bool {
     let char_count = content.chars().count();
-    if char_count < 8 || char_count > 500 {
+    if !(8..=500).contains(&char_count) {
         return true;
     }
     let lower = content.to_ascii_lowercase();
@@ -1060,6 +1363,7 @@ fn is_noisy_distilled_content(content: &str) -> bool {
         "<kb-hints>",
         "</kb-hints>",
         "<memory-delta>",
+        "<memory-correction-hint>",
         "stack backtrace:",
         "panicked at '",
         "running 0 tests",

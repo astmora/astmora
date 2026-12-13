@@ -68,10 +68,10 @@ pub use engine::{
 };
 pub use events::{BroadcastEvent, RuntimeEvent};
 pub use extensions::{
-    EpisodeIngestPayload, EpisodeToolObservation, ExtensionRegistry, KnowledgeCapabilities,
-    KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionContent,
-    KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryCapabilities, MemoryProvider,
-    MemoryRecallRequest, MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult,
+    EpisodeIngestPayload, EpisodeToolObservation, ExtensionRegistry, HubToolScope,
+    KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
+    KnowledgeSectionContent, KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryCapabilities,
+    MemoryProvider, MemoryRecallRequest, MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult,
     PreTurnRecallRequest, RecalledMemoryItem, RemoteAcpExecutor, RemoteDeviceContext,
     RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
     ToolProvider,
@@ -83,10 +83,11 @@ pub use git::{
 };
 pub use guide::{
     agent_guide_path, append_evolution_clause, apply_guide_evolution_op,
-    build_live_guide_sync_bundle, classify_context_route, default_guide_path,
-    generate_default_guide_template, guides_dir, load_agent_guide, load_hub_constitution,
-    restore_guide_snapshot, write_agent_guide, GuideClauseOp, GuideEvolutionOutcome, LoadedGuide,
-    RouteChannel, RouteDecision, EVOLUTION_SECTION_HEADING, MAX_EVOLUTION_CLAUSES,
+    build_live_guide_sync_bundle, build_live_guide_sync_bundle_for_session, classify_context_route,
+    default_guide_path, generate_default_guide_template, guides_dir, load_agent_guide,
+    load_hub_constitution, load_hub_constitution_for_session, restore_guide_snapshot,
+    write_agent_guide, GuideClauseOp, GuideEvolutionOutcome, LoadedGuide, RouteChannel,
+    RouteDecision, EVOLUTION_SECTION_HEADING, MAX_EVOLUTION_CLAUSES,
 };
 pub use harness_eval::{
     run_harness_eval, run_tier2_golden_eval, EvalSuiteScope, GoldenCaseSpec, GoldenManifest,

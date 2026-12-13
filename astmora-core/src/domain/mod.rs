@@ -55,11 +55,13 @@ pub use schedule::{
 };
 pub use session::{
     derive_session_title_from_text, evolve_session_id, hub_mind_role_goal, hub_mind_short_label,
-    is_hub_mind_session_id, is_triad_session_id, parse_evolve_target_id, triad_role_goal,
-    HotSession, HubBrainRole, HubForkRole, SessionEngine, SessionEntry, SessionKind,
-    SessionStatus, SessionStore, SessionSummary, BRAIN_OPS_SESSION_ID, BUILDER_SESSION_ID,
-    COACH_SESSION_ID, EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS,
-    MAIN_SESSION_ID, RETIRED_HUB_MIND_SESSION_IDS, REVIEW_SESSION_ID,
+    is_hub_introspection_session_id, is_hub_mind_session_id, is_internal_background_session_id,
+    is_triad_session_id, parse_evolve_target_id, triad_role_goal, HotSession, HubBrainRole,
+    HubForkRole, SessionEngine, SessionEntry, SessionKind, SessionStatus, SessionStore,
+    SessionSummary, BRAIN_OPS_SESSION_ID, BUILDER_SESSION_ID, COACH_SESSION_ID,
+    EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
+    RETIRED_HUB_MIND_SESSION_IDS, REVIEW_SESSION_ID, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS,
+    SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS,
 };
 pub use shared_memory::{
     BranchFactInput, BranchMergeMode, BranchMergeRecord, BranchMergeStatus, NewBranchMerge,

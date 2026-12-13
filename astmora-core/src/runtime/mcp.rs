@@ -1342,8 +1342,9 @@ pub fn resolve_session_mcp_servers(
         .into_iter()
         .filter(|s| s.enabled)
         .filter(|s| {
-            if let Some(plugin_id) = s.id.strip_prefix("plugin-") {
-                return agent.has_plugin(plugin_id);
+            if let Some(suffix) = s.id.strip_prefix("plugin-") {
+                let effective_pid = s.plugin_id.as_deref().unwrap_or(suffix);
+                return agent.has_plugin(effective_pid);
             }
             true
         })

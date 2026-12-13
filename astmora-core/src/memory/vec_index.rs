@@ -124,9 +124,9 @@ pub fn quantize_sq8_from_le_bytes(blob: &[u8], dim: usize, dst: &mut Vec<i8>) ->
         return 0.0;
     }
     let mut max_abs = 0.0_f32;
-    for chunk in blob.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let a = v.abs();
+    let chunks = blob.as_chunks::<4>().0;
+    for &chunk in chunks {
+        let a = f32::from_le_bytes(chunk).abs();
         if a > max_abs {
             max_abs = a;
         }
@@ -138,8 +138,8 @@ pub fn quantize_sq8_from_le_bytes(blob: &[u8], dim: usize, dst: &mut Vec<i8>) ->
     let scale = max_abs / 127.0_f32;
     let inv = 127.0_f32 / max_abs;
     dst.reserve(dim);
-    for chunk in blob.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in chunks {
+        let v = f32::from_le_bytes(chunk);
         let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
         dst.push(q);
     }
@@ -308,11 +308,11 @@ impl<M> VectorSlab<M> {
             let start = slot * self.dim;
             match &mut self.storage {
                 SlabStorage::F32 { data } => {
-                    for (dst, chunk) in data[start..start + self.dim]
+                    for (dst, &chunk) in data[start..start + self.dim]
                         .iter_mut()
-                        .zip(blob.chunks_exact(4))
+                        .zip(blob.as_chunks::<4>().0)
                     {
-                        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        *dst = f32::from_le_bytes(chunk);
                     }
                 }
                 SlabStorage::Sq8 { data, scales } => {
@@ -328,8 +328,8 @@ impl<M> VectorSlab<M> {
         match &mut self.storage {
             SlabStorage::F32 { data } => {
                 data.reserve(self.dim);
-                for chunk in blob.chunks_exact(4) {
-                    data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for &chunk in blob.as_chunks::<4>().0 {
+                    data.push(f32::from_le_bytes(chunk));
                 }
             }
             SlabStorage::Sq8 { data, scales } => {

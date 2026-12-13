@@ -17,31 +17,40 @@ use crate::domain::{
     tokenize_for_fts, validate_id, AgentConfig, DataPaths, DomainError,
 };
 
-use super::embed::encode_vec_f32_le;
+use super::embed::{encode_vec_f32_le, normalize_embed_model_key};
+use super::relations::{extract_memory_triples, extract_query_anchors};
+use super::temporal::{parse_temporal_query, TemporalFilter};
 use super::vault::{
-    extract_hot_markdown, infer_scope_from_rel_path, list_existing_vault_files,
-    materialize_memory_vault, memory_vault_dir, normalize_memory_tags, parse_scope_markdown,
-    render_scope_markdown, resolve_vault_markdown_path, MemoryVaultFile, MemoryVaultSyncReport,
+    escape_md_inline, extract_hot_markdown, infer_scope_from_rel_path, list_existing_vault_files,
+    markdown_fingerprint, materialize_memory_vault_with_fingerprints, memory_vault_dir,
+    normalize_memory_tags, parse_scope_markdown, render_scope_markdown,
+    resolve_vault_markdown_path, scope_vault_rel_path, MemoryVaultFile, MemoryVaultSyncReport,
 };
 use super::vec_index::{cosine_similarity_f32_le_bytes, sqlite_data_version, VectorSlab};
 
 const MEMORY_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_records (
-    id               TEXT PRIMARY KEY,
-    scope            TEXT NOT NULL,
-    kind             TEXT NOT NULL DEFAULT 'fact',
-    tier             TEXT NOT NULL DEFAULT 'hot',
-    status           TEXT NOT NULL DEFAULT 'active',
-    content          TEXT NOT NULL,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL,
-    pinned           INTEGER NOT NULL DEFAULT 0,
-    superseded_by    TEXT,
-    hit_count        INTEGER NOT NULL DEFAULT 0,
-    last_accessed_at TEXT,
-    origin           TEXT NOT NULL DEFAULT 'agent',
-    confidence       REAL NOT NULL DEFAULT 0.85,
-    tags_json        TEXT NOT NULL DEFAULT '[]'
+    id                TEXT PRIMARY KEY,
+    scope             TEXT NOT NULL,
+    kind              TEXT NOT NULL DEFAULT 'fact',
+    tier              TEXT NOT NULL DEFAULT 'hot',
+    status            TEXT NOT NULL DEFAULT 'active',
+    content           TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    pinned            INTEGER NOT NULL DEFAULT 0,
+    superseded_by     TEXT,
+    hit_count         INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at  TEXT,
+    origin            TEXT NOT NULL DEFAULT 'agent',
+    confidence        REAL NOT NULL DEFAULT 0.85,
+    tags_json         TEXT NOT NULL DEFAULT '[]',
+    source_session_id TEXT,
+    source_seq        INTEGER,
+    valid_from        TEXT,
+    useful_count      INTEGER NOT NULL DEFAULT 0,
+    evidence_quote    TEXT,
+    negative_count    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_records_scope
@@ -66,6 +75,27 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
 CREATE INDEX IF NOT EXISTS idx_memory_vectors_model
     ON memory_vectors (model_key, dim);
 
+CREATE TABLE IF NOT EXISTS memory_relations (
+    id           TEXT PRIMARY KEY,
+    record_id    TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    subject_norm TEXT NOT NULL,
+    predicate    TEXT NOT NULL,
+    object       TEXT NOT NULL,
+    object_norm  TEXT NOT NULL,
+    valid_from   TEXT NOT NULL,
+    valid_to     TEXT,
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_relations_subj
+    ON memory_relations (subject_norm, valid_to);
+CREATE INDEX IF NOT EXISTS idx_memory_relations_obj
+    ON memory_relations (object_norm, valid_to);
+CREATE INDEX IF NOT EXISTS idx_memory_relations_rec
+    ON memory_relations (record_id);
+
 CREATE TABLE IF NOT EXISTS memory_distill_watermarks (
     agent_id           TEXT NOT NULL,
     session_id         TEXT NOT NULL,
@@ -78,9 +108,9 @@ CREATE TABLE IF NOT EXISTS memory_distill_watermarks (
 "#;
 
 const MEMORY_SELECT_COLS: &str =
-    "id, scope, kind, tier, status, content, created_at, updated_at, pinned, superseded_by, hit_count, last_accessed_at, origin, confidence, tags_json";
+    "id, scope, kind, tier, status, content, created_at, updated_at, pinned, superseded_by, hit_count, last_accessed_at, origin, confidence, tags_json, source_session_id, source_seq, valid_from, useful_count, evidence_quote, negative_count";
 const MEMORY_SELECT_COLS_R: &str =
-    "r.id, r.scope, r.kind, r.tier, r.status, r.content, r.created_at, r.updated_at, r.pinned, r.superseded_by, r.hit_count, r.last_accessed_at, r.origin, r.confidence, r.tags_json";
+    "r.id, r.scope, r.kind, r.tier, r.status, r.content, r.created_at, r.updated_at, r.pinned, r.superseded_by, r.hit_count, r.last_accessed_at, r.origin, r.confidence, r.tags_json, r.source_session_id, r.source_seq, r.valid_from, r.useful_count, r.evidence_quote, r.negative_count";
 
 fn default_memory_origin() -> String {
     "agent".to_owned()
@@ -149,6 +179,85 @@ fn ensure_memory_columns(conn: &Connection) -> Result<(), DomainError> {
             [],
         )
         .map_err(|e| DomainError::Storage(format!("migrate memory_records.tags_json: {e}")))?;
+    }
+    if !cols.contains("source_session_id") {
+        conn.execute(
+            "ALTER TABLE memory_records ADD COLUMN source_session_id TEXT",
+            [],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("migrate memory_records.source_session_id: {e}"))
+        })?;
+    }
+    if !cols.contains("source_seq") {
+        conn.execute(
+            "ALTER TABLE memory_records ADD COLUMN source_seq INTEGER",
+            [],
+        )
+        .map_err(|e| DomainError::Storage(format!("migrate memory_records.source_seq: {e}")))?;
+    }
+    if !cols.contains("valid_from") {
+        conn.execute("ALTER TABLE memory_records ADD COLUMN valid_from TEXT", [])
+            .map_err(|e| DomainError::Storage(format!("migrate memory_records.valid_from: {e}")))?;
+    }
+    if !cols.contains("useful_count") {
+        conn.execute(
+            "ALTER TABLE memory_records ADD COLUMN useful_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| DomainError::Storage(format!("migrate memory_records.useful_count: {e}")))?;
+    }
+    if !cols.contains("evidence_quote") {
+        conn.execute(
+            "ALTER TABLE memory_records ADD COLUMN evidence_quote TEXT",
+            [],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("migrate memory_records.evidence_quote: {e}"))
+        })?;
+    }
+    if !cols.contains("negative_count") {
+        conn.execute(
+            "ALTER TABLE memory_records ADD COLUMN negative_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("migrate memory_records.negative_count: {e}"))
+        })?;
+    }
+    migrate_legacy_vector_model_keys(conn)?;
+    Ok(())
+}
+
+/// Normalize legacy endpoint-coupled `model_key` values (e.g. `http://192.168.31.104:11435/v1::qwen3-embedding-4b`)
+/// to transport-agnostic `embed::qwen3-embedding-4b` so migrating embedding host IP/port preserves all vectors.
+fn migrate_legacy_vector_model_keys(conn: &Connection) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT model_key FROM memory_vectors
+             WHERE model_key LIKE 'http://%::%' OR model_key LIKE 'https://%::%'",
+        )
+        .map_err(|e| DomainError::Storage(format!("inspect legacy vector model keys: {e}")))?;
+    let legacy_keys: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| DomainError::Storage(format!("read legacy vector model keys: {e}")))?
+        .flatten()
+        .collect();
+    drop(stmt);
+
+    for old_key in legacy_keys {
+        if let Some((_, raw_model)) = old_key.rsplit_once("::") {
+            let new_key = normalize_embed_model_key(raw_model);
+            if !new_key.is_empty() && new_key != old_key {
+                conn.execute(
+                    "UPDATE memory_vectors SET model_key = ?1 WHERE model_key = ?2",
+                    params![new_key, old_key],
+                )
+                .map_err(|e| {
+                    DomainError::Storage(format!("migrate legacy vector model_key '{old_key}': {e}"))
+                })?;
+            }
+        }
     }
     Ok(())
 }
@@ -273,6 +382,10 @@ pub struct MemoryWriteOptions {
     pub origin: Option<String>,
     pub confidence: Option<f32>,
     pub tags: Option<Vec<String>>,
+    pub source_session_id: Option<String>,
+    pub source_seq: Option<i64>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub evidence_quote: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,6 +412,39 @@ pub struct MemoryRecord {
     pub confidence: f32,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub useful_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_quote: Option<String>,
+    #[serde(default)]
+    pub negative_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryConsolidationCandidate {
+    pub keep: MemoryRecord,
+    pub duplicate: MemoryRecord,
+    pub similarity: f32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryConsolidationReport {
+    pub pairs_scanned: usize,
+    pub auto_merged: usize,
+    pub llm_merged: usize,
+    pub llm_superseded: usize,
+    pub kept_distinct: usize,
+    #[serde(default)]
+    pub reflections_created: usize,
+    #[serde(default)]
+    pub fragments_folded: usize,
+    pub used_llm: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -401,6 +547,25 @@ struct CachedCoreSlab {
     slab: VectorSlab<CoreVecMeta>,
 }
 
+#[derive(Clone, Copy)]
+struct VecSlabQuery<'a> {
+    model_key: &'a str,
+    qvec: &'a [f32],
+    allowed_scopes: Option<&'a [String]>,
+    tier_filter: Option<&'a str>,
+    vec_threshold: f32,
+    limit: usize,
+}
+
+struct ParsedHotMarkdownItem {
+    id: Option<String>,
+    kind: MemoryKind,
+    pinned: bool,
+    content: String,
+    tags: Vec<String>,
+    origin: String,
+}
+
 #[derive(Default)]
 struct CoreVecCache {
     slabs: HashMap<(String, usize), CachedCoreSlab>,
@@ -419,6 +584,7 @@ pub struct MemoryStore {
     vault_dirty: Arc<AtomicBool>,
     last_vault_sync_ms: Arc<AtomicU64>,
     vec_cache: Arc<Mutex<CoreVecCache>>,
+    recent_vault_writes: Arc<Mutex<HashMap<String, (usize, u64)>>>,
 }
 
 impl MemoryStore {
@@ -444,6 +610,10 @@ impl MemoryStore {
         &self.paths
     }
 
+    pub fn shared_db(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.conn)
+    }
+
     pub fn from_shared(
         paths: DataPaths,
         conn: Arc<Mutex<Connection>>,
@@ -462,6 +632,7 @@ impl MemoryStore {
             vault_dirty: Arc::new(AtomicBool::new(true)),
             last_vault_sync_ms: Arc::new(AtomicU64::new(0)),
             vec_cache: Arc::new(Mutex::new(CoreVecCache::default())),
+            recent_vault_writes: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -482,7 +653,23 @@ impl MemoryStore {
             vault_dirty: Arc::new(AtomicBool::new(true)),
             last_vault_sync_ms: Arc::new(AtomicU64::new(0)),
             vec_cache: Arc::new(Mutex::new(CoreVecCache::default())),
+            recent_vault_writes: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn record_self_write(&self, rel_path: &str, fp: (usize, u64)) {
+        if let Ok(mut map) = self.recent_vault_writes.lock() {
+            map.insert(rel_path.to_owned(), fp);
+        }
+    }
+
+    pub fn is_recent_self_write(&self, rel_path: &str, content: &str) -> bool {
+        let fp = markdown_fingerprint(content);
+        self.recent_vault_writes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(rel_path).copied())
+            == Some(fp)
     }
 
     fn vec_cache_remove(&self, record_id: &str) {
@@ -512,13 +699,16 @@ impl MemoryStore {
     fn search_vec_slab_locked(
         &self,
         conn: &Connection,
-        model_key: &str,
-        qvec: &[f32],
-        allowed_scopes: Option<&[String]>,
-        tier_filter: Option<&str>,
-        vec_threshold: f32,
-        limit: usize,
+        query: VecSlabQuery<'_>,
     ) -> Result<Vec<(f32, MemoryRecord)>, DomainError> {
+        let VecSlabQuery {
+            model_key,
+            qvec,
+            allowed_scopes,
+            tier_filter,
+            vec_threshold,
+            limit,
+        } = query;
         if model_key.trim().is_empty() || qvec.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -643,7 +833,7 @@ impl MemoryStore {
             let iter = stmt
                 .query_map(rusqlite::params_from_iter(bound), |row| {
                     let rec = row_to_memory(row)?;
-                    let blob: Vec<u8> = row.get(15)?;
+                    let blob: Vec<u8> = row.get(21)?;
                     Ok((rec, blob))
                 })
                 .map_err(|e| DomainError::Storage(format!("exec vec hydrate sq8: {e}")))?;
@@ -810,6 +1000,19 @@ impl MemoryStore {
             .unwrap_or("agent")
             .to_owned();
         let confidence = opts.confidence.unwrap_or(0.85).clamp(0.0, 1.0);
+        let source_session_id = opts
+            .source_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let source_seq = opts.source_seq;
+        let evidence_quote = opts
+            .evidence_quote
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
         let sup_id = opts
             .supersede_id
             .as_deref()
@@ -851,6 +1054,12 @@ impl MemoryStore {
                 origin,
                 confidence,
                 tags,
+                source_session_id: source_session_id.or(old.source_session_id),
+                source_seq: source_seq.or(old.source_seq),
+                valid_from: Some(opts.valid_from.unwrap_or(now)),
+                useful_count: 1,
+                evidence_quote: evidence_quote.or(old.evidence_quote),
+                negative_count: 0,
             };
 
             let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
@@ -874,6 +1083,11 @@ impl MemoryStore {
                 params![old.id],
             )
             .map_err(|e| DomainError::Storage(format!("delete superseded vector: {e}")))?;
+            tx.execute(
+                "UPDATE memory_relations SET valid_to = ?2 WHERE record_id = ?1 AND valid_to IS NULL",
+                params![old.id, now_iso],
+            )
+            .map_err(|e| DomainError::Storage(format!("expire superseded relations: {e}")))?;
             Self::insert_record_on_conn(&tx, &record)?;
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit supersede tx: {e}")))?;
@@ -912,6 +1126,12 @@ impl MemoryStore {
                 origin,
                 confidence,
                 tags,
+                source_session_id,
+                source_seq,
+                valid_from: Some(opts.valid_from.unwrap_or(now)),
+                useful_count: 0,
+                evidence_quote,
+                negative_count: 0,
             };
             self.insert_record(&record)?;
             (record, "ADD".to_owned(), None)
@@ -977,6 +1197,11 @@ impl MemoryStore {
                 params![rec.id],
             )
             .map_err(|e| DomainError::Storage(format!("delete forgotten memory vector: {e}")))?;
+            tx.execute(
+                "UPDATE memory_relations SET valid_to = ?2 WHERE record_id = ?1 AND valid_to IS NULL",
+                params![rec.id, now_iso],
+            )
+            .map_err(|e| DomainError::Storage(format!("expire forgotten memory relations: {e}")))?;
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit forget tx: {e}")))?;
             self.vec_cache_remove(&rec.id);
@@ -1014,6 +1239,11 @@ impl MemoryStore {
                 params![clean],
             )
             .map_err(|e| DomainError::Storage(format!("purge scope fts: {e}")))?;
+            tx.execute(
+                "DELETE FROM memory_relations WHERE scope = ?1",
+                params![clean],
+            )
+            .map_err(|e| DomainError::Storage(format!("purge scope relations: {e}")))?;
             let affected = tx
                 .execute(
                     "DELETE FROM memory_records WHERE scope = ?1",
@@ -1072,7 +1302,7 @@ impl MemoryStore {
             rec.tier.as_str()
         };
         conn.execute(
-            "UPDATE memory_records SET tier = ?2, updated_at = ?3, pinned = ?4 WHERE id = ?1",
+            "UPDATE memory_records SET tier = ?2, updated_at = ?3, pinned = ?4, useful_count = useful_count + 1 WHERE id = ?1",
             params![rec.id, next_tier, now.to_rfc3339(), i64::from(next_pinned)],
         )
         .map_err(|e| DomainError::Storage(format!("touch memory record updated_at: {e}")))?;
@@ -1098,8 +1328,9 @@ impl MemoryStore {
         Ok(Some((rec, pin_upgraded || promote_to_hot)))
     }
 
-    /// Atomically replace a hot `.md` file (used by manual UI edit or hub compaction) and re-index
-    /// its contents into SQLite `memory_records` while preserving archived cold records.
+    /// Atomically reconcile a hot `.md` file (used by manual UI edit or hub compaction) into
+    /// SQLite `memory_records` while preserving archived cold records AND retaining existing
+    /// record IDs, pinned flags, tags, hit counts, and vectors for unchanged hot entries.
     pub fn replace_hot_markdown(
         &self,
         scope: &MemoryScope,
@@ -1111,8 +1342,8 @@ impl MemoryStore {
                 .lock()
                 .expect("memory hot_file_lock poisoned");
             self.reindex_hot_markdown(scope, markdown)?;
+            self.sync_hot_file_from_db_locked(scope)?;
         }
-        self.sync_hot_file_from_db(scope)?;
         self.vec_cache_invalidate_all();
         self.mark_vault_dirty();
         scope.hot_file_path(&self.paths)
@@ -1120,32 +1351,25 @@ impl MemoryStore {
 
     fn reindex_hot_markdown(&self, scope: &MemoryScope, markdown: &str) -> Result<(), DomainError> {
         let scope_key = scope.as_key();
-        let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
-        let tx = conn
-            .transaction()
-            .map_err(|e| DomainError::Storage(format!("begin reindex tx: {e}")))?;
+        let mut parsed_items: Vec<ParsedHotMarkdownItem> = Vec::new();
 
-        tx.execute(
-            "DELETE FROM memory_vectors
-             WHERE record_id IN (SELECT id FROM memory_records WHERE scope = ?1 AND tier = 'hot')",
-            params![scope_key],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM memory_records_fts WHERE scope = ?1 AND tier = 'hot'",
-            params![scope_key],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM memory_records WHERE scope = ?1 AND tier = 'hot'",
-            params![scope_key],
-        )
-        .map_err(|e| DomainError::Storage(e.to_string()))?;
-
+        // Parse both canonical vault format (`## ★ 核心置顶`, `- **[rule]** ... <!-- id:... -->`)
+        // and free-form hot markdown (`## Rules & Lessons`, numbered items, plain paragraphs, ignoring code blocks).
         let mut current_kind = MemoryKind::Fact;
+        let mut current_pinned = false;
         let mut in_code_block = false;
-        let now = Utc::now().to_rfc3339();
-        for line in markdown.lines() {
+        let mut in_non_hot_section = false;
+        let trimmed_start = markdown.trim_start_matches('\u{feff}');
+        let mut body = trimmed_start;
+        if let Some(after_open) = trimmed_start
+            .strip_prefix("---\n")
+            .or_else(|| trimmed_start.strip_prefix("---\r\n"))
+        {
+            if let Some(end_idx) = after_open.find("\n---") {
+                body = after_open[end_idx + 4..].trim_start_matches(['\r', '\n']);
+            }
+        }
+        for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("```") {
                 in_code_block = !in_code_block;
@@ -1156,6 +1380,17 @@ impl MemoryStore {
             }
             if trimmed.starts_with("##") {
                 let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("归档")
+                    || lower.contains("archive")
+                    || lower.contains("历史")
+                    || lower.contains("superseded")
+                    || lower.contains("obsolete")
+                {
+                    in_non_hot_section = true;
+                    continue;
+                }
+                in_non_hot_section = false;
+                current_pinned = lower.contains("置顶") || lower.contains("pinned");
                 if lower.contains("rule") || lower.contains("lesson") || lower.contains("规则") {
                     current_kind = MemoryKind::Rule;
                 } else if lower.contains("todo") || lower.contains("待办") {
@@ -1165,30 +1400,200 @@ impl MemoryStore {
                 }
                 continue;
             }
-            if trimmed.starts_with('#') {
+            if in_non_hot_section || trimmed.starts_with('#') || trimmed.starts_with('>') {
                 continue;
+            }
+            if trimmed.starts_with("- ~~") || trimmed.starts_with("* ~~") {
+                continue;
+            }
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                let (_, mut single) = parse_scope_markdown(
+                    &scope_key,
+                    &format!(
+                        "## {}\n{trimmed}\n",
+                        if current_pinned { "Pinned" } else { "Hot" }
+                    ),
+                );
+                if let Some(p) = single.pop() {
+                    let eff_kind = if trimmed.contains("**[") || trimmed.contains('[') {
+                        p.kind
+                    } else {
+                        current_kind
+                    };
+                    parsed_items.push(ParsedHotMarkdownItem {
+                        id: p.id,
+                        kind: eff_kind,
+                        pinned: p.pinned || current_pinned,
+                        content: p.content,
+                        tags: p.tags,
+                        origin: p.origin,
+                    });
+                    continue;
+                }
             }
             let item = extract_markdown_item_text(trimmed);
             if item.is_empty() {
                 continue;
             }
-            let id = format!("mem_{}", Uuid::new_v4().simple());
-            let tokens = tokenize_for_fts(item);
-            tx.execute(
-                "INSERT INTO memory_records (id, scope, kind, tier, status, content, created_at, updated_at, pinned, superseded_by, hit_count, last_accessed_at, origin, confidence)
-                 VALUES (?1, ?2, ?3, 'hot', 'active', ?4, ?5, ?5, 0, NULL, 0, NULL, 'manual', 0.90)",
-                params![id, scope_key, current_kind.as_str(), item, now],
-            )
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
-            if !tokens.is_empty() {
+            parsed_items.push(ParsedHotMarkdownItem {
+                id: None,
+                kind: current_kind,
+                pinned: current_pinned,
+                content: item.to_owned(),
+                tags: Vec::new(),
+                origin: "manual".to_owned(),
+            });
+        }
+
+        let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("begin reindex tx: {e}")))?;
+
+        let existing_hot = Self::load_active_records_on_conn(&tx, Some(scope_key.as_str()), Some("hot"))?;
+        let mut by_id: HashMap<String, MemoryRecord> = existing_hot
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let mut id_by_norm_content: HashMap<String, String> = by_id
+            .values()
+            .map(|r| (escape_md_inline(&r.content).to_lowercase(), r.id.clone()))
+            .collect();
+
+        let now = Utc::now().to_rfc3339();
+        for ParsedHotMarkdownItem {
+            id: opt_id,
+            kind,
+            pinned: parsed_pinned,
+            content,
+            tags: parsed_tags,
+            origin,
+        } in parsed_items
+        {
+            let norm_content = escape_md_inline(&content).to_lowercase();
+            let matched = opt_id
+                .as_deref()
+                .and_then(|id| by_id.remove(id))
+                .or_else(|| {
+                    id_by_norm_content
+                        .remove(&norm_content)
+                        .and_then(|id| by_id.remove(&id))
+                });
+
+            if let Some(existing_rec) = matched {
+                let next_pinned = if opt_id.is_some() {
+                    parsed_pinned
+                } else {
+                    existing_rec.pinned || parsed_pinned
+                };
+                let next_tags = if !parsed_tags.is_empty() {
+                    normalize_memory_tags(&parsed_tags)
+                } else {
+                    existing_rec.tags.clone()
+                };
+                let content_changed =
+                    escape_md_inline(&existing_rec.content) != escape_md_inline(&content);
+                let tags_changed = existing_rec.tags != next_tags;
+                let meta_changed =
+                    existing_rec.kind != kind.as_str() || existing_rec.pinned != next_pinned;
+
+                if !content_changed && !tags_changed && !meta_changed {
+                    continue;
+                }
+                let next_content = if content_changed {
+                    content
+                } else {
+                    existing_rec.content.clone()
+                };
+                let tags_json =
+                    serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".to_owned());
                 tx.execute(
-                    "INSERT INTO memory_records_fts (id, scope, kind, tier, content_tokens)
-                     VALUES (?1, ?2, ?3, 'hot', ?4)",
-                    params![id, scope_key, current_kind.as_str(), tokens],
+                    "UPDATE memory_records
+                     SET kind = ?2, content = ?3, pinned = ?4, tags_json = ?5, updated_at = ?6
+                     WHERE id = ?1",
+                    params![
+                        existing_rec.id,
+                        kind.as_str(),
+                        next_content,
+                        i64::from(next_pinned),
+                        tags_json,
+                        now
+                    ],
                 )
                 .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM memory_records_fts WHERE id = ?1",
+                    params![existing_rec.id],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                let tokens = fts_tokens_for_record(&next_content, &next_tags);
+                if !tokens.is_empty() {
+                    tx.execute(
+                        "INSERT INTO memory_records_fts (id, scope, kind, tier, content_tokens)
+                         VALUES (?1, ?2, ?3, 'hot', ?4)",
+                        params![existing_rec.id, scope_key, kind.as_str(), tokens],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                }
+                if content_changed {
+                    tx.execute(
+                        "DELETE FROM memory_vectors WHERE record_id = ?1",
+                        params![existing_rec.id],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                }
+            } else {
+                let id = opt_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("mem_{}", Uuid::new_v4().simple()));
+                let tags = normalize_memory_tags(&parsed_tags);
+                let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned());
+                let tokens = fts_tokens_for_record(&content, &tags);
+                tx.execute(
+                    "INSERT INTO memory_records (id, scope, kind, tier, status, content, created_at, updated_at, pinned, superseded_by, hit_count, last_accessed_at, origin, confidence, tags_json)
+                     VALUES (?1, ?2, ?3, 'hot', 'active', ?4, ?5, ?5, ?6, NULL, 0, NULL, ?7, 0.90, ?8)",
+                    params![
+                        id,
+                        scope_key,
+                        kind.as_str(),
+                        content,
+                        now,
+                        i64::from(parsed_pinned),
+                        origin,
+                        tags_json
+                    ],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                if !tokens.is_empty() {
+                    tx.execute(
+                        "INSERT INTO memory_records_fts (id, scope, kind, tier, content_tokens)
+                         VALUES (?1, ?2, ?3, 'hot', ?4)",
+                        params![id, scope_key, kind.as_str(), tokens],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                }
             }
         }
+
+        // Remove hot entries that were explicitly removed from the edited hot markdown.
+        for (removed_id, _) in by_id {
+            tx.execute(
+                "UPDATE memory_records SET status = 'obsolete', updated_at = ?2 WHERE id = ?1",
+                params![removed_id, now],
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM memory_records_fts WHERE id = ?1",
+                params![removed_id],
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM memory_vectors WHERE record_id = ?1",
+                params![removed_id],
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        }
+
         tx.commit()
             .map_err(|e| DomainError::Storage(format!("commit reindex tx: {e}")))?;
         Ok(())
@@ -1197,9 +1602,16 @@ impl MemoryStore {
     fn insert_record_on_conn(conn: &Connection, record: &MemoryRecord) -> Result<(), DomainError> {
         let tokens = fts_tokens_for_record(&record.content, &record.tags);
         let tags_json = serde_json::to_string(&record.tags).unwrap_or_else(|_| "[]".to_owned());
+        let valid_from_iso = record
+            .valid_from
+            .unwrap_or(record.created_at)
+            .to_rfc3339();
         conn.execute(
-            "INSERT INTO memory_records (id, scope, kind, tier, status, content, created_at, updated_at, pinned, superseded_by, hit_count, last_accessed_at, origin, confidence, tags_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO memory_records (
+                id, scope, kind, tier, status, content, created_at, updated_at,
+                pinned, superseded_by, hit_count, last_accessed_at, origin, confidence, tags_json,
+                source_session_id, source_seq, valid_from, useful_count, evidence_quote, negative_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 record.id,
                 record.scope,
@@ -1216,6 +1628,12 @@ impl MemoryStore {
                 record.origin,
                 record.confidence,
                 tags_json,
+                record.source_session_id,
+                record.source_seq,
+                valid_from_iso,
+                record.useful_count as i64,
+                record.evidence_quote,
+                record.negative_count as i64,
             ],
         )
         .map_err(|e| DomainError::Storage(format!("insert memory_records: {e}")))?;
@@ -1226,6 +1644,49 @@ impl MemoryStore {
                 params![record.id, record.scope, record.kind, record.tier, tokens],
             )
             .map_err(|e| DomainError::Storage(format!("insert memory_records_fts: {e}")))?;
+        }
+        if record.status == "active" {
+            Self::sync_relations_on_conn(conn, record)?;
+        }
+        Ok(())
+    }
+
+    fn sync_relations_on_conn(conn: &Connection, record: &MemoryRecord) -> Result<(), DomainError> {
+        conn.execute(
+            "DELETE FROM memory_relations WHERE record_id = ?1",
+            params![record.id],
+        )
+        .map_err(|e| DomainError::Storage(format!("clear memory_relations: {e}")))?;
+        let triples = extract_memory_triples(&record.content);
+        if triples.is_empty() {
+            return Ok(());
+        }
+        let valid_from_iso = record
+            .valid_from
+            .unwrap_or(record.created_at)
+            .to_rfc3339();
+        let created_iso = record.created_at.to_rfc3339();
+        for t in triples {
+            let rel_id = format!("mrel_{}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO memory_relations (
+                    id, record_id, scope, subject, subject_norm, predicate, object, object_norm,
+                    valid_from, valid_to, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                params![
+                    rel_id,
+                    record.id,
+                    record.scope,
+                    t.subject,
+                    t.subject.to_ascii_lowercase(),
+                    t.predicate,
+                    t.object,
+                    t.object.to_ascii_lowercase(),
+                    valid_from_iso,
+                    created_iso,
+                ],
+            )
+            .map_err(|e| DomainError::Storage(format!("insert memory_relations: {e}")))?;
         }
         Ok(())
     }
@@ -1445,12 +1906,14 @@ impl MemoryStore {
                 let single_scope = [scope_key.clone()];
                 let vec_hits = self.search_vec_slab_locked(
                     &conn,
-                    model_key,
-                    qvec,
-                    Some(&single_scope),
-                    None,
-                    0.78,
-                    12,
+                    VecSlabQuery {
+                        model_key,
+                        qvec,
+                        allowed_scopes: Some(&single_scope),
+                        tier_filter: None,
+                        vec_threshold: 0.78,
+                        limit: 12,
+                    },
                 )?;
                 for (cos, rec) in vec_hits {
                     candidates
@@ -1516,6 +1979,79 @@ impl MemoryStore {
         });
         hints.truncate(limit);
         Ok(hints)
+    }
+
+    /// Record positive utility feedback when an injected/recalled memory was genuinely cited,
+    /// confirmed, or used by the agent (distinct from passive recall exposure `hit_count`).
+    pub fn record_useful_hits(&self, ids: &[String]) -> Result<usize, DomainError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_iso = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("begin record_useful_hits tx: {e}")))?;
+        let mut stmt = tx
+            .prepare(
+                "UPDATE memory_records
+                 SET useful_count = useful_count + 1, last_accessed_at = ?2
+                 WHERE id = ?1 AND status = 'active'",
+            )
+            .map_err(|e| DomainError::Storage(format!("prepare record_useful_hits: {e}")))?;
+        let mut seen = HashSet::new();
+        let mut updated = 0usize;
+        for id in ids {
+            let clean = id.trim();
+            if clean.is_empty() || !seen.insert(clean.to_owned()) {
+                continue;
+            }
+            updated += stmt
+                .execute(params![clean, now_iso])
+                .map_err(|e| DomainError::Storage(format!("exec record_useful_hits: {e}")))?;
+        }
+        drop(stmt);
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("commit record_useful_hits tx: {e}")))?;
+        Ok(updated)
+    }
+
+    /// Record negative feedback when the user corrects or invalidates a recently recalled memory.
+    /// Increments `negative_count` and gently decays `confidence` (bounded at 0.25) so stale/misleading
+    /// entries are immediately down-ranked and prioritized for eviction from hot memory.
+    pub fn record_negative_hits(&self, ids: &[String]) -> Result<usize, DomainError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_iso = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("begin record_negative_hits tx: {e}")))?;
+        let mut stmt = tx
+            .prepare(
+                "UPDATE memory_records
+                 SET negative_count = negative_count + 1,
+                     confidence = MAX(0.25, confidence - 0.12),
+                     updated_at = ?2
+                 WHERE id = ?1 AND status = 'active'",
+            )
+            .map_err(|e| DomainError::Storage(format!("prepare record_negative_hits: {e}")))?;
+        let mut seen = HashSet::new();
+        let mut updated = 0usize;
+        for id in ids {
+            let clean = id.trim();
+            if clean.is_empty() || !seen.insert(clean.to_owned()) {
+                continue;
+            }
+            updated += stmt
+                .execute(params![clean, now_iso])
+                .map_err(|e| DomainError::Storage(format!("exec record_negative_hits: {e}")))?;
+        }
+        drop(stmt);
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("commit record_negative_hits tx: {e}")))?;
+        Ok(updated)
     }
 
     pub fn touch_recall_hits(&self, ids: &[String]) -> Result<(), DomainError> {
@@ -1596,22 +2132,37 @@ impl MemoryStore {
             }
         }
 
-        let strict_fts = build_fts_and_query(query);
-        let or_fts = build_fts_or_query(query);
+        let temporal = parse_temporal_query(query, Utc::now());
+        let search_text = if temporal.has_temporal_cue {
+            temporal.cleaned_query.as_str()
+        } else {
+            query
+        };
+        let strict_fts = build_fts_and_query(search_text);
+        let or_fts = build_fts_or_query(search_text);
         let has_vec = query_vec.is_some_and(|(mk, qv)| !mk.trim().is_empty() && !qv.is_empty());
 
         let mut out = if strict_fts.is_none() && or_fts.is_none() && !has_vec {
-            let recents = self.list_recent(allowed_scopes, limit)?;
-            let ids: Vec<String> = recents.iter().map(|r| r.id.clone()).collect();
-            let _ = self.touch_recall_hits(&ids);
-            recents
+            if temporal.has_temporal_cue {
+                let by_time = self.list_by_temporal_window(&temporal, allowed_scopes, None, limit)?;
+                let ids: Vec<String> = by_time.iter().map(|r| r.id.clone()).collect();
+                let _ = self.touch_recall_hits(&ids);
+                by_time
+            } else {
+                let recents = self.list_recent(allowed_scopes, limit)?;
+                let ids: Vec<String> = recents.iter().map(|r| r.id.clone()).collect();
+                let _ = self.touch_recall_hits(&ids);
+                recents
+            }
         } else {
             self.recall_candidates_rrf(
+                search_text,
                 strict_fts.as_deref(),
                 or_fts.as_deref(),
                 query_vec,
                 allowed_scopes,
                 None,
+                temporal.has_temporal_cue.then_some(&temporal),
                 0.30,
                 limit,
             )?
@@ -1703,34 +2254,115 @@ impl MemoryStore {
                 return Ok(Vec::new());
             }
         }
-        let or_fts = build_fts_or_query(query);
+        let temporal = parse_temporal_query(query, Utc::now());
+        let search_text = if temporal.has_temporal_cue {
+            temporal.cleaned_query.as_str()
+        } else {
+            query
+        };
+        let strict_fts = build_fts_and_query(search_text);
+        let or_fts = build_fts_or_query(search_text);
         let has_vec = query_vec.is_some_and(|(mk, qv)| !mk.trim().is_empty() && !qv.is_empty());
-        if or_fts.is_none() && !has_vec {
+        if strict_fts.is_none() && or_fts.is_none() && !has_vec {
+            if temporal.has_temporal_cue {
+                return self.list_by_temporal_window(
+                    &temporal,
+                    allowed_scopes,
+                    Some("archive"),
+                    limit,
+                );
+            }
             return Ok(Vec::new());
         }
         self.recall_candidates_rrf(
-            None,
+            search_text,
+            strict_fts.as_deref(),
             or_fts.as_deref(),
             query_vec,
             allowed_scopes,
             Some("archive"),
+            temporal.has_temporal_cue.then_some(&temporal),
             0.38,
             limit,
         )
     }
 
+    fn list_by_temporal_window(
+        &self,
+        temporal: &TemporalFilter,
+        allowed_scopes: Option<&[String]>,
+        tier_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, DomainError> {
+        let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+        let mut sql = format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE status = 'active'"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(t) = tier_filter {
+            bound.push(t.to_owned().into());
+            sql.push_str(&format!(" AND tier = ?{}", bound.len()));
+        }
+        if let Some(scopes) = allowed_scopes {
+            if scopes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ph: Vec<String> = scopes
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND scope IN ({})", ph.join(", ")));
+        }
+        if let Some(after) = temporal.after {
+            bound.push(after.to_rfc3339().into());
+            sql.push_str(&format!(
+                " AND COALESCE(valid_from, created_at) >= ?{}",
+                bound.len()
+            ));
+        }
+        if let Some(before) = temporal.before {
+            bound.push(before.to_rfc3339().into());
+            sql.push_str(&format!(
+                " AND COALESCE(valid_from, created_at) <= ?{}",
+                bound.len()
+            ));
+        }
+        bound.push((limit.clamp(1, 50) as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY pinned DESC, COALESCE(valid_from, updated_at) DESC LIMIT ?{}",
+            bound.len()
+        ));
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DomainError::Storage(format!("prepare temporal list: {e}")))?;
+        let iter = stmt
+            .query_map(rusqlite::params_from_iter(bound), row_to_memory)
+            .map_err(|e| DomainError::Storage(format!("exec temporal list: {e}")))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| DomainError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn recall_candidates_rrf(
         &self,
+        raw_query: &str,
         strict_fts: Option<&str>,
         or_fts: Option<&str>,
         query_vec: Option<(&str, &[f32])>,
         allowed_scopes: Option<&[String]>,
         tier_filter: Option<&str>,
+        temporal: Option<&TemporalFilter>,
         vec_threshold: f32,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, DomainError> {
         let candidate_limit = (limit * 4).clamp(12, 120);
+        let query_terms = extract_core_coverage_terms(raw_query);
         let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
 
         let strict_hits = if let Some(q) = strict_fts {
@@ -1758,16 +2390,28 @@ impl MemoryStore {
         let vec_hits = if let Some((model_key, qvec)) = query_vec {
             self.search_vec_slab_locked(
                 &conn,
-                model_key,
-                qvec,
-                allowed_scopes,
-                tier_filter,
-                vec_threshold,
-                candidate_limit,
+                VecSlabQuery {
+                    model_key,
+                    qvec,
+                    allowed_scopes,
+                    tier_filter,
+                    vec_threshold,
+                    limit: candidate_limit,
+                },
             )?
         } else {
             Vec::new()
         };
+
+        // Signal 4: 1-hop & 2-hop Bi-temporal Relation Graph recall (connects multi-hop facts
+        // like `billing-api -> pg-primary -> port 5439` even with zero lexical overlap).
+        let graph_hits = Self::fetch_multihop_relation_candidates(
+            &conn,
+            raw_query,
+            allowed_scopes,
+            tier_filter,
+            24,
+        )?;
 
         #[derive(Default)]
         struct CandidateEntry {
@@ -1778,6 +2422,7 @@ impl MemoryStore {
             or_bm25: f64,
             vec_rank: Option<usize>,
             vec_cosine: Option<f32>,
+            graph_hop: Option<u8>,
         }
 
         let max_bm25 = strict_hits
@@ -1805,6 +2450,11 @@ impl MemoryStore {
             entry.vec_rank = Some(entry.vec_rank.map_or(idx, |p| p.min(idx)));
             entry.vec_cosine = Some(entry.vec_cosine.map_or(cos, |prev| prev.max(cos)));
         }
+        for (hop, rec) in graph_hits {
+            let entry = pool.entry(rec.id.clone()).or_default();
+            entry.record.get_or_insert(rec);
+            entry.graph_hop = Some(entry.graph_hop.map_or(hop, |prev| prev.min(hop)));
+        }
 
         if pool.is_empty() {
             return Ok(Vec::new());
@@ -1816,6 +2466,32 @@ impl MemoryStore {
             .into_values()
             .filter_map(|entry| {
                 let rec = entry.record?;
+                let strong_vec = entry.vec_cosine.is_some_and(|c| c >= vec_threshold);
+                let has_graph = entry.graph_hop.is_some();
+                // Evidence-calibrated abstention guard for loose OR-only matches on multi-term
+                // conversational queries so incidental 1-of-N overlaps do not pollute recall.
+                if entry.strict_rank.is_none()
+                    && !strong_vec
+                    && !has_graph
+                    && query_terms.len() >= 4
+                {
+                    let hay = if rec.tags.is_empty() {
+                        rec.content.clone()
+                    } else {
+                        format!("{} {}", rec.content, rec.tags.join(" "))
+                    };
+                    let lex_cov = compute_core_term_coverage(&query_terms, &hay);
+                    let min_cov = if has_vec {
+                        0.38
+                    } else if tier_filter == Some("archive") {
+                        0.32
+                    } else {
+                        0.28
+                    };
+                    if lex_cov < min_cov {
+                        return None;
+                    }
+                }
                 let bm25_norm = |raw: f64| -> f64 {
                     if max_bm25 > 1e-6 {
                         (raw / max_bm25).clamp(0.0, 1.0)
@@ -1835,8 +2511,21 @@ impl MemoryStore {
                     .vec_rank
                     .map_or(0.0, |rank| 1.25 / (30.0 + rank as f64))
                     + entry.vec_cosine.map_or(0.0, |c| 0.10 * (c as f64));
+                let graph_boost = match entry.graph_hop {
+                    Some(1) => 0.024,
+                    Some(2) => 0.016,
+                    _ => 0.0,
+                };
                 let pinned_boost = if rec.pinned { 0.015 } else { 0.0 };
-                let usage_boost = (0.0008 * (1.0 + rec.hit_count as f64).ln()).min(0.0025);
+                // Reward proven utility (`useful_count`) strongly while preventing unconfirmed
+                // high-exposure noise (`hit_count >= 8 && useful_count == 0`) from gaining boost.
+                let usage_boost = if rec.useful_count > 0 {
+                    (0.0022 * (1.0 + rec.useful_count as f64).ln()).min(0.0060)
+                } else if rec.hit_count >= 8 {
+                    0.0
+                } else {
+                    (0.0005 * (1.0 + rec.hit_count as f64).ln()).min(0.0012)
+                };
                 let recency_boost = if rec.pinned || rec.kind == "rule" {
                     0.0012
                 } else {
@@ -1844,7 +2533,26 @@ impl MemoryStore {
                     let age_days = ((now - ref_ts).num_seconds().max(0) as f64) / 86_400.0;
                     0.0015 * (-age_days / 90.0).exp()
                 };
-                let total = rrf_fts + rrf_vec + pinned_boost + usage_boost + recency_boost;
+                let mut total =
+                    rrf_fts + rrf_vec + graph_boost + pinned_boost + usage_boost + recency_boost;
+
+                // Negative-feedback penalty: user-corrected / outdated memories are immediately
+                // down-ranked so stale facts stop resurfacing ahead of fresh truths.
+                if rec.negative_count > 0 {
+                    total /= 1.0 + 0.55 * (rec.negative_count as f64);
+                }
+
+                // Temporal window calibration when query carries explicit time cues ("昨天", "上周", "2026-10").
+                if let Some(tf) = temporal {
+                    let fact_ts = rec.valid_from.unwrap_or(rec.created_at);
+                    let in_window =
+                        tf.matches_timestamp(fact_ts) || tf.matches_timestamp(rec.updated_at);
+                    if in_window {
+                        total = total * 1.45 + 0.025;
+                    } else {
+                        total *= 0.28;
+                    }
+                }
                 Some((total, rec))
             })
             .collect();
@@ -1859,6 +2567,170 @@ impl MemoryStore {
         let out: Vec<MemoryRecord> = scored.into_iter().take(limit).map(|(_, r)| r).collect();
         let hit_ids: Vec<String> = out.iter().map(|r| r.id.clone()).collect();
         let _ = Self::touch_recall_hits_on_conn(&mut conn, &hit_ids);
+        Ok(out)
+    }
+
+    /// 1-hop & 2-hop traversal over `memory_relations` (bi-temporal active triples only).
+    fn fetch_multihop_relation_candidates(
+        conn: &Connection,
+        query: &str,
+        allowed_scopes: Option<&[String]>,
+        tier_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(u8, MemoryRecord)>, DomainError> {
+        let anchors = extract_query_anchors(query);
+        if anchors.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let seed_norms: Vec<String> = anchors
+            .iter()
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+        let seed_set: HashSet<&str> = seed_norms.iter().map(String::as_str).collect();
+
+        // Hop 1: find active edges mentioning any query anchor and collect bridge neighbor entities.
+        let mut hop_map: HashMap<String, u8> = HashMap::new();
+        let mut hop2_entities: HashSet<String> = HashSet::new();
+        {
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(seed_norms.len() * 2);
+            let ph_s: Vec<String> = seed_norms
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            let ph_o: Vec<String> = seed_norms
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            let sql = format!(
+                "SELECT record_id, predicate, subject_norm, object_norm
+                 FROM memory_relations
+                 WHERE valid_to IS NULL
+                   AND (subject_norm IN ({}) OR object_norm IN ({}))
+                 LIMIT 64",
+                ph_s.join(", "),
+                ph_o.join(", ")
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| DomainError::Storage(format!("prepare hop1 relations: {e}")))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bound), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| DomainError::Storage(format!("exec hop1 relations: {e}")))?;
+            for item in rows.flatten() {
+                let (rec_id, predicate, s_norm, o_norm) = item;
+                hop_map.insert(rec_id, 1);
+                // Only expand 2-hop across explicit semantic predicates (never weak `related_to`
+                // co-mentions, which would otherwise create noisy star-fanout across shared tags).
+                if predicate != "related_to" {
+                    if !seed_set.contains(s_norm.as_str()) {
+                        hop2_entities.insert(s_norm);
+                    }
+                    if !seed_set.contains(o_norm.as_str()) {
+                        hop2_entities.insert(o_norm);
+                    }
+                }
+            }
+        }
+
+        // Hop 2: expand bridge entities to pull linked facts (e.g. `billing-api -> pg-primary -> 5439`).
+        if !hop2_entities.is_empty() {
+            let bridge: Vec<String> = hop2_entities.into_iter().take(12).collect();
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(bridge.len() * 2);
+            let ph_s: Vec<String> = bridge
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            let ph_o: Vec<String> = bridge
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            let sql = format!(
+                "SELECT DISTINCT record_id
+                 FROM memory_relations
+                 WHERE valid_to IS NULL
+                   AND (subject_norm IN ({}) OR object_norm IN ({}))
+                 LIMIT 64",
+                ph_s.join(", "),
+                ph_o.join(", ")
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| DomainError::Storage(format!("prepare hop2 relations: {e}")))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(0))
+                .map_err(|e| DomainError::Storage(format!("exec hop2 relations: {e}")))?;
+            for rec_id in rows.flatten() {
+                hop_map.entry(rec_id).or_insert(2);
+            }
+        }
+
+        if hop_map.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sql = format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE status = 'active'"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(t) = tier_filter {
+            bound.push(t.to_owned().into());
+            sql.push_str(&format!(" AND tier = ?{}", bound.len()));
+        }
+        if let Some(scopes) = allowed_scopes {
+            if scopes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ph: Vec<String> = scopes
+                .iter()
+                .map(|s| {
+                    bound.push(s.clone().into());
+                    format!("?{}", bound.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND scope IN ({})", ph.join(", ")));
+        }
+        let rec_ids: Vec<String> = hop_map.keys().take(48).cloned().collect();
+        let ph: Vec<String> = rec_ids
+            .iter()
+            .map(|id| {
+                bound.push(id.clone().into());
+                format!("?{}", bound.len())
+            })
+            .collect();
+        sql.push_str(&format!(" AND id IN ({})", ph.join(", ")));
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DomainError::Storage(format!("prepare relation hydrate: {e}")))?;
+        let iter = stmt
+            .query_map(rusqlite::params_from_iter(bound), row_to_memory)
+            .map_err(|e| DomainError::Storage(format!("exec relation hydrate: {e}")))?;
+        let mut out = Vec::new();
+        for item in iter {
+            let rec = item.map_err(|e| DomainError::Storage(e.to_string()))?;
+            let hop = hop_map.get(&rec.id).copied().unwrap_or(2);
+            out.push((hop, rec));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.updated_at.cmp(&a.1.updated_at)));
+        out.truncate(limit);
         Ok(out)
     }
 
@@ -1890,8 +2762,10 @@ impl MemoryStore {
                 .collect();
             sql.push_str(&format!(" AND r.scope IN ({})", placeholders.join(", ")));
         }
+        // Rank strictly by BM25 relevance before candidate truncation so unrelated pinned items
+        // cannot crowd out exact lexical matches or hijack rank=0; pinned boost is applied in RRF.
         sql.push_str(&format!(
-            " ORDER BY r.pinned DESC, bm25(memory_records_fts), r.updated_at DESC LIMIT ?{}",
+            " ORDER BY bm25(memory_records_fts), r.pinned DESC, r.updated_at DESC LIMIT ?{}",
             bound.len() + 1
         ));
         bound.push((limit as i64).into());
@@ -1902,7 +2776,7 @@ impl MemoryStore {
         let iter = stmt
             .query_map(rusqlite::params_from_iter(bound), |row| {
                 let rec = row_to_memory(row)?;
-                let raw_bm25: f64 = row.get(15)?;
+                let raw_bm25: f64 = row.get(21)?;
                 let bm25_mag = if raw_bm25.is_finite() {
                     (-raw_bm25).max(0.0)
                 } else {
@@ -2008,6 +2882,9 @@ impl MemoryStore {
                         DomainError::Storage(format!("re-index memory_records_fts: {e}"))
                     })?;
                 }
+                let mut restored = rec.clone();
+                restored.status = "active".to_owned();
+                Self::sync_relations_on_conn(&tx, &restored)?;
             } else {
                 tx.execute(
                     "DELETE FROM memory_vectors WHERE record_id = ?1",
@@ -2015,6 +2892,13 @@ impl MemoryStore {
                 )
                 .map_err(|e| {
                     DomainError::Storage(format!("delete inactive memory_vectors: {e}"))
+                })?;
+                tx.execute(
+                    "UPDATE memory_relations SET valid_to = ?2 WHERE record_id = ?1 AND valid_to IS NULL",
+                    params![rec.id, now],
+                )
+                .map_err(|e| {
+                    DomainError::Storage(format!("expire inactive memory_relations: {e}"))
                 })?;
             }
             tx.commit()
@@ -2053,8 +2937,10 @@ impl MemoryStore {
              FROM memory_records
              WHERE scope = ?1 AND status = 'active' AND tier = 'hot'
              ORDER BY pinned ASC,
+                      negative_count DESC,
                       CASE kind WHEN 'rule' THEN 1 ELSE 0 END ASC,
-                      hit_count ASC,
+                      useful_count ASC,
+                      CASE WHEN useful_count = 0 AND hit_count >= 8 THEN 0 ELSE hit_count END ASC,
                       COALESCE(last_accessed_at, updated_at) ASC,
                       created_at ASC"
         );
@@ -2386,7 +3272,7 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Pin or unpin an existing memory record and append a `PIN`/`UNPIN` journal event.
+    /// Pin or unpin an existing memory record and immediately sync the scope hot Markdown file.
     pub fn set_record_pinned(
         &self,
         id: &str,
@@ -2407,6 +3293,9 @@ impl MemoryStore {
                 params![rec.id, i64::from(pinned), now.to_rfc3339()],
             )
             .map_err(|e| DomainError::Storage(format!("set_record_pinned: {e}")))?;
+        }
+        if let Ok(parsed_scope) = MemoryScope::parse(&rec.scope) {
+            let _ = self.sync_hot_file_from_db(&parsed_scope);
         }
         rec.pinned = pinned;
         rec.updated_at = now;
@@ -2464,6 +3353,9 @@ impl MemoryStore {
             tx.commit()
                 .map_err(|e| DomainError::Storage(format!("commit update_record_tags tx: {e}")))?;
         }
+        if let Ok(parsed_scope) = MemoryScope::parse(&rec.scope) {
+            let _ = self.sync_hot_file_from_db(&parsed_scope);
+        }
         rec.tags = tags;
         rec.updated_at = now;
         self.mark_vault_dirty();
@@ -2472,7 +3364,10 @@ impl MemoryStore {
 
     /// Aggregate active memory tag counts for the unified Library Tag Explorer.
     pub fn list_tag_counts(&self) -> Result<Vec<(String, usize)>, DomainError> {
-        let records = self.list_records(None, false, 5000)?;
+        let records = {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            Self::load_active_records_on_conn(&conn, None, None)?
+        };
         let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for r in records {
             for t in r.tags {
@@ -2488,10 +3383,26 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Force materialization of `<data_dir>/memory-vault/*.md` from SQLite index (zero JSONL).
+    /// Force materialization of `_ai/memory/*.md` from SQLite index (zero JSONL, zero active truncation).
+    /// Acquires `hot_file_lock` before reading SQLite to preserve strict lock order and prevent races.
     pub fn materialize_vault(&self) -> Result<Vec<MemoryVaultFile>, DomainError> {
-        let records = self.list_records(None, true, 5000)?;
-        let files = materialize_memory_vault(&self.paths, &records)?;
+        let _file_guard = self
+            .hot_file_lock
+            .lock()
+            .expect("memory hot_file_lock poisoned");
+        self.materialize_vault_locked()
+    }
+
+    fn materialize_vault_locked(&self) -> Result<Vec<MemoryVaultFile>, DomainError> {
+        let records = {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            Self::load_records_for_vault_on_conn(&conn, None)?
+        };
+        let (files, fingerprints) =
+            materialize_memory_vault_with_fingerprints(&self.paths, &records)?;
+        for (rel, fp) in fingerprints {
+            self.record_self_write(&rel, fp);
+        }
         self.vault_dirty.store(false, Ordering::Relaxed);
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         self.last_vault_sync_ms.store(now_ms, Ordering::Relaxed);
@@ -2518,8 +3429,8 @@ impl MemoryStore {
 
     /// Bidirectional MD-SSOT save & diff sync: accepts any editable canonical scope Markdown under
     /// `_ai/memory/` (`_ai/memory/user.md`, `_ai/memory/agents/<id>.md`, `_ai/memory/projects/<slug>.md`),
-    /// parses all active items, diffs against SQLite (`memory_records` + FTS5 + stale vectors), and returns
-    /// the exact `changed_ids` needing incremental embedding.
+    /// parses all active items, diffs atomically inside a single locked transaction against ALL active
+    /// SQLite records (zero pagination truncation, zero TOCTOU race), and returns `changed_ids`.
     pub fn sync_scope_markdown(
         &self,
         rel_path: &str,
@@ -2536,9 +3447,10 @@ impl MemoryStore {
         let scope = MemoryScope::parse(&resolved_scope)?;
         let scope_key = scope.as_key();
 
-        let existing = self.list_records(Some(scope_key.as_str()), false, 2000)?;
-        let mut existing_by_id: HashMap<String, MemoryRecord> =
-            existing.into_iter().map(|r| (r.id.clone(), r)).collect();
+        let _file_guard = self
+            .hot_file_lock
+            .lock()
+            .expect("memory hot_file_lock poisoned");
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -2554,6 +3466,11 @@ impl MemoryStore {
                 .transaction()
                 .map_err(|e| DomainError::Storage(format!("begin sync_scope_markdown tx: {e}")))?;
 
+            // Load ALL active records for this scope inside the transaction (no LIMIT truncation, no TOCTOU).
+            let existing = Self::load_active_records_on_conn(&tx, Some(scope_key.as_str()), None)?;
+            let mut existing_by_id: HashMap<String, MemoryRecord> =
+                existing.into_iter().map(|r| (r.id.clone(), r)).collect();
+
             for item in parsed_items {
                 let kind_str = item.kind.as_str().to_owned();
                 let tier_str = item.tier.as_str().to_owned();
@@ -2565,8 +3482,11 @@ impl MemoryStore {
                     item.id.as_deref().and_then(|id| existing_by_id.remove(id))
                 {
                     seen_ids.insert(existing_rec.id.clone());
+                    // Compare normalized inline representation so multiline content does not cause
+                    // false-positive diffs & vector deletions on disk round-trip.
                     let content_or_tags_changed =
-                        existing_rec.content != item.content || existing_rec.tags != tags;
+                        escape_md_inline(&existing_rec.content) != escape_md_inline(&item.content)
+                            || existing_rec.tags != tags;
                     let meta_changed = existing_rec.kind != kind_str
                         || existing_rec.tier != tier_str
                         || existing_rec.pinned != item.pinned;
@@ -2574,6 +3494,13 @@ impl MemoryStore {
                         report.unchanged += 1;
                         continue;
                     }
+                    let next_content = if escape_md_inline(&existing_rec.content)
+                        == escape_md_inline(&item.content)
+                    {
+                        existing_rec.content.clone()
+                    } else {
+                        item.content
+                    };
                     tx.execute(
                         "UPDATE memory_records
                          SET kind = ?2, tier = ?3, content = ?4, pinned = ?5, tags_json = ?6, updated_at = ?7
@@ -2582,7 +3509,7 @@ impl MemoryStore {
                             existing_rec.id,
                             kind_str,
                             tier_str,
-                            item.content,
+                            next_content,
                             i64::from(item.pinned),
                             tags_json,
                             now_iso
@@ -2608,6 +3535,9 @@ impl MemoryStore {
                             params![existing_rec.id],
                         )
                         .map_err(|e| DomainError::Storage(e.to_string()))?;
+                        let mut updated_rec = existing_rec.clone();
+                        updated_rec.content = next_content.clone();
+                        Self::sync_relations_on_conn(&tx, &updated_rec)?;
                         report.changed_ids.push(existing_rec.id.clone());
                     }
                     report.updated += 1;
@@ -2628,13 +3558,19 @@ impl MemoryStore {
                         updated_at: now,
                         pinned: item.pinned,
                         superseded_by: None,
-                        hit_count: 0,
+                        hit_count: item.hit_count.unwrap_or(0),
                         last_accessed_at: None,
                         origin: item.origin,
-                        confidence: 0.90,
+                        confidence: item.confidence.unwrap_or(0.90),
                         tags,
+                        source_session_id: item.source_session_id,
+                        source_seq: item.source_seq,
+                        valid_from: Some(now),
+                        useful_count: item.useful_count.unwrap_or(0),
+                        evidence_quote: None,
+                        negative_count: item.negative_count.unwrap_or(0),
                     };
-                    // Use INSERT OR REPLACE in case an archived/historical ID is restored by user.
+                    // Use delete+insert in case an archived/historical ID is restored by user.
                     tx.execute("DELETE FROM memory_records WHERE id = ?1", params![rec.id])
                         .map_err(|e| DomainError::Storage(e.to_string()))?;
                     tx.execute(
@@ -2654,7 +3590,7 @@ impl MemoryStore {
             }
 
             // Any previously active records in this scope that were deleted from the Markdown
-            // are cleanly marked forgotten and purged from FTS + vector index.
+            // are cleanly marked forgotten and purged from FTS + vector index + active relations.
             for (removed_id, _) in existing_by_id {
                 tx.execute(
                     "UPDATE memory_records SET status = 'forgotten', updated_at = ?2 WHERE id = ?1",
@@ -2671,6 +3607,11 @@ impl MemoryStore {
                     params![removed_id],
                 )
                 .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "UPDATE memory_relations SET valid_to = ?2 WHERE record_id = ?1 AND valid_to IS NULL",
+                    params![removed_id, now_iso],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
                 report.removed += 1;
             }
 
@@ -2681,16 +3622,17 @@ impl MemoryStore {
             }
         }
 
-        // Sync hot-memory legacy snapshot & canonicalize vault Markdown only when SQLite actually changed.
+        // Canonicalize vault Markdown only when SQLite actually changed, still under `hot_file_lock`.
         if report.added > 0 || report.updated > 0 || report.removed > 0 {
-            self.sync_hot_file_from_db(&scope)?;
-            let _ = self.materialize_vault();
+            self.sync_hot_file_from_db_locked(&scope)?;
+            let _ = self.materialize_vault_locked();
         }
         Ok(report)
     }
 
     /// Rebuild / reconcile SQLite memory index from every canonical scope `.md` file under `_ai/memory/`
     /// (`_ai/memory/user.md`, `_ai/memory/agents/*.md`, `_ai/memory/projects/*.md`).
+    /// Skips files whose bytes match our own recent write fingerprint to eliminate watcher feedback loops.
     pub fn rebuild_index_from_vault(&self) -> Result<MemoryVaultSyncReport, DomainError> {
         let vault_root = self.paths.vault_dir();
         let files = list_existing_vault_files(&self.paths)?;
@@ -2704,6 +3646,11 @@ impl MemoryStore {
                 continue;
             }
             let md = std::fs::read_to_string(&abs)?;
+            if self.is_recent_self_write(&f.path, &md) {
+                total.scopes_synced += 1;
+                total.unchanged += f.item_count;
+                continue;
+            }
             let sub = self.sync_scope_markdown(&f.path, &md)?;
             total.scopes_synced += sub.scopes_synced;
             total.added += sub.added;
@@ -2715,21 +3662,468 @@ impl MemoryStore {
         Ok(total)
     }
 
+    fn load_active_records_on_conn(
+        conn: &Connection,
+        scope: Option<&str>,
+        tier: Option<&str>,
+    ) -> Result<Vec<MemoryRecord>, DomainError> {
+        let mut sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE status = 'active'");
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            bound.push(sc.to_owned().into());
+            sql.push_str(&format!(" AND scope = ?{}", bound.len()));
+        }
+        if let Some(t) = tier.map(str::trim).filter(|s| !s.is_empty()) {
+            bound.push(t.to_owned().into());
+            sql.push_str(&format!(" AND tier = ?{}", bound.len()));
+        }
+        sql.push_str(" ORDER BY pinned DESC, updated_at DESC");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| DomainError::Storage(format!("prepare load_active_records: {e}")))?;
+        let iter = stmt
+            .query_map(rusqlite::params_from_iter(bound), row_to_memory)
+            .map_err(|e| DomainError::Storage(format!("exec load_active_records: {e}")))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| DomainError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Load 100% of active records (never truncated!) plus a bounded slice of recent historical
+    /// records for read-only audit display in `_ai/memory/*.md`.
+    fn load_records_for_vault_on_conn(
+        conn: &Connection,
+        scope: Option<&str>,
+    ) -> Result<Vec<MemoryRecord>, DomainError> {
+        let mut out = Self::load_active_records_on_conn(conn, scope, None)?;
+        let mut hist_sql =
+            format!("SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE status != 'active'");
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            bound.push(sc.to_owned().into());
+            hist_sql.push_str(&format!(" AND scope = ?{}", bound.len()));
+            hist_sql.push_str(" ORDER BY updated_at DESC LIMIT 30");
+        } else {
+            hist_sql.push_str(" ORDER BY updated_at DESC LIMIT 500");
+        }
+        let mut stmt = conn
+            .prepare(&hist_sql)
+            .map_err(|e| DomainError::Storage(format!("prepare vault historical load: {e}")))?;
+        let iter = stmt
+            .query_map(rusqlite::params_from_iter(bound), row_to_memory)
+            .map_err(|e| DomainError::Storage(format!("exec vault historical load: {e}")))?;
+        for item in iter {
+            out.push(item.map_err(|e| DomainError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     fn sync_hot_file_from_db(&self, scope: &MemoryScope) -> Result<(), DomainError> {
         let _file_guard = self
             .hot_file_lock
             .lock()
             .expect("memory hot_file_lock poisoned");
+        self.sync_hot_file_from_db_locked(scope)
+    }
+
+    fn sync_hot_file_from_db_locked(&self, scope: &MemoryScope) -> Result<(), DomainError> {
         let path = scope.hot_file_path(&self.paths)?;
         let scope_key = scope.as_key();
-        let all_records = self.list_records(Some(scope_key.as_str()), true, 2000)?;
+        let all_records = {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            Self::load_records_for_vault_on_conn(&conn, Some(scope_key.as_str()))?
+        };
         let refs: Vec<&MemoryRecord> = all_records.iter().collect();
         let md = render_scope_markdown(&scope_key, &refs, &Utc::now().to_rfc3339());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write_bytes(&path, md.as_bytes())?;
+        let rel = scope_vault_rel_path(&scope_key);
+        self.record_self_write(&rel, markdown_fingerprint(&md));
         Ok(())
+    }
+
+    /// Discover same-scope high-similarity active memory pairs (`cosine >= min_similarity`)
+    /// for sleep-time semantic deduplication, merging, and contradiction reconciliation.
+    pub fn find_semantic_consolidation_pairs(
+        &self,
+        model_key: &str,
+        min_similarity: f32,
+        limit: usize,
+    ) -> Result<Vec<MemoryConsolidationCandidate>, DomainError> {
+        if model_key.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(MemoryRecord, Vec<u8>)> = {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            let sql = format!(
+                "SELECT {MEMORY_SELECT_COLS_R}, v.vec_blob
+                 FROM memory_records r
+                 JOIN memory_vectors v ON v.record_id = r.id
+                 WHERE r.status = 'active' AND v.model_key = ?1
+                 ORDER BY r.scope ASC, r.pinned DESC, r.useful_count DESC, r.updated_at DESC
+                 LIMIT 1000"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| DomainError::Storage(format!("prepare consolidation scan: {e}")))?;
+            let iter = stmt
+                .query_map(params![model_key], |row| {
+                    let rec = row_to_memory(row)?;
+                    let blob: Vec<u8> = row.get(21)?;
+                    Ok((rec, blob))
+                })
+                .map_err(|e| DomainError::Storage(format!("exec consolidation scan: {e}")))?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item.map_err(|e| DomainError::Storage(e.to_string()))?);
+            }
+            out
+        };
+
+        let mut by_scope: BTreeMap<String, Vec<(MemoryRecord, Vec<f32>)>> = BTreeMap::new();
+        for (rec, blob) in rows {
+            let vec = super::embed::decode_vec_f32_le(&blob);
+            if !vec.is_empty() {
+                by_scope.entry(rec.scope.clone()).or_default().push((rec, vec));
+            }
+        }
+
+        let mut pairs: Vec<MemoryConsolidationCandidate> = Vec::new();
+        let mut used_dup_ids: HashSet<String> = HashSet::new();
+        for (_scope, items) in by_scope {
+            for i in 0..items.len() {
+                if used_dup_ids.contains(&items[i].0.id) {
+                    continue;
+                }
+                for j in (i + 1)..items.len() {
+                    if used_dup_ids.contains(&items[j].0.id) {
+                        continue;
+                    }
+                    if items[i].1.len() != items[j].1.len() {
+                        continue;
+                    }
+                    let sim = super::vec_index::dot_f32_unrolled(&items[i].1, &items[j].1);
+                    if sim >= min_similarity {
+                        // Prefer keeping pinned > higher useful_count > newer > longer content.
+                        let rank_a = (
+                            items[i].0.pinned,
+                            items[i].0.useful_count,
+                            items[i].0.updated_at,
+                            items[i].0.content.len(),
+                        );
+                        let rank_b = (
+                            items[j].0.pinned,
+                            items[j].0.useful_count,
+                            items[j].0.updated_at,
+                            items[j].0.content.len(),
+                        );
+                        let (keep, dup) = if rank_a >= rank_b {
+                            (items[i].0.clone(), items[j].0.clone())
+                        } else {
+                            (items[j].0.clone(), items[i].0.clone())
+                        };
+                        used_dup_ids.insert(dup.id.clone());
+                        pairs.push(MemoryConsolidationCandidate {
+                            keep,
+                            duplicate: dup,
+                            similarity: sim,
+                        });
+                        if pairs.len() >= limit * 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+        pairs.truncate(limit);
+        Ok(pairs)
+    }
+
+    /// Zero-token deterministic consolidation: automatically fold near-identical active memories
+    /// (`cosine >= 0.96`, same scope & kind) into the stronger record while inheriting pinned/tags/utility.
+    pub fn consolidate_near_duplicates_zero_token(
+        &self,
+        model_key: &str,
+        max_merges: usize,
+    ) -> Result<usize, DomainError> {
+        let pairs = self.find_semantic_consolidation_pairs(model_key, 0.96, max_merges)?;
+        let mut merged = 0usize;
+        let mut touched_scopes: HashSet<String> = HashSet::new();
+        for pair in pairs {
+            if pair.keep.kind != pair.duplicate.kind || pair.keep.scope != pair.duplicate.scope {
+                continue;
+            }
+            let now_iso = Utc::now().to_rfc3339();
+            let mut merged_tags = pair.keep.tags.clone();
+            merged_tags.extend(pair.duplicate.tags.iter().cloned());
+            let merged_tags = normalize_memory_tags(&merged_tags);
+            let tags_json = serde_json::to_string(&merged_tags).unwrap_or_else(|_| "[]".to_owned());
+            let next_pinned = pair.keep.pinned || pair.duplicate.pinned;
+            let next_useful = pair
+                .keep
+                .useful_count
+                .saturating_add(pair.duplicate.useful_count)
+                .saturating_add(1);
+            let next_conf = pair.keep.confidence.max(pair.duplicate.confidence);
+            {
+                let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| DomainError::Storage(format!("begin consolidate tx: {e}")))?;
+                tx.execute(
+                    "UPDATE memory_records
+                     SET pinned = ?2, tags_json = ?3, useful_count = ?4, confidence = ?5, updated_at = ?6
+                     WHERE id = ?1",
+                    params![
+                        pair.keep.id,
+                        i64::from(next_pinned),
+                        tags_json,
+                        next_useful as i64,
+                        next_conf,
+                        now_iso
+                    ],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "UPDATE memory_records
+                     SET status = 'obsolete', superseded_by = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![pair.duplicate.id, pair.keep.id, now_iso],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM memory_records_fts WHERE id = ?1",
+                    params![pair.duplicate.id],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM memory_vectors WHERE record_id = ?1",
+                    params![pair.duplicate.id],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "UPDATE memory_relations SET valid_to = ?2 WHERE record_id = ?1 AND valid_to IS NULL",
+                    params![pair.duplicate.id, now_iso],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| DomainError::Storage(format!("commit consolidate tx: {e}")))?;
+            }
+            self.vec_cache_remove(&pair.duplicate.id);
+            touched_scopes.insert(pair.keep.scope.clone());
+            merged += 1;
+        }
+        for sc in touched_scopes {
+            if let Ok(parsed) = MemoryScope::parse(&sc) {
+                let _ = self.sync_hot_file_from_db(&parsed);
+            }
+        }
+        if merged > 0 {
+            self.mark_vault_dirty();
+        }
+        Ok(merged)
+    }
+
+    /// Cluster fragmented unpinned active `fact` records within the same scope by shared entity
+    /// anchors or dense vector affinity (`>= min_similarity`) for Sleep-time Topic Reflection.
+    /// Returns clusters `(scope, topic_anchor, records)` each containing at least `min_cluster_size` records.
+    pub fn find_reflection_clusters(
+        &self,
+        model_key: Option<&str>,
+        min_cluster_size: usize,
+        max_clusters: usize,
+    ) -> Result<Vec<(String, String, Vec<MemoryRecord>)>, DomainError> {
+        let min_sz = min_cluster_size.max(3);
+        let active = {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            Self::load_active_records_on_conn(&conn, None, None)?
+        };
+        let candidates: Vec<MemoryRecord> = active
+            .into_iter()
+            .filter(|r| !r.pinned && r.kind == "fact" && r.origin != "reflection")
+            .collect();
+        if candidates.len() < min_sz {
+            return Ok(Vec::new());
+        }
+
+        // Load vectors if available for semantic greedy clustering fallback.
+        let vec_map: HashMap<String, Vec<f32>> = if let Some(mk) = model_key.filter(|s| !s.is_empty()) {
+            let conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            let mut stmt = conn
+                .prepare("SELECT record_id, vec_blob FROM memory_vectors WHERE model_key = ?1")
+                .map_err(|e| DomainError::Storage(format!("load reflection vectors: {e}")))?;
+            let rows = stmt
+                .query_map(params![mk], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| DomainError::Storage(format!("read reflection vectors: {e}")))?;
+            rows.flatten()
+                .filter_map(|(id, blob)| {
+                    let v = super::embed::decode_vec_f32_le(&blob);
+                    (!v.is_empty()).then_some((id, v))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut by_scope: BTreeMap<String, Vec<MemoryRecord>> = BTreeMap::new();
+        for r in candidates {
+            by_scope.entry(r.scope.clone()).or_default().push(r);
+        }
+
+        let mut out: Vec<(String, String, Vec<MemoryRecord>)> = Vec::new();
+        for (scope, recs) in by_scope {
+            if recs.len() < min_sz {
+                continue;
+            }
+            let mut used: HashSet<String> = HashSet::new();
+
+            // Pass 1: Entity-anchor grouping (deterministic, works even offline!)
+            let mut anchor_buckets: BTreeMap<String, Vec<&MemoryRecord>> = BTreeMap::new();
+            for r in &recs {
+                for anchor in extract_query_anchors(&r.content) {
+                    let key = anchor.to_ascii_lowercase();
+                    anchor_buckets.entry(key).or_default().push(r);
+                }
+            }
+            let mut sorted_buckets: Vec<(String, Vec<&MemoryRecord>)> =
+                anchor_buckets.into_iter().collect();
+            sorted_buckets.sort_by_key(|(_, members)| std::cmp::Reverse(members.len()));
+
+            for (anchor, members) in sorted_buckets {
+                let fresh: Vec<MemoryRecord> = members
+                    .into_iter()
+                    .filter(|r| !used.contains(&r.id))
+                    .take(8)
+                    .cloned()
+                    .collect();
+                if fresh.len() >= min_sz {
+                    for r in &fresh {
+                        used.insert(r.id.clone());
+                    }
+                    out.push((scope.clone(), anchor, fresh));
+                    if out.len() >= max_clusters {
+                        return Ok(out);
+                    }
+                }
+            }
+
+            // Pass 2: Semantic cosine greedy clustering (>= 0.72) for remaining unclustered records
+            if !vec_map.is_empty() {
+                for seed in &recs {
+                    if used.contains(&seed.id) {
+                        continue;
+                    }
+                    let Some(svec) = vec_map.get(&seed.id) else {
+                        continue;
+                    };
+                    let mut group = vec![seed.clone()];
+                    for other in &recs {
+                        if other.id == seed.id || used.contains(&other.id) {
+                            continue;
+                        }
+                        if let Some(ovec) = vec_map.get(&other.id) {
+                            if ovec.len() == svec.len()
+                                && super::vec_index::dot_f32_unrolled(svec, ovec) >= 0.72
+                            {
+                                group.push(other.clone());
+                                if group.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if group.len() >= min_sz {
+                        for r in &group {
+                            used.insert(r.id.clone());
+                        }
+                        let topic = extract_query_anchors(&seed.content)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "topic-cluster".to_owned());
+                        out.push((scope.clone(), topic, group));
+                        if out.len() >= max_clusters {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Demote specific active memory IDs from `hot` to `archive` (used after Sleep-time Reflection
+    /// folds fragmented facts into a higher-level rule while keeping source fragments recallable).
+    pub fn demote_records_to_archive(&self, ids: &[String]) -> Result<usize, DomainError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_iso = Utc::now().to_rfc3339();
+        let mut touched_scopes: HashSet<String> = HashSet::new();
+        let mut demoted = 0usize;
+        {
+            let mut conn = self.conn.lock().expect("memory sqlite mutex poisoned");
+            let tx = conn
+                .transaction()
+                .map_err(|e| DomainError::Storage(format!("begin demote_records tx: {e}")))?;
+            for id in ids {
+                let rec: Option<MemoryRecord> = tx
+                    .query_row(
+                        &format!("SELECT {MEMORY_SELECT_COLS} FROM memory_records WHERE id = ?1 AND status = 'active' AND tier = 'hot'"),
+                        params![id],
+                        row_to_memory,
+                    )
+                    .optional()
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                let Some(rec) = rec else {
+                    continue;
+                };
+                if rec.pinned {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE memory_records SET tier = 'archive', updated_at = ?2 WHERE id = ?1",
+                    params![rec.id, now_iso],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM memory_records_fts WHERE id = ?1",
+                    params![rec.id],
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+                let tokens = fts_tokens_for_record(&rec.content, &rec.tags);
+                if !tokens.is_empty() {
+                    tx.execute(
+                        "INSERT INTO memory_records_fts (id, scope, kind, tier, content_tokens)
+                         VALUES (?1, ?2, ?3, 'archive', ?4)",
+                        params![rec.id, rec.scope, rec.kind, tokens],
+                    )
+                    .map_err(|e| DomainError::Storage(e.to_string()))?;
+                }
+                touched_scopes.insert(rec.scope);
+                demoted += 1;
+            }
+            tx.commit()
+                .map_err(|e| DomainError::Storage(format!("commit demote_records tx: {e}")))?;
+        }
+        for id in ids {
+            self.vec_cache_update_tier(id, "archive");
+        }
+        for sc in touched_scopes {
+            if let Ok(parsed) = MemoryScope::parse(&sc) {
+                let _ = self.sync_hot_file_from_db(&parsed);
+            }
+        }
+        if demoted > 0 {
+            self.mark_vault_dirty();
+        }
+        Ok(demoted)
     }
 
     fn mark_vault_dirty(&self) {
@@ -2745,6 +4139,61 @@ impl MemoryStore {
             let _ = self.materialize_vault();
         }
     }
+}
+
+fn extract_core_coverage_terms(query: &str) -> Vec<String> {
+    const ASCII_STOPS: &[&str] = &[
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of", "in", "on", "at",
+        "for", "by", "as", "or", "and", "with", "from", "that", "this", "it", "how", "does", "do",
+        "did", "can", "could", "should", "would", "what", "when", "where", "which", "who", "why",
+        "we", "you", "my", "our", "their", "not", "no", "if", "into", "about", "there", "use",
+    ];
+    const CJK_STOPS: &[&str] = &[
+        "什么", "怎么", "怎样", "如何", "可以", "是否", "需要", "应该", "哪些", "多少", "注意",
+        "问题", "为什么", "一下", "一个", "我们", "你们", "他们", "这个", "那个", "现在", "当时",
+        "帮我", "请问", "一下", "关于",
+    ];
+    const CJK_STOP_CHARS: &[char] = &[
+        '的', '了', '是', '吗', '呢', '吧', '啊', '呀', '嘛', '在', '有', '和', '与', '把', '被',
+        '给', '让', '这', '那', '哪', '什', '么', '怎', '多', '少', '几', '谁', '请', '帮', '我',
+        '你', '他', '她', '它', '们',
+    ];
+    let lower = query.to_lowercase();
+    let tokenized = tokenize_for_fts(&lower);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for tok in tokenized.split_whitespace() {
+        if tok.chars().count() < 2 {
+            continue;
+        }
+        if tok.is_ascii() && ASCII_STOPS.contains(&tok) {
+            continue;
+        }
+        if !tok.is_ascii()
+            && (CJK_STOPS.contains(&tok) || tok.chars().any(|c| CJK_STOP_CHARS.contains(&c)))
+        {
+            continue;
+        }
+        if seen.insert(tok.to_owned()) {
+            out.push(tok.to_owned());
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+fn compute_core_term_coverage(query_terms: &[String], haystack: &str) -> f32 {
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let hay_lower = haystack.to_lowercase();
+    let matched = query_terms
+        .iter()
+        .filter(|t| hay_lower.contains(t.as_str()))
+        .count();
+    (matched as f32) / (query_terms.len() as f32)
 }
 
 fn fts_tokens_for_record(content: &str, tags: &[String]) -> String {
@@ -2804,12 +4253,23 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let confidence: f64 = row.get(13)?;
     let tags_raw: String = row.get(14).unwrap_or_else(|_| "[]".to_owned());
     let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    let source_session_id: Option<String> = row.get(15).unwrap_or(None);
+    let source_seq: Option<i64> = row.get(16).unwrap_or(None);
+    let valid_from_raw: Option<String> = row.get(17).unwrap_or(None);
+    let useful_count_raw: i64 = row.get(18).unwrap_or(0);
+    let evidence_quote: Option<String> = row.get(19).unwrap_or(None);
+    let negative_count_raw: i64 = row.get(20).unwrap_or(0);
     let parse_dt = |s: String| {
         DateTime::parse_from_rfc3339(&s)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now())
     };
     let last_accessed_at = last_accessed_raw.and_then(|s| {
+        DateTime::parse_from_rfc3339(&s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+    let valid_from = valid_from_raw.and_then(|s| {
         DateTime::parse_from_rfc3339(&s)
             .ok()
             .map(|dt| dt.with_timezone(&Utc))
@@ -2830,6 +4290,12 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         origin,
         confidence: confidence as f32,
         tags,
+        source_session_id,
+        source_seq,
+        valid_from,
+        useful_count: useful_count_raw.max(0) as u64,
+        evidence_quote,
+        negative_count: negative_count_raw.max(0) as u64,
     })
 }
 
@@ -3733,5 +5199,392 @@ mod tests {
             .unwrap();
         assert_eq!(rep.removed, 1);
         assert!(store.stats().unwrap().obsolete >= 1);
+    }
+
+    #[test]
+    fn replace_hot_markdown_preserves_existing_ids_pinned_tags_and_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(DataPaths::from_data_dir(dir.path())).unwrap();
+        let scope = MemoryScope::Domain("preserve-meta".into());
+
+        let (orig, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Rule,
+                "deploy gate must verify healthz before traffic shift",
+                MemoryTier::Hot,
+                MemoryWriteOptions {
+                    pinned: Some(true),
+                    tags: Some(vec!["release".into(), "ops".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_vector(&orig.id, "embed::test-model", &[1.0, 0.0, 0.0])
+            .unwrap();
+
+        let current_md = store
+            .read_vault_markdown("_ai/memory/projects/preserve-meta.md")
+            .unwrap();
+        let edited = format!(
+            "{current_md}\n## 🔥 热记忆（Hot · 常驻上下文）\n\n- **[fact]** added via hot editor\n"
+        );
+        store.replace_hot_markdown(&scope, &edited).unwrap();
+
+        let reloaded = store
+            .get_record(&orig.id)
+            .unwrap()
+            .expect("original ID must survive replace_hot_markdown");
+        assert!(reloaded.pinned, "pinned flag must survive replace_hot_markdown");
+        assert_eq!(reloaded.tags, vec!["release", "ops"]);
+        assert_eq!(
+            store
+                .list_unembedded_active_records("embed::test-model", 10)
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &orig.id),
+            false,
+            "existing vector for unchanged record must not be wiped"
+        );
+    }
+
+    #[test]
+    fn self_write_suppression_multiline_roundtrip_and_immediate_pin_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(DataPaths::from_data_dir(dir.path())).unwrap();
+        let scope = MemoryScope::Domain("roundtrip-safe".into());
+
+        let (rec, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Fact,
+                "line one context\nline two detail",
+                MemoryTier::Hot,
+                MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        store
+            .upsert_vector(&rec.id, "embed::qwen3", &[0.0, 1.0, 0.0])
+            .unwrap();
+
+        // Immediate self-write rebuild skips rewriting & does NOT drop the vector for multiline content.
+        let rep = store.rebuild_index_from_vault().unwrap();
+        assert_eq!(rep.added, 0);
+        assert_eq!(rep.updated, 0);
+        assert_eq!(rep.removed, 0);
+        assert!(store
+            .list_unembedded_active_records("embed::qwen3", 10)
+            .unwrap()
+            .is_empty());
+
+        // Even an explicit sync_scope_markdown on rendered markdown must treat multiline record as unchanged.
+        let md = store
+            .read_vault_markdown("_ai/memory/projects/roundtrip-safe.md")
+            .unwrap();
+        let rep2 = store
+            .sync_scope_markdown("_ai/memory/projects/roundtrip-safe.md", &md)
+            .unwrap();
+        assert_eq!(rep2.updated, 0);
+        assert_eq!(rep2.removed, 0);
+
+        // Pinning immediately reflects in hot markdown without waiting for throttle window.
+        store.set_record_pinned(&rec.id, true).unwrap();
+        let hot = store.read_hot(&scope).unwrap();
+        assert!(hot.contains("★"), "pin update must sync hot markdown immediately: {hot}");
+    }
+
+    #[test]
+    fn legacy_endpoint_model_key_migrates_and_or_abstention_filters_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path());
+        let store = MemoryStore::open(paths.clone()).unwrap();
+        let scope = MemoryScope::Domain("migrate-test".into());
+
+        let rec = store
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "postgres connection pool limit is 64 in production",
+                MemoryTier::Archive,
+            )
+            .unwrap();
+        // Simulate legacy endpoint-prefixed model_key row directly in SQLite.
+        {
+            let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+            conn.execute(
+                "INSERT INTO memory_vectors (record_id, model_key, dim, vec_blob, updated_at)
+                 VALUES (?1, ?2, 3, ?3, ?4)",
+                params![
+                    rec.id,
+                    "http://192.168.31.104:11435/v1::Qwen3-Embedding-4B",
+                    encode_vec_f32_le(&[0.0, 1.0, 0.0]),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+        // Reopening migrates the legacy model_key transparently.
+        let reopened = MemoryStore::open(paths).unwrap();
+        let stats = reopened.stats().unwrap();
+        assert!(
+            stats
+                .embed_model_keys
+                .contains(&"embed::qwen3-embedding-4b".to_owned()),
+            "expected normalized model_key, got {:?}",
+            stats.embed_model_keys
+        );
+
+        // Long noisy conversational query that overlaps on only 1 incidental token out of 5 should abstain in archive hints.
+        let noise_hits = reopened
+            .recall_archived_hints(
+                "kubernetes terraform helm deployment production canary rollout",
+                Some(&[scope.as_key()]),
+                5,
+            )
+            .unwrap();
+        assert!(
+            noise_hits.is_empty(),
+            "single incidental token overlap in archive recall should abstain: {noise_hits:?}"
+        );
+    }
+
+    #[test]
+    fn cognitive_eval_5dim_multihop_temporal_provenance_utility_and_consolidation() {
+        use chrono::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(DataPaths::from_data_dir(dir.path())).unwrap();
+        let scope = MemoryScope::Domain("cog-eval".into());
+        let scopes = vec![scope.as_key()];
+
+        // Dim 1 & 2: Multi-hop Bi-temporal Relation Graph + Provenance
+        // Fact A: `billing-api` depends on `pg-primary`
+        // Fact B: `pg-primary` listens on `5439` (zero lexical overlap with "billing-api"!)
+        let (hop1, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Fact,
+                "`billing-api` 依赖 `pg-primary` 主库集群",
+                MemoryTier::Archive,
+                MemoryWriteOptions {
+                    source_session_id: Some("chat-arch-1".into()),
+                    source_seq: Some(42),
+                    evidence_quote: Some("verified in docker-compose.yml".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hop1.source_session_id.as_deref(), Some("chat-arch-1"));
+        assert_eq!(hop1.source_seq, Some(42));
+        assert_eq!(
+            hop1.evidence_quote.as_deref(),
+            Some("verified in docker-compose.yml")
+        );
+
+        let hop2_old = store
+            .write_memory(
+                &scope,
+                MemoryKind::Fact,
+                "`pg-primary` 监听 5432 端口",
+                MemoryTier::Archive,
+            )
+            .unwrap();
+        // Dim 3: Knowledge Update (supersede 5432 -> 5439 expires old bi-temporal relation!)
+        let (hop2_new, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Fact,
+                "`pg-primary` 监听 5439 端口",
+                MemoryTier::Archive,
+                MemoryWriteOptions {
+                    supersede_id: Some(hop2_old.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let multi_hits = store
+            .recall("`billing-api` 端口是多少", Some(&scopes), 5)
+            .unwrap();
+        assert!(
+            multi_hits.iter().any(|r| r.id == hop2_new.id),
+            "2-hop graph should surface `pg-primary` 5439 via `billing-api`: {multi_hits:?}"
+        );
+        assert!(
+            !multi_hits.iter().any(|r| r.id == hop2_old.id),
+            "superseded 5432 relation must be expired and excluded: {multi_hits:?}"
+        );
+
+        // Dim 4: Temporal Reasoning (Oct 2026 vs Dec 2026)
+        let oct_ts = Utc.with_ymd_and_hms(2026, 10, 15, 9, 0, 0).unwrap();
+        let dec_ts = Utc.with_ymd_and_hms(2026, 12, 10, 9, 0, 0).unwrap();
+        let (oct_rec, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Fact,
+                "支付结算网关采用双活双写架构方案",
+                MemoryTier::Archive,
+                MemoryWriteOptions {
+                    valid_from: Some(oct_ts),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_dec_rec, _, _) = store
+            .write_memory_with_options(
+                &scope,
+                MemoryKind::Fact,
+                "支付结算网关切换为异步消息削峰方案",
+                MemoryTier::Archive,
+                MemoryWriteOptions {
+                    valid_from: Some(dec_ts),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Backdate `updated_at` of oct_rec so its window strictly lies in Oct 2026.
+        {
+            let conn = store.shared_db();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE memory_records SET updated_at = ?2, created_at = ?2 WHERE id = ?1",
+                    params![oct_rec.id, oct_ts.to_rfc3339()],
+                )
+                .unwrap();
+        }
+        let oct_hits = store
+            .recall("2026年10月支付结算网关架构方案", Some(&scopes), 5)
+            .unwrap();
+        assert_eq!(
+            oct_hits.first().map(|r| r.id.as_str()),
+            Some(oct_rec.id.as_str()),
+            "temporal query for 2026-10 should rank Oct 2026 record #1: {oct_hits:?}"
+        );
+
+        // Dim 5a: Utility feedback (`useful_count`) breaks noisy high-exposure (`hit_count`) Matthew effect
+        let noise_scope = MemoryScope::Domain("utility-demote".into());
+        let noisy = store
+            .write_memory(
+                &noise_scope,
+                MemoryKind::Fact,
+                "noisy_exposed_item passive recall filler",
+                MemoryTier::Hot,
+            )
+            .unwrap();
+        let useful = store
+            .write_memory(
+                &noise_scope,
+                MemoryKind::Fact,
+                "useful_verified_item actively cited rule",
+                MemoryTier::Hot,
+            )
+            .unwrap();
+        // Expose `noisy` 12 times with 0 utility; cite `useful` twice!
+        for _ in 0..12 {
+            store.touch_recall_hits(&[noisy.id.clone()]).unwrap();
+        }
+        store
+            .record_useful_hits(&[useful.id.clone()])
+            .unwrap();
+        store
+            .record_useful_hits(&[useful.id.clone()])
+            .unwrap();
+        let budget = MemoryHotBudget {
+            max_hot_items_per_scope: 1,
+            max_hot_chars_per_scope: 10_000,
+            stale_demote_days: 30,
+        };
+        store
+            .demote_scope_hot_overflow(&noise_scope, &budget, None)
+            .unwrap();
+        let hot_after = store.read_hot(&noise_scope).unwrap();
+        assert!(
+            hot_after.contains("useful_verified_item"),
+            "useful memory must stay hot ahead of noisy exposed item: {hot_after}"
+        );
+        assert!(
+            !hot_after.contains("noisy_exposed_item"),
+            "high-exposure zero-utility noise must be demoted first: {hot_after}"
+        );
+
+        // Dim 5b: Sleep-time 0-Token near-duplicate semantic consolidation
+        let dup_scope = MemoryScope::Domain("sleep-merge".into());
+        let (d1, _, _) = store
+            .write_memory_with_options(
+                &dup_scope,
+                MemoryKind::Fact,
+                "Astmora server listens on port 8000",
+                MemoryTier::Hot,
+                MemoryWriteOptions {
+                    tags: Some(vec!["net".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (d2, _, _) = store
+            .write_memory_with_options(
+                &dup_scope,
+                MemoryKind::Fact,
+                "The Astmora backend HTTP listener runs on port 8000",
+                MemoryTier::Hot,
+                MemoryWriteOptions {
+                    pinned: Some(true),
+                    tags: Some(vec!["deploy".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mk = "embed::qwen3-embedding-4b";
+        store.upsert_vector(&d1.id, mk, &[1.0, 0.0, 0.0]).unwrap();
+        store
+            .upsert_vector(&d2.id, mk, &[0.995, 0.099, 0.0])
+            .unwrap();
+
+        let merged = store
+            .consolidate_near_duplicates_zero_token(mk, 10)
+            .unwrap();
+        assert_eq!(merged, 1, "expected 1 near-duplicate pair merged");
+        let active_after = store
+            .list_records(Some(&dup_scope.as_key()), false, 10)
+            .unwrap();
+        assert_eq!(active_after.len(), 1);
+        assert!(active_after[0].pinned, "pinned bit must be preserved");
+        assert!(active_after[0].tags.contains(&"net".to_owned()));
+        assert!(active_after[0].tags.contains(&"deploy".to_owned()));
+
+        // Dim 5c: Negative-feedback down-ranking & priority hot eviction
+        let neg_scope = MemoryScope::Domain("neg-feedback".into());
+        let neg_scopes = vec![neg_scope.as_key()];
+        let stale_old = store
+            .write_memory(
+                &neg_scope,
+                MemoryKind::Fact,
+                "neg_probe_svc legacy timeout setting 30s",
+                MemoryTier::Hot,
+            )
+            .unwrap();
+        let fresh_ok = store
+            .write_memory(
+                &neg_scope,
+                MemoryKind::Fact,
+                "neg_probe_svc updated timeout setting 90s",
+                MemoryTier::Hot,
+            )
+            .unwrap();
+        store.record_negative_hits(&[stale_old.id.clone()]).unwrap();
+        store.record_negative_hits(&[stale_old.id.clone()]).unwrap();
+        let ranked = store
+            .recall("neg_probe_svc timeout setting", Some(&neg_scopes), 5)
+            .unwrap();
+        assert_eq!(
+            ranked.first().map(|r| r.id.as_str()),
+            Some(fresh_ok.id.as_str()),
+            "negative-feedback memory must rank below fresh memory: {ranked:?}"
+        );
+        let neg_after = store.get_record(&stale_old.id).unwrap().unwrap();
+        assert_eq!(neg_after.negative_count, 2);
+        assert!(neg_after.confidence < stale_old.confidence);
     }
 }

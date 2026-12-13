@@ -55,16 +55,7 @@ impl ContextManager {
             };
             sections.push(format!("{heading}\n{}", guide.content));
         }
-        if agent.is_hub {
-            if let Some(constitution) =
-                crate::runtime::guide::load_hub_constitution(&self.workspace_root)
-            {
-                sections.push(format!(
-                    "## Companion Memory & Charter (陪伴记忆与宪章)\n{constitution}"
-                ));
-            }
-        }
-        if let Some(cap_spec) = capability {
+        if let Some(cap_spec) = crate::domain::HubForkRole::plugin_capability(capability) {
             let (cap_prompt, _, _) = self
                 .capabilities
                 .render_window_plugin_for_model_with_paths(
@@ -365,11 +356,20 @@ impl ContextManager {
         }
         if agent.is_hub {
             if let Some(constitution) =
-                crate::runtime::guide::load_hub_constitution(&self.workspace_root)
+                crate::runtime::guide::load_hub_constitution_for_session(
+                    &self.workspace_root,
+                    &session.id,
+                    session.kind,
+                )
             {
-                identity.push_str(&format!(
-                    "\n\n## Companion Memory & Charter (陪伴记忆与宪章)\n{constitution}"
-                ));
+                let heading = if session.kind == SessionKind::Main
+                    && session.id == crate::domain::MAIN_SESSION_ID
+                {
+                    "## Companion Memory & Charter (陪伴记忆与宪章)"
+                } else {
+                    "## Hub Strategic Charter (战略宪章)"
+                };
+                identity.push_str(&format!("\n\n{heading}\n{constitution}"));
             }
         }
         if agent.is_hub {
@@ -436,7 +436,9 @@ impl ContextManager {
     ) -> Vec<crate::capability::McpServerSpec> {
         let mut servers =
             super::super::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
-        if let Some(scope) = capability.and_then(crate::capability::parse_capability_id) {
+        if let Some(scope) = crate::domain::HubForkRole::plugin_capability(capability)
+            .and_then(crate::capability::parse_capability_id)
+        {
             servers.retain(|server| {
                 match server
                     .plugin_id

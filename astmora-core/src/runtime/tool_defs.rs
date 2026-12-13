@@ -10,6 +10,7 @@ use super::engine::RuntimeMode;
 pub const OPTIONAL_TOOL_GROUPS: &[&str] = &[
     "web",
     "browser",
+    "device",
     "credential",
     "pty",
     "memory",
@@ -242,6 +243,14 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
         defs.push(def_hub_task_get());
         defs.push(def_hub_task_create());
         defs.push(def_hub_patrol_sessions());
+    } else if !p.is_hub
+        && ((p.kind == SessionKind::Background && p.hub_brain.is_some())
+            || (p.mode == RuntimeMode::ConsumerApp
+                && matches!(p.kind, SessionKind::Main | SessionKind::Fork)))
+    {
+        // Dynamic front/back brain working memory shared across a specialist's main, back-brain,
+        // and fork sessions.
+        defs.push(def_shared_memory());
     }
 
     // 3. Pin `activate_tools` immediately after the fixed core prefix so activating optional groups
@@ -386,7 +395,7 @@ pub fn append_optional_tool_group(
 fn def_activate_tools() -> ToolDefinition {
     ToolDefinition {
         name: "activate_tools".into(),
-        description: "On-demand mount deferred tool groups at tail for next round: group (group chat history/search/members/post/tasks), project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb), web, browser, credential, pty, orchestration.".into(),
+        description: "On-demand mount deferred tool groups at tail for next round: group (group chat history/search/members/post/tasks), project (overview/board/workspace/equip SOP), parallel (session_open/status/close), memory (recall/write/kb), web, browser, device (native desktop & Android phone control), credential, pty, orchestration.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -394,7 +403,7 @@ fn def_activate_tools() -> ToolDefinition {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["group", "project", "parallel", "memory", "web", "browser", "credential", "pty", "orchestration"]
+                        "enum": ["group", "project", "parallel", "memory", "web", "browser", "device", "credential", "pty", "orchestration"]
                     }
                 }
             },
@@ -1479,7 +1488,7 @@ fn def_agent_foundry() -> ToolDefinition {
                 "persona": { "type": "string", "description": "Axis 1: persona (e.g. 'pragmatic_owner', 'warm_companion', 'skeptic_auditor')." },
                 "workflow": { "type": "string", "description": "Axis 2: workflow cadence." },
                 "extra_skills": { "type": "array", "items": { "type": "string" }, "description": "Additional fine-grained standalone skills." },
-                "plugins": { "type": "array", "items": { "type": "string" }, "description": "Explicitly authorized plugin IDs (e.g. ['browser', 'web', 'product-experience', 'moralink'])." },
+                "plugins": { "type": "array", "items": { "type": "string" }, "description": "Explicitly authorized plugin IDs (e.g. ['browser', 'web', 'product-experience'])." },
                 "add_skills": { "type": "array", "items": { "type": "string" }, "description": "Extra skills to hot-add." },
                 "remove_skills": { "type": "array", "items": { "type": "string" }, "description": "Extra skills to hot-remove." },
                 "set_skills": { "type": "array", "items": { "type": "string" }, "description": "Replace entire `extra_skills` list." },
@@ -1521,7 +1530,7 @@ fn def_hub_orchestrate() -> ToolDefinition {
                 },
                 "target_agent_id": { "type": "string", "description": "Derived specialist agent ID for `delegate`." },
                 "task": { "type": "string", "description": "Self-contained delegation objective and context for `delegate`." },
-                "session_mode": { "type": "string", "enum": ["main", "isolated"], "description": "Run delegation on target's `main` session (default) or an ephemeral `isolated` background session." },
+                "session_mode": { "type": "string", "enum": ["main", "back_brain", "isolated"], "description": "Run delegation on target's `back_brain` (`brain-ops`, direct-to-back-brain work execution without blocking front-brain human chat), `main` session (default), or an ephemeral `isolated` background session." },
                 "background": { "type": "boolean", "description": "Run delegation asynchronously and route completion callback to `callback_session` (default false)." },
                 "callback_session": { "type": "string", "enum": ["main", "brain-ops"], "description": "Target hub session to receive async delegation callback. Defaults to the caller session (`main` or `brain-ops`); specify `brain-ops` for silent ops telemetry." },
                 "inherit_context": { "type": "boolean", "description": "Prepend bounded Hub parent context and shared working memory facts to the delegated task (default true when called from Hub main)." },

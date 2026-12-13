@@ -4926,8 +4926,14 @@ for raw in sys.stdin:
 
     let agents = AgentStore::new(paths.clone());
     agents.ensure_hub_bootstrapped().unwrap();
+    let mut derived_peer = crate::domain::AgentConfig::default_hub();
+    derived_peer.id = "derived-peer".into();
+    derived_peer.name = "Derived Peer".into();
+    derived_peer.is_hub = false;
+    agents.create(derived_peer).unwrap();
     let sessions = SessionStore::new(paths.clone());
     sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
+    sessions.load_or_create_main("derived-peer").await.unwrap();
     let archive = ArchiveStore::open_in_memory().unwrap();
     let memory = MemoryStore::open_in_memory(paths.clone()).unwrap();
     let tasks = HubTaskStore::open_in_memory(paths.clone()).unwrap();
@@ -5171,7 +5177,27 @@ for raw in sys.stdin:
     let McpBridgeResponse::Ok(collab_json) = collab_resp else {
         panic!("expected Ok from collab_send, got {collab_resp:?}");
     };
-    assert_eq!(collab_json["result"]["isError"], false);
+    assert_eq!(collab_json["result"]["isError"], true);
+
+    let derived_collab_resp = runtime
+        .handle_mcp_bridge_request(
+            "derived-peer",
+            Some("bridge-secret-xyz"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "collab_send",
+                    "arguments": { "action": "list_peers" }
+                }
+            }),
+        )
+        .await;
+    let McpBridgeResponse::Ok(derived_collab_json) = derived_collab_resp else {
+        panic!("expected Ok from derived collab_send, got {derived_collab_resp:?}");
+    };
+    assert_eq!(derived_collab_json["result"]["isError"], false);
 
     let write_resp = runtime
         .handle_mcp_bridge_request(
@@ -10751,13 +10777,20 @@ async fn runtime_steer_injects_between_rounds_and_bash_streams_output_deltas() {
         CompactPolicy::default(),
     );
 
+    let lead = runtime
+        .spawn_agent_from_blueprint("software-lead", None, None)
+        .await
+        .unwrap();
+    let steer_agent_id = lead.id.clone();
+
     let (tx, mut rx) = mpsc::unbounded_channel();
     let rt_handle = runtime.clone();
+    let turn_agent_id = steer_agent_id.clone();
     let turn_fut = tokio::spawn(async move {
         rt_handle
             .run_turn(
                 TurnRequest {
-                    agent_id: HUB_AGENT_ID.into(),
+                    agent_id: turn_agent_id,
                     session_id: MAIN_SESSION_ID.into(),
                     message: "run streaming bash command".into(),
                     images: Vec::new(),
@@ -10776,7 +10809,7 @@ async fn runtime_steer_injects_between_rounds_and_bash_streams_output_deltas() {
         match ev {
             RuntimeEvent::ToolStart { name, .. } if name == "bash" => {
                 let qlen = runtime.steer(
-                    HUB_AGENT_ID,
+                    &steer_agent_id,
                     MAIN_SESSION_ID,
                     "MID_TURN_STEER_NOTE",
                     Vec::new(),
@@ -15655,7 +15688,7 @@ async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_offi
                         "action": "create",
                         "agent_id": "ops-specialist",
                         "name": "运维专家",
-                        "plugins": ["moralink"],
+                        "plugins": ["ops-pack"],
                         "device_id": "dev-184",
                         "workspace": "/srv/ops"
                     }),
@@ -15666,8 +15699,8 @@ async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_offi
                     arguments: json!({
                         "action": "patch_capabilities",
                         "agent_id": "ops-specialist",
-                        "add_plugins": ["moraops", "moralink"],
-                        "remove_plugins": ["moralink"]
+                        "add_plugins": ["moraops", "ops-pack"],
+                        "remove_plugins": ["ops-pack"]
                     }),
                 },
                 ToolCall {
@@ -18554,6 +18587,31 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
         .unwrap();
     }
 
+    // Specialist back brain (`brain-ops`) must also be exempt from [Attention Gate] so direct
+    // background work dispatches (e.g. comfyui-lead / proj-astmora) never fail on manual focus.
+    let mut specialist = crate::domain::AgentConfig::default_hub();
+    specialist.id = "spec-gate-check".into();
+    specialist.name = "Spec".into();
+    specialist.is_hub = false;
+    specialist.category = "engineering".into();
+    rt.agents().create(specialist).unwrap();
+    rt.sessions()
+        .load_or_create_hub_mind("spec-gate-check", BRAIN_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    rt.run_turn(
+        TurnRequest {
+            agent_id: "spec-gate-check".into(),
+            session_id: BRAIN_OPS_SESSION_ID.into(),
+            message: "call_bash".into(),
+            images: vec![],
+            model_override: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
     // Switching back to Standalone must still enforce [Attention Gate] on Hub main.
     rt.board().clear_attention(HUB_AGENT_ID, MAIN_SESSION_ID).unwrap();
     rt.set_runtime_mode(RuntimeMode::Standalone);
@@ -18576,6 +18634,7 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
         vec![
             (BRAIN_OPS_SESSION_ID.into(), false),
             ("fork-gate-act".into(), false),
+            (BRAIN_OPS_SESSION_ID.into(), false),
             (MAIN_SESSION_ID.into(), true),
         ]
     );

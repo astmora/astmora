@@ -20,6 +20,10 @@ pub struct FileSnapshot {
     pub display_path: String,
     #[serde(default, with = "opt_base64")]
     pub before_bytes: Option<Vec<u8>>,
+    /// True when the file existed before the snapshot (e.g. >2MB or git-tracked), so fallback
+    /// rollback without byte contents must preserve the file instead of deleting it.
+    #[serde(default)]
+    pub preserve_if_unreadable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -272,6 +276,7 @@ impl CheckpointStore {
             path: norm,
             display_path,
             before_bytes,
+            preserve_if_unreadable: false,
         });
     }
 
@@ -298,10 +303,14 @@ impl CheckpointStore {
                             let abs = normalize_abs_path(&git_root.join(&rel));
                             if cap.recorded_paths.insert(abs.clone()) {
                                 let display_path = display_rel_path(&abs, &cap.workspace_root);
+                                let before_bytes = git_show_tree_bytes(git_root, before_sha, &rel);
+                                let preserve_if_unreadable = before_bytes.is_none()
+                                    && git_tree_has_path(git_root, before_sha, &rel);
                                 cap.files.push(FileSnapshot {
                                     path: abs,
                                     display_path,
-                                    before_bytes: None,
+                                    before_bytes,
+                                    preserve_if_unreadable,
                                 });
                             }
                         }
@@ -330,6 +339,7 @@ impl CheckpointStore {
                         path: abs,
                         display_path,
                         before_bytes: None,
+                        preserve_if_unreadable: false,
                     });
                 }
 
@@ -361,6 +371,7 @@ impl CheckpointStore {
                         path: abs,
                         display_path,
                         before_bytes: Some(before),
+                        preserve_if_unreadable: false,
                     });
                 }
             }
@@ -466,10 +477,14 @@ impl CheckpointStore {
         for cp in &to_rollback {
             for snap in &cp.files {
                 if seen_undo_paths.insert(snap.path.clone()) {
+                    let existed_now = snap.path.exists();
+                    let before_bytes = read_capped_bytes(&snap.path);
+                    let preserve_if_unreadable = existed_now && before_bytes.is_none();
                     pre_rewind_files.push(FileSnapshot {
                         path: snap.path.clone(),
                         display_path: snap.display_path.clone(),
-                        before_bytes: read_capped_bytes(&snap.path),
+                        before_bytes,
+                        preserve_if_unreadable,
                     });
                 }
             }
@@ -518,11 +533,13 @@ impl CheckpointStore {
                             }
                         }
                         None => {
-                            if snap.path.exists() {
-                                let _ = std::fs::remove_file(&snap.path);
-                            }
-                            if seen_deleted.insert(snap.display_path.clone()) {
-                                deleted_files.push(snap.display_path);
+                            if !snap.preserve_if_unreadable {
+                                if snap.path.exists() {
+                                    let _ = std::fs::remove_file(&snap.path);
+                                }
+                                if seen_deleted.insert(snap.display_path.clone()) {
+                                    deleted_files.push(snap.display_path);
+                                }
                             }
                         }
                     }
@@ -621,11 +638,13 @@ impl CheckpointStore {
                         }
                     }
                     None => {
-                        if snap.path.exists() {
-                            let _ = std::fs::remove_file(&snap.path);
-                        }
-                        if seen_deleted.insert(snap.display_path.clone()) {
-                            deleted_files.push(snap.display_path.clone());
+                        if !snap.preserve_if_unreadable {
+                            if snap.path.exists() {
+                                let _ = std::fs::remove_file(&snap.path);
+                            }
+                            if seen_deleted.insert(snap.display_path.clone()) {
+                                deleted_files.push(snap.display_path.clone());
+                            }
                         }
                     }
                 }
@@ -817,6 +836,34 @@ fn git_show_head_bytes(git_root: &Path, rel: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(out.stdout)
+}
+
+fn git_show_tree_bytes(git_root: &Path, tree_sha: &str, rel: &str) -> Option<Vec<u8>> {
+    if tree_sha.is_empty() || !tree_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let spec = format!("{tree_sha}:{rel}");
+    let out = Command::new("git")
+        .args(["show", &spec])
+        .current_dir(git_root)
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > MAX_SNAPSHOT_FILE_BYTES {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+fn git_tree_has_path(git_root: &Path, tree_sha: &str, rel: &str) -> bool {
+    if tree_sha.is_empty() || !tree_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let spec = format!("{tree_sha}:{rel}");
+    Command::new("git")
+        .args(["cat-file", "-e", &spec])
+        .current_dir(git_root)
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 mod opt_base64 {

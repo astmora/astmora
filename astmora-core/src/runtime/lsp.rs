@@ -2632,8 +2632,19 @@ process.stdin.on('end', () => process.exit(0));
 
     #[tokio::test]
     async fn real_rust_analyzer_reports_type_or_syntax_error_when_installed() {
-        if find_binary_in_path("rust-analyzer").is_none() {
+        let Some(ra_bin) = find_binary_in_path("rust-analyzer") else {
             eprintln!("skipping real_rust_analyzer test: rust-analyzer not on PATH");
+            return;
+        };
+        if !std::process::Command::new(&ra_bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!(
+                "skipping real_rust_analyzer test: {} is a rustup shim without rust-analyzer component",
+                ra_bin.display()
+            );
             return;
         }
         let dir = tempdir().unwrap();

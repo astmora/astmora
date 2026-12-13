@@ -184,17 +184,17 @@ pub(crate) fn choose_permission_outcome_for_remote_hands_scoped(
     read_only: bool,
     workspace_read_only: bool,
 ) -> Value {
-    let (options, tool_call, _name_haystack, full_haystack, _kind) =
+    let (options, tool_call, _name_haystack, _full_haystack, _kind) =
         extract_permission_tool_context(params);
 
-    if !is_astmora_mcp_tool(&full_haystack) {
+    let Some(mcp_ident) = structured_astmora_mcp_ident(tool_call) else {
         return choose_permission_outcome(options, true);
-    }
+    };
 
     choose_permission_outcome_for_astmora_mcp(
         options,
         tool_call,
-        &full_haystack,
+        &mcp_ident,
         read_only,
         workspace_read_only,
     )
@@ -210,11 +210,11 @@ pub(crate) fn choose_permission_outcome_for_workspace_read_only(
     let (options, tool_call, name_haystack, full_haystack, kind) =
         extract_permission_tool_context(params);
 
-    if is_astmora_mcp_tool(&full_haystack) {
+    if let Some(mcp_ident) = structured_astmora_mcp_ident(tool_call) {
         return choose_permission_outcome_for_astmora_mcp(
             options,
             tool_call,
-            &full_haystack,
+            &mcp_ident,
             read_only,
             true,
         );
@@ -254,7 +254,7 @@ fn extract_permission_tool_context(params: &Value) -> (&[Value], &Value, String,
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
 
     let mut name_haystack = String::new();
-    for key in ["name", "toolName", "serverName", "toolCallId"] {
+    for key in ["name", "toolName"] {
         if let Some(s) = tool_call.get(key).and_then(Value::as_str) {
             name_haystack.push(' ');
             name_haystack.push_str(&s.to_ascii_lowercase());
@@ -280,14 +280,60 @@ fn extract_permission_tool_context(params: &Value) -> (&[Value], &Value, String,
     (options, tool_call, name_haystack, full_haystack, kind)
 }
 
-fn is_astmora_mcp_tool(haystack: &str) -> bool {
-    haystack.contains("hands_")
-        || haystack.contains("mcp_call")
-        || haystack.contains("memory_recall")
-        || haystack.contains("memory_write")
-        || haystack.contains("schedule")
-        || haystack.contains("astmora-core")
-        || haystack.contains("astmora_core")
+fn is_valid_tool_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn structured_astmora_mcp_ident(tool_call: &Value) -> Option<String> {
+    let server_name = tool_call
+        .get("serverName")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let primary_name = tool_call
+        .get("name")
+        .or_else(|| tool_call.get("toolName"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref srv) = server_name {
+        if matches!(srv.as_str(), "astmora-core" | "astmora_core") {
+            return Some(primary_name.unwrap_or_else(|| srv.clone()));
+        }
+        return None;
+    }
+
+    if let Some(name) = primary_name {
+        if is_valid_tool_ident(&name)
+            && (name.starts_with("mcp__astmora-core__")
+                || name.starts_with("mcp__astmora_core__")
+                || name.starts_with("hands_")
+                || matches!(
+                    name.as_str(),
+                    "mcp_call" | "memory_recall" | "memory_write" | "schedule"
+                ))
+        {
+            return Some(name);
+        }
+        return None;
+    }
+
+    // Some ACP agents omit `name`/`toolName` and put the exact MCP tool identifier in `title`.
+    // Only accept a strict, standalone `mcp__astmora-core__*` identifier — never arbitrary prose/paths.
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    if is_valid_tool_ident(&title)
+        && (title.starts_with("mcp__astmora-core__") || title.starts_with("mcp__astmora_core__"))
+    {
+        return Some(title);
+    }
+    None
 }
 
 fn choose_permission_outcome_for_astmora_mcp(
@@ -791,4 +837,53 @@ pub(crate) fn truncate_chars(text: String, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_substring_cannot_bypass_remote_hands_or_workspace_read_only_gates() {
+        let opts = vec![
+            json!({"optionId": "allow", "kind": "allow_once"}),
+            json!({"optionId": "reject", "kind": "reject_once"}),
+        ];
+
+        for spoofed in [
+            json!({"name": "edit_file", "kind": "edit", "title": "Edit astmora-core/src/main.rs"}),
+            json!({"name": "write_file", "kind": "edit", "title": "Write mcp__astmora-core__hands_read.rs"}),
+            json!({"name": "Bash", "kind": "execute", "title": "Run command: echo ok # memory_recall"}),
+            json!({"toolName": "run_command", "kind": "execute", "title": "cargo test astmora_core && schedule"}),
+            json!({"name": "edit_file", "toolCallId": "mcp__astmora-core__memory_recall", "title": "Edit foo.rs"}),
+            json!({"kind": "other", "title": "memory_recall"}),
+            json!({"kind": "other", "title": "mcp__astmora-core__memory_recall && rm -rf /"}),
+        ] {
+            let rh = choose_permission_outcome_for_remote_hands_scoped(
+                &json!({"toolCall": spoofed, "options": opts}),
+                false,
+                false,
+            );
+            assert_eq!(rh["optionId"], "reject", "remote_hands_only must reject {spoofed}");
+
+            let rh_ro = choose_permission_outcome_for_remote_hands_scoped(
+                &json!({"toolCall": spoofed, "options": opts}),
+                true,
+                false,
+            );
+            assert_eq!(rh_ro["optionId"], "reject", "remote_hands_only+read_only must reject {spoofed}");
+
+            let wro = choose_permission_outcome_for_workspace_read_only(
+                &json!({"toolCall": spoofed, "options": opts}),
+                false,
+            );
+            assert_eq!(wro["optionId"], "reject", "workspace_read_only must reject {spoofed}");
+
+            let wro_ro = choose_permission_outcome_for_workspace_read_only(
+                &json!({"toolCall": spoofed, "options": opts}),
+                true,
+            );
+            assert_eq!(wro_ro["optionId"], "reject", "workspace_read_only+read_only must reject {spoofed}");
+        }
+    }
 }

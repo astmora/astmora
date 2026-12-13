@@ -72,15 +72,32 @@ impl Runtime {
         scope: &MemoryScopeContext,
         user_message: &str,
     ) -> (Option<String>, u64, usize) {
+        let (note, ms, hits, _) = self
+            .load_pre_turn_recall_with_history(agent, scope, user_message, &[])
+            .await;
+        (note, ms, hits)
+    }
+
+    pub(in crate::runtime) async fn load_pre_turn_recall_with_history(
+        &self,
+        agent: &AgentConfig,
+        scope: &MemoryScopeContext,
+        user_message: &str,
+        recent_turn_texts: &[String],
+    ) -> (Option<String>, u64, usize, Vec<(String, String)>) {
         let started = std::time::Instant::now();
         let allowed = allowed_memory_scopes(agent, None).ok().flatten();
         let embedder = self.memory_embedder();
+        let reranker = self.memory_reranker();
         let model_key = embedder.model_key().to_owned();
+        // Zero-token coreference expansion for terse / pronoun follow-ups ("上次那个", "按之前的改")
+        // used ONLY for retrieval so the user message sent to the LLM stays verbatim.
+        let recall_query = contextualize_recall_query(user_message, recent_turn_texts);
 
         let embed_fut = async {
-            if embedder.is_enabled() && !user_message.trim().is_empty() {
+            if embedder.is_enabled() && !recall_query.trim().is_empty() {
                 embedder
-                    .embed_query_with_timeout(user_message, Duration::from_millis(220))
+                    .embed_query_with_timeout(&recall_query, Duration::from_millis(220))
                     .await
             } else {
                 None
@@ -91,7 +108,7 @@ impl Runtime {
             if let Some(kb) = self.extensions.knowledge_provider() {
                 let req = PreTurnRecallRequest {
                     scope: scope.clone(),
-                    query: user_message.chars().take(600).collect(),
+                    query: recall_query.chars().take(600).collect(),
                     memory_limit: 0,
                     kb_limit: 3,
                 };
@@ -107,11 +124,30 @@ impl Runtime {
 
         let (qvec, kb_hits) = tokio::join!(embed_fut, kb_fut);
         let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
-        let mem_hits = self
+        let fetch_cap = if reranker.is_enabled() { 10 } else { 3 };
+        let mut mem_hits = self
             .memory
-            .recall_archived_hints_hybrid(user_message, qvec_ref, allowed.as_deref(), 3)
+            .recall_archived_hints_hybrid(&recall_query, qvec_ref, allowed.as_deref(), fetch_cap)
             .unwrap_or_default();
 
+        if reranker.is_enabled() && mem_hits.len() > 1 {
+            let docs: Vec<String> = mem_hits.iter().map(|m| m.content.clone()).collect();
+            if let Some(scores) = reranker
+                .rerank_with_timeout(&recall_query, &docs, 3, Duration::from_millis(120))
+                .await
+            {
+                mem_hits = apply_rerank_scores(mem_hits, &scores, 0.005, 3);
+            } else {
+                mem_hits.truncate(3);
+            }
+        } else {
+            mem_hits.truncate(3);
+        }
+
+        let recalled_pairs: Vec<(String, String)> = mem_hits
+            .iter()
+            .map(|m| (m.id.clone(), m.content.clone()))
+            .collect();
         let hit_count = mem_hits.len() + kb_hits.len();
         let mut blocks = Vec::new();
         if !mem_hits.is_empty() {
@@ -163,7 +199,7 @@ impl Runtime {
         } else {
             Some(blocks.join("\n\n"))
         };
-        (note, elapsed_ms, hit_count)
+        (note, elapsed_ms, hit_count, recalled_pairs)
     }
 
     pub(super) async fn exec_memory_recall(
@@ -215,6 +251,7 @@ impl Runtime {
         };
 
         let embedder = self.memory_embedder();
+        let reranker = self.memory_reranker();
         let model_key = embedder.model_key().to_owned();
         let qvec = if embedder.is_enabled() && !query.is_empty() {
             embedder
@@ -224,21 +261,41 @@ impl Runtime {
             None
         };
         let qvec_ref = qvec.as_deref().map(|v| (model_key.as_str(), v));
-        let retrieval_mode = if qvec_ref.is_some() {
-            "hybrid_rrf"
+        let fetch_limit = if reranker.is_enabled() && !query.is_empty() {
+            (limit * 3).min(30)
         } else {
-            "fts5"
+            limit
         };
-
-        let memories = match self.memory.recall_hybrid(
+        let mut memories = match self.memory.recall_hybrid(
             query,
             qvec_ref,
             allowed.as_deref(),
             include_historical,
-            limit,
+            fetch_limit,
         ) {
             Ok(rows) => rows,
             Err(e) => return ToolExecutionOutput::err(e.to_string()),
+        };
+        let mut reranked = false;
+        if reranker.is_enabled() && !query.is_empty() && memories.len() > 1 {
+            let docs: Vec<String> = memories.iter().map(|m| m.content.clone()).collect();
+            if let Some(scores) = reranker
+                .rerank_with_timeout(query, &docs, limit, Duration::from_millis(600))
+                .await
+            {
+                memories = apply_rerank_scores(memories, &scores, 0.002, limit);
+                reranked = true;
+            } else {
+                memories.truncate(limit);
+            }
+        } else {
+            memories.truncate(limit);
+        }
+        let retrieval_mode = match (qvec_ref.is_some(), reranked) {
+            (true, true) => "hybrid_rrf+rerank",
+            (true, false) => "hybrid_rrf",
+            (false, true) => "fts5+rerank",
+            (false, false) => "fts5",
         };
 
         ToolExecutionOutput::ok_json(json!({
@@ -254,7 +311,7 @@ impl Runtime {
     pub(super) async fn exec_memory_write(
         &self,
         agent: &AgentConfig,
-        _session_id: &str,
+        session_id: &str,
         args: &Value,
     ) -> ToolExecutionOutput {
         let action = args
@@ -306,6 +363,7 @@ impl Runtime {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             origin: Some("agent".to_owned()),
+            source_session_id: (!session_id.trim().is_empty()).then(|| session_id.to_owned()),
             ..Default::default()
         };
         let had_no_supersede = opts.supersede_id.is_none();

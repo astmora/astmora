@@ -49,49 +49,39 @@ pub(crate) fn find_active_delegation_conflict(
     if needle.is_empty() {
         return None;
     }
-    let mut active: Option<ActiveDelegationConflict> = None;
-    let mut closed = false;
-    // 行序为最新在前：从最新往旧扫描，任一闭环标记即覆盖旧发起记录。
+    // 行序为最新在前：命中第一个与 needle 相关的事件即确定最新状态。
     for ev in events {
         match ev.kind.as_str() {
             "hub_delegated" => {
                 if ev.payload.get("task_id").and_then(Value::as_str) == Some(needle) {
-                    // 旧发起记录仅在该 task_id 尚未被更新的闭环/接管事件覆盖时生效。
-                    if active.is_none() && !closed {
-                        active = Some(ActiveDelegationConflict {
-                            task_id: needle.to_owned(),
-                            target_agent_id: ev
-                                .payload
-                                .get("target_agent_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("(unknown)")
-                                .to_owned(),
-                            delegated_at: ev.created_at.to_rfc3339(),
-                        });
-                    }
+                    return Some(ActiveDelegationConflict {
+                        task_id: needle.to_owned(),
+                        target_agent_id: ev
+                            .payload
+                            .get("target_agent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(unknown)")
+                            .to_owned(),
+                        delegated_at: ev.created_at.to_rfc3339(),
+                    });
                 }
             }
             "fork_callback_delivered" => {
                 if let Some(ids) = ev.payload.get("fork_session_ids").and_then(Value::as_array) {
-                    if ids
-                        .iter()
-                        .any(|id| id.as_str() == Some(needle))
-                    {
-                        closed = true;
-                        active = None;
+                    if ids.iter().any(|id| id.as_str() == Some(needle)) {
+                        return None;
                     }
                 }
             }
             "collab_reply" | "delegation_aborted_on_restart" => {
                 if ev.payload.get("task_id").and_then(Value::as_str) == Some(needle) {
-                    closed = true;
-                    active = None;
+                    return None;
                 }
             }
             _ => {}
         }
     }
-    active
+    None
 }
 
 impl Runtime {
@@ -134,18 +124,33 @@ impl Runtime {
                 else {
                     return ToolExecutionOutput::err("missing required parameter: task");
                 };
-                let session_mode = str_arg(args, "session_mode")
-                    .unwrap_or("main")
+                let is_consumer_app =
+                    self.runtime_mode() == crate::runtime::RuntimeMode::ConsumerApp;
+                let default_session_mode = if is_consumer_app {
+                    "back_brain"
+                } else {
+                    "main"
+                };
+                let raw_session_mode = str_arg(args, "session_mode")
+                    .unwrap_or(default_session_mode)
                     .to_ascii_lowercase();
-                if !matches!(session_mode.as_str(), "main" | "isolated") {
-                    return ToolExecutionOutput::err(format!(
-                        "invalid session_mode '{session_mode}' (expected 'main' or 'isolated')"
-                    ));
-                }
+                let session_mode = match raw_session_mode.as_str() {
+                    "main" => "main".to_owned(),
+                    "isolated" => "isolated".to_owned(),
+                    "back_brain" | "back" | "brain-ops" => "back_brain".to_owned(),
+                    other => {
+                        return ToolExecutionOutput::err(format!(
+                            "invalid session_mode '{other}' (expected 'main', 'back_brain', or 'isolated')"
+                        ));
+                    }
+                };
+                let default_bg = is_consumer_app
+                    && caller_session.kind == SessionKind::Main
+                    && caller_session.id == MAIN_SESSION_ID;
                 let background = args
                     .get("background")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(default_bg);
                 let inherit_context = args
                     .get("inherit_context")
                     .and_then(Value::as_bool)
@@ -216,6 +221,7 @@ impl Runtime {
                             .list_events_by_kind_prefix("delegation_aborted", &since, 200)
                             .unwrap_or_default(),
                     );
+                    scan.sort_by(|a, b| b.created_at.cmp(&a.created_at));
                     if let Some(conflict) = find_active_delegation_conflict(&task_id, &scan) {
                         // 留痕拒绝（账本事件），便于事后审计孪生派发企图。
                         let _ = self.archive.record_event(
@@ -339,10 +345,10 @@ impl Runtime {
 
                 // Bind linked DAG node to the specialist execution window if specified.
                 if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
-                    let initial_window = if session_mode == "main" {
-                        MAIN_SESSION_ID
-                    } else {
-                        "isolated"
+                    let initial_window = match session_mode.as_str() {
+                        "main" => MAIN_SESSION_ID,
+                        "back_brain" => crate::domain::BRAIN_OPS_SESSION_ID,
+                        _ => "isolated",
                     };
                     let _ = self.start_dag_node(did, nid, &target_agent.id, initial_window, events);
                 }
@@ -735,27 +741,39 @@ impl Runtime {
             return Ok((sid, outcome.content));
         }
 
-        // Main-session delegation: acquires the target agent's turn lock cooperatively AND
-        // registers a preemptible cancel handle on `(target_agent, main)` so `/stop`, user chat
-        // preemption, caller cancellation, or graceful shutdown can interrupt cleanly.
-        let turn_lock = self.session_turn_lock(&target_agent.id, MAIN_SESSION_ID);
+        // Persistent target session delegation (`main` or direct-to-`back_brain`): acquires the
+        // target window's turn lock cooperatively AND registers a preemptible cancel handle so
+        // `/stop`, user chat preemption, caller cancellation, or graceful shutdown can interrupt cleanly.
+        let target_session_id = if session_mode == "back_brain" {
+            crate::domain::BRAIN_OPS_SESSION_ID
+        } else {
+            MAIN_SESSION_ID
+        };
+        let turn_lock = self.session_turn_lock(&target_agent.id, target_session_id);
         let (_turn_guard, turn_id, mut target_cancel_rx) = loop {
             if caller_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Err(DomainError::Storage("delegation cancelled".into()));
             }
             let guard = turn_lock.lock().await;
             if let Some((tid, rx)) =
-                self.try_register_callback_cancel(&target_agent.id, MAIN_SESSION_ID)
+                self.try_register_callback_cancel(&target_agent.id, target_session_id)
             {
                 break (guard, tid, rx);
             }
-            // A user turn is actively queued on target's main session: yield so user gets priority.
+            // A user turn is actively queued on target session: yield so user gets priority.
             drop(guard);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
 
-        let bridge = self.spawn_cancel_bridge(&target_agent.id, MAIN_SESSION_ID, caller_cancel);
-        let session_res = self.sessions.load_or_create_main(&target_agent.id).await;
+        let bridge =
+            self.spawn_cancel_bridge(&target_agent.id, target_session_id, caller_cancel);
+        let session_res = if target_session_id == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(&target_agent.id).await
+        } else {
+            self.sessions
+                .load_or_create_hub_mind(&target_agent.id, target_session_id)
+                .await
+        };
         let outcome = match session_res {
             Ok(session) => {
                 let (effective_engine, effective_model_override) =
@@ -800,14 +818,21 @@ impl Runtime {
         if let Some(handle) = bridge {
             handle.abort();
         }
-        self.clear_cancel(&target_agent.id, MAIN_SESSION_ID, turn_id);
+        self.clear_cancel(&target_agent.id, target_session_id, turn_id);
         drop(_turn_guard);
 
         let outcome = outcome?;
-        let _ = self
-            .maybe_trigger_host_compact(&target_agent.id, MAIN_SESSION_ID, None)
-            .await;
-        Ok((MAIN_SESSION_ID.to_owned(), outcome.content))
+        if target_session_id == MAIN_SESSION_ID {
+            let _ = self
+                .maybe_trigger_host_compact(&target_agent.id, MAIN_SESSION_ID, None)
+                .await;
+        } else {
+            let _ = self
+                .sessions
+                .trim_entries_on_user_boundary(&target_agent.id, target_session_id, 24)
+                .await;
+        }
+        Ok((target_session_id.to_owned(), outcome.content))
     }
 
     fn spawn_cancel_bridge(
@@ -911,5 +936,21 @@ mod dedupe_gate_tests {
         let events = vec![row("hub_delegated", json!({ "task_id": "" }), 10)];
         assert!(find_active_delegation_conflict("", &events).is_none());
         assert!(find_active_delegation_conflict("   ", &events).is_none());
+    }
+
+    #[test]
+    fn newer_delegation_after_older_closure_still_conflicts() {
+        // Newest-first order: a newer in-flight delegation followed by an older closure of the same task_id.
+        let events = vec![
+            row(
+                "hub_delegated",
+                json!({ "task_id": "task-93", "target_agent_id": "proj-astmora" }),
+                2,
+            ),
+            row("collab_reply", json!({ "task_id": "task-93" }), 30),
+        ];
+        let conflict = find_active_delegation_conflict("task-93", &events)
+            .expect("newer active delegation after older closure must still conflict");
+        assert_eq!(conflict.target_agent_id, "proj-astmora");
     }
 }

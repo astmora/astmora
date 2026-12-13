@@ -86,7 +86,9 @@ impl MemoryEmbedder {
         let norm_key = normalize_opt_string(api_key);
         match (norm_endpoint, norm_model) {
             (Some(ep), Some(m)) => {
-                let model_key = format!("{ep}::{m}");
+                // Keep `model_key` decoupled from transport IP/host/port so migrating the
+                // embedding node (e.g. LAN IP <-> localhost tunnel) never invalidates vectors.
+                let model_key = normalize_embed_model_key(&m);
                 let query_prefix = infer_default_query_prefix(&m);
                 Self {
                     endpoint: Some(ep),
@@ -148,6 +150,14 @@ impl MemoryEmbedder {
 
     pub fn model_key(&self) -> &str {
         &self.model_key
+    }
+
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     pub fn cache_len(&self) -> usize {
@@ -270,6 +280,15 @@ fn build_embed_http_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
+pub fn normalize_embed_model_key(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("embed::{}", trimmed.to_ascii_lowercase())
+    }
+}
+
 fn normalize_opt_string(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
@@ -386,8 +405,10 @@ pub fn decode_vec_f32_le(bytes: &[u8]) -> Vec<f32> {
         return Vec::new();
     }
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -417,6 +438,14 @@ mod tests {
         let bytes = encode_vec_f32_le(&v);
         assert_eq!(decode_vec_f32_le(&bytes), v);
         assert!(decode_vec_f32_le(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn model_key_is_stable_across_endpoint_migrations() {
+        let a = MemoryEmbedder::new("http://192.168.31.104:11435/v1", "Qwen3-Embedding-4B", None);
+        let b = MemoryEmbedder::new("http://127.0.0.1:11435/v1/", "qwen3-embedding-4b", None);
+        assert_eq!(a.model_key(), "embed::qwen3-embedding-4b");
+        assert_eq!(a.model_key(), b.model_key());
     }
 
     #[test]

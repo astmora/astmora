@@ -2364,5 +2364,255 @@ mod kv_prefix_invariance_tests {
                 "activate_tools",
             ],
         );
+
+        let make_hub_bg = |sid: &str, cap: &str| {
+            let mut s = HotSession::new_main(HUB_AGENT_ID);
+            s.id = sid.to_owned();
+            s.kind = SessionKind::Background;
+            s.capability = Some(cap.to_owned());
+            s.background = true;
+            s
+        };
+
+        // Zero-tool hub background windows (`bg-companion-*` and `bg-evolve-*`) MUST receive
+        // zero tool definitions so untrusted digest/chat text cannot trigger control-plane tools.
+        for (sid, cap) in [
+            ("bg-companion-12345678", "companion_compose"),
+            ("bg-evolve-proposer-12345678", "hub_evolution"),
+            ("bg-evolve-guardian-12345678", "hub_evolution"),
+        ] {
+            let bg = make_hub_bg(sid, cap);
+            let bg_tools = mgr.session_tool_definitions(&hub, &bg, true);
+            let bridge_tools = mgr.acp_bridge_tool_definitions(&hub, &bg, true);
+            assert!(
+                bg_tools.is_empty() && bridge_tools.is_empty(),
+                "expected zero tools for `{sid}` (`{cap}`), got api={:?} acp={:?}",
+                bg_tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
+                bridge_tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+            );
+        }
+
+        // Ephemeral `bg-gatekeeper-*` windows must remain strictly confined to gatekeeper/ops
+        // inspection tools and never escalate to forging, autonomy mutation, or write tools.
+        assert_sess_surface(
+            make_hub_bg("bg-gatekeeper-approval-abcd1234", "hub_gatekeeper"),
+            &[
+                "read",
+                "glob",
+                "grep",
+                "symbols",
+                "bash",
+                "shared_memory",
+                "hub_decide_choice",
+                "hub_decide_approval",
+                "hub_escalate_to_user",
+                "hub_patrol_sessions",
+                "hub_queue",
+                "directive_report",
+            ],
+            &[
+                "write",
+                "edit",
+                "apply_patch",
+                "agent_foundry",
+                "capability_forge",
+                "capability_registry",
+                "hub_manage_autonomy",
+                "hub_manage_experts",
+                "hub_manage_plugins",
+                "hub_evolve",
+                "web_search",
+                "memory_write",
+                "activate_tools",
+            ],
+        );
+    }
+
+    #[test]
+    fn declarative_hub_tool_scope_governs_custom_tools_without_core_hardcoding() {
+        use crate::domain::{HubForkRole, BRAIN_OPS_SESSION_ID};
+        use crate::llm::ToolDefinition;
+        use crate::runtime::extensions::{HubToolScope, ToolContext, ToolProvider};
+        use crate::runtime::tools::ToolExecutionOutput;
+        use async_trait::async_trait;
+
+        struct ScopedCustomProvider;
+
+        #[async_trait]
+        impl ToolProvider for ScopedCustomProvider {
+            fn id(&self) -> &str {
+                "test_scoped_custom"
+            }
+
+            fn tools_for_session(&self, agent: &AgentConfig, kind: SessionKind) -> Vec<ToolDefinition> {
+                if !agent.is_hub || matches!(kind, SessionKind::Compact | SessionKind::Review) {
+                    return Vec::new();
+                }
+                vec![
+                    ToolDefinition {
+                        name: "custom_hub_telemetry".into(),
+                        description: "Custom main + ops telemetry tool".into(),
+                        parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                    },
+                    ToolDefinition {
+                        name: "hub_unlisted_secret_admin".into(),
+                        description: "Undeclared hub-prefixed admin tool".into(),
+                        parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                    },
+                ]
+            }
+
+            fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+                match name {
+                    "custom_hub_telemetry" => {
+                        Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN)
+                    }
+                    _ => None,
+                }
+            }
+
+            async fn execute(
+                &self,
+                _ctx: &ToolContext,
+                _name: &str,
+                _arguments: &serde_json::Value,
+            ) -> Option<ToolExecutionOutput> {
+                None
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let mgr = setup_hub_matrix_context(&tmp, crate::runtime::RuntimeMode::ConsumerApp);
+        mgr.extensions.register_tool_provider(Arc::new(ScopedCustomProvider));
+        let hub = AgentConfig::default_hub();
+
+        let has_tool = |sess: &HotSession, tool: &str| {
+            mgr.session_tool_definitions(&hub, sess, true)
+                .iter()
+                .any(|t| t.name == tool)
+        };
+
+        let main = HotSession::new_main(HUB_AGENT_ID);
+        assert!(has_tool(&main, "custom_hub_telemetry"));
+        assert!(!has_tool(&main, "hub_unlisted_secret_admin"));
+
+        let mut ops = HotSession::new_main(HUB_AGENT_ID);
+        ops.id = BRAIN_OPS_SESSION_ID.into();
+        ops.kind = SessionKind::Background;
+        assert!(has_tool(&ops, "custom_hub_telemetry"));
+        assert!(!has_tool(&ops, "hub_unlisted_secret_admin"));
+
+        let mut general_fork = HotSession::new_main(HUB_AGENT_ID);
+        general_fork.id = "fork-general-test".into();
+        general_fork.kind = SessionKind::Fork;
+        general_fork.parent_session_id = Some("main".into());
+        general_fork.capability = Some(HubForkRole::General.capability_tag());
+        assert!(
+            !has_tool(&general_fork, "custom_hub_telemetry"),
+            "declarative scope without FORK_GENERAL must block general forks"
+        );
+        assert!(
+            !has_tool(&general_fork, "hub_unlisted_secret_admin"),
+            "undeclared hub_* tools must NEVER leak into general forks"
+        );
+
+        let mut gatekeeper_bg = HotSession::new_main(HUB_AGENT_ID);
+        gatekeeper_bg.id = "bg-gatekeeper-test".into();
+        gatekeeper_bg.kind = SessionKind::Background;
+        gatekeeper_bg.capability = Some("hub_gatekeeper".into());
+        assert!(!has_tool(&gatekeeper_bg, "custom_hub_telemetry"));
+    }
+
+    #[test]
+    fn device_control_group_activates_at_tail_and_respects_hub_scopes() {
+        use crate::domain::HubForkRole;
+        use crate::llm::ToolDefinition;
+        use crate::runtime::extensions::{HubToolScope, ToolContext, ToolProvider};
+        use crate::runtime::tools::ToolExecutionOutput;
+        use async_trait::async_trait;
+
+        struct MockDeviceControlProvider;
+
+        #[async_trait]
+        impl ToolProvider for MockDeviceControlProvider {
+            fn id(&self) -> &str {
+                "mock-device-control"
+            }
+
+            fn tools_for_session(
+                &self,
+                _agent: &AgentConfig,
+                kind: SessionKind,
+            ) -> Vec<ToolDefinition> {
+                if !matches!(kind, SessionKind::Main | SessionKind::Fork) {
+                    return Vec::new();
+                }
+                vec![ToolDefinition {
+                    name: "device_control".into(),
+                    description: "Native device control".into(),
+                    parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                }]
+            }
+
+            fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+                (name == "device_control")
+                    .then_some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL)
+            }
+
+            async fn execute(
+                &self,
+                _ctx: &ToolContext,
+                _name: &str,
+                _arguments: &serde_json::Value,
+            ) -> Option<ToolExecutionOutput> {
+                None
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let mgr = setup_hub_matrix_context(&tmp, crate::runtime::RuntimeMode::ConsumerApp);
+        mgr.extensions
+            .register_tool_provider(Arc::new(MockDeviceControlProvider));
+
+        // 1. Plain coding specialist under Lean surface: deferred at Round 0, appended at tail after activate_tools(["device"]).
+        let mut coder = AgentConfig::default_hub();
+        coder.id = "coder".into();
+        coder.is_hub = false;
+        coder.category = "engineering".into();
+        let mut sess = HotSession::new_main("coder");
+        let r0 = mgr.session_tool_definitions(&coder, &sess, true);
+        assert!(
+            !r0.iter().any(|t| t.name == "device_control"),
+            "lean engineering agent should defer device_control at Round 0"
+        );
+        assert!(r0.iter().any(|t| t.name == "activate_tools"));
+
+        sess.activated_tool_groups.push("device".into());
+        let r1 = mgr.session_tool_definitions(&coder, &sess, true);
+        assert_eq!(
+            r1[..r0.len()],
+            r0[..],
+            "activating `device` must preserve Round-0 tool prefix byte-for-byte"
+        );
+        assert_eq!(r1.last().map(|t| t.name.as_str()), Some("device_control"));
+
+        // 2. Specialist with `phone-autopilot` mounted gets `device_control` directly at Round 0.
+        let mut pa = coder.clone();
+        pa.id = "pa".into();
+        pa.plugins.push("phone-autopilot".into());
+        let pa_r0 = mgr.session_tool_definitions(&pa, &HotSession::new_main("pa"), true);
+        assert!(pa_r0.iter().any(|t| t.name == "device_control"));
+
+        // 3. Hub ConsumerApp planes: hidden on MAIN_DECISION, mounted directly on Action & General forks.
+        let hub = AgentConfig::default_hub();
+        let hub_main = mgr.session_tool_definitions(&hub, &HotSession::new_main(HUB_AGENT_ID), true);
+        assert!(!hub_main.iter().any(|t| t.name == "device_control"));
+
+        let mut action_fork = HotSession::new_main(HUB_AGENT_ID);
+        action_fork.id = "fork-action-dev".into();
+        action_fork.kind = SessionKind::Fork;
+        action_fork.capability = Some(HubForkRole::Action.capability_tag());
+        let af_tools = mgr.session_tool_definitions(&hub, &action_fork, true);
+        assert!(af_tools.iter().any(|t| t.name == "device_control"));
     }
 }

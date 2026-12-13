@@ -29,6 +29,54 @@ pub struct ToolContext {
     pub workspace_root: PathBuf,
 }
 
+/// Declarative visibility bitmask specifying which `intelligence-hub` execution planes may
+/// mount a custom tool exposed by a `ToolProvider`.
+///
+/// Letting host providers declare scopes removes the need to hardcode upper-layer business tool
+/// names inside `astmora-core`'s context assembler, and guarantees new hub control-plane tools
+/// can never silently leak into worker forks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HubToolScope(u8);
+
+impl HubToolScope {
+    /// Not mounted on any confined hub plane (remains available only to un-confined sessions).
+    pub const NONE: Self = Self(0);
+    /// Hub decision main session (`ConsumerApp` `sessions/main.json`).
+    pub const MAIN_DECISION: Self = Self(1 << 0);
+    /// Fixed ops back-brain (`brain-ops`) and generic confined hub background sessions.
+    pub const OPS_BRAIN: Self = Self(1 << 1);
+    /// Ephemeral gatekeeper review background sessions (`bg-gatekeeper-*`).
+    pub const GATEKEEPER: Self = Self(1 << 2);
+    /// Hub `Research` context fork (`role:research`).
+    pub const FORK_RESEARCH: Self = Self(1 << 3);
+    /// Hub `Forge` context fork (`role:forge`).
+    pub const FORK_FORGE: Self = Self(1 << 4);
+    /// Hub `Action` context fork (`role:action`).
+    pub const FORK_ACTION: Self = Self(1 << 5);
+    /// Hub `General` context fork (`role:general`).
+    pub const FORK_GENERAL: Self = Self(1 << 6);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0 && flag.0 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for HubToolScope {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
 /// Extension socket for host applications to register native domain tools
 /// (e.g. Android device autopilot, WeChat channel tools, `ask_choice` interactive cards)
 /// directly into `astmora-core` without modifying kernel source code.
@@ -48,6 +96,16 @@ pub trait ToolProvider: Send + Sync {
         _session_id: &str,
     ) -> Vec<ToolDefinition> {
         self.tools_for_session(agent, kind)
+    }
+
+    /// Optional declarative hub-plane access scope for tools owned by this provider.
+    ///
+    /// Return `Some(scope)` for tools owned by this provider to govern which `intelligence-hub`
+    /// planes (`MAIN_DECISION`, `OPS_BRAIN`, `GATEKEEPER`, `FORK_*`) may see the tool without
+    /// hardcoding its name in `astmora-core`. Return `None` for tools not owned by this provider
+    /// (or to defer to the kernel's default surface rules).
+    fn hub_tool_scope(&self, _name: &str) -> Option<HubToolScope> {
+        None
     }
 
     /// Concurrency & speculative pre-execution safety class for a custom tool.
@@ -684,6 +742,16 @@ impl ExtensionRegistry {
             }
         }
         defs
+    }
+
+    pub fn resolve_hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
+        let providers = self.snapshot_providers();
+        for provider in providers {
+            if let Some(scope) = provider.hub_tool_scope(name) {
+                return Some(scope);
+            }
+        }
+        None
     }
 
     pub fn classify_external_tool_safety(
