@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 arboard = "3"
+astmora-control = { path = "../../../../astmora-control", features = ["desktop-host"] }
 astmora-hands = { path = "../../../crates/hands" }
 astmora-mesh = { path = "../../../../astmora-mesh", default-features = false }
 axum = { version = "0.8", features = ["ws"] }

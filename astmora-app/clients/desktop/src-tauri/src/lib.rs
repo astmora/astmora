@@ -16,6 +16,7 @@ mod pet;
 mod pet_niri;
 mod platform;
 mod remote_window;
+mod screen_share;
 mod screenshot;
 mod single_instance;
 mod tray;
@@ -219,6 +220,18 @@ async fn desktop_window_control(
         "is_always_on_top" => {
             let pinned = window.is_always_on_top().unwrap_or(false);
             Ok(serde_json::json!({ "always_on_top": pinned }))
+        }
+        "set_theme_light" => {
+            let _ = window.set_theme(Some(tauri::Theme::Light));
+            Ok(serde_json::json!({ "ok": true, "theme": "light" }))
+        }
+        "set_theme_dark" => {
+            let _ = window.set_theme(Some(tauri::Theme::Dark));
+            Ok(serde_json::json!({ "ok": true, "theme": "dark" }))
+        }
+        "set_theme_system" => {
+            let _ = window.set_theme(None);
+            Ok(serde_json::json!({ "ok": true, "theme": "system" }))
         }
         "close" => {
             window.close().map_err(|error| error.to_string())?;
@@ -430,6 +443,41 @@ async fn write_clipboard_text(text: String) -> Result<(), String> {
         .map_err(|error| format!("剪贴板写入任务失败：{error}"))?
 }
 
+#[cfg(target_os = "linux")]
+fn configure_main_webview_media_permissions(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use webkit2gtk::glib::ObjectExt;
+    use webkit2gtk::{
+        DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt,
+        UserMediaPermissionRequest, WebViewExt,
+    };
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.with_webview(|wv| {
+            let inner = wv.inner();
+            if let Some(settings) = inner.settings() {
+                settings.set_enable_media(true);
+                settings.set_enable_media_stream(true);
+                settings.set_enable_webaudio(true);
+                settings.set_enable_mediasource(true);
+                settings.set_media_playback_requires_user_gesture(false);
+            }
+            inner.connect_permission_request(|_wv, req| {
+                if req.is::<UserMediaPermissionRequest>()
+                    || req.is::<DeviceInfoPermissionRequest>()
+                {
+                    req.allow();
+                    return true;
+                }
+                false
+            });
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_main_webview_media_permissions(_app: &tauri::AppHandle) {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let Some(mut single_guard) = single_instance::SingleInstanceGuard::acquire() else {
@@ -441,10 +489,12 @@ pub fn run() {
         .manage(bridge)
         .manage(web_access)
         .manage(screenshot::ScreenshotCaptureState::default())
+        .manage(screen_share::DesktopScreenShareState::default())
         .manage(panel_browser::PanelBrowser::default())
         .manage(tray::TrayState::default())
         .setup(move |app| {
             use tauri::Manager;
+            configure_main_webview_media_permissions(app.handle());
             single_guard.start_listener(app.handle().clone());
             // Keep guard alive for the entire process lifetime so the socket is removed on drop.
             app.manage(single_guard);
@@ -461,8 +511,46 @@ pub fn run() {
                 });
                 app_for_web
                     .state::<web_access::DesktopWebAccess>()
-                    .apply_on_startup(app_for_web.clone(), backend_url)
+                    .apply_on_startup(app_for_web.clone(), backend_url.clone())
                     .await;
+
+                // Single frontend source of truth: when the local `astmora` server
+                // is serving Web Access, attach the main desktop window directly to its live URL so
+                // server/frontend updates take effect immediately without recompiling Tauri.
+                // Falls back seamlessly to Tauri's embedded `frontendDist` if unavailable.
+                for attempt in 0..8u8 {
+                    let base = backend_url();
+                    if let Some(live_url) = web_access::resolve_live_workbench_url(&base).await {
+                        if let Some(main_win) = app_for_web.get_webview_window("main") {
+                            let on_bundled = main_win
+                                .url()
+                                .ok()
+                                .map(|u| {
+                                    u.scheme() == "tauri"
+                                        || u.host_str() == Some("tauri.localhost")
+                                })
+                                .unwrap_or(true);
+                            if on_bundled {
+                                match main_win.navigate(live_url.clone()) {
+                                    Ok(()) => {
+                                        eprintln!(
+                                            "astmora desktop: attached main window to live server frontend ({live_url})"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "astmora desktop: failed to navigate to live frontend ({live_url}): {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if attempt < 7 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
             });
             panel_browser::prepare_main_overlay(app.handle());
             panel_browser::start_idle_reaper(app.handle().clone());
@@ -492,6 +580,9 @@ pub fn run() {
             hosts_store::set_active_shared_host,
             web_access::get_desktop_web_access_state,
             web_access::set_desktop_web_access,
+            web_access::list_desktop_web_sessions,
+            web_access::revoke_desktop_web_session,
+            web_access::revoke_all_desktop_web_sessions,
             read_artifact,
             desktop_backend_base_url,
             desktop_notify,
@@ -499,6 +590,11 @@ pub fn run() {
             desktop_window_control,
             remote_window::open_remote_control_window,
             remote_window::resize_remote_control_window,
+            remote_window::launch_native_rdp,
+            screen_share::list_group_screen_displays,
+            screen_share::start_group_screen_share,
+            screen_share::stop_group_screen_share,
+            screen_share::request_group_screen_keyframe,
             desktop_capture_screenshot_region,
             desktop_read_clipboard_image,
             tray::desktop_quit_app,
@@ -523,6 +619,9 @@ pub fn run() {
             app_handle
                 .state::<web_access::DesktopWebAccess>()
                 .shutdown_blocking();
+            app_handle
+                .state::<screen_share::DesktopScreenShareState>()
+                .shutdown();
             app_handle
                 .state::<node_bridge::DesktopNodeBridge>()
                 .shutdown();

@@ -25,8 +25,6 @@ pub struct SharedHost {
     #[serde(default)]
     pub device_token: Option<String>,
     #[serde(default)]
-    pub moralink_asset_id: Option<String>,
-    #[serde(default)]
     pub last_working_url: Option<String>,
     #[serde(default)]
     pub node_id: Option<String>,
@@ -124,13 +122,6 @@ pub fn upsert_host_at(home: &Path, mut host: SharedHost) -> Result<SharedHostSto
         }
         if host.device_id.as_deref().is_none_or(|t| t.trim().is_empty()) {
             host.device_id = existing.device_id.clone();
-        }
-        if host
-            .moralink_asset_id
-            .as_deref()
-            .is_none_or(|t| t.trim().is_empty())
-        {
-            host.moralink_asset_id = existing.moralink_asset_id.clone();
         }
         if host.node_id.as_deref().is_none_or(|t| t.trim().is_empty()) {
             host.node_id = existing.node_id.clone();
@@ -242,7 +233,6 @@ mod tests {
             }],
             device_id: Some("dev_1".into()),
             device_token: token.map(str::to_owned),
-            moralink_asset_id: None,
             last_working_url: Some("http://192.168.1.50:8000".into()),
             node_id: None,
             hub_url: None,

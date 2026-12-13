@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-start-group-screen-share"
+description = "Enables the start_group_screen_share command without any pre-configured scope."
+commands.allow = ["start_group_screen_share"]
+
+[[permission]]
+identifier = "deny-start-group-screen-share"
+description = "Denies the start_group_screen_share command without any pre-configured scope."
+commands.deny = ["start_group_screen_share"]

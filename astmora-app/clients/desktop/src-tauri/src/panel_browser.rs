@@ -694,12 +694,13 @@ fn is_allowed_workbench_host(url: &Url) -> bool {
     if scheme != "http" {
         return false;
     }
+    if matches!(host, "localhost" | "127.0.0.1") && url.port().is_some() {
+        return true;
+    }
     if !matches!(url.port(), Some(3000) | Some(3012)) {
         return false;
     }
-    host == "localhost"
-        || host == "127.0.0.1"
-        || host.starts_with("10.")
+    host.starts_with("10.")
         || host.starts_with("192.168.")
         || is_rfc1918_172(host)
 }

@@ -40,8 +40,15 @@ fn is_trusted_pet_origin(url: &Url) -> bool {
     scheme == "http" && host == "localhost" && url.port() == Some(3000)
 }
 
+fn is_trusted_main_live_origin(url: &Url) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+        && url.port().is_some()
+}
+
 fn trusted_page(label: &str, url: &Url) -> bool {
-    is_trusted_pet_origin(url)
+    let origin_ok = is_trusted_pet_origin(url) || (label == "main" && is_trusted_main_live_origin(url));
+    origin_ok
         && url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()

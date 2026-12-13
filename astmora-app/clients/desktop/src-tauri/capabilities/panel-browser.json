@@ -3,6 +3,9 @@
   "identifier": "desktop-panel-browser",
   "description": "Only the hosted workbench may place a site view inside the navigation panel",
   "local": true,
-  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
+  },
+  "webviews": ["main"],
   "permissions": ["allow-desktop-panel-browser"]
 }

@@ -22,7 +22,7 @@ pub struct WebAccessConfig {
     pub enabled: bool,
     #[serde(default = "default_web_access_port")]
     pub port: u16,
-    /// When enabled, bind `0.0.0.0` (LAN / MoraLink + localhost) instead of `127.0.0.1` only.
+    /// When enabled, bind `0.0.0.0` (LAN / Mesh + localhost) instead of `127.0.0.1` only.
     #[serde(default = "default_true")]
     pub allow_lan: bool,
     #[serde(default)]
@@ -597,6 +597,59 @@ fn local_server_data_dir() -> PathBuf {
     PathBuf::from(".data")
 }
 
+#[cfg(windows)]
+fn try_start_windows_system_server_task(local_url: &str, bind_addr: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SYSTEM_TASK_NAME: &str = "AstmoraServer-System";
+
+    if std::env::var("ASTMORA_ROOT")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if !matches!(bind_addr, "127.0.0.1:8000" | "localhost:8000") {
+        return false;
+    }
+
+    let exists = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", SYSTEM_TASK_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !exists {
+        return false;
+    }
+
+    let started = Command::new("schtasks.exe")
+        .args(["/Run", "/TN", SYSTEM_TASK_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !started {
+        return false;
+    }
+
+    // Wait for the SYSTEM Session-0 broker to spawn the Session-1 worker and bind :8000
+    // so Desktop does not race to spawn a non-SYSTEM child process that blocks UAC/LockScreen input.
+    for _ in 0..64 {
+        if is_local_port_open(local_url) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(125));
+    }
+    false
+}
+
 fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Child> {
     let bind_addr = local_url
         .strip_prefix("http://")
@@ -605,6 +658,10 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Ch
         .split('/')
         .next()
         .unwrap_or("127.0.0.1:8000");
+    #[cfg(windows)]
+    if try_start_windows_system_server_task(local_url, bind_addr) {
+        return None;
+    }
     let bin_name = if cfg!(windows) {
         "astmora-server.exe"
     } else {

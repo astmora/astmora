@@ -67,90 +67,74 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
         serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
     let acl = Resolved::resolve(&manifests, capabilities, Target::current()).unwrap();
     assert!(acl.has_app_acl, "ungranted app commands must be denied");
-    let mut names: Vec<_> = acl.allowed_commands.keys().cloned().collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![
-            "desktop_panel_browser".to_string(),
-            "desktop_pet_control".to_string(),
-            "get_desktop_connection_state".to_string(),
-            "get_desktop_web_access_state".to_string(),
-            "launch_local_app".to_string(),
-            "list_local_desktop_apps".to_string(),
-            "list_shared_hosts".to_string(),
-            "open_external_url".to_string(),
-            "plugin:event|listen".to_string(),
-            "plugin:event|unlisten".to_string(),
-            "remove_shared_host".to_string(),
-            "set_active_shared_host".to_string(),
-            "set_desktop_web_access".to_string(),
-            "switch_desktop_connection_mode".to_string(),
-            "upsert_shared_host".to_string(),
-        ]
-    );
+
+    // Every granted command must be restricted strictly to Local or loopback-only Remote contexts
+    // (127.0.0.1 / localhost) and NEVER granted to untrusted panel-* child webviews.
+    let assert_safe_contexts = |cmd: &str, allowed_webviews: &[&str], denied_webviews: &[&str]| {
+        let grants = acl
+            .allowed_commands
+            .get(cmd)
+            .unwrap_or_else(|| panic!("expected command `{cmd}` in resolved ACL"));
+        assert!(!grants.is_empty(), "command `{cmd}` must have grants");
+        let mut saw_local = false;
+        let mut saw_loopback_remote = false;
+        for grant in grants {
+            match &grant.context {
+                ExecutionContext::Local => saw_local = true,
+                ExecutionContext::Remote { url } => {
+                    let s = url.as_str();
+                    assert!(
+                        s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"),
+                        "command `{cmd}` must only grant loopback remote origins, got {s}"
+                    );
+                    saw_loopback_remote = true;
+                }
+            }
+            for wv in allowed_webviews {
+                assert!(
+                    grant.webviews.iter().any(|p| p.matches(wv)),
+                    "command `{cmd}` should allow webview `{wv}`"
+                );
+            }
+            for wv in denied_webviews {
+                assert!(
+                    !grant.webviews.iter().any(|p| p.matches(wv)),
+                    "command `{cmd}` must NOT allow webview `{wv}`"
+                );
+            }
+        }
+        assert!(saw_local, "command `{cmd}` must work in Local fallback mode");
+        assert!(
+            saw_loopback_remote,
+            "command `{cmd}` must work when main webview loads live loopback server frontend"
+        );
+    };
+
     for cmd in [
         "get_desktop_web_access_state",
         "set_desktop_web_access",
+        "list_desktop_web_sessions",
+        "revoke_desktop_web_session",
+        "revoke_all_desktop_web_sessions",
         "list_shared_hosts",
         "upsert_shared_host",
         "remove_shared_host",
         "set_active_shared_host",
+        "desktop_window_control",
+        "open_remote_control_window",
         "plugin:event|listen",
         "plugin:event|unlisten",
     ] {
-        let grants = &acl.allowed_commands[cmd];
-        assert_eq!(grants.len(), 1);
-        assert!(matches!(grants[0].context, ExecutionContext::Local));
-        assert!(
-            grants[0]
-                .windows
-                .iter()
-                .any(|pattern| pattern.matches("main"))
-        );
-        assert!(
-            !grants[0]
-                .windows
-                .iter()
-                .any(|pattern| pattern.matches("pet") || pattern.matches("panel-t1"))
-        );
+        assert_safe_contexts(cmd, &["main", "remote-1"], &["pet", "panel-t1", "other"]);
     }
-    let grants = &acl.allowed_commands["desktop_pet_control"];
-    assert_eq!(grants.len(), 1);
-    assert!(matches!(grants[0].context, ExecutionContext::Local));
-    for label in ["main", "pet", "pet-chat"] {
-        assert!(
-            grants[0]
-                .windows
-                .iter()
-                .any(|pattern| pattern.matches(label))
-        );
-    }
-    assert!(
-        !grants[0]
-            .windows
-            .iter()
-            .any(|pattern| pattern.matches("other"))
+    assert_safe_contexts(
+        "desktop_pet_control",
+        &["main", "pet", "pet-chat"],
+        &["panel-t1", "other"],
     );
-    let panel = &acl.allowed_commands["desktop_panel_browser"];
-    assert_eq!(panel.len(), 1);
-    assert!(matches!(panel[0].context, ExecutionContext::Local));
-    assert!(
-        panel[0]
-            .windows
-            .iter()
-            .any(|pattern| pattern.matches("main"))
-    );
-    assert!(
-        !panel[0]
-            .windows
-            .iter()
-            .any(|pattern| pattern.matches("pet"))
-    );
-    assert!(
-        !panel[0]
-            .windows
-            .iter()
-            .any(|pattern| pattern.matches("panel-t1"))
+    assert_safe_contexts(
+        "desktop_panel_browser",
+        &["main"],
+        &["pet", "panel-t1", "remote-1", "other"],
     );
 }

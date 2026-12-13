@@ -3,6 +3,9 @@
   "identifier": "desktop-pet",
   "description": "Only the hosted workbench and cow page may use the bounded pet controller",
   "local": true,
-  "windows": ["main", "pet", "pet-chat"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
+  },
+  "webviews": ["main", "pet", "pet-chat"],
   "permissions": ["allow-desktop-pet-control"]
 }

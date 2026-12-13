@@ -30,6 +30,7 @@ Section "Astmora Desktop + Local Server + CLI" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
 
+  nsExec::ExecToLog 'schtasks /End /TN AstmoraServer-System'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora-desktop.exe'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora-server.exe'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora.exe'
@@ -53,9 +54,14 @@ Section "Astmora Desktop + Local Server + CLI" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "Publisher" "Astmora"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Astmora" "DisplayIcon" "$INSTDIR\icon.ico"
+
+  ; If the SYSTEM Session-0 service task is installed, restart it before Desktop launches
+  ; so astmora.exe keeps SYSTEM integrity across Lock Screen / UAC.
+  nsExec::ExecToLog 'cmd /C schtasks /Query /TN AstmoraServer-System >nul 2>&1 && schtasks /Run /TN AstmoraServer-System'
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog 'schtasks /End /TN AstmoraServer-System'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora-desktop.exe'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora-server.exe'
   nsExec::ExecToLog 'taskkill /F /T /IM astmora.exe'

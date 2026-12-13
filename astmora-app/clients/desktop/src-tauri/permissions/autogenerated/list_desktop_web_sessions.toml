@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-desktop-web-sessions"
+description = "Enables the list_desktop_web_sessions command without any pre-configured scope."
+commands.allow = ["list_desktop_web_sessions"]
+
+[[permission]]
+identifier = "deny-list-desktop-web-sessions"
+description = "Denies the list_desktop_web_sessions command without any pre-configured scope."
+commands.deny = ["list_desktop_web_sessions"]

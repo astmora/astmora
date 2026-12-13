@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-request-group-screen-keyframe"
+description = "Enables the request_group_screen_keyframe command without any pre-configured scope."
+commands.allow = ["request_group_screen_keyframe"]
+
+[[permission]]
+identifier = "deny-request-group-screen-keyframe"
+description = "Denies the request_group_screen_keyframe command without any pre-configured scope."
+commands.deny = ["request_group_screen_keyframe"]

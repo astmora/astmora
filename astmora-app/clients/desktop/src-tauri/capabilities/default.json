@@ -3,7 +3,10 @@
   "identifier": "default",
   "description": "Main workbench window permissions for dual-mode connection and local node bridge",
   "local": true,
-  "windows": ["main", "remote-*"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
+  },
+  "webviews": ["main", "remote-*"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -20,6 +23,10 @@
     "allow-desktop-window-control",
     "allow-open-remote-control-window",
     "allow-resize-remote-control-window",
+    "allow-list-group-screen-displays",
+    "allow-start-group-screen-share",
+    "allow-stop-group-screen-share",
+    "allow-request-group-screen-keyframe",
     "allow-read-clipboard-text",
     "allow-write-clipboard-text",
     "allow-desktop-notify",
@@ -38,6 +45,9 @@
     "allow-set-active-shared-host",
     "allow-get-desktop-web-access-state",
     "allow-set-desktop-web-access",
+    "allow-list-desktop-web-sessions",
+    "allow-revoke-desktop-web-session",
+    "allow-revoke-all-desktop-web-sessions",
     "allow-list-local-desktop-apps",
     "allow-launch-local-app",
     "allow-open-external-url"

@@ -42,13 +42,33 @@ pub struct DesktopWebAccessStateView {
     pub allow_lan: bool,
     pub require_token: bool,
     pub access_token: String,
+    pub session_ttl_secs: u64,
+    pub active_sessions_count: usize,
     pub bind_address: String,
     pub backend_base_url: String,
     pub urls: Vec<String>,
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DesktopWebSessionView {
+    pub id: String,
+    pub ip: String,
+    pub device_label: String,
+    #[serde(default)]
+    pub user_agent: String,
+    pub auth_mode: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub is_local_desktop: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SetWebAccessInput {
     pub enabled: bool,
     #[serde(default)]
@@ -59,6 +79,8 @@ pub struct SetWebAccessInput {
     pub require_token: Option<bool>,
     #[serde(default)]
     pub access_token: Option<String>,
+    #[serde(default)]
+    pub session_ttl_secs: Option<u64>,
     #[serde(default)]
     pub regenerate_token: bool,
 }
@@ -204,9 +226,15 @@ impl DesktopWebAccess {
         }
     }
 
-    /// Start the Web Access listener only when explicitly enabled in persisted profile.
+    /// Start the Web Access listener only when explicitly enabled in persisted profile
+    /// AND not already managed by a local `astmora` server's `/api/web-access`.
     /// By default `config.enabled == false`, so no Web port is opened on startup.
     pub async fn apply_on_startup(&self, app: AppHandle, backend_url: BackendUrlFn) {
+        let base = backend_url();
+        if fetch_server_web_access(&base).await.is_some() {
+            // Local `astmora` server is the single owner of Web Access; never double-bind :3000.
+            return;
+        }
         let cfg = {
             let guard = self.inner.lock().await;
             guard.config.clone()
@@ -319,6 +347,17 @@ impl DesktopWebAccess {
         Ok(build_state_view(&guard, backend_url()))
     }
 
+    pub async fn shutdown_async(&self) {
+        let prev = {
+            let mut guard = self.inner.lock().await;
+            guard.config.enabled = false;
+            guard.running.take()
+        };
+        if let Some(prev) = prev {
+            stop_running_server(prev).await;
+        }
+    }
+
     /// Best-effort synchronous shutdown for app exit / Drop.
     pub fn shutdown_blocking(&self) {
         if let Ok(mut guard) = self.inner.try_lock() {
@@ -388,6 +427,8 @@ fn build_state_view(
         allow_lan: inner.config.allow_lan,
         require_token: inner.config.require_token,
         access_token: inner.config.access_token.clone(),
+        session_ttl_secs: 0,
+        active_sessions_count: 0,
         bind_address,
         backend_base_url,
         urls,
@@ -954,6 +995,262 @@ fn render_unlock_page(error: Option<&str>) -> String {
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct ServerWebAccessViewPayload {
+    enabled: bool,
+    running: bool,
+    port: u16,
+    allow_lan: bool,
+    require_token: bool,
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    session_ttl_secs: u64,
+    #[serde(default)]
+    active_sessions_count: usize,
+    #[serde(default)]
+    bind_address: String,
+    #[serde(default)]
+    urls: Vec<String>,
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
+impl ServerWebAccessViewPayload {
+    fn into_desktop_view(self, backend_base_url: String) -> DesktopWebAccessStateView {
+        DesktopWebAccessStateView {
+            enabled: self.enabled,
+            running: self.running,
+            port: self.port,
+            allow_lan: self.allow_lan,
+            require_token: self.require_token,
+            access_token: self.access_token,
+            session_ttl_secs: self.session_ttl_secs,
+            active_sessions_count: self.active_sessions_count,
+            bind_address: self.bind_address,
+            backend_base_url,
+            urls: self.urls,
+            last_error: self.last_error,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerWebSessionsPayload {
+    #[serde(default)]
+    sessions: Vec<DesktopWebSessionView>,
+}
+
+pub fn is_loopback_http_url(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+fn loopback_http_client(timeout_ms: u64) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+        .ok()
+}
+
+pub async fn fetch_server_web_access(backend_base_url: &str) -> Option<DesktopWebAccessStateView> {
+    let base = backend_base_url.trim().trim_end_matches('/');
+    if !is_loopback_http_url(base) {
+        return None;
+    }
+    let client = loopback_http_client(1500)?;
+    let resp = client.get(format!("{base}/api/web-access")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let payload: ServerWebAccessViewPayload = resp.json().await.ok()?;
+    Some(payload.into_desktop_view(base.to_owned()))
+}
+
+async fn update_server_web_access(
+    backend_base_url: &str,
+    input: &SetWebAccessInput,
+) -> Result<Option<DesktopWebAccessStateView>, String> {
+    let base = backend_base_url.trim().trim_end_matches('/');
+    if !is_loopback_http_url(base) {
+        return Ok(None);
+    }
+    let Some(client) = loopback_http_client(3000) else {
+        return Ok(None);
+    };
+    let resp = match client
+        .put(format!("{base}/api/web-access"))
+        .json(input)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    if resp.status() == reqwest::StatusCode::NOT_FOUND
+        || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(msg) = val
+                .get("error")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+            {
+                return Err(msg.to_owned());
+            }
+        }
+        return Err(format!("服务端更新 Web 访问失败（HTTP {status}）"));
+    }
+    let payload: ServerWebAccessViewPayload = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析服务端 Web 访问状态失败：{e}"))?;
+    Ok(Some(payload.into_desktop_view(base.to_owned())))
+}
+
+/// Resolve the live local Web UI URL served by `astmora` server (single frontend
+/// source of truth). Returns `None` when disabled, forced embedded, or not yet reachable so the
+/// desktop shell seamlessly stays on its bundled fallback.
+pub async fn resolve_live_workbench_url(backend_base_url: &str) -> Option<tauri::Url> {
+    if matches!(
+        std::env::var("ASTMORA_DESKTOP_FORCE_EMBEDDED")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    ) {
+        return None;
+    }
+    let view = fetch_server_web_access(backend_base_url).await?;
+    if !view.running || view.port == 0 {
+        return None;
+    }
+    let probe_url = format!("http://127.0.0.1:{}/", view.port);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(600))
+        .build()
+        .ok()?;
+    let probe = client.get(&probe_url).send().await.ok()?;
+    let status = probe.status();
+    if !(status.is_success() || status == reqwest::StatusCode::UNAUTHORIZED) {
+        return None;
+    }
+    let target = if view.require_token && !view.access_token.is_empty() {
+        let encoded = crate::percent_encode_query(&view.access_token);
+        format!("http://127.0.0.1:{}/?token={encoded}&desktop=1", view.port)
+    } else {
+        format!("http://127.0.0.1:{}/?desktop=1", view.port)
+    };
+    tauri::Url::parse(&target).ok()
+}
+
+#[tauri::command]
+pub async fn list_desktop_web_sessions(
+    webview: Webview,
+    bridge: tauri::State<'_, DesktopNodeBridge>,
+) -> Result<Vec<DesktopWebSessionView>, String> {
+    ensure_main_webview(&webview)?;
+    let base = bridge.active_base_url();
+    let trimmed = base.trim().trim_end_matches('/');
+    if !is_loopback_http_url(trimmed) {
+        return Ok(Vec::new());
+    }
+    let Some(client) = loopback_http_client(2000) else {
+        return Ok(Vec::new());
+    };
+    let resp = client
+        .get(format!("{trimmed}/api/web-access/sessions"))
+        .send()
+        .await
+        .map_err(|e| format!("读取 Web 浏览器会话失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let payload: ServerWebSessionsPayload = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 Web 浏览器会话失败：{e}"))?;
+    Ok(payload.sessions)
+}
+
+#[tauri::command]
+pub async fn revoke_desktop_web_session(
+    webview: Webview,
+    bridge: tauri::State<'_, DesktopNodeBridge>,
+    session_id: String,
+) -> Result<Vec<DesktopWebSessionView>, String> {
+    ensure_main_webview(&webview)?;
+    let clean_id = session_id.trim();
+    if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains("..") {
+        return Err("无效的会话 ID".into());
+    }
+    let base = bridge.active_base_url();
+    let trimmed = base.trim().trim_end_matches('/');
+    if !is_loopback_http_url(trimmed) {
+        return Err("仅支持在连接本机服务时下线浏览器会话".into());
+    }
+    let client = loopback_http_client(3000).ok_or_else(|| "无法创建本机 HTTP 客户端".to_owned())?;
+    let resp = client
+        .delete(format!(
+            "{trimmed}/api/web-access/sessions/{}",
+            crate::percent_encode_query(clean_id)
+        ))
+        .send()
+        .await
+        .map_err(|e| format!("下线浏览器会话失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("服务端拒绝下线请求（HTTP {}）", resp.status()));
+    }
+    let payload: ServerWebSessionsPayload = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析下线结果失败：{e}"))?;
+    Ok(payload.sessions)
+}
+
+#[tauri::command]
+pub async fn revoke_all_desktop_web_sessions(
+    webview: Webview,
+    bridge: tauri::State<'_, DesktopNodeBridge>,
+) -> Result<Vec<DesktopWebSessionView>, String> {
+    ensure_main_webview(&webview)?;
+    let base = bridge.active_base_url();
+    let trimmed = base.trim().trim_end_matches('/');
+    if !is_loopback_http_url(trimmed) {
+        return Err("仅支持在连接本机服务时批量下线浏览器会话".into());
+    }
+    let client = loopback_http_client(3000).ok_or_else(|| "无法创建本机 HTTP 客户端".to_owned())?;
+    let resp = client
+        .delete(format!("{trimmed}/api/web-access/sessions"))
+        .send()
+        .await
+        .map_err(|e| format!("批量下线浏览器会话失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("服务端拒绝批量下线请求（HTTP {}）", resp.status()));
+    }
+    let payload: ServerWebSessionsPayload = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析批量下线结果失败：{e}"))?;
+    Ok(payload.sessions)
+}
+
 fn ensure_main_webview(webview: &Webview) -> Result<(), String> {
     if webview.label() != "main" {
         return Err("仅原生主窗口允许控制 Web 访问".into());
@@ -968,7 +1265,11 @@ pub async fn get_desktop_web_access_state(
     web_access: tauri::State<'_, DesktopWebAccess>,
 ) -> Result<DesktopWebAccessStateView, String> {
     ensure_main_webview(&webview)?;
-    Ok(web_access.state_view(bridge.active_base_url()).await)
+    let active_base = bridge.active_base_url();
+    if let Some(server_view) = fetch_server_web_access(&active_base).await {
+        return Ok(server_view);
+    }
+    Ok(web_access.state_view(active_base).await)
 }
 
 #[tauri::command]
@@ -980,6 +1281,21 @@ pub async fn set_desktop_web_access(
     input: SetWebAccessInput,
 ) -> Result<DesktopWebAccessStateView, String> {
     ensure_main_webview(&webview)?;
+    let active_base = bridge.active_base_url();
+    if let Some(server_view) = update_server_web_access(&active_base, &input).await? {
+        // Server is the single owner of Web Access: shut down any legacy in-process desktop
+        // listener and keep desktop-profile `web_access.enabled = false` so they never collide.
+        web_access.shutdown_async().await;
+        let mut profile_cfg = bridge.web_access_config();
+        profile_cfg.enabled = false;
+        profile_cfg.port = server_view.port;
+        profile_cfg.allow_lan = server_view.allow_lan;
+        profile_cfg.require_token = server_view.require_token;
+        profile_cfg.access_token = server_view.access_token.clone();
+        let _ = bridge.save_web_access_config(profile_cfg);
+        return Ok(server_view);
+    }
+
     let current = bridge.web_access_config();
     let next_token = if input.regenerate_token {
         generate_access_token()
@@ -1299,5 +1615,163 @@ mod tests {
 
         mgr.shutdown_blocking();
         backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn delegates_to_local_server_web_access_and_resolves_live_workbench_url() {
+        use axum::routing::get;
+        use std::sync::Arc;
+        use tokio::sync::Mutex as TokioMutex;
+
+        // Spawn a tiny mock web UI listener representing server :3000.
+        let web_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web_listener.local_addr().unwrap().port();
+        let web_app = Router::new().route("/", get(|| async { "<!doctype html>LIVE-WEB" }));
+        let web_task = tokio::spawn(async move {
+            let _ = axum::serve(web_listener, web_app).await;
+        });
+
+        #[derive(Clone)]
+        struct MockState {
+            enabled: bool,
+            port: u16,
+            allow_lan: bool,
+            require_token: bool,
+            access_token: String,
+        }
+
+        let state = Arc::new(TokioMutex::new(MockState {
+            enabled: true,
+            port: web_port,
+            allow_lan: true,
+            require_token: false,
+            access_token: String::new(),
+        }));
+
+        let api_app = Router::new().route(
+            "/api/web-access",
+            get({
+                let st = state.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        let s = st.lock().await;
+                        axum::Json(serde_json::json!({
+                            "enabled": s.enabled,
+                            "running": s.enabled,
+                            "port": s.port,
+                            "allow_lan": s.allow_lan,
+                            "require_token": s.require_token,
+                            "access_token": s.access_token,
+                            "bind_address": format!("0.0.0.0:{}", s.port),
+                            "urls": [format!("http://127.0.0.1:{}", s.port)],
+                            "last_error": null
+                        }))
+                    }
+                }
+            })
+            .put({
+                let st = state.clone();
+                move |axum::Json(input): axum::Json<SetWebAccessInput>| {
+                    let st = st.clone();
+                    async move {
+                        let mut s = st.lock().await;
+                        s.enabled = input.enabled;
+                        if let Some(p) = input.port {
+                            s.port = p;
+                        }
+                        if let Some(lan) = input.allow_lan {
+                            s.allow_lan = lan;
+                        }
+                        if let Some(req_tok) = input.require_token {
+                            s.require_token = req_tok;
+                        }
+                        if let Some(tok) = input.access_token {
+                            s.access_token = tok;
+                        }
+                        axum::Json(serde_json::json!({
+                            "enabled": s.enabled,
+                            "running": s.enabled,
+                            "port": s.port,
+                            "allow_lan": s.allow_lan,
+                            "require_token": s.require_token,
+                            "access_token": s.access_token,
+                            "bind_address": format!("0.0.0.0:{}", s.port),
+                            "urls": if s.enabled { vec![format!("http://127.0.0.1:{}", s.port)] } else { vec![] },
+                            "last_error": null
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_task = tokio::spawn(async move {
+            let _ = axum::serve(api_listener, api_app).await;
+        });
+        let base = format!("http://{api_addr}");
+
+        // 1. Live state read & live URL resolution (no token).
+        let view = fetch_server_web_access(&base).await.expect("server view");
+        assert!(view.running);
+        assert_eq!(view.port, web_port);
+        assert_eq!(view.backend_base_url, base);
+        let live_url = resolve_live_workbench_url(&base)
+            .await
+            .expect("live workbench url");
+        assert_eq!(live_url.as_str(), format!("http://127.0.0.1:{web_port}/?desktop=1"));
+
+        // 2. Enabling token gate via unified update appends unlock token query.
+        let updated = update_server_web_access(
+            &base,
+            &SetWebAccessInput {
+                enabled: true,
+                port: Some(web_port),
+                allow_lan: Some(false),
+                require_token: Some(true),
+                access_token: Some("tok-live-99".into()),
+                session_ttl_secs: Some(86400),
+                regenerate_token: false,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("updated view");
+        assert!(updated.require_token);
+        assert_eq!(updated.access_token, "tok-live-99");
+        let tok_url = resolve_live_workbench_url(&base)
+            .await
+            .expect("token-gated live url");
+        assert_eq!(
+            tok_url.as_str(),
+            format!("http://127.0.0.1:{web_port}/?token=tok-live-99&desktop=1")
+        );
+
+        // 3. Disabling Web Access turns off live URL so desktop falls back to embedded dist.
+        let disabled = update_server_web_access(
+            &base,
+            &SetWebAccessInput {
+                enabled: false,
+                port: None,
+                allow_lan: None,
+                require_token: None,
+                access_token: None,
+                session_ttl_secs: None,
+                regenerate_token: false,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("disabled view");
+        assert!(!disabled.running);
+        assert!(resolve_live_workbench_url(&base).await.is_none());
+
+        // 4. Remote non-loopback URLs never trigger local delegation.
+        assert!(!is_loopback_http_url("http://192.168.31.110:8000"));
+        assert!(fetch_server_web_access("http://192.168.31.110:8000").await.is_none());
+
+        api_task.abort();
+        web_task.abort();
     }
 }

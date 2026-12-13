@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-revoke-desktop-web-session"
+description = "Enables the revoke_desktop_web_session command without any pre-configured scope."
+commands.allow = ["revoke_desktop_web_session"]
+
+[[permission]]
+identifier = "deny-revoke-desktop-web-session"
+description = "Denies the revoke_desktop_web_session command without any pre-configured scope."
+commands.deny = ["revoke_desktop_web_session"]

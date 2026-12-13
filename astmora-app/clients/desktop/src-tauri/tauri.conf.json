@@ -24,6 +24,7 @@
       }
     ],
     "security": {
+      "dangerousDisableAssetCspModification": ["script-src", "style-src"],
       "csp": "default-src 'self' tauri: asset: data: blob: http: https:; connect-src 'self' ipc: http://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost http: https: ws: wss:; frame-src 'self' data: blob: http: https: asset:; img-src 'self' data: blob: http: https: asset:; style-src 'self' 'unsafe-inline' http: https:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: asset:; font-src 'self' data: blob: http: https:; worker-src 'self' blob: data:"
     }
   },
