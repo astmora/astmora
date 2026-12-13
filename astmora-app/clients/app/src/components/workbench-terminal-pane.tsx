@@ -354,7 +354,7 @@ function TerminalSessionSurface({
       {status === 'unavailable' && (
         <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-panel/60 px-3 py-1.5 text-xs text-muted-foreground">
           <span className="min-w-0 truncate">
-            终端后端已构建完成，重启 server 服务后点击「重连」即可交互
+            终端功能尚未开放，敬请期待
           </span>
           <button
             type="button"
