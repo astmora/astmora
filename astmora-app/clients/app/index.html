@@ -10,6 +10,7 @@
         var theme = localStorage.getItem('astmora-theme') || 'system'
         var dark =
           theme !== 'light' &&
+          theme !== 'ivory' &&
           (theme !== 'system' || matchMedia('(prefers-color-scheme: dark)').matches)
         if (dark) document.documentElement.classList.add('dark')
         document.documentElement.dataset.theme = theme

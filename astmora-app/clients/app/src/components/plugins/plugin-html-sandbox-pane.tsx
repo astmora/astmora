@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   AlertTriangle,
@@ -11,14 +11,33 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
-import { fetchPluginUiBundle } from '@/components/plugins/api'
+import {
+  callPluginRpc,
+  fetchPluginUiBundle,
+  type PluginsListResponse,
+} from '@/components/plugins/api'
 import { toggleGlobalCopilotDrawer, useGlobalUiDockState } from '@/lib/global-ui-dock'
 import { registerPageContextOverride } from '@/lib/page-context'
 import {
+  dispatchOpenPluginPanel,
+  dispatchPluginChatCompose,
+} from '@/lib/plugin-contributions'
+import {
   buildSandboxedPluginHtml,
   isBridgeMethodAllowed,
+  readHostScriptNonce,
   readWorkbenchThemeSnapshot,
+  type PluginWorkbenchContextSnapshot,
 } from '@/lib/plugin-html-bridge'
+import {
+  executePluginCommandById,
+  subscribePluginRealtimeEvents,
+} from '@/lib/plugin-runtime-host'
+import {
+  registerStatusBarItem,
+  unregisterStatusBarItem,
+  type StatusBarTone,
+} from '@/lib/status-bar'
 import { apiUrl } from '@/server-base'
 import { useTheme } from '@/theme'
 
@@ -78,6 +97,9 @@ export function PluginHtmlSandboxPane({
   pluginId,
   title,
   version = '1.0.0',
+  htmlEntry,
+  compact = false,
+  workbenchContext,
   appChrome = true,
   hidden = false,
   canEdit = false,
@@ -85,10 +107,15 @@ export function PluginHtmlSandboxPane({
   appIcon,
   onEdit,
   onOpenSettings,
+  onInsertContext,
+  onSendPrompt,
 }: {
   pluginId: string
   title: string
   version?: string
+  htmlEntry?: string
+  compact?: boolean
+  workbenchContext?: PluginWorkbenchContextSnapshot
   appChrome?: boolean
   hidden?: boolean
   canEdit?: boolean
@@ -96,11 +123,15 @@ export function PluginHtmlSandboxPane({
   appIcon?: ReactNode
   onEdit?: () => void
   onOpenSettings?: () => void
+  onInsertContext?: (text: string) => void
+  onSendPrompt?: (text: string) => void
 }) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { theme } = useTheme()
   const { copilotOpen } = useGlobalUiDockState()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const dynamicStatusBarIdsRef = useRef<Set<string>>(new Set())
   const [reloadSeq, setReloadSeq] = useState(0)
   const [channelToken, setChannelToken] = useState(() => makeChannelToken())
   const [themeSnap, setThemeSnap] = useState(() => readWorkbenchThemeSnapshot())
@@ -110,20 +141,38 @@ export function PluginHtmlSandboxPane({
     details?: Record<string, string>
   } | null>(null)
 
+  const resolvedContext = useMemo<PluginWorkbenchContextSnapshot>(
+    () => workbenchContext ?? { surface: compact ? 'workbench_panel' : 'page' },
+    [compact, workbenchContext],
+  )
+  const resolvedContextRef = useRef(resolvedContext)
+  resolvedContextRef.current = resolvedContext
+
   const bundleQuery = useQuery({
-    queryKey: ['plugin-ui-bundle', pluginId],
-    queryFn: () => fetchPluginUiBundle(pluginId),
+    queryKey: ['plugin-ui-bundle', pluginId, htmlEntry ?? ''],
+    queryFn: () => fetchPluginUiBundle(pluginId, htmlEntry),
     staleTime: 15_000,
     retry: false,
   })
 
   const bundle = bundleQuery.data
 
-  // Rotate channel token whenever plugin or explicit reload changes
+  // Clean up any dynamic status-bar items registered by this sandbox on unmount/switch
+  useEffect(() => {
+    const owned = dynamicStatusBarIdsRef.current
+    return () => {
+      for (const slotId of owned) {
+        unregisterStatusBarItem(slotId)
+      }
+      owned.clear()
+    }
+  }, [pluginId, htmlEntry])
+
+  // Rotate channel token whenever plugin, entry, or explicit reload changes
   useEffect(() => {
     setChannelToken(makeChannelToken())
     setPluginPageCtx(null)
-  }, [pluginId, reloadSeq])
+  }, [pluginId, htmlEntry, reloadSeq])
 
   // Track workbench theme changes and live-push to sandboxed iframe
   useEffect(() => {
@@ -154,6 +203,37 @@ export function PluginHtmlSandboxPane({
     }
   }, [channelToken, theme])
 
+  // Live-push active workbench context (agentId, sessionId, workspace, activeFilePath) to sandbox
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow
+    if (!win) return
+    win.postMessage(
+      {
+        __astmoraPluginEvent: 'context:changed',
+        token: channelToken,
+        payload: resolvedContext,
+      },
+      '*',
+    )
+  }, [channelToken, resolvedContext])
+
+  // Forward plugin-scoped realtime SSE events (data changes, custom events, runtime changes)
+  useEffect(() => {
+    return subscribePluginRealtimeEvents((ev) => {
+      if (ev.plugin_id !== pluginId) return
+      const win = iframeRef.current?.contentWindow
+      if (!win) return
+      win.postMessage(
+        {
+          __astmoraPluginEvent: ev.event_type,
+          token: channelToken,
+          payload: ev.payload,
+        },
+        '*',
+      )
+    })
+  }, [channelToken, pluginId])
+
   // Auto-dismiss transient toast banner
   useEffect(() => {
     if (!toast) return
@@ -163,13 +243,13 @@ export function PluginHtmlSandboxPane({
 
   // Register live page context so Global AI Copilot drawer understands active HTML plugin state
   useEffect(() => {
-    if (hidden) return
+    if (hidden || compact) return
     return registerPageContextOverride(`plugin-html:${pluginId}`, {
       title,
       subtitle: pluginPageCtx?.subtitle || 'HTML 沙箱插件应用',
       details: pluginPageCtx?.details,
     })
-  }, [hidden, pluginId, pluginPageCtx, title])
+  }, [compact, hidden, pluginId, pluginPageCtx, title])
 
   const wrappedHtml = useMemo(() => {
     if (!bundle) return ''
@@ -180,8 +260,10 @@ export function PluginHtmlSandboxPane({
       channelToken,
       bridgeScopes: bundle.bridge_scopes,
       theme: themeSnap,
+      context: resolvedContextRef.current,
+      scriptNonce: readHostScriptNonce(),
     })
-    // Initial theme is baked on bundle/token generation; subsequent theme changes push via postMessage
+    // Initial theme & context are baked on bundle/token generation; updates push via postMessage
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bundle, channelToken, pluginId, title, version])
 
@@ -203,6 +285,8 @@ export function PluginHtmlSandboxPane({
           }
         case 'theme.get':
           return readWorkbenchThemeSnapshot()
+        case 'context.get':
+          return resolvedContextRef.current
         case 'ui.toast': {
           const message = typeof params.message === 'string' ? params.message.trim() : ''
           const toneRaw = typeof params.tone === 'string' ? params.tone : 'info'
@@ -253,6 +337,186 @@ export function PluginHtmlSandboxPane({
             return { ok: true }
           }
           throw new BridgeHttpError(`不支持的目标路由: ${route}`, 400)
+        }
+        case 'ui.openPanel': {
+          const panelId = typeof params.panelId === 'string' ? params.panelId.trim() : ''
+          const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+          const targetPanel =
+            panelId ||
+            cached?.plugins
+              ?.find((p) => p.manifest.id === pluginId)
+              ?.manifest.contributes?.workbench_panels?.[0]?.id ||
+            ''
+          if (!targetPanel) {
+            throw new BridgeHttpError('未找到可打开的工作台面板', 404)
+          }
+          if (window.location.pathname !== '/') {
+            await navigate({ to: '/', search: { agent: '', window: '' } })
+            window.requestAnimationFrame(() => dispatchOpenPluginPanel(pluginId, targetPanel))
+          } else {
+            dispatchOpenPluginPanel(pluginId, targetPanel)
+          }
+          return { ok: true, panelId: targetPanel }
+        }
+        case 'commands.execute': {
+          const commandId = typeof params.commandId === 'string' ? params.commandId.trim() : ''
+          if (!commandId) throw new BridgeHttpError('commands.execute requires commandId', 400)
+          const args = typeof params.args === 'string' ? params.args : ''
+          const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+          await executePluginCommandById(pluginId, commandId, {
+            navigate: (opts) => navigate(opts as never),
+            plugins: cached?.plugins,
+            args,
+            onInsertPrompt: onInsertContext,
+            onSendPrompt: onSendPrompt,
+          })
+          return { ok: true }
+        }
+        case 'rpc.call': {
+          const rpcMethod = typeof params.method === 'string' ? params.method.trim() : ''
+          if (!rpcMethod) throw new BridgeHttpError('rpc.call requires method', 400)
+          const rpcParams =
+            params.params && typeof params.params === 'object' && !Array.isArray(params.params)
+              ? (params.params as Record<string, unknown>)
+              : {}
+          return callPluginRpc(pluginId, rpcMethod, rpcParams)
+        }
+        case 'chat.insertContext': {
+          const text = typeof params.text === 'string' ? params.text.trim() : ''
+          if (!text) throw new BridgeHttpError('chat.insertContext requires text', 400)
+          if (onInsertContext) {
+            onInsertContext(text)
+          } else {
+            dispatchPluginChatCompose('insert', text)
+          }
+          return { ok: true }
+        }
+        case 'chat.send': {
+          const text = typeof params.text === 'string' ? params.text.trim() : ''
+          if (!text) throw new BridgeHttpError('chat.send requires text', 400)
+          if (onSendPrompt) {
+            onSendPrompt(text)
+          } else {
+            if (window.location.pathname !== '/') {
+              await navigate({ to: '/', search: { agent: '', window: '' } })
+              window.setTimeout(() => dispatchPluginChatCompose('send', text), 120)
+            } else {
+              dispatchPluginChatCompose('send', text)
+            }
+          }
+          return { ok: true }
+        }
+        case 'statusBar.set': {
+          const rawId = typeof params.id === 'string' && params.id.trim() ? params.id.trim() : 'default'
+          const label = typeof params.label === 'string' ? params.label.trim().slice(0, 48) : ''
+          if (!label) throw new BridgeHttpError('statusBar.set requires label', 400)
+          const side = params.side === 'left' ? 'left' : 'right'
+          const toneRaw = typeof params.tone === 'string' ? params.tone : 'default'
+          const tone: StatusBarTone =
+            toneRaw === 'brand' || toneRaw === 'ok' || toneRaw === 'warn' || toneRaw === 'danger'
+              ? toneRaw
+              : 'default'
+          const badge =
+            typeof params.badge === 'string' && params.badge.trim()
+              ? params.badge.trim().slice(0, 24)
+              : undefined
+          const itemTitle =
+            typeof params.title === 'string' && params.title.trim()
+              ? params.title.trim().slice(0, 160)
+              : `${title} · ${label}`
+          const priority =
+            typeof params.priority === 'number' && Number.isFinite(params.priority)
+              ? params.priority
+              : 130
+          const commandId = typeof params.command === 'string' ? params.command.trim() : ''
+          const slotId = `plugin-dyn:${pluginId}:${rawId.slice(0, 48)}`
+          dynamicStatusBarIdsRef.current.add(slotId)
+          registerStatusBarItem({
+            id: slotId,
+            side,
+            priority,
+            label,
+            badge,
+            title: itemTitle,
+            tone,
+            pulse: params.pulse === true,
+            onClick: commandId
+              ? () => {
+                  const cached = queryClient.getQueryData<PluginsListResponse>(['plugins'])
+                  void executePluginCommandById(pluginId, commandId, {
+                    navigate: (opts) => navigate(opts as never),
+                    plugins: cached?.plugins,
+                  }).catch(() => {})
+                }
+              : undefined,
+          })
+          return { ok: true, slotId }
+        }
+        case 'statusBar.clear': {
+          const rawId = typeof params.id === 'string' && params.id.trim() ? params.id.trim() : 'default'
+          const slotId = `plugin-dyn:${pluginId}:${rawId.slice(0, 48)}`
+          dynamicStatusBarIdsRef.current.delete(slotId)
+          unregisterStatusBarItem(slotId)
+          return { ok: true }
+        }
+        case 'workspace.listFiles': {
+          const relPath = typeof params.path === 'string' ? params.path.trim() : ''
+          const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : ''
+          return fetchJsonChecked(apiUrl(`/api/files${qs}`))
+        }
+        case 'workspace.readFile': {
+          const relPath = typeof params.path === 'string' ? params.path.trim() : ''
+          if (!relPath) throw new BridgeHttpError('workspace.readFile requires path', 400)
+          return fetchJsonChecked(apiUrl(`/api/files/preview?path=${encodeURIComponent(relPath)}`))
+        }
+        case 'net.fetch': {
+          const url = typeof params.url === 'string' ? params.url.trim() : ''
+          if (!url) throw new BridgeHttpError('net.fetch requires url', 400)
+          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/net/fetch`), {
+            method: 'POST',
+            body: JSON.stringify({
+              url,
+              ...(typeof params.method === 'string' ? { method: params.method } : {}),
+              ...(params.headers && typeof params.headers === 'object' ? { headers: params.headers } : {}),
+              ...(params.body !== undefined ? { body: params.body } : {}),
+              ...(typeof params.credentialId === 'string'
+                ? { credential_id: params.credentialId }
+                : typeof params.credential_id === 'string'
+                  ? { credential_id: params.credential_id }
+                  : {}),
+              ...(typeof params.timeoutMs === 'number' ? { timeout_ms: params.timeoutMs } : {}),
+            }),
+          })
+          return data.response
+        }
+        case 'credentials.list': {
+          const qs = new URLSearchParams()
+          if (typeof params.kind === 'string' && params.kind.trim()) qs.set('kind', params.kind.trim())
+          if (typeof params.tag === 'string' && params.tag.trim()) qs.set('tag', params.tag.trim())
+          if (typeof params.q === 'string' && params.q.trim()) qs.set('q', params.q.trim())
+          const suffix = qs.toString() ? `?${qs.toString()}` : ''
+          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/credentials${suffix}`))
+          return data.credentials ?? []
+        }
+        case 'credentials.upsert': {
+          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/credentials`), {
+            method: 'POST',
+            body: JSON.stringify(params),
+          })
+          return data.credential
+        }
+        case 'credentials.delete': {
+          const credId = typeof params.id === 'string' ? params.id.trim() : ''
+          if (!credId) throw new BridgeHttpError('credentials.delete requires id', 400)
+          const data = await fetchJsonChecked(
+            apiUrl(`/api/plugins/${encId}/credentials/${encodeURIComponent(credId)}`),
+            { method: 'DELETE' },
+          )
+          return Boolean(data.deleted)
+        }
+        case 'mesh.listNodes': {
+          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/mesh/nodes`))
+          return Array.isArray(data.nodes) ? data.nodes : []
         }
         case 'storage.list': {
           const prefix = typeof params.prefix === 'string' ? params.prefix.trim() : ''
@@ -418,7 +682,7 @@ export function PluginHtmlSandboxPane({
           throw new BridgeHttpError(`未知的桥接方法: ${method}`, 400)
       }
     },
-    [bundle?.bridge_scopes, navigate, pluginId, title, version],
+    [bundle?.bridge_scopes, navigate, onInsertContext, onSendPrompt, pluginId, queryClient, title, version],
   )
 
   useEffect(() => {
@@ -472,84 +736,95 @@ export function PluginHtmlSandboxPane({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      {/* Compact Workbench Chrome Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--panel)]/90 px-3">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Mobile-only sidebar trigger when running in clean full-bleed `appChrome` mode */}
+      {!compact && appChrome && leadingChrome && (
+        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-[var(--panel)]/90 px-2.5 md:hidden">
           {leadingChrome}
           {appIcon}
           <span className="truncate text-sm font-medium text-foreground">{title}</span>
-          {!appChrome && (
-            <span className="hidden items-center gap-1 rounded border border-border bg-background/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground sm:inline-flex">
-              <Code2 size={11} />
-              <span>{bundle?.entry ?? 'ui/index.html'}</span>
+        </div>
+      )}
+
+      {/* Compact Workbench Chrome Header (omitted in compact panels and clean `appChrome` mode) */}
+      {!compact && !appChrome && (
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--panel)]/90 px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            {leadingChrome}
+            {appIcon}
+            <span className="truncate text-sm font-medium text-foreground">{title}</span>
+            {!appChrome && (
+              <span className="hidden items-center gap-1 rounded border border-border bg-background/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground sm:inline-flex">
+                <Code2 size={11} />
+                <span>{bundle?.entry ?? htmlEntry ?? 'ui/index.html'}</span>
+              </span>
+            )}
+            <span
+              title="运行在隔离 Origin 沙箱内（禁止同源访问与未授权外联）"
+              className="hidden items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 sm:inline-flex"
+            >
+              <ShieldCheck size={11} />
+              <span>HTML 沙箱</span>
             </span>
-          )}
-          <span
-            title="运行在隔离 Origin 沙箱内（禁止同源访问与未授权外联）"
-            className="hidden items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 sm:inline-flex"
-          >
-            <ShieldCheck size={11} />
-            <span>HTML 沙箱</span>
-          </span>
-        </div>
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={handleReload}
-            title="重新加载插件页面"
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            <RotateCw size={13.5} className={bundleQuery.isFetching ? 'animate-spin' : ''} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => toggleGlobalCopilotDrawer()}
-            aria-label="问 Agent 协作"
-            title="呼出右侧 AI 副驾驶协作抽屉（Ctrl+J / Ctrl+Shift+A）"
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
-              copilotOpen
-                ? 'border-violet-500/45 bg-violet-500/12 text-violet-500 hover:bg-violet-500/20'
-                : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
-            }`}
-          >
-            <Sparkles size={12.5} />
-            <span className="hidden sm:inline">问 Agent</span>
-          </button>
-
-          {canEdit && onEdit && (
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={onEdit}
-              title="编辑插件源码、权限与导航配置"
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              onClick={handleReload}
+              title="重新加载插件页面"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
-              <Pencil size={12} />
-              <span className="hidden lg:inline">编辑</span>
+              <RotateCw size={13.5} className={bundleQuery.isFetching ? 'animate-spin' : ''} />
             </button>
-          )}
 
-          {onOpenSettings && (
             <button
               type="button"
-              onClick={onOpenSettings}
-              title="查看插件详情与权限声明"
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              onClick={() => toggleGlobalCopilotDrawer()}
+              aria-label="问 Agent 协作"
+              title="呼出右侧 AI 副驾驶协作抽屉（Ctrl+J / Ctrl+Shift+A）"
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
+                copilotOpen
+                  ? 'border-violet-500/45 bg-violet-500/12 text-violet-500 hover:bg-violet-500/20'
+                  : 'border-border/80 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+              }`}
             >
-              <Settings2 size={12.5} />
-              <span className="hidden xl:inline">插件详情</span>
+              <Sparkles size={12.5} />
+              <span className="hidden sm:inline">问 Agent</span>
             </button>
-          )}
+
+            {canEdit && onEdit && (
+              <button
+                type="button"
+                onClick={onEdit}
+                title="编辑插件源码、权限与导航配置"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <Pencil size={12} />
+                <span className="hidden lg:inline">编辑</span>
+              </button>
+            )}
+
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                title="查看插件详情与权限声明"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <Settings2 size={12.5} />
+                <span className="hidden xl:inline">插件详情</span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Transient Toast Banner */}
       {toast && (
         <div
           key={toast.id}
           role="status"
-          className={`pointer-events-none absolute right-4 top-14 z-30 rounded-lg border px-3 py-1.5 text-xs shadow-md backdrop-blur-sm ${
+          className={`pointer-events-none absolute right-4 ${compact ? 'top-2' : 'top-14'} z-30 rounded-lg border px-3 py-1.5 text-xs shadow-md backdrop-blur-sm ${
             toast.tone === 'error'
               ? 'border-destructive/40 bg-destructive/15 text-destructive'
               : toast.tone === 'warning'
@@ -590,7 +865,7 @@ export function PluginHtmlSandboxPane({
         ) : (
           <iframe
             ref={iframeRef}
-            key={`${pluginId}:${reloadSeq}:${bundle.sha256}`}
+            key={`${pluginId}:${htmlEntry ?? ''}:${reloadSeq}:${bundle.sha256}`}
             sandbox="allow-scripts allow-forms allow-modals allow-downloads"
             srcDoc={wrappedHtml}
             title={title}

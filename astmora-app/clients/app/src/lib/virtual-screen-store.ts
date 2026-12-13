@@ -1,20 +1,20 @@
 import { useSyncExternalStore } from 'react'
 
-export type MoraLinkActionSummary = {
+export type ControlActionSummary = {
   name: string
   description?: string
 }
 
-export type ScreenAssetSource = 'control' | 'control_session' | 'moralink'
+export type ScreenAssetSource = 'control' | 'control_session'
 
-export type MoraLinkScreenAsset = {
+export type ControlScreenAsset = {
   id: string
   kind: string
   name: string
   alias: string
   host_platform?: string | null
   online: boolean
-  actions: MoraLinkActionSummary[]
+  actions: ControlActionSummary[]
   source?: ScreenAssetSource
   is_local?: boolean
   h264_supported?: boolean
@@ -23,33 +23,15 @@ export type MoraLinkScreenAsset = {
   auth_mode?: string
 }
 
-export function mergeScreenAssets(
-  controlDevices: MoraLinkScreenAsset[],
-  moralinkAssets: MoraLinkScreenAsset[],
-): MoraLinkScreenAsset[] {
-  const merged: MoraLinkScreenAsset[] = []
+export function normalizeScreenAssets(controlDevices: ControlScreenAsset[]): ControlScreenAsset[] {
+  const deduped: ControlScreenAsset[] = []
   const seenIds = new Set<string>()
-  const seenOnlineNames = new Set<string>()
-
   for (const dev of controlDevices) {
-    const normalized: MoraLinkScreenAsset = { ...dev, source: 'control' }
-    merged.push(normalized)
-    seenIds.add(normalized.id)
-    if (normalized.online) {
-      const key = `${normalized.name.trim().toLowerCase()}|${(normalized.host_platform || '').trim().toLowerCase()}`
-      seenOnlineNames.add(key)
-    }
+    if (seenIds.has(dev.id)) continue
+    deduped.push({ ...dev, source: dev.source ?? 'control' })
+    seenIds.add(dev.id)
   }
-
-  for (const asset of moralinkAssets) {
-    if (seenIds.has(asset.id)) continue
-    const key = `${asset.name.trim().toLowerCase()}|${(asset.host_platform || '').trim().toLowerCase()}`
-    if (seenOnlineNames.has(key)) continue
-    merged.push({ ...asset, source: asset.source ?? 'moralink' })
-    seenIds.add(asset.id)
-  }
-
-  return merged
+  return deduped
 }
 
 export type DesktopDisplayInfo = {
@@ -68,6 +50,9 @@ export type DesktopControlState = {
   human_takeover?: boolean
   owner?: string
   pause_reason?: string | null
+  last_ai_action?: string | null
+  last_ai_display_id?: number
+  updated_at?: string | null
   stream_active?: boolean
   virtual_displays?: unknown[]
 }
@@ -125,13 +110,15 @@ const PIP_MARGIN = 12
 export const DEFAULT_DESKTOP_PIP_SIZE: PipSize = { width: 720, height: 450 }
 export const DEFAULT_PHONE_PIP_SIZE: PipSize = { width: 340, height: 620 }
 
-export function isScreenCapableAsset(asset: Pick<MoraLinkScreenAsset, 'online' | 'actions'> | null | undefined): boolean {
+export function isScreenCapableAsset(
+  asset: Pick<ControlScreenAsset, 'online' | 'actions'> | null | undefined,
+): boolean {
   if (!asset || !asset.online || !Array.isArray(asset.actions)) return false
   return asset.actions.some((a) => a.name === 'screen.capture')
 }
 
 export function isPhoneAsset(
-  asset: Pick<MoraLinkScreenAsset, 'kind' | 'host_platform'> | null | undefined,
+  asset: Pick<ControlScreenAsset, 'kind' | 'host_platform'> | null | undefined,
 ): boolean {
   if (!asset) return false
   const kind = (asset.kind || '').trim().toLowerCase()
@@ -556,6 +543,8 @@ async function tryOpenNativeRemoteWindow(opts: {
   source?: ScreenAssetSource
   display?: string
   displayId?: number
+  alwaysOnTop?: boolean
+  focus?: boolean
 }): Promise<boolean> {
   if (!isTauriNativeWindowSupported() || !opts.assetId.trim()) return false
   const win = window as unknown as {
@@ -573,6 +562,8 @@ async function tryOpenNativeRemoteWindow(opts: {
       source: opts.source ?? null,
       display: opts.display ?? null,
       displayId: typeof opts.displayId === 'number' ? opts.displayId : null,
+      alwaysOnTop: typeof opts.alwaysOnTop === 'boolean' ? opts.alwaysOnTop : null,
+      focus: typeof opts.focus === 'boolean' ? opts.focus : null,
     })
     return true
   } catch {
@@ -589,6 +580,8 @@ export function openVirtualScreenPip(opts?: {
   displayId?: number
   isPhone?: boolean
   forceInlinePip?: boolean
+  alwaysOnTop?: boolean
+  focus?: boolean
 }) {
   const targetAssetId = opts?.assetId ?? storeState.assetId
   if (!opts?.forceInlinePip && targetAssetId && isTauriNativeWindowSupported()) {
@@ -608,6 +601,8 @@ export function openVirtualScreenPip(opts?: {
       source: opts?.source,
       display: opts?.display,
       displayId: opts?.displayId,
+      alwaysOnTop: opts?.alwaysOnTop,
+      focus: opts?.focus,
     }).then((opened) => {
       if (!opened) {
         openInlineVirtualScreenPip({

@@ -64,6 +64,7 @@ function hasVisibleModalOverlay(): boolean {
     '[data-slot="dialog-content"]',
     '[data-slot="sheet-content"]',
     '[data-radix-popper-content-wrapper]',
+    '[data-native-overlay="menu"]',
   ]
   for (const sel of selectors) {
     const nodes = document.querySelectorAll(sel)

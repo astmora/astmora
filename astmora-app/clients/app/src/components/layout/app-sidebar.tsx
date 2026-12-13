@@ -48,6 +48,7 @@ import {
 } from '@/components/apps/api'
 import { LUCIDE_ICON_MAP } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { openCommandMenu } from '@/components/command-menu'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
 import { useStatusBarVisible } from '@/lib/status-bar'
@@ -79,7 +80,7 @@ import {
 } from '@/lib/sidebar-nav'
 import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import { SPACE_SWITCHED_EVENT } from '@/server-base'
-import { WORKBENCH_THEMES, nextCycleTheme, useTheme, type Theme } from '@/theme'
+import { WORKBENCH_THEMES, isLightTheme, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
 function nextTheme(theme: Theme): Theme {
   return nextCycleTheme(theme)
@@ -179,17 +180,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   useEffect(() => {
     if (!contextMenu) {
       setConfirmingRemoveId('')
-      return
-    }
-    const close = () => setContextMenu(null)
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null)
-    }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
     }
   }, [contextMenu])
 
@@ -224,16 +214,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   )
   const appsNetworkMode = appsStateQuery.data?.prefs?.network_mode ?? DEFAULT_APP_PREFS.network_mode
 
-  const clampMenuPos = (e: ReactMouseEvent, width: number, height: number) => ({
-    x: Math.max(8, Math.min(e.clientX, window.innerWidth - width - 8)),
-    y: Math.max(8, Math.min(e.clientY, window.innerHeight - height - 8)),
-  })
-
   const openRailContextMenu = (e: ReactMouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    const pos = clampMenuPos(e, 224, 340)
-    setContextMenu({ kind: 'rail', ...pos })
+    setContextMenu({ kind: 'rail', x: e.clientX, y: e.clientY })
   }
 
   const openBuiltinContextMenu = (
@@ -247,8 +231,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   ) => {
     e.preventDefault()
     e.stopPropagation()
-    const pos = clampMenuPos(e, 212, 220)
-    setContextMenu({ kind: 'builtin', ...cfg, ...pos })
+    setContextMenu({ kind: 'builtin', ...cfg, x: e.clientX, y: e.clientY })
   }
 
   const openInNewWorkspaceTab = (
@@ -459,7 +442,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     ? `插件与能力（${pluginsSummary.enabled}/${pluginsSummary.total} 已启用）`
     : '插件与能力'
 
-  const ThemeIcon = theme === 'light' ? Sun : theme === 'system' ? Monitor : Moon
+  const ThemeIcon = isLightTheme(theme) ? Sun : theme === 'system' ? Monitor : Moon
   const themeTooltip = themeLabel(theme)
 
   const sidebarModals = (
@@ -917,9 +900,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                     onContextMenu={(e) => {
                       e.preventDefault()
                       e.stopPropagation()
-                      const pos = clampMenuPos(e, 204, 320)
                       setConfirmingRemoveId('')
-                      setContextMenu({ kind: 'ext', item, index: idx, ...pos })
+                      setContextMenu({ kind: 'ext', item, index: idx, x: e.clientX, y: e.clientY })
                     }}
                     className={`relative inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
                       active
@@ -971,7 +953,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           </Tooltip>
         </div>
 
-        <div className="mt-1 flex shrink-0 flex-col items-center gap-1.5 pb-1.5">
+        <div className="mt-1 flex shrink-0 flex-col items-center gap-1.5 border-t border-sidebar-border/70 pt-2 pb-2">
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -1029,11 +1011,12 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         const canRemove = Boolean(pluginRec?.manifest.removable)
 
         return (
-          <div
-            style={{ left: contextMenu.x, top: contextMenu.y }}
-            onPointerDown={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-50 w-52 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+          <ContextMenuSurface
+            point={{ x: contextMenu.x, y: contextMenu.y }}
+            ariaLabel={`${item.title} 菜单`}
+            onClose={() => setContextMenu(null)}
+            repositionKey={`${item.entryKey}:${confirmingRemoveId}`}
+            className="w-52 p-1.5"
           >
             <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
               {item.title}
@@ -1188,22 +1171,24 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                   <span>卸载插件</span>
                 </button>
               ))}
-          </div>
+          </ContextMenuSurface>
         )
       })()}
 
       {contextMenu?.kind === 'builtin' && (
-        <div
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-50 w-48 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+        <ContextMenuSurface
+          point={{ x: contextMenu.x, y: contextMenu.y }}
+          ariaLabel={`${contextMenu.label} 菜单`}
+          onClose={() => setContextMenu(null)}
+          repositionKey={`${contextMenu.label}:${sidebarPrefs.hiddenBuiltins.length}`}
+          className="w-48 p-1.5"
         >
           <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
             {contextMenu.label}
           </div>
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu
               setContextMenu(null)
@@ -1217,6 +1202,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           {contextMenu.hideableId && (
             <button
               type="button"
+              role="menuitem"
               onClick={() => {
                 toggleSidebarBuiltinHidden(contextMenu.hideableId!)
                 setContextMenu(null)
@@ -1230,6 +1216,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           <div className="my-1 h-px bg-border" />
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               setContextMenu(null)
               setEditingNavPlugin(null)
@@ -1243,6 +1230,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           {sidebarPrefs.hiddenBuiltins.length > 0 && (
             <button
               type="button"
+              role="menuitem"
               onClick={() => {
                 restoreAllSidebarBuiltins()
                 setContextMenu(null)
@@ -1253,15 +1241,16 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               <span>恢复全部隐藏项（{sidebarPrefs.hiddenBuiltins.length}）</span>
             </button>
           )}
-        </div>
+        </ContextMenuSurface>
       )}
 
       {contextMenu?.kind === 'rail' && (
-        <div
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-50 w-56 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+        <ContextMenuSurface
+          point={{ x: contextMenu.x, y: contextMenu.y }}
+          ariaLabel="导航栏扩展与自定义"
+          onClose={() => setContextMenu(null)}
+          repositionKey={sidebarPrefs.hiddenBuiltins.length}
+          className="w-56 p-1.5"
         >
           <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
             导航栏扩展与自定义
@@ -1343,7 +1332,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               </button>
             </>
           )}
-        </div>
+        </ContextMenuSurface>
       )}
 
       {sidebarModals}
@@ -1466,16 +1455,16 @@ function RailLink({
           onContextMenu={onContextMenu}
           aria-label={label}
           aria-current={active ? 'page' : undefined}
-          className={`relative inline-flex size-9 items-center justify-center rounded-lg transition-colors ${
+          className={`relative inline-flex size-9 items-center justify-center rounded-xl transition-all duration-150 ${
             active
-              ? 'bg-sidebar-accent text-foreground'
-              : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+              ? 'bg-brand/12 text-brand ring-1 ring-brand/20 dark:bg-brand/18 dark:text-brand-bright dark:ring-brand-bright/22'
+              : 'text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground'
           }`}
         >
-          <Icon size={18} strokeWidth={active ? 1.85 : 1.5} />
+          <Icon size={18} strokeWidth={active ? 1.9 : 1.55} />
           {active ? (
             <span
-              className="absolute -start-1.5 h-4 w-[2.5px] rounded-full bg-foreground"
+              className="absolute -start-1.5 h-4.5 w-[3px] rounded-full bg-brand dark:bg-brand-bright dark:shadow-[0_0_8px_rgba(90,212,151,0.55)]"
               aria-hidden
             />
           ) : null}
@@ -1524,10 +1513,10 @@ function MobileNavRow({
       search={search as never}
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={`flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-[13.5px] font-normal transition-colors ${
+      className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] transition-colors ${
         active
-          ? 'bg-sidebar-accent text-foreground'
-          : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+          ? 'bg-brand/12 font-medium text-brand dark:bg-brand/18 dark:text-brand-bright'
+          : 'font-normal text-muted-foreground hover:bg-sidebar-accent/65 hover:text-foreground'
       }`}
     >
       <Icon size={16} strokeWidth={1.5} className="shrink-0" />

@@ -182,7 +182,7 @@ export function LocalAppsModal({
             value={targetGroupId}
             onChange={(e) => setTargetGroupId(e.target.value)}
             aria-label="添加到分组"
-            className="h-8 rounded-md border border-input bg-background px-2 text-[12px] text-foreground outline-none focus:border-ring"
+            className="h-8 rounded-lg border border-border-accent/90 bg-card/85 px-2 text-[12px] text-foreground outline-none dark:bg-input/70"
           >
             {groups.map((g) => (
               <option key={g.id} value={g.id}>

@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>灵感便签 · 示例插件</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--astmora-bg);
+      color: var(--astmora-fg);
+    }
+    .wrap { max-width: 820px; margin: 0 auto; display: grid; gap: 16px; }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 18px;
+      border-radius: 12px;
+      background: var(--astmora-card);
+      border: 1px solid var(--astmora-border);
+    }
+    h1 { margin: 0; font-size: 16px; }
+    .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--astmora-muted-fg); }
+    .actions { display: flex; gap: 8px; }
+    button {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-panel);
+      color: var(--astmora-fg);
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    button.primary {
+      border: 0;
+      background: var(--astmora-brand);
+      color: #fff;
+      font-weight: 500;
+    }
+    button.danger {
+      border-color: transparent;
+      color: var(--astmora-destructive);
+      background: transparent;
+    }
+    .composer {
+      display: flex;
+      gap: 8px;
+      padding: 14px;
+      border-radius: 12px;
+      background: var(--astmora-card);
+      border: 1px solid var(--astmora-border);
+    }
+    input {
+      flex: 1;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-bg);
+      color: var(--astmora-fg);
+      font-size: 13px;
+      outline: none;
+    }
+    .list { display: grid; gap: 10px; }
+    .note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--astmora-card);
+      border: 1px solid var(--astmora-border);
+    }
+    .note-text { flex: 1; font-size: 13.5px; line-height: 1.5; word-break: break-word; }
+    .note-meta { font-size: 11px; color: var(--astmora-muted-fg); margin-top: 3px; }
+    .empty {
+      text-align: center;
+      padding: 36px 16px;
+      border-radius: 12px;
+      border: 1px dashed var(--astmora-border-accent);
+      color: var(--astmora-muted-fg);
+      font-size: 13px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--astmora-muted);
+      color: var(--astmora-muted-fg);
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>灵感便签 <span class="pill" id="verPill">v0</span></h1>
+        <p class="sub">
+          演示 <code>window.astmora</code> v2：私有存储乐观锁 + SSE 跨视图同步 + 动态状态栏 + 对话协作
+        </p>
+      </div>
+      <div class="actions">
+        <button id="openPanelBtn">在右侧工作台打开</button>
+        <button id="sendAllBtn" class="primary">发给 Agent 总结</button>
+      </div>
+    </div>
+
+    <div class="composer">
+      <input id="noteInput" placeholder="记录一条想法、任务或上下文，回车保存…" />
+      <button id="addBtn" class="primary">添加便签</button>
+    </div>
+
+    <div id="list" class="list"></div>
+  </div>
+
+  <script>
+    const KEY = 'notes';
+    const listEl = document.getElementById('list');
+    const inputEl = document.getElementById('noteInput');
+    const verPill = document.getElementById('verPill');
+    let notes = [];
+    let version = 0;
+
+    function syncHostMetadata() {
+      verPill.textContent = 'v' + version + ' · ' + notes.length + ' 条';
+      // 同步给右侧 AI 副驾驶（Ctrl+J）了解当前页面状态
+      window.astmora.ui.setPageContext({
+        subtitle: '灵感便签 · 共 ' + notes.length + ' 条',
+        details: {
+          '便签数量': String(notes.length),
+          '最新便签': notes[0] ? notes[0].text : '（暂无）'
+        }
+      });
+      // 动态更新底部状态栏徽标（需要 ui:statusbar 权限）
+      window.astmora.statusBar.set({
+        id: 'count',
+        side: 'right',
+        priority: 89,
+        label: '便签',
+        badge: String(notes.length),
+        tone: notes.length > 0 ? 'brand' : 'default',
+        title: '灵感便签当前共有 ' + notes.length + ' 条记录',
+        command: 'open-panel'
+      }).catch(() => {});
+    }
+
+    function render() {
+      listEl.innerHTML = '';
+      if (notes.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '还没有便签，在上方输入一条试试（在右侧工作台面板也会实时同步）';
+        listEl.appendChild(empty);
+        syncHostMetadata();
+        return;
+      }
+      notes.forEach((item, idx) => {
+        const card = document.createElement('div');
+        card.className = 'note';
+
+        const left = document.createElement('div');
+        left.style.flex = '1';
+        const txt = document.createElement('div');
+        txt.className = 'note-text';
+        txt.textContent = item.text;
+        const meta = document.createElement('div');
+        meta.className = 'note-meta';
+        meta.textContent = item.createdAt || '';
+        left.append(txt, meta);
+
+        const btns = document.createElement('div');
+        btns.className = 'actions';
+
+        const insertBtn = document.createElement('button');
+        insertBtn.textContent = '插入对话';
+        insertBtn.onclick = async () => {
+          await window.astmora.chat.insertContext('[便签] ' + item.text);
+          window.astmora.ui.toast('已插入当前对话输入框', 'success');
+        };
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'danger';
+        delBtn.textContent = '删除';
+        delBtn.onclick = async () => {
+          notes.splice(idx, 1);
+          await save();
+        };
+
+        btns.append(insertBtn, delBtn);
+        card.append(left, btns);
+        listEl.appendChild(card);
+      });
+      syncHostMetadata();
+    }
+
+    async function load() {
+      const entry = await window.astmora.storage.get(KEY);
+      if (entry && Array.isArray(entry.value)) {
+        notes = entry.value;
+        version = entry.version;
+      } else {
+        notes = [];
+        version = 0;
+      }
+      render();
+    }
+
+    async function save() {
+      try {
+        const saved = await window.astmora.storage.set(KEY, notes, { expectedVersion: version });
+        version = saved.version;
+        render();
+      } catch (err) {
+        if (err && err.status === 409) {
+          window.astmora.ui.toast('检测到其他视图并发更新，正在同步最新数据…', 'warning');
+          await load();
+        } else {
+          window.astmora.ui.toast('保存失败：' + (err.message || err), 'error');
+        }
+      }
+    }
+
+    async function addNote() {
+      const text = inputEl.value.trim();
+      if (!text) return;
+      notes.unshift({
+        id: 'n_' + Date.now(),
+        text,
+        createdAt: new Date().toLocaleTimeString()
+      });
+      inputEl.value = '';
+      await save();
+      window.astmora.ui.toast('已保存便签', 'success');
+    }
+
+    document.getElementById('addBtn').onclick = addNote;
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') addNote();
+    });
+    document.getElementById('openPanelBtn').onclick = () => {
+      window.astmora.ui.openPanel('quick-notes');
+    };
+    document.getElementById('sendAllBtn').onclick = async () => {
+      if (notes.length === 0) {
+        window.astmora.ui.toast('先添加至少一条便签吧', 'warning');
+        return;
+      }
+      const prompt = '请帮我整理以下灵感便签并给出优先行动建议：\n' +
+        notes.map((n, i) => (i + 1) + '. ' + n.text).join('\n');
+      await window.astmora.chat.send(prompt);
+    };
+
+    // 实时监听后端 SSE 推送的数据变更事件（当右侧面板或其它页面修改便签时自动刷新）
+    window.astmora.events.on('plugin.data_changed', (payload) => {
+      if (payload && payload.key === KEY && payload.version !== version) {
+        load();
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>

@@ -28,7 +28,7 @@ import {
 import {
   openVirtualScreenPip,
   tryOpenWebRemoteWindow,
-  type MoraLinkScreenAsset,
+  type ControlScreenAsset,
 } from '@/lib/virtual-screen-store'
 import {
   closeControlSession,
@@ -365,7 +365,7 @@ export function RemoteControlScreen() {
     }
   }
 
-  const inlineAsset = useMemo<MoraLinkScreenAsset | null>(() => {
+  const inlineAsset = useMemo<ControlScreenAsset | null>(() => {
     if (!activeInlineSession) return null
     const phone = isMobileOs(activeInlineSession.host_os)
     return {
@@ -387,7 +387,7 @@ export function RemoteControlScreen() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
-      <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 sm:px-6">
         {/* Page Header */}
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
           <div className="space-y-1">
@@ -450,27 +450,27 @@ export function RemoteControlScreen() {
         {activeInlineSession && inlineAsset && (
           <div
             ref={viewerContainerRef}
-            className="overflow-hidden rounded-xl border border-border bg-[#070a11] text-slate-100 shadow-lg"
+            className="overflow-hidden rounded-2xl border border-border-accent bg-card text-foreground shadow-[var(--shadow-card)]"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d121f] px-3.5 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-panel/80 px-3.5 py-2">
               <div className="flex min-w-0 items-center gap-2">
                 <span
                   className={`size-2 shrink-0 rounded-full ${
                     streamStatus === 'live'
-                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                      ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)]'
                       : streamStatus === 'connecting'
                         ? 'animate-pulse bg-amber-400'
-                        : 'bg-red-500'
+                        : 'bg-destructive'
                   }`}
                 />
-                <span className="truncate text-xs font-semibold text-white">
+                <span className="truncate text-xs font-semibold text-foreground">
                   {activeInlineSession.host_name}
                 </span>
-                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-300">
+                <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                   {activeInlineSession.invite_kind === 'one_time' ? '一次性邀请码' : '永久邀请码'}
                 </span>
                 {streamStatus === 'live' && (
-                  <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
+                  <span className="rounded-full border border-brand/25 bg-brand/10 px-2 py-0.5 font-mono text-[10px] text-brand dark:text-brand-bright">
                     {streamMeta?.screenWidth ?? 0}×{streamMeta?.screenHeight ?? 0} ·{' '}
                     {streamStats.fps > 0 ? `${streamStats.fps} FPS` : '静止省流'}
                   </span>
@@ -480,7 +480,7 @@ export function RemoteControlScreen() {
                 <button
                   type="button"
                   onClick={() => openSessionViewer(activeInlineSession, false)}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 text-[11px] text-slate-200 hover:bg-white/10"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-accent"
                 >
                   <ExternalLink size={12} />
                   <span>{desktop ? '独立窗口' : '新标签页全功能'}</span>
@@ -495,7 +495,7 @@ export function RemoteControlScreen() {
                     }
                   }}
                   title="刷新关键帧 / 重连"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border-accent bg-card text-foreground transition-colors hover:bg-accent"
                 >
                   <RefreshCw size={12.5} />
                 </button>
@@ -509,21 +509,21 @@ export function RemoteControlScreen() {
                     }
                   }}
                   title="全屏"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border-accent bg-card text-foreground transition-colors hover:bg-accent"
                 >
                   <Maximize2 size={12.5} />
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleCloseSession(activeInlineSession.session_id)}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-destructive/35 bg-destructive/12 px-2.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/20"
                 >
                   <Unplug size={12} />
                   <span>断开远控</span>
                 </button>
               </div>
             </div>
-            <div className="relative h-[62vh] min-h-[360px] max-h-[760px] w-full bg-black">
+            <div className="relative h-[62vh] min-h-[360px] max-h-[760px] w-full bg-panel dark:bg-[#090c10]">
               <VirtualScreenStage
                 ref={stageRef}
                 asset={inlineAsset}
@@ -621,7 +621,7 @@ export function RemoteControlScreen() {
                   type="button"
                   disabled={busyKind !== null || !meshReady}
                   onClick={() => void handleRefreshInvite('one_time')}
-                  className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
                 >
                   {busyKind === 'one_time' ? (
                     <Loader2 size={13.5} className="animate-spin" />
@@ -818,7 +818,7 @@ export function RemoteControlScreen() {
                   type="button"
                   disabled={connecting || !codeInput.trim() || !meshReady}
                   onClick={() => void handleConnectByCode()}
-                  className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-brand px-4 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
                 >
                   {connecting ? (
                     <Loader2 size={14} className="animate-spin" />
@@ -883,7 +883,7 @@ export function RemoteControlScreen() {
                           <button
                             type="button"
                             onClick={() => openSessionViewer(sess, false)}
-                            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-brand px-2.5 text-[11px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
                           >
                             <MonitorPlay size={12} />
                             <span>{desktop ? '打开窗口' : '全功能打开'}</span>

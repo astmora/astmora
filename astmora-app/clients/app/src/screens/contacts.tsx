@@ -121,20 +121,6 @@ function ContactList() {
   })
   const blueprints = catalog.data?.blueprints ?? []
 
-  useEffect(() => {
-    if (!menu) return
-    const close = () => setMenu(null)
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenu(null)
-    }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [menu])
-
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const item of agents.data ?? []) {
@@ -206,16 +192,11 @@ function ContactList() {
     }
   }
 
-  const clampMenuPos = (event: ReactMouseEvent, width: number, height: number) => ({
-    x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
-    y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
-  })
-
   function openContactMenu(event: ReactMouseEvent, agent: Agent) {
     event.preventDefault()
     event.stopPropagation()
     setActionError('')
-    setMenu({ agent, ...clampMenuPos(event, 208, 292) })
+    setMenu({ agent, x: event.clientX, y: event.clientY })
   }
 
   function flashNotice(text: string) {
@@ -327,7 +308,7 @@ function ContactList() {
             <button
               type="button"
               onClick={startGuidedCreation}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-normal text-background transition-opacity hover:opacity-90"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
             >
               <Plus size={13} strokeWidth={1.75} />
               对话新建
@@ -350,7 +331,7 @@ function ContactList() {
           <button
             type="button"
             onClick={startGuidedCreation}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-xs font-normal text-background"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs"
           >
             <Plus size={12} strokeWidth={1.75} />
             新建
@@ -358,7 +339,7 @@ function ContactList() {
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-5 md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-        <div className="mx-auto w-full max-w-6xl">
+        <div className="mx-auto w-full max-w-7xl">
           <div className="mb-3 md:hidden">
             <label className="flex h-8 w-full items-center rounded-md border border-border bg-card px-2.5 focus-within:border-border-accent">
               <Search size={14} strokeWidth={1.5} className="me-2 shrink-0 text-muted-foreground" />
@@ -378,7 +359,7 @@ function ContactList() {
                 onClick={() => setCategoryFilter('all')}
                 className={`inline-flex h-6.5 items-center gap-1 rounded-full border px-2.5 text-xs transition-colors ${
                   categoryFilter === 'all'
-                    ? 'border-foreground bg-foreground text-background'
+                    ? 'border-brand/30 bg-brand/12 font-medium text-brand dark:border-brand-bright/30 dark:bg-brand/20 dark:text-brand-bright'
                     : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
                 }`}
               >
@@ -395,7 +376,7 @@ function ContactList() {
                     onClick={() => setCategoryFilter(active ? 'all' : cat.slug)}
                     className={`inline-flex h-6.5 items-center gap-1 rounded-full border px-2.5 text-xs transition-colors ${
                       active
-                        ? 'border-foreground bg-foreground text-background'
+                        ? 'border-brand/30 bg-brand/12 font-medium text-brand dark:border-brand-bright/30 dark:bg-brand/20 dark:text-brand-bright'
                         : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
                     }`}
                   >
@@ -872,7 +853,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
             <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">{agentId}</span>
             <button
               type="button"
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-normal text-background transition-opacity hover:opacity-90"
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
               onClick={() => message()}
             >
               <MessageSquare size={13} strokeWidth={1.5} />
@@ -892,7 +873,7 @@ function ContactProfile({ agentId }: { agentId: string }) {
         actions={
           <button
             type="button"
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-normal text-background"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs"
             onClick={() => message()}
           >
             <MessageSquare size={13} strokeWidth={1.5} />
@@ -1984,7 +1965,7 @@ function CreateOwnerModal({
               setError('')
               createMutation.mutate()
             }}
-            className="inline-flex h-8 items-center rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+            className="inline-flex h-8 items-center rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-40"
           >
             {createMutation.isPending ? '正在创建…' : '创建'}
           </button>
@@ -2299,7 +2280,7 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
               type="button"
               disabled={saveMutation.isPending || !catalogQuery.data}
               onClick={() => saveMutation.mutate()}
-              className="inline-flex h-8 items-center rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+              className="inline-flex h-8 items-center rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-40"
             >
               {saveMutation.isPending ? '正在保存…' : '保存配置'}
             </button>

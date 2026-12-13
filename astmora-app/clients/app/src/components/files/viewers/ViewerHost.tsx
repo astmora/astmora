@@ -89,8 +89,15 @@ export function ViewerHost({
     const onDown = (ev: PointerEvent) => {
       if (!menuRef.current?.contains(ev.target as Node)) setMenuOpen(false)
     }
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMenuOpen(false)
+    }
     window.addEventListener('pointerdown', onDown)
-    return () => window.removeEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [menuOpen])
 
   const needsTextFetch =
@@ -213,7 +220,13 @@ export function ViewerHost({
             <ChevronDown size={11.5} className="text-muted-foreground" />
           </button>
           {menuOpen && (
-            <div className="absolute left-0 top-7 z-50 w-64 rounded-lg border border-border-accent bg-popover p-1 text-popover-foreground shadow-xl">
+            <div
+              role="menu"
+              aria-label="文件打开方式"
+              data-native-overlay="menu"
+              onContextMenu={(ev) => ev.preventDefault()}
+              className="absolute left-0 top-7 z-50 w-64 rounded-xl border border-border-accent bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
+            >
               {candidates.map((cand) => (
                 <button
                   key={cand.id}

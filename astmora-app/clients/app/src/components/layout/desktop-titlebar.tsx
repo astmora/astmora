@@ -61,9 +61,9 @@ import {
 } from '@/lib/workspace-tabs-store'
 import { cleanAgentName } from '@/people'
 import { isTauriDesktop } from '@/server-base'
-import { nextCycleTheme, useTheme, type Theme } from '@/theme'
+import { isLightTheme, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
-export const DESKTOP_TITLEBAR_HEIGHT_PX = 36
+export const DESKTOP_TITLEBAR_HEIGHT_PX = 38
 
 function invokeDesktopWindowControl<T = { ok?: boolean; maximized?: boolean }>(
   action: 'minimize' | 'toggle_maximize' | 'is_maximized' | 'start_dragging' | 'close',
@@ -309,7 +309,7 @@ export function DesktopTitlebar({
   // Close overflow menu on outside click / Escape
   useEffect(() => {
     if (!menuOpen) return
-    const onPointerDown = (event: MouseEvent) => {
+    const onPointerDown = (event: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setMenuOpen(false)
       }
@@ -317,10 +317,10 @@ export function DesktopTitlebar({
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setMenuOpen(false)
     }
-    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKey)
     return () => {
-      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKey)
     }
   }, [menuOpen])
@@ -422,7 +422,7 @@ export function DesktopTitlebar({
     window.dispatchEvent(new CustomEvent('astmora:toggle-right-workbench'))
   }
 
-  const ThemeIcon = theme === 'light' ? Sun : theme === 'system' ? Monitor : Moon
+  const ThemeIcon = isLightTheme(theme) ? Sun : theme === 'system' ? Monitor : Moon
 
   return (
     <header
@@ -467,7 +467,13 @@ export function DesktopTitlebar({
           </button>
 
           {menuOpen && (
-            <div className="absolute left-0 top-8 z-50 w-56 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg">
+            <div
+              role="menu"
+              aria-label="主菜单"
+              data-native-overlay="menu"
+              onContextMenu={(event) => event.preventDefault()}
+              className="absolute left-0 top-8 z-50 w-56 rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
+            >
               <TitlebarMenuItem
                 icon={Search}
                 label="命令面板"
@@ -602,10 +608,10 @@ export function DesktopTitlebar({
                     closeTab(tab.id)
                   }
                 }}
-                className={`group relative flex h-[31px] max-w-[220px] min-w-[104px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-[6px] pl-2.5 pr-1.5 text-[12px] transition-colors ${
+                className={`group relative flex h-[32px] max-w-[228px] min-w-[108px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-[8px] pl-3 pr-1.5 text-[12px] transition-all duration-150 ${
                   active
-                    ? 'z-10 -mb-px border-x border-t border-border bg-background font-medium text-foreground'
-                    : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+                    ? 'z-10 -mb-px border-x border-t border-border/90 bg-background font-medium text-foreground shadow-[0_-1px_0_inset_rgba(255,255,255,0.03)] before:absolute before:inset-x-3 before:top-0 before:h-[2px] before:rounded-b-full before:bg-brand dark:before:bg-brand-bright'
+                    : 'text-muted-foreground hover:bg-sidebar-accent/55 hover:text-foreground'
                 }`}
               >
                 {isRunning && (

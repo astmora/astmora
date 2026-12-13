@@ -97,20 +97,20 @@ export function buildChatMarkdownTheme(mine: boolean): MarkdownTheme {
   return {
     ...base,
     p: mine
-      ? 'mb-2 leading-[1.58] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0'
-      : 'mb-2.5 leading-[1.66] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
-    a: 'text-link underline-offset-3 hover:underline [overflow-wrap:anywhere]',
-    inlineCode: `rounded-[5px] px-1.5 py-[1px] font-mono text-[0.88em] [overflow-wrap:anywhere] ${
-      mine ? 'chat-inline-code-mine' : 'border border-border/65 bg-code-bg'
+      ? 'mb-2 leading-[1.62] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0'
+      : 'mb-3 leading-[1.74] whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
+    a: 'text-link font-medium underline-offset-3 hover:underline [overflow-wrap:anywhere]',
+    inlineCode: `rounded-[5px] px-1.5 py-[1.5px] font-mono text-[0.86em] font-medium [overflow-wrap:anywhere] ${
+      mine ? 'chat-inline-code-mine border border-brand/20' : 'border border-border bg-code-bg text-foreground'
     }`,
-    code: 'my-2.5 max-w-full overflow-x-hidden rounded-xl bg-code-bg p-2.5 text-[12px] leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]',
+    code: 'my-3 max-w-full overflow-x-hidden rounded-xl border border-border/80 bg-code-bg p-3 text-[12.5px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]',
     toolbar: 'hidden',
     copy: 'hidden',
-    ul: 'mb-2.5 list-disc space-y-1 ps-5 last:mb-0',
-    ol: 'mb-2.5 list-decimal space-y-1 ps-5 last:mb-0',
-    li: 'leading-[1.6] [overflow-wrap:anywhere]',
-    h1: 'mt-4.5 mb-2 border-b border-border/60 pb-1.5 text-[17px] font-semibold tracking-tight text-foreground first:mt-0',
-    h2: 'mt-4 mb-2 text-[15.5px] font-semibold tracking-tight text-[var(--prose-heading-accent)] first:mt-0',
+    ul: 'mb-3 list-disc space-y-1.5 ps-5 last:mb-0',
+    ol: 'mb-3 list-decimal space-y-1.5 ps-5 last:mb-0',
+    li: 'leading-[1.68] [overflow-wrap:anywhere]',
+    h1: 'mt-5 mb-2.5 border-b border-border/70 pb-1.5 text-[17.5px] font-semibold tracking-tight text-foreground first:mt-0',
+    h2: 'mt-4.5 mb-2 text-[15.5px] font-semibold tracking-tight text-[var(--prose-heading-accent)] first:mt-0',
     h3: 'mt-3.5 mb-1.5 text-[14.5px] font-semibold text-foreground first:mt-0',
     h4: 'mt-2.5 mb-1 text-sm font-medium text-foreground first:mt-0',
     h5: 'mt-2 mb-1 text-sm font-medium text-foreground first:mt-0',

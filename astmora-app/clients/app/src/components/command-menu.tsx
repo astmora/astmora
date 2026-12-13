@@ -25,6 +25,8 @@ import { listAgents, SERVICE_NOTICES_ID } from '@/api'
 import { APPS_QUERY_KEY, fetchAppsState, openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { fetchPlugins } from '@/components/plugins/api'
+import { collectPluginCommands, dispatchPluginToast } from '@/lib/plugin-contributions'
+import { executePluginAction } from '@/lib/plugin-runtime-host'
 import { buildSidebarNavItems } from '@/lib/sidebar-nav'
 import {
   CommandDialog,
@@ -103,6 +105,7 @@ export function CommandMenu() {
   const pluginNavItems = buildSidebarNavItems(pluginsState.data?.plugins ?? [], [], {
     includeHiddenPlugins: true,
   })
+  const pluginCommands = collectPluginCommands(pluginsState.data?.plugins ?? [])
 
   useEffect(() => {
     if (!open) {
@@ -332,6 +335,46 @@ export function CommandMenu() {
           })}
         </CommandGroup>
         <CommandSeparator />
+        {pluginCommands.length > 0 && (
+          <>
+            <CommandGroup heading="插件命令">
+              {pluginCommands.map((cmd) => (
+                <CommandItem
+                  key={`plugin-cmd:${cmd.key}`}
+                  value={`插件 命令 plugin command ${cmd.category} ${cmd.pluginName} ${cmd.title} ${cmd.description} ${cmd.id}`}
+                  onSelect={() => {
+                    setOpen(false)
+                    void executePluginAction(cmd.pluginId, cmd.action, {
+                      navigate: (opts) => navigate(opts as never),
+                      plugins: pluginsState.data?.plugins ?? [],
+                    }).catch((err: unknown) => {
+                      dispatchPluginToast(
+                        err instanceof Error ? err.message : '执行插件命令失败',
+                        'error',
+                      )
+                    })
+                  }}
+                >
+                  <Puzzle size={15} strokeWidth={1.6} className="text-brand dark:text-brand-bright" />
+                  <span className="truncate font-normal">
+                    <span className="me-1.5 text-muted-foreground">{cmd.category}:</span>
+                    <span>{cmd.title}</span>
+                  </span>
+                  {cmd.shortcut ? (
+                    <kbd className="ms-auto shrink-0 rounded border border-border-accent bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {cmd.shortcut}
+                    </kbd>
+                  ) : cmd.description ? (
+                    <span className="ms-auto max-w-[40%] truncate text-xs text-muted-foreground">
+                      {cmd.description}
+                    </span>
+                  ) : null}
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
         {pluginNavItems.length > 0 && (
           <>
             <CommandGroup heading="导航应用插件">

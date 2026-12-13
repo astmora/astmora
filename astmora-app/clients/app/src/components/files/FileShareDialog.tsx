@@ -174,7 +174,7 @@ export function FileShareDialog({
                 <select
                   value={expiresHours}
                   onChange={(e) => setExpiresHours(e.target.value)}
-                  className="h-8 w-full rounded border border-border bg-background px-2 outline-none"
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
                 >
                   <option value="24">24 小时</option>
                   <option value="168">7 天</option>

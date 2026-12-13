@@ -1,9 +1,10 @@
 export const isTouchComposer =
+  typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
   window.matchMedia('(pointer: coarse)').matches
 
 function vibrate(pattern: number | number[]) {
-  if (!isTouchComposer || typeof navigator.vibrate !== 'function') return
+  if (!isTouchComposer || typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return
   navigator.vibrate(pattern)
 }
 
@@ -29,6 +30,141 @@ export function registerWebBackHandler(handler: WebBackHandler) {
     const index = backHandlers.lastIndexOf(handler)
     if (index >= 0) backHandlers.splice(index, 1)
   }
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+])
+
+const BLOCK_NATIVE_CONTEXTMENU_SELECTOR = [
+  'canvas',
+  'video',
+  'button',
+  'select',
+  '[role="menu"]',
+  '[role="menuitem"]',
+  '[role="listbox"]',
+  '[role="option"]',
+  '[role="tab"]',
+  '[data-block-native-contextmenu]',
+].join(', ')
+
+type MinimalElementLike = {
+  tagName?: string
+  isContentEditable?: boolean
+  disabled?: boolean
+  type?: string
+  closest?: (selector: string) => unknown
+  parentElement?: MinimalElementLike | null
+}
+
+type MinimalSelectionLike = {
+  isCollapsed?: boolean
+  rangeCount?: number
+  toString: () => string
+  containsNode?: (node: Node, allowPartialContainment?: boolean) => boolean
+}
+
+function asElementLike(target: unknown): MinimalElementLike | null {
+  if (!target || typeof target !== 'object') return null
+  const candidate = target as MinimalElementLike & { nodeType?: number }
+  if (typeof candidate.closest === 'function') return candidate
+  if (candidate.parentElement && typeof candidate.parentElement.closest === 'function') {
+    return candidate.parentElement
+  }
+  return null
+}
+
+function isEditableElement(el: MinimalElementLike): boolean {
+  const tag = (el.tagName || '').toUpperCase()
+  if (tag === 'TEXTAREA') return !el.disabled
+  if (tag === 'INPUT') {
+    if (el.disabled) return false
+    const inputType = (el.type || 'text').toLowerCase()
+    return !NON_TEXT_INPUT_TYPES.has(inputType)
+  }
+  if (el.isContentEditable) return true
+  if (typeof el.closest === 'function') {
+    if (el.closest('textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Global right-click policy for Astmora Web & Tauri Desktop shell.
+ * Suppresses raw browser/WebView chrome menus ("Reload", "Inspect", "Print", etc.)
+ * while preserving native Cut/Copy/Paste inside editable fields and on actively selected text.
+ */
+export function shouldAllowNativeContextMenu(
+  target: unknown,
+  selection?: MinimalSelectionLike | null,
+  options?: { allowDevShift?: boolean; shiftKey?: boolean },
+): boolean {
+  if (options?.allowDevShift && options.shiftKey) return true
+
+  const el = asElementLike(target)
+  if (!el) return false
+
+  if (typeof el.closest === 'function' && el.closest('[data-allow-native-contextmenu]')) {
+    return true
+  }
+
+  if (isEditableElement(el)) {
+    return true
+  }
+
+  if (typeof el.closest === 'function' && el.closest(BLOCK_NATIVE_CONTEXTMENU_SELECTOR)) {
+    return false
+  }
+
+  if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
+    if (typeof selection.containsNode === 'function' && target && typeof target === 'object') {
+      try {
+        if (selection.containsNode(target as Node, true)) {
+          return true
+        }
+      } catch {
+        // Ignore cross-root / detached node containment checks.
+      }
+    }
+  }
+
+  return false
+}
+
+let contextMenuGuardInstalled = false
+let touchInteractionInstalled = false
+
+export function installContextMenuGuard() {
+  if (contextMenuGuardInstalled || typeof document === 'undefined') return
+  contextMenuGuardInstalled = true
+
+  const allowDevShift = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV)
+
+  document.addEventListener('contextmenu', (event) => {
+    if (event.defaultPrevented) return
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null
+    if (
+      shouldAllowNativeContextMenu(event.target, selection, {
+        allowDevShift,
+        shiftKey: event.shiftKey,
+      })
+    ) {
+      return
+    }
+    event.preventDefault()
+  })
 }
 
 function spawnRipple(event: PointerEvent, button: HTMLButtonElement) {
@@ -64,7 +200,9 @@ function spawnRipple(event: PointerEvent, button: HTMLButtonElement) {
 }
 
 export function installWebInteraction() {
-  if (!isTouchComposer) return
+  installContextMenuGuard()
+  if (!isTouchComposer || touchInteractionInstalled || typeof document === 'undefined') return
+  touchInteractionInstalled = true
   document.addEventListener(
     'pointerdown',
     (event) => {

@@ -117,13 +117,20 @@ export function LibrarySidebar({
 
   useEffect(() => {
     if (!templateMenuOpen) return
-    const onDown = (ev: MouseEvent) => {
+    const onDown = (ev: PointerEvent) => {
       if (templateMenuRef.current && !templateMenuRef.current.contains(ev.target as Node)) {
         setTemplateMenuOpen(false)
       }
     }
-    window.addEventListener('mousedown', onDown)
-    return () => window.removeEventListener('mousedown', onDown)
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setTemplateMenuOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [templateMenuOpen])
 
   const toggleCol = (id: string, e: React.MouseEvent) => {
@@ -298,7 +305,13 @@ export function LibrarySidebar({
             </button>
 
             {templateMenuOpen && (
-              <div className="absolute top-9 left-0 z-40 w-60 rounded-xl border border-border bg-popover p-1.5 text-xs shadow-lg">
+              <div
+                role="menu"
+                aria-label="从模板新建文档"
+                data-native-overlay="menu"
+                onContextMenu={(ev) => ev.preventDefault()}
+                className="absolute top-9 left-0 z-40 w-60 rounded-xl border border-border-accent/90 bg-popover p-1.5 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
+              >
                 <div className="px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
                   从 _templates/ 模板新建
                 </div>

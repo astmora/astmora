@@ -137,6 +137,7 @@ export function BrowserAnnotator({
   }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0) return
     const pt = toCanvasPoint(event)
     if (!pt) return
     try {
@@ -275,10 +276,14 @@ export function BrowserAnnotator({
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-panel/30 p-2">
+      <div
+        className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-panel/30 p-2"
+        onContextMenu={(event) => event.preventDefault()}
+      >
         <canvas
           ref={canvasRef}
           style={{ aspectRatio: `${width} / ${height}` }}
+          onContextMenu={(event) => event.preventDefault()}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}

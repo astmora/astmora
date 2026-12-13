@@ -319,7 +319,7 @@ export function BrowserPasswordPopover({
       {open && (
         <div
           data-native-overlay="browser-password"
-          className={`absolute top-full z-40 mt-1.5 w-[336px] rounded-xl border border-border-accent bg-popover p-3 text-popover-foreground shadow-xl shadow-black/40 ${
+          className={`absolute top-full z-40 mt-1.5 w-[336px] rounded-xl border border-border-accent bg-popover p-3 text-popover-foreground shadow-[var(--shadow-popover)] ${
             align === 'start' ? 'left-0' : 'right-0'
           }`}
         >

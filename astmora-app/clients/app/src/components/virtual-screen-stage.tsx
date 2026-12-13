@@ -12,13 +12,19 @@ import {
 } from 'react'
 
 import {
+  AiGestureOverlay,
+  type AiGestureOverlayHandle,
+  type AiGesturePayload,
+} from '@/components/ai-gesture-overlay'
+import {
   computeControlReconnectDelayMs,
   isH264WsPacket,
   parseH264WsPacket,
   resolveEffectiveControlFps,
   supportsNativeH264Playback,
 } from '@/lib/h264-stream'
-import { WebH264Player } from '@/lib/web-h264-player'
+import { isAudioWsPacket, parseAudioWsPacket, WebAudioPcmPlayer } from '@/lib/web-audio-player'
+import { WebH264Player, type H264DecoderPreference } from '@/lib/web-h264-player'
 import {
   isPhoneAsset,
   mapClientPointToScreen,
@@ -26,7 +32,7 @@ import {
   type AndroidVirtualSession,
   type DesktopControlState,
   type DesktopDisplayInfo,
-  type MoraLinkScreenAsset,
+  type ControlScreenAsset,
 } from '@/lib/virtual-screen-store'
 import { localWebsocketUrl, websocketUrl } from '@/server-base'
 
@@ -66,6 +72,7 @@ export type VirtualScreenStageHandle = {
   restoreResolution: () => boolean
   refresh: () => void
   requestKeyframe: () => void
+  unlockAudio: () => void
   resetInputs: () => void
   reconnect: () => void
   capturePngFile: () => Promise<File | undefined>
@@ -137,16 +144,23 @@ function mapDesktopKeyName(key: string): string | null {
   }
 }
 
-function readLocalDisplayTarget(): { width: number; height: number; scalePercent: number } | null {
+function readLocalDisplayTarget(
+  stageEl?: HTMLElement | null,
+): { width: number; height: number; scalePercent: number } | null {
   if (typeof window === 'undefined' || !window.screen) return null
   const dpr =
     Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
       ? window.devicePixelRatio
       : 1
-  const rawW = Math.round(window.screen.width * dpr)
-  const rawH = Math.round(window.screen.height * dpr)
+  // Prefer the actual remote-control stage viewport dimensions (like RDP Dynamic Display Resize)
+  // so 1440×860 / 1920×1080 windows render crisp 1:1 pixels with zero blurry downscaling.
+  const rect = stageEl?.getBoundingClientRect()
+  const cssW = rect && rect.width >= 640 ? rect.width : window.screen.width
+  const cssH = rect && rect.height >= 420 ? rect.height : window.screen.height
+  const rawW = Math.round(cssW * dpr)
+  const rawH = Math.round(cssH * dpr)
   if (rawW < 640 || rawH < 480) return null
-  const width = Math.min(3840, Math.max(800, rawW & ~1))
+  const width = Math.min(3840, Math.max(960, rawW & ~1))
   const height = Math.min(2160, Math.max(600, rawH & ~1))
   const scalePercent = Math.min(300, Math.max(100, Math.round(dpr * 100)))
   return { width, height, scalePercent }
@@ -155,7 +169,7 @@ function readLocalDisplayTarget(): { width: number; height: number; scalePercent
 export const VirtualScreenStage = forwardRef<
   VirtualScreenStageHandle,
   {
-    asset: MoraLinkScreenAsset
+    asset: ControlScreenAsset
     display: string
     displayId: number
     fps: number
@@ -168,6 +182,10 @@ export const VirtualScreenStage = forwardRef<
     fillContainer?: boolean
     matchLocalResolution?: boolean
     touchRightClickMode?: boolean
+    audioEnabled?: boolean
+    sharpen?: boolean
+    autoBitrate?: boolean
+    decoderPreference?: H264DecoderPreference
     onMetaChange?: (meta: VirtualScreenMeta | null) => void
     onControlChange?: (control: DesktopControlState | null, displays?: DesktopDisplayInfo[]) => void
     onVirtualSessionsChange?: (sessions: AndroidVirtualSession[]) => void
@@ -190,6 +208,10 @@ export const VirtualScreenStage = forwardRef<
     fillContainer = false,
     matchLocalResolution = false,
     touchRightClickMode = false,
+    audioEnabled = false,
+    sharpen = true,
+    autoBitrate = true,
+    decoderPreference = 'auto',
     onMetaChange,
     onControlChange,
     onVirtualSessionsChange,
@@ -203,7 +225,9 @@ export const VirtualScreenStage = forwardRef<
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const aiGestureRef = useRef<AiGestureOverlayHandle | null>(null)
   const h264PlayerRef = useRef<WebH264Player | null>(null)
+  const audioPlayerRef = useRef<WebAudioPcmPlayer | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const decodingFrameRef = useRef(false)
   const pendingFrameRef = useRef<ArrayBuffer | null>(null)
@@ -227,14 +251,121 @@ export const VirtualScreenStage = forwardRef<
   const [errorCode, setErrorCode] = useState('')
   const [inputError, setInputError] = useState('')
   const [reconnectSeq, setReconnectSeq] = useState(0)
+  const [yieldedToOtherWindow, setYieldedToOtherWindow] = useState(false)
+  const [hostCursorHidden, setHostCursorHidden] = useState(false)
+  const [remoteCursorShape, setRemoteCursorShape] = useState<string>('default')
   const [meta, setMeta] = useState<VirtualScreenMeta | null>(null)
   const [ripples, setRipples] = useState<ClickRipple[]>([])
+  const streamOwnerIdRef = useRef(
+    `vs-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  )
+  const isPopoutWindow =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('remote_window') === '1'
+  const streamPriority = isPopoutWindow ? 2 : 1
+  const phoneStreamKey = isPhone ? `${asset.id}:d${displayId}` : ''
 
-  // Reset H.264 fallback flag when switching to a different device/session.
+  // Reset H.264 fallback & ownership yield flag when switching to a different device/session/display.
   useEffect(() => {
     setForceJpegFallback(false)
     setAutoplayBlocked(false)
-  }, [asset.id, asset.source])
+    setYieldedToOtherWindow(false)
+    setHostCursorHidden(false)
+    setRemoteCursorShape('default')
+    aiGestureRef.current?.clear()
+  }, [asset.id, asset.source, displayId])
+
+  // Prevent infinite reconnect ping-pong on Android single-session H.264 displays when both the
+  // main window (inline workbench / PiP) and a native floating popout window target the same
+  // (device_id, display_id): popout windows win over inline panes, and newer claims win ties.
+  useEffect(() => {
+    if (!active || !isPhone || !phoneStreamKey || typeof window === 'undefined') return
+    if (yieldedToOtherWindow) return
+
+    const ownerId = streamOwnerIdRef.current
+    const STORAGE_KEY = 'astmora:screen-stream-owner'
+    const claimPayload = {
+      type: 'claim',
+      streamKey: phoneStreamKey,
+      ownerId,
+      priority: streamPriority,
+      ts: Date.now(),
+    }
+
+    const handleClaim = (msg: unknown) => {
+      if (!msg || typeof msg !== 'object') return
+      const data = msg as {
+        type?: string
+        streamKey?: string
+        ownerId?: string
+        priority?: number
+        ts?: number
+      }
+      if (data.type !== 'claim' || data.streamKey !== phoneStreamKey) return
+      if (!data.ownerId || data.ownerId === ownerId) return
+      const otherPriority = typeof data.priority === 'number' ? data.priority : 1
+      if (otherPriority >= streamPriority) {
+        setYieldedToOtherWindow(true)
+      }
+    }
+
+    let bc: BroadcastChannel | null = null
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('astmora:screen-stream-owner')
+        bc.onmessage = (ev) => handleClaim(ev.data)
+        bc.postMessage(claimPayload)
+      }
+    } catch {
+      bc = null
+    }
+
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY || !ev.newValue) return
+      try {
+        handleClaim(JSON.parse(ev.newValue))
+      } catch {
+        // ignore malformed storage value
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(claimPayload))
+    } catch {
+      // ignore storage quota errors
+    }
+
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      if (bc) {
+        try {
+          bc.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [active, isPhone, phoneStreamKey, streamPriority, yieldedToOtherWindow, reconnectSeq])
+
+  // Also accept AI gesture events pushed via the global `/ws` bus (`astmora:device-control`)
+  // as a fallback while the dedicated video stream WebSocket is handshaking.
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return
+    const onBusEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail
+      if (!detail || typeof detail !== 'object') return
+      if (detail.device_id !== asset.id) return
+      const gesture = detail.gesture as AiGesturePayload | undefined
+      if (!gesture || typeof gesture !== 'object' || !gesture.kind) return
+      if (isPhone) {
+        const gDid = typeof gesture.display_id === 'number' ? gesture.display_id : 0
+        if (gDid !== displayId) return
+      }
+      aiGestureRef.current?.pushGesture(gesture)
+    }
+    window.addEventListener('astmora:device-control', onBusEvent)
+    return () => window.removeEventListener('astmora:device-control', onBusEvent)
+  }, [active, asset.id, displayId, isPhone])
 
   const latestPropsRef = useRef({
     assetName: asset.name,
@@ -249,6 +380,8 @@ export const VirtualScreenStage = forwardRef<
     compact,
     matchLocalResolution,
     forceJpegFallback,
+    audioEnabled,
+    autoBitrate,
   })
   latestPropsRef.current = {
     assetName: asset.name,
@@ -263,6 +396,8 @@ export const VirtualScreenStage = forwardRef<
     compact,
     matchLocalResolution,
     forceJpegFallback,
+    audioEnabled,
+    autoBitrate,
   }
 
   const callbacksRef = useRef({
@@ -345,6 +480,12 @@ export const VirtualScreenStage = forwardRef<
         sendWsJson({ type: 'keyframe' })
         sendWsJson({ type: 'refresh' })
       },
+      unlockAudio: () => {
+        if (!audioPlayerRef.current) {
+          audioPlayerRef.current = new WebAudioPcmPlayer()
+        }
+        audioPlayerRef.current.unlockOnUserGesture()
+      },
       resetInputs: () => {
         pointerDownRef.current = null
         if (latestPropsRef.current.isPhone) {
@@ -415,7 +556,7 @@ export const VirtualScreenStage = forwardRef<
 
   // Live WebSocket stream lifecycle (reuses single socket across fps/quality/bitrate changes).
   useEffect(() => {
-    if (!active) {
+    if (!active || yieldedToOtherWindow) {
       setUseMseVideo(false)
       setAutoplayBlocked(false)
       updateStatus('idle')
@@ -432,8 +573,7 @@ export const VirtualScreenStage = forwardRef<
 
     const initial = latestPropsRef.current
     const isControlSession = asset.source === 'control_session'
-    const isNativeControl = asset.source === 'control' || isControlSession
-    const preferH264 = isNativeControl && !forceJpegFallback && supportsNativeH264Playback()
+    const preferH264 = !forceJpegFallback && supportsNativeH264Playback()
     const initialFps = resolveEffectiveControlFps(initial.fps, preferH264)
     const params = new URLSearchParams()
     if (initial.isPhone) {
@@ -443,7 +583,7 @@ export const VirtualScreenStage = forwardRef<
     }
     const localTarget =
       !initial.isPhone && !initial.compact && initial.matchLocalResolution
-        ? readLocalDisplayTarget()
+        ? readLocalDisplayTarget(stageRef.current)
         : null
     const maxEdge = initial.compact
       ? 960
@@ -455,6 +595,10 @@ export const VirtualScreenStage = forwardRef<
     params.set('max_edge', String(maxEdge))
     params.set('quality', String(initial.quality))
     params.set('fps', String(initialFps))
+    if (!initial.isPhone) {
+      // Request 0ms single-cursor mode (host omits captured cursor & emits live CSS cursor shapes).
+      params.set('hide_cursor', 'true')
+    }
     if (localTarget) {
       params.set('target_width', String(localTarget.width))
       params.set('target_height', String(localTarget.height))
@@ -463,15 +607,14 @@ export const VirtualScreenStage = forwardRef<
     if (preferH264 && typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0) {
       params.set('bitrate_kbps', String(Math.round(initial.bitrateMbps * 1000)))
     }
-    if (isNativeControl) {
-      params.set('codec', preferH264 ? 'h264' : 'jpeg')
+    if (initial.audioEnabled) {
+      params.set('audio', 'true')
     }
+    params.set('codec', preferH264 ? 'h264' : 'jpeg')
 
     const wsPath = isControlSession
       ? `/api/control/sessions/${encodeURIComponent(asset.id)}/screen/stream?${params.toString()}`
-      : isNativeControl
-        ? `/api/control/devices/${encodeURIComponent(asset.id)}/screen/stream?${params.toString()}`
-        : `/api/moralink/assets/${encodeURIComponent(asset.id)}/screen/stream?${params.toString()}`
+      : `/api/control/devices/${encodeURIComponent(asset.id)}/screen/stream?${params.toString()}`
     const ws = new WebSocket(isControlSession ? localWebsocketUrl(wsPath) : websocketUrl(wsPath))
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws
@@ -483,6 +626,12 @@ export const VirtualScreenStage = forwardRef<
     let isLiveReported = false
     let lastDecodedW = 0
     let lastDecodedH = 0
+    let abrIdrSignals = 0
+    let abrCalmSecs = 0
+    let abrActiveKbps =
+      typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0
+        ? Math.round(initial.bitrateMbps * 1000)
+        : 8000
     const statsTimer = window.setInterval(() => {
       if (disposed) return
       const now = performance.now()
@@ -497,6 +646,42 @@ export const VirtualScreenStage = forwardRef<
         kbps: measuredKbps,
         backend: statsBackend,
       })
+
+      // Adaptive Bitrate (ABR): smoothly step down on congestion/IDR-reset bursts and ramp back
+      // up once link stabilizes, bounded strictly within [3 Mbps, user ceiling].
+      const curP = latestPropsRef.current
+      if (
+        preferH264 &&
+        !curP.isPhone &&
+        curP.autoBitrate &&
+        isLiveReported &&
+        ws.readyState === WebSocket.OPEN &&
+        statsBackend !== 'jpeg'
+      ) {
+        const ceilingKbps =
+          typeof curP.bitrateMbps === 'number' && curP.bitrateMbps > 0
+            ? Math.round(curP.bitrateMbps * 1000)
+            : 8000
+        const minKbps = Math.min(3000, ceilingKbps)
+        const congested =
+          abrIdrSignals >= 2 || (measuredKbps > 2200 && measuredFps > 0 && measuredFps < 14)
+        abrIdrSignals = 0
+        if (congested) {
+          abrCalmSecs = 0
+          const nextKbps = Math.max(minKbps, Math.round(abrActiveKbps * 0.75))
+          if (nextKbps < abrActiveKbps - 250) {
+            abrActiveKbps = nextKbps
+            ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
+          }
+        } else {
+          abrCalmSecs += 1
+          if (abrCalmSecs >= 6 && abrActiveKbps < ceilingKbps) {
+            abrCalmSecs = 0
+            abrActiveKbps = Math.min(ceilingKbps, Math.round(abrActiveKbps * 1.18))
+            ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
+          }
+        }
+      }
     }, 1000)
 
     let lastKeyframeReqAt = 0
@@ -504,6 +689,7 @@ export const VirtualScreenStage = forwardRef<
       const now = Date.now()
       if (now - lastKeyframeReqAt < 350) return
       lastKeyframeReqAt = now
+      abrIdrSignals += 1
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'keyframe' }))
       }
@@ -512,6 +698,8 @@ export const VirtualScreenStage = forwardRef<
     let h264Player: WebH264Player | null = null
     if (preferH264 && canvasRef.current && videoRef.current) {
       h264Player = new WebH264Player(canvasRef.current, videoRef.current, {
+        sharpen: !initial.isPhone && sharpen,
+        preferredBackend: decoderPreference,
         onBackendChange: (backend) => {
           if (!disposed) {
             statsBackend = backend
@@ -597,6 +785,18 @@ export const VirtualScreenStage = forwardRef<
     const paintNextFrame = (buffer: ArrayBuffer) => {
       if (disposed) return
       statsBytes += buffer.byteLength
+      if (isAudioWsPacket(buffer)) {
+        if (latestPropsRef.current.audioEnabled) {
+          const audioPkt = parseAudioWsPacket(buffer)
+          if (audioPkt) {
+            if (!audioPlayerRef.current) {
+              audioPlayerRef.current = new WebAudioPcmPlayer()
+            }
+            audioPlayerRef.current.pushPacket(audioPkt)
+          }
+        }
+        return
+      }
       if (isH264WsPacket(buffer)) {
         const pkt = parseH264WsPacket(buffer)
         if (!pkt || pkt.data.byteLength === 0) return
@@ -625,14 +825,16 @@ export const VirtualScreenStage = forwardRef<
           }
           const canvas = canvasRef.current
           if (canvas) {
-            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-              canvas.width = bitmap.width
-              canvas.height = bitmap.height
-            }
-            const ctx = canvas.getContext('2d')
-            if (ctx) {
-              ctx.imageSmoothingEnabled = true
-              ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+            if (!h264Player || !h264Player.drawBitmap(bitmap)) {
+              if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                canvas.width = bitmap.width
+                canvas.height = bitmap.height
+              }
+              const ctx = canvas.getContext('2d')
+              if (ctx) {
+                ctx.imageSmoothingEnabled = true
+                ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+              }
             }
           }
           setMeta((prev) => {
@@ -696,9 +898,10 @@ export const VirtualScreenStage = forwardRef<
             : {}),
         }),
       )
-      if (isNativeControl) {
-        requestKeyframe()
+      if (cur.audioEnabled) {
+        ws.send(JSON.stringify({ type: 'audio', enabled: true }))
       }
+      requestKeyframe()
     }
 
     ws.onmessage = (event) => {
@@ -723,9 +926,12 @@ export const VirtualScreenStage = forwardRef<
           display?: unknown
           displayId?: number | null
           source?: string
+          cursorHidden?: boolean
+          shape?: string
           controlState?: DesktopControlState | null
           displays?: DesktopDisplayInfo[]
           sessions?: unknown[]
+          gesture?: AiGesturePayload
           message?: string
           code?: string
           fatal?: boolean
@@ -747,12 +953,31 @@ export const VirtualScreenStage = forwardRef<
         if (msg.type === 'meta') {
           setApprovalMessage('')
           const curMeta = latestPropsRef.current
+          const nextCodec = msg.codec || 'h264'
+          // If a phone stream fell back from H.264 (which requested 1920px) to JPEG snapshot mode,
+          // immediately downshift resolution & quality so the fallback stream stays snappy.
+          if (
+            curMeta.isPhone &&
+            nextCodec === 'jpeg' &&
+            Number(msg.imageHeight || 0) > 1000 &&
+            ws.readyState === WebSocket.OPEN
+          ) {
+            ws.send(
+              JSON.stringify({
+                type: 'config',
+                display_id: curMeta.displayId,
+                max_edge: 860,
+                quality: 62,
+                fps: 12,
+              }),
+            )
+          }
           const nextMeta: VirtualScreenMeta = {
             assetId: msg.assetId || asset.id,
             name: msg.name || curMeta.assetName,
             kind: msg.kind || curMeta.assetKind,
             platform: msg.platform || curMeta.assetPlatform,
-            codec: msg.codec || (isNativeControl ? 'h264' : 'jpeg'),
+            codec: nextCodec,
             screenWidth: Number(msg.screenWidth || 0),
             screenHeight: Number(msg.screenHeight || 0),
             imageWidth: Number(msg.imageWidth || 0),
@@ -761,6 +986,7 @@ export const VirtualScreenStage = forwardRef<
             displayId: typeof msg.displayId === 'number' ? msg.displayId : null,
             source: msg.source || '',
           }
+          setHostCursorHidden(Boolean(msg.cursorHidden))
           setMeta((prev) => {
             const merged: VirtualScreenMeta = {
               ...nextMeta,
@@ -770,6 +996,11 @@ export const VirtualScreenStage = forwardRef<
             callbacksRef.current.onMetaChange?.(merged)
             return merged
           })
+        } else if (msg.type === 'cursor' && typeof msg.shape === 'string') {
+          setHostCursorHidden(true)
+          setRemoteCursorShape(msg.shape || 'default')
+        } else if (msg.type === 'ai_gesture' && msg.gesture) {
+          aiGestureRef.current?.pushGesture(msg.gesture)
         } else if (msg.type === 'control') {
           callbacksRef.current.onControlChange?.(
             msg.controlState ?? null,
@@ -785,8 +1016,16 @@ export const VirtualScreenStage = forwardRef<
         } else if (msg.type === 'error') {
           const err = msg.message || '虚拟屏画面采集失败'
           const code = msg.code || ''
+          const isVirtualDisplayClosed =
+            initial.isPhone &&
+            initial.displayId > 0 &&
+            (err.includes('virtual_display_closed') ||
+              err.includes('virtual_display_attach_failed') ||
+              err.includes('virtual_display_host_unavailable') ||
+              err.includes('已关闭'))
           const isFatal =
             Boolean(msg.fatal) ||
+            isVirtualDisplayClosed ||
             code === 'approval_denied' ||
             code === 'approval_timeout' ||
             code === 'approval_unavailable'
@@ -794,9 +1033,9 @@ export const VirtualScreenStage = forwardRef<
             fatalClosed = true
           }
           setApprovalMessage('')
-          setErrorCode(code)
-          setErrorMessage(err)
-          updateStatus('error', err)
+          setErrorCode(isVirtualDisplayClosed ? 'virtual_display_closed' : code)
+          setErrorMessage(isVirtualDisplayClosed ? `平行虚拟屏 #${initial.displayId} 已关闭` : err)
+          updateStatus('error', isVirtualDisplayClosed ? `平行虚拟屏 #${initial.displayId} 已关闭` : err)
         } else if (msg.type === 'notice' && msg.message) {
           callbacksRef.current.onNotice?.(msg.message)
         } else if (msg.type === 'input_error') {
@@ -830,8 +1069,16 @@ export const VirtualScreenStage = forwardRef<
       if (fatalClosed) {
         return
       }
-      const delay = computeControlReconnectDelayMs(retryCountRef.current)
       retryCountRef.current += 1
+      if (initial.isPhone && initial.displayId > 0 && !isLiveReported && retryCountRef.current >= 4) {
+        fatalClosed = true
+        const closedMsg = `平行虚拟屏 #${initial.displayId} 已关闭或不可用`
+        setErrorCode('virtual_display_closed')
+        setErrorMessage(closedMsg)
+        updateStatus('error', closedMsg)
+        return
+      }
+      const delay = computeControlReconnectDelayMs(retryCountRef.current - 1)
       updateStatus('connecting', retryCountRef.current >= 4 ? '正在尝试重连虚拟屏…' : '')
       retryTimerRef.current = window.setTimeout(() => {
         retryTimerRef.current = null
@@ -858,6 +1105,10 @@ export const VirtualScreenStage = forwardRef<
           h264PlayerRef.current = null
         }
       }
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.destroy()
+        audioPlayerRef.current = null
+      }
       decodingFrameRef.current = false
       pendingFrameRef.current = null
       if (wsRef.current === ws) wsRef.current = null
@@ -872,9 +1123,72 @@ export const VirtualScreenStage = forwardRef<
     desktopDisplayKey,
     forceJpegFallback,
     isPhone,
+    decoderPreference,
     reconnectSeq,
     updateStatus,
+    yieldedToOtherWindow,
   ])
+
+  // Dynamic window-level 1:1 display resolution matching (like RDP Dynamic Display Resize):
+  // when resizing/maximizing the desktop remote window, debounce 500ms and align host pixels 1:1.
+  useEffect(() => {
+    if (isPhone || compact || !active || !matchLocalResolution || status !== 'live') return
+    const el = stageRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let timer: number | null = null
+    let lastSentW = meta?.screenWidth || 0
+    let lastSentH = meta?.screenHeight || 0
+    const ro = new ResizeObserver(() => {
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
+        const ws = wsRef.current
+        if (!ws || ws.readyState !== WebSocket.OPEN) return
+        const target = readLocalDisplayTarget(el)
+        if (!target) return
+        if (Math.abs(target.width - lastSentW) < 48 && Math.abs(target.height - lastSentH) < 48) {
+          return
+        }
+        lastSentW = target.width
+        lastSentH = target.height
+        ws.send(
+          JSON.stringify({
+            type: 'set_resolution',
+            width: target.width,
+            height: target.height,
+            scale_percent: target.scalePercent,
+          }),
+        )
+      }, 500)
+    })
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [active, compact, isPhone, matchLocalResolution, meta?.screenHeight, meta?.screenWidth, status])
+
+  // Live-update GPU CAS text sharpening without tearing down the stream.
+  useEffect(() => {
+    h264PlayerRef.current?.setSharpen(!isPhone && sharpen)
+  }, [isPhone, sharpen])
+
+  // Hot-toggle live remote audio streaming without tearing down the video WebSocket.
+  useEffect(() => {
+    if (audioEnabled) {
+      if (!audioPlayerRef.current) {
+        audioPlayerRef.current = new WebAudioPcmPlayer()
+      }
+      audioPlayerRef.current.setMuted(false)
+      audioPlayerRef.current.ensureRunning()
+    } else if (audioPlayerRef.current) {
+      audioPlayerRef.current.setMuted(true)
+      audioPlayerRef.current.reset()
+    }
+    const ws = wsRef.current
+    if (!active || !ws || ws.readyState !== WebSocket.OPEN) return
+    ws.send(JSON.stringify({ type: 'audio', enabled: Boolean(audioEnabled) }))
+  }, [active, audioEnabled])
 
   // Hot-update stream display_id / quality / fps / bitrate without tearing down the WebSocket.
   useEffect(() => {
@@ -984,7 +1298,9 @@ export const VirtualScreenStage = forwardRef<
     const pt = resolveMediaPoint(e.clientX, e.clientY)
     const effectiveButton = isTouch && !isPhone && touchRightClickMode ? 2 : e.button
     const btn = mouseButtonName(effectiveButton)
-    const useRealtimePhone = isPhone && asset.source === 'control' && e.button === 0 && Boolean(pt)
+    const supportsRealtimePhoneShellInput =
+      isPhone && meta?.codec === 'h264' && meta?.source !== 'ws_bridge'
+    const useRealtimePhone = supportsRealtimePhoneShellInput && e.button === 0 && Boolean(pt)
     // For touch controlling Desktop: wait on single-finger down so 2-finger scroll & long-press right-click
     // never emit accidental left mouse down events.
     const sendImmediateDesktopDown = Boolean(useRealtimeMouse && !isTouch && pt)
@@ -1127,8 +1443,8 @@ export const VirtualScreenStage = forwardRef<
     }
     if (!useRealtimeMouse) return
     const now = performance.now()
-    // 60Hz mouse tracking for both hover and drag keeps remote cursor motion crisp.
-    if (now - lastMoveSentRef.current.at < 16) return
+    // 125Hz mouse tracking for crisp RDP-like drag & pointer responsiveness.
+    if (now - lastMoveSentRef.current.at < 8) return
     const pt = resolveMediaPoint(e.clientX, e.clientY)
     if (!pt) return
     if (pt.x === lastMoveSentRef.current.x && pt.y === lastMoveSentRef.current.y) return
@@ -1211,6 +1527,7 @@ export const VirtualScreenStage = forwardRef<
             y: down.pt.y,
             x2: endPt.x,
             y2: endPt.y,
+            ...(displayId > 0 ? { displayId } : {}),
           },
         })
       } else {
@@ -1248,6 +1565,7 @@ export const VirtualScreenStage = forwardRef<
           operation: 'tap',
           x: endPt.x,
           y: endPt.y,
+          ...(displayId > 0 ? { displayId } : {}),
         },
       })
       spawnRipple(e.clientX, e.clientY, down.button === 2 ? '#f59e0b' : '#38bdf8')
@@ -1313,12 +1631,15 @@ export const VirtualScreenStage = forwardRef<
     if (!interactive) return
     if (Math.abs(e.deltaY) < 4) return
     const now = Date.now()
-    if (now - lastWheelAtRef.current < 45) return
+    const supportsRealtimePhoneShellInput =
+      isPhone && meta?.codec === 'h264' && meta?.source !== 'ws_bridge'
+    const minWheelInterval = isPhone && !supportsRealtimePhoneShellInput ? 220 : 25
+    if (now - lastWheelAtRef.current < minWheelInterval) return
     lastWheelAtRef.current = now
     const pt = resolveMediaPoint(e.clientX, e.clientY)
     if (!pt) return
     if (isPhone) {
-      if (asset.source === 'control') {
+      if (supportsRealtimePhoneShellInput) {
         if (e.ctrlKey) {
           sendWsJson({
             type: 'input',
@@ -1348,6 +1669,7 @@ export const VirtualScreenStage = forwardRef<
           payload: {
             operation: 'scroll',
             direction: e.deltaY > 0 ? 'down' : 'up',
+            ...(displayId > 0 ? { displayId } : {}),
           },
         })
       }
@@ -1359,7 +1681,8 @@ export const VirtualScreenStage = forwardRef<
           action: 'scroll',
           x: pt.x,
           y: pt.y,
-          dy: e.deltaY > 0 ? -3 : 3,
+          // Host desktop backends treat positive `dy` as scroll-down and negative `dy` as scroll-up.
+          dy: e.deltaY > 0 ? 3 : -3,
           ...(activeDisplayName ? { display: activeDisplayName } : {}),
         },
       })
@@ -1423,22 +1746,33 @@ export const VirtualScreenStage = forwardRef<
         : 'object-contain'
   // Always fill the stage container so 1080p/1440p streams upscale smoothly on 2K/4K monitors
   // under object-contain instead of shrinking to a small centered box with wide margins.
-  const mediaSizeClass = 'h-full w-full'
-  const mediaStyle = undefined
-
+  const mediaSizeClass = 'h-full w-full will-change-transform'
+  // When the host omits its captured cursor (`hostCursorHidden === true`), render the 0ms native
+  // OS hardware cursor synced to the exact remote cursor shape (arrow/I-beam/hand/resize) for
+  // single-cursor zero-lag responsiveness. On older hosts that bake the cursor into video frames,
+  // keep `cursor-none` so there is never a double cursor.
+  const useLocalSyncedCursor = interactive && !isPhone && status === 'live' && hostCursorHidden
+  const mediaStyle = useLocalSyncedCursor ? { cursor: remoteCursorShape } : undefined
   const mediaCursorClass = interactive
     ? isPhone
       ? 'cursor-pointer touch-none'
       : status === 'live'
-        ? 'cursor-none touch-none'
+        ? useLocalSyncedCursor
+          ? 'touch-none'
+          : 'cursor-none touch-none'
         : 'cursor-default touch-none'
     : 'cursor-default'
 
   return (
     <div
       ref={stageRef}
+      onContextMenu={(e) => e.preventDefault()}
       className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none ${
-        fillContainer ? (status === 'live' ? 'h-full w-full bg-transparent' : 'h-full w-full bg-black') : 'bg-[#070a11]'
+        fillContainer
+          ? status === 'live'
+            ? 'h-full w-full bg-transparent'
+            : 'h-full w-full bg-panel dark:bg-[#090c10]'
+          : 'bg-panel/85 dark:bg-[#090c10]'
       }`}
     >
       <canvas
@@ -1473,6 +1807,15 @@ export const VirtualScreenStage = forwardRef<
         className={`${useMseVideo ? 'block' : 'hidden'} ${mediaSizeClass} ${fitClass} outline-none ${mediaCursorClass}`}
       />
 
+      <AiGestureOverlay
+        ref={aiGestureRef}
+        stageRef={stageRef}
+        getMediaEl={() => (useMseVideo ? videoRef.current : canvasRef.current)}
+        screenWidth={screenWidth}
+        screenHeight={screenHeight}
+        fitMode={fitMode}
+      />
+
       {ripples.map((r) => (
         <span
           key={r.id}
@@ -1483,40 +1826,40 @@ export const VirtualScreenStage = forwardRef<
       ))}
 
       {status === 'connecting' && Boolean(meta?.imageWidth) && (
-        <div className="pointer-events-none absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-400/35 bg-[#0b101b]/90 px-3 py-1 text-[11px] font-medium text-amber-200 shadow-lg backdrop-blur-md">
-          <Loader2 className="size-3.5 animate-spin text-amber-300" />
+        <div className="pointer-events-none absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-500/35 bg-popover/95 px-3 py-1 text-[11px] font-medium text-amber-700 shadow-[var(--shadow-popover)] backdrop-blur-md dark:text-amber-200">
+          <Loader2 className="size-3.5 animate-spin text-amber-500 dark:text-amber-300" />
           <span>{approvalMessage || '网络波动，正在重新连接…'}</span>
         </div>
       )}
 
       {status === 'connecting' && !meta?.imageWidth && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-zinc-950/80 px-4 text-center text-xs text-zinc-200">
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-background/85 px-4 text-center text-xs text-foreground backdrop-blur-xs">
           {approvalMessage ? (
             <>
-              <div className="flex items-center gap-2 rounded-full border border-amber-400/35 bg-amber-500/15 px-3 py-1 text-amber-200">
-                <ShieldAlert className="size-4 animate-pulse text-amber-300" />
+              <div className="flex items-center gap-2 rounded-full border border-amber-500/35 bg-amber-500/12 px-3 py-1 text-amber-700 dark:text-amber-200">
+                <ShieldAlert className="size-4 animate-pulse text-amber-500 dark:text-amber-300" />
                 <span className="font-medium">跨组远控 · 等待对方确认</span>
               </div>
-              <p className="max-w-sm leading-relaxed text-zinc-300">{approvalMessage}</p>
+              <p className="max-w-sm leading-relaxed text-muted-foreground">{approvalMessage}</p>
             </>
           ) : (
             <>
-              <Loader2 className="size-5 animate-spin text-primary" />
-              <span>正在连接 {asset.name} 虚拟屏…</span>
+              <Loader2 className="size-5 animate-spin text-brand dark:text-brand-bright" />
+              <span className="text-muted-foreground">正在连接 {asset.name} 虚拟屏…</span>
             </>
           )}
         </div>
       )}
 
       {autoplayBlocked && useMseVideo && status !== 'error' && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/65 backdrop-blur-xs">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/70 backdrop-blur-xs">
           <button
             type="button"
             onClick={() => {
               h264PlayerRef.current?.ensurePlaying()
               setAutoplayBlocked(false)
             }}
-            className="inline-flex items-center gap-2 rounded-full border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-xs font-medium text-sky-100 shadow-lg transition hover:bg-sky-500/30"
+            className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-xs font-medium text-on-brand shadow-[var(--shadow-popover)] transition hover:bg-brand/90"
           >
             <Play size={14} className="fill-current" />
             <span>点击画面恢复实时播放</span>
@@ -1524,10 +1867,30 @@ export const VirtualScreenStage = forwardRef<
         </div>
       )}
 
+      {yieldedToOtherWindow && active && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-background/88 px-4 text-center backdrop-blur-xs">
+          <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
+            画面已在独立远控窗口中显示，已暂停此窗口串流以避免抢占断连
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              retryCountRef.current = 0
+              setYieldedToOtherWindow(false)
+              setReconnectSeq((s) => s + 1)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-on-brand shadow-xs transition hover:bg-brand/90"
+          >
+            <RefreshCw size={12} />
+            接回此窗口显示
+          </button>
+        </div>
+      )}
+
       {status === 'error' && errorMessage && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-zinc-950/85 px-4 text-center">
-          <AlertTriangle className="size-5 text-amber-400" />
-          <p className="max-w-xs text-xs leading-relaxed text-zinc-200">{errorMessage}</p>
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-background/88 px-4 text-center backdrop-blur-xs">
+          <AlertTriangle className="size-5 text-amber-500 dark:text-amber-400" />
+          <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">{errorMessage}</p>
           <button
             type="button"
             onClick={() => {
@@ -1537,7 +1900,7 @@ export const VirtualScreenStage = forwardRef<
               setErrorCode('')
               setReconnectSeq((s) => s + 1)
             }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border-accent bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-xs transition hover:bg-accent"
           >
             <RefreshCw size={12} />
             {errorCode.startsWith('approval_') ? '重新请求授权' : '重新连接'}
@@ -1547,7 +1910,7 @@ export const VirtualScreenStage = forwardRef<
 
       {inputError && (
         <div className="pointer-events-none absolute inset-x-3 bottom-2 flex justify-center">
-          <div className="rounded-md border border-amber-500/40 bg-zinc-900/95 px-2.5 py-1 text-[11px] text-amber-200 shadow-lg">
+          <div className="rounded-lg border border-amber-500/40 bg-popover/95 px-2.5 py-1 text-[11px] text-amber-700 shadow-[var(--shadow-popover)] dark:text-amber-200">
             {inputError}
           </div>
         </div>

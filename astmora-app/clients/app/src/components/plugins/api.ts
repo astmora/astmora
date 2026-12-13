@@ -17,6 +17,94 @@ export type PluginConfigField = {
   options?: { value: string; label: string }[]
 }
 
+export type PluginActionType =
+  | 'open_ui'
+  | 'open_panel'
+  | 'run_prompt'
+  | 'emit_event'
+  | 'rpc'
+  | 'open_url'
+
+export type PluginActionSpec = {
+  type: PluginActionType | string
+  target?: string
+  prompt?: string
+  submit?: boolean
+  event_type?: string
+  method?: string
+  params?: Record<string, unknown>
+  url?: string
+}
+
+export type PluginCommandContribution = {
+  id: string
+  title: string
+  category?: string
+  description?: string
+  icon?: string
+  shortcut?: string
+  action: PluginActionSpec
+}
+
+export type PluginSlashCommandContribution = {
+  name: string
+  title: string
+  description: string
+  arg_hint?: string
+  action: PluginActionSpec
+}
+
+export type PluginWorkbenchPanelContribution = {
+  id: string
+  title: string
+  icon?: string
+  html_entry?: string
+  url?: string
+  bridge_scopes?: string[]
+  default_width?: number
+}
+
+export type PluginStatusBarContribution = {
+  id: string
+  side: 'left' | 'right' | string
+  priority?: number
+  label: string
+  title?: string
+  badge?: string
+  tone?: 'default' | 'brand' | 'ok' | 'warn' | 'danger' | string
+  command?: string
+}
+
+export type PluginComposerActionContribution = {
+  id: string
+  label: string
+  title?: string
+  icon?: string
+  command?: string
+  action?: PluginActionSpec
+}
+
+export type PluginContributes = {
+  commands?: PluginCommandContribution[]
+  slash_commands?: PluginSlashCommandContribution[]
+  workbench_panels?: PluginWorkbenchPanelContribution[]
+  status_bar?: PluginStatusBarContribution[]
+  composer_actions?: PluginComposerActionContribution[]
+}
+
+export type PluginRuntimeSnapshot = {
+  kind: string
+  state: 'running' | 'starting' | 'stopped' | 'error' | 'on_demand' | string
+  pid?: number
+  port?: number
+  base_url?: string
+  rpc_available?: boolean
+  mcp_url?: string
+  error?: string
+  restarts?: number
+  started_at?: string
+}
+
 export type PluginManifest = {
   schema_version: number
   id: string
@@ -35,6 +123,10 @@ export type PluginManifest = {
   has_skill_doc?: boolean
   has_remote_service?: boolean
   has_bundled_ui?: boolean
+  has_managed_runtime?: boolean
+  has_rpc?: boolean
+  declared_mcp_count?: number
+  contributes?: PluginContributes
 }
 
 export type PluginNavEntry = {
@@ -65,6 +157,7 @@ export type PluginStatusSnapshot = {
   external_links?: { label: string; url: string }[]
   nav_entry?: PluginNavEntry
   config_values: Record<string, unknown>
+  runtime?: PluginRuntimeSnapshot
   error?: string
 }
 
@@ -191,8 +284,12 @@ export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
   return payload.plugin
 }
 
-export async function fetchPluginUiBundle(id: string): Promise<BundledPluginUiResponse> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/ui`), {
+export async function fetchPluginUiBundle(
+  id: string,
+  entry?: string,
+): Promise<BundledPluginUiResponse> {
+  const qs = entry && entry.trim() ? `?entry=${encodeURIComponent(entry.trim())}` : ''
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/ui${qs}`), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
   })
@@ -203,6 +300,42 @@ export async function fetchPluginUiBundle(id: string): Promise<BundledPluginUiRe
     throw new Error(payload?.error || '无法加载 HTML 插件界面')
   }
   return payload
+}
+
+export async function callPluginRpc(
+  id: string,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<unknown> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/rpc`), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ method, params }),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | { ok?: boolean; result?: unknown; error?: string }
+    | null
+  if (!response.ok || payload?.ok === false) {
+    throw new Error(payload?.error || `插件 RPC 失败 (HTTP ${response.status})`)
+  }
+  return payload?.result
+}
+
+export async function restartPluginRuntime(id: string): Promise<PluginRuntimeSnapshot> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/runtime/restart`), {
+    method: 'POST',
+    headers: { accept: 'application/json' },
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | { ok?: boolean; runtime?: PluginRuntimeSnapshot; error?: string }
+    | null
+  if (!response.ok || !payload?.runtime) {
+    throw new Error(payload?.error || '重启插件托管服务失败')
+  }
+  return payload.runtime
 }
 
 export async function updateUnifiedPluginConfig(

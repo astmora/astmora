@@ -1,0 +1,151 @@
+{
+  "schema_version": 2,
+  "repo_name": "astmora-plugin-examples",
+  "tap_name": "examples",
+  "generated_at": "2026-12-13T10:02:13Z",
+  "plugins": {
+    "guard-hook-policy": {
+      "name": "安全守卫与脱敏钩子（Guard 示例）",
+      "latest": "1.0.0",
+      "category": "operations",
+      "tags": [
+        "example",
+        "guard",
+        "security",
+        "hooks",
+        "approval"
+      ],
+      "description": "开发者安全扩展示例",
+      "capabilities": [
+        "guard",
+        "prompt"
+      ],
+      "required_tools": [
+        "read"
+      ],
+      "config_schema": [],
+      "has_adapter": false,
+      "versions": {
+        "1.0.0": {
+          "path": "plugins/guard-hook-policy",
+          "tree_sha256": "sha256:ce35d4f4a954cbdc2b7b37bc1f89989a81f780d5b7b6fc665b1ca3e17f21c2a5",
+          "trained_targets": []
+        }
+      }
+    },
+    "hello-workbench": {
+      "name": "灵感便签（HTML 沙箱示例）",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "sandbox",
+        "ui",
+        "notes"
+      ],
+      "description": "开发者入门示例",
+      "capabilities": [
+        "ui"
+      ],
+      "required_tools": [],
+      "config_schema": [],
+      "has_adapter": false,
+      "versions": {
+        "1.0.0": {
+          "path": "plugins/hello-workbench",
+          "tree_sha256": "sha256:be81d95e2ccc7242167cabedabb1079469bf030a2033283aec164a4be4df4563",
+          "trained_targets": []
+        }
+      }
+    },
+    "managed-http-service": {
+      "name": "团队书签库（托管全栈服务示例）",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "http-service",
+        "mcp",
+        "sqlite",
+        "fullstack"
+      ],
+      "description": "开发者全栈示例",
+      "capabilities": [
+        "ui",
+        "tools",
+        "prompt"
+      ],
+      "required_tools": [
+        "read"
+      ],
+      "config_schema": [
+        {
+          "key": "default_tag",
+          "label": "默认书签分组标签",
+          "field_type": "text",
+          "required": false,
+          "secret": false,
+          "default_value": "general",
+          "placeholder": "例如 docs、ops、design"
+        }
+      ],
+      "has_adapter": true,
+      "versions": {
+        "1.0.0": {
+          "path": "plugins/managed-http-service",
+          "tree_sha256": "sha256:6a91f7eae6f70384942ddb0459a27bdf1f47c4a3b7797475cfecdcb982c42f55",
+          "trained_targets": []
+        }
+      }
+    },
+    "script-rpc-toolkit": {
+      "name": "脚本 RPC 工具箱（按需后端示例）",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "rpc",
+        "vault",
+        "scripts"
+      ],
+      "description": "开发者进阶示例",
+      "capabilities": [
+        "ui",
+        "tools",
+        "prompt"
+      ],
+      "required_tools": [
+        "read",
+        "bash"
+      ],
+      "config_schema": [
+        {
+          "key": "tag_prefix",
+          "label": "片段标签前缀",
+          "field_type": "text",
+          "required": false,
+          "secret": false,
+          "default_value": "dev",
+          "placeholder": "例如 dev 或 team"
+        },
+        {
+          "key": "api_secret",
+          "label": "签名密钥（加密存入 Vault，可选）",
+          "field_type": "secret",
+          "required": false,
+          "secret": true,
+          "placeholder": "留空则使用无密钥模式（绝不在界面回显明文）"
+        }
+      ],
+      "has_adapter": true,
+      "versions": {
+        "1.0.0": {
+          "path": "plugins/script-rpc-toolkit",
+          "tree_sha256": "sha256:26f518d79442fcd9bccc27eaf5caad4c97e6d659d8a0faa6b06d9673a4e16a6d",
+          "trained_targets": []
+        }
+      }
+    }
+  },
+  "blueprints": {}
+}

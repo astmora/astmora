@@ -78,6 +78,8 @@ const INITIAL_SNAPSHOT: VoiceSessionSnapshot = {
   error: '',
   asrConfigured: false,
   ttsConfigured: false,
+  voiceprintEnabled: true,
+  voiceprintNotice: '',
 }
 
 export function VoiceCallDialog({
@@ -109,43 +111,49 @@ export function VoiceCallDialog({
     const storedVoice = readStoredVoice()
     const storedMode = readStoredMode()
 
-    void fetchAudioStatus(true)
-      .then((status) => {
-        if (!cancelled) setAudioStatus(status)
-      })
-      .catch(() => undefined)
+    const boot = async () => {
+      const [status, voiceRes] = await Promise.all([
+        fetchAudioStatus(true).catch(() => null),
+        fetchAudioVoices().catch(() => null),
+      ])
+      if (cancelled) return
+      if (status) setAudioStatus(status)
+      if (voiceRes) setVoices(voiceRes.voices)
 
-    void fetchAudioVoices()
-      .then((res) => {
-        if (cancelled) return
-        setVoices(res.voices)
-        if (!storedVoice && res.defaultVoice && clientRef.current) {
-          clientRef.current.setVoice(res.defaultVoice)
-        }
-      })
-      .catch(() => undefined)
+      // Pick valid stored voice if present in current voice list, else use server default
+      const voiceIds = new Set((voiceRes?.voices ?? []).map((v) => v.id))
+      const initialVoice =
+        storedVoice && (voiceIds.size === 0 || voiceIds.has(storedVoice))
+          ? storedVoice
+          : voiceRes?.defaultVoice || storedVoice || undefined
 
-    const client = new HubVoiceSessionClient({
-      agentId,
-      sessionId,
-      voice: storedVoice || undefined,
-      language: 'zh',
-      mode: storedMode,
-      onUpdate: (next) => {
-        if (!cancelled) setSnap(next)
-      },
-      onTurnCompleted: () => {
-        if (!cancelled) onTurnCompletedRef.current?.()
-      },
-    })
-    clientRef.current = client
-    setSnap(client.getSnapshot())
-    void client.start()
+      const client = new HubVoiceSessionClient({
+        agentId,
+        sessionId,
+        voice: initialVoice,
+        language: 'zh',
+        mode: storedMode,
+        continuousVad: Boolean(status?.asr.vad),
+        streamPcm: Boolean(status?.tts.streaming),
+        onUpdate: (next) => {
+          if (!cancelled) setSnap(next)
+        },
+        onTurnCompleted: () => {
+          if (!cancelled) onTurnCompletedRef.current?.()
+        },
+      })
+      clientRef.current = client
+      setSnap(client.getSnapshot())
+      void client.start()
+    }
+
+    void boot()
 
     return () => {
       cancelled = true
-      client.dispose()
-      if (clientRef.current === client) {
+      const current = clientRef.current
+      if (current) {
+        current.dispose()
         clientRef.current = null
       }
       setSpaceHolding(false)
@@ -317,6 +325,7 @@ export function VoiceCallDialog({
                     }`}
                   />
                   ASR {audioStatus?.asr.model || (asrOk ? '就绪' : '未连')}
+                  {audioStatus?.asr.vad ? ' · Silero VAD' : ''}
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <span
@@ -325,6 +334,7 @@ export function VoiceCallDialog({
                     }`}
                   />
                   TTS {audioStatus?.tts.model || (ttsOk ? '就绪' : '未连')}
+                  {audioStatus?.tts.streaming ? ' · 流式' : ''}
                 </span>
               </div>
             </div>
@@ -374,7 +384,7 @@ export function VoiceCallDialog({
         </div>
 
         {/* Service notice banners */}
-        {(missingAudio || snap.micNotice || snap.error) && (
+        {(missingAudio || snap.micNotice || snap.voiceprintNotice || snap.error) && (
           <div className="space-y-1.5 border-b border-border/50 bg-muted/30 px-5 py-2.5 text-xs">
             {missingAudio && (
               <div className="flex items-center justify-between gap-2 text-amber-700 dark:text-amber-400">
@@ -400,6 +410,9 @@ export function VoiceCallDialog({
             )}
             {snap.micNotice && (
               <div className="text-muted-foreground">{snap.micNotice}</div>
+            )}
+            {snap.voiceprintNotice && (
+              <div className="text-amber-600 dark:text-amber-400">{snap.voiceprintNotice}</div>
             )}
             {snap.error && (
               <div className="text-destructive">{snap.error}</div>

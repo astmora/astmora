@@ -120,6 +120,9 @@ export function isSafeHttpUrl(raw: unknown): raw is string {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > 2048) return false
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return false
+  if (trimmed.startsWith('/api/plugins/') && !trimmed.startsWith('//') && !trimmed.includes('..') && !trimmed.includes('\\')) {
+    return true
+  }
   try {
     const parsed = new URL(trimmed)
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)

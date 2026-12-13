@@ -662,7 +662,7 @@ export function Credentials() {
             <button
               type="button"
               onClick={openCreateDialog}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
             >
               <Plus size={13} strokeWidth={1.8} />
               <span>新增凭证</span>
@@ -678,7 +678,7 @@ export function Credentials() {
           <button
             type="button"
             onClick={openCreateDialog}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-xs font-medium text-background"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs"
           >
             <Plus size={12.5} />
             <span>新增</span>
@@ -712,7 +712,7 @@ export function Credentials() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-5 md:pb-6">
-        <div className="mx-auto max-w-6xl space-y-4">
+        <div className="mx-auto max-w-7xl space-y-4">
           {/* Vault architecture banner + summary stats */}
           <div className="grid gap-3 md:grid-cols-4">
             <div className="rounded-lg border border-border bg-card p-3.5 md:col-span-2">
@@ -1195,7 +1195,7 @@ export function Credentials() {
                 <select
                   value={auditFilterId}
                   onChange={(e) => setAuditFilterId(e.target.value)}
-                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  className="h-7 rounded-md border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"
                 >
                   <option value="">全部凭证</option>
                   {items.map((c) => (
@@ -1317,7 +1317,7 @@ export function Credentials() {
                 <select
                   value={formKind}
                   onChange={(e) => setFormKind(e.target.value as CredentialKind)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
                 >
                   {(Object.keys(KIND_LABELS) as CredentialKind[]).map((k) => (
                     <option key={k} value={k}>
@@ -1340,7 +1340,7 @@ export function Credentials() {
                 <select
                   value={formScope}
                   onChange={(e) => setFormScope(e.target.value)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
                 >
                   {scopeOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -1609,7 +1609,7 @@ export function Credentials() {
                 <select
                   value={formPlacement}
                   onChange={(e) => setFormPlacement(e.target.value as CredentialAuthPlacement)}
-                  className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  className="block h-8 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"
                 >
                   <option value="auto">自动推断</option>
                   <option value="header">请求头 (Header)</option>
@@ -1681,7 +1681,7 @@ export function Credentials() {
               <button
                 type="submit"
                 disabled={saveMutation.isPending || !formId.trim()}
-                className="inline-flex h-8 items-center rounded-md bg-foreground px-3.5 text-xs font-medium text-background hover:opacity-90 disabled:opacity-40"
+                className="inline-flex h-8 items-center rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-40"
               >
                 {saveMutation.isPending ? '加密保存中…' : '加密保存'}
               </button>

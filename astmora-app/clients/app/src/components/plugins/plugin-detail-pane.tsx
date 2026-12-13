@@ -27,12 +27,15 @@ import {
   installMarketPlugin,
   refreshExternalPlugin,
   removePlugin,
+  restartPluginRuntime,
   uninstallMarketPlugin,
   updateUnifiedPluginConfig,
   type MarketPluginEntry,
   type PluginConfigField,
   type PluginRecord,
 } from '@/components/plugins/api'
+import { dispatchOpenPluginPanel, dispatchPluginToast } from '@/lib/plugin-contributions'
+import { executePluginAction } from '@/lib/plugin-runtime-host'
 import { MarkdownDocSection } from '@/components/markdown-doc'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import {
@@ -144,6 +147,16 @@ export function PluginDetailPane({
     setConfirmingRemove(false)
   }, [manifest.id, unsupported, status.configured, manifest.config_schema, status.config_values])
 
+  const restartRuntimeMutation = useMutation({
+    mutationFn: () => restartPluginRuntime(manifest.id),
+    onSuccess: async () => {
+      setError('')
+      setNotice('已重启托管后端服务')
+      await invalidateAll()
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : '重启托管服务失败'),
+  })
+
   const detailQuery = useQuery({
     queryKey: ['plugin-detail', manifest.id],
     queryFn: () => fetchPluginDetail(manifest.id),
@@ -158,7 +171,6 @@ export function PluginDetailPane({
       queryClient.invalidateQueries({ queryKey: ['plugin-market'] }),
       queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
       queryClient.invalidateQueries({ queryKey: ['agents'] }),
-      queryClient.invalidateQueries({ queryKey: ['moralink-status'] }),
       queryClient.invalidateQueries({ queryKey: ['devices'] }),
       queryClient.invalidateQueries({ queryKey: ['clients'] }),
     ])
@@ -377,7 +389,7 @@ export function PluginDetailPane({
               type="button"
               disabled={busy}
               onClick={openNavApp}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
             >
               {navEntry.open_mode === 'external' ? (
                 <ExternalLink size={12} />
@@ -684,6 +696,142 @@ export function PluginDetailPane({
               </p>
             )}
 
+            {status.runtime && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-xs">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-foreground">
+                      托管运行时 ({status.runtime.kind})
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                        status.runtime.state === 'running' || status.runtime.state === 'on_demand'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : status.runtime.state === 'error'
+                            ? 'bg-destructive/15 text-destructive'
+                            : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {status.runtime.state}
+                    </span>
+                    {status.runtime.port ? (
+                      <span className="font-mono text-[10.5px] text-muted-foreground">
+                        127.0.0.1:{status.runtime.port}
+                      </span>
+                    ) : null}
+                    {status.runtime.rpc_available ? (
+                      <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:text-brand-bright">
+                        RPC 就绪
+                      </span>
+                    ) : null}
+                  </div>
+                  {status.runtime.error ? (
+                    <p className="text-[11px] text-destructive">{status.runtime.error}</p>
+                  ) : null}
+                </div>
+                {status.enabled && status.runtime.kind === 'http_service' && (
+                  <button
+                    type="button"
+                    disabled={restartRuntimeMutation.isPending}
+                    onClick={() => restartRuntimeMutation.mutate()}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      size={11.5}
+                      className={restartRuntimeMutation.isPending ? 'animate-spin' : ''}
+                    />
+                    <span>重启服务</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {manifest.contributes &&
+              ((manifest.contributes.commands?.length ?? 0) > 0 ||
+                (manifest.contributes.slash_commands?.length ?? 0) > 0 ||
+                (manifest.contributes.workbench_panels?.length ?? 0) > 0 ||
+                (manifest.contributes.status_bar?.length ?? 0) > 0 ||
+                (manifest.contributes.composer_actions?.length ?? 0) > 0) && (
+                <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-foreground">工作台扩展贡献点</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      声明式挂载 · 启用后自动生效
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(manifest.contributes.workbench_panels ?? []).map((panel) => (
+                      <button
+                        key={`panel:${panel.id}`}
+                        type="button"
+                        disabled={!status.enabled}
+                        onClick={() => {
+                          if (window.location.pathname !== '/') {
+                            void navigate({ to: '/', search: { agent: '', window: '' } }).then(
+                              () => {
+                                window.requestAnimationFrame(() =>
+                                  dispatchOpenPluginPanel(manifest.id, panel.id),
+                                )
+                              },
+                            )
+                          } else {
+                            dispatchOpenPluginPanel(manifest.id, panel.id)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-border-accent bg-background px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                      >
+                        <span>右侧面板：{panel.title}</span>
+                      </button>
+                    ))}
+                    {(manifest.contributes.commands ?? []).map((cmd) => (
+                      <button
+                        key={`cmd:${cmd.id}`}
+                        type="button"
+                        disabled={!status.enabled}
+                        onClick={() => {
+                          void executePluginAction(manifest.id, cmd.action, {
+                            navigate: (opts) => navigate(opts as never),
+                            plugins: [record],
+                          }).catch((err: unknown) => {
+                            dispatchPluginToast(
+                              err instanceof Error ? err.message : '执行插件命令失败',
+                              'error',
+                            )
+                          })
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <span>命令：{cmd.title}</span>
+                      </button>
+                    ))}
+                    {(manifest.contributes.slash_commands ?? []).map((sc) => (
+                      <span
+                        key={`slash:${sc.name}`}
+                        className="inline-flex items-center rounded-md border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-brand dark:text-brand-bright"
+                      >
+                        /{sc.name}
+                      </span>
+                    ))}
+                    {(manifest.contributes.status_bar ?? []).map((sb) => (
+                      <span
+                        key={`sb:${sb.id}`}
+                        className="inline-flex items-center rounded-md border border-border/70 bg-background/70 px-2 py-1 text-[11px] text-muted-foreground"
+                      >
+                        状态栏：{sb.label}
+                      </span>
+                    ))}
+                    {(manifest.contributes.composer_actions ?? []).map((ca) => (
+                      <span
+                        key={`ca:${ca.id}`}
+                        className="inline-flex items-center rounded-md border border-border/70 bg-background/70 px-2 py-1 text-[11px] text-muted-foreground"
+                      >
+                        输入框按钮：{ca.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
             {(tools.length > 0 || scripts.length > 0) && (
               <div className="flex flex-wrap gap-3 border-t border-border/60 pt-3 text-[11px]">
                 {tools.length > 0 && (
@@ -797,7 +945,7 @@ export function PluginDetailPane({
                   type="button"
                   disabled={saveConfigMutation.isPending}
                   onClick={() => saveConfigMutation.mutate()}
-                  className="h-7 rounded-lg bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-50"
+                  className="h-7 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
                 >
                   {saveConfigMutation.isPending ? '保存中…' : '保存并启用'}
                 </button>

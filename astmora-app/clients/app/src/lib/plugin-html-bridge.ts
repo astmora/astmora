@@ -5,6 +5,14 @@ export type PluginBridgeScope =
   | 'queues:write'
   | 'board:read'
   | 'events:emit'
+  | 'rpc'
+  | 'chat:compose'
+  | 'ui:statusbar'
+  | 'workspace:read'
+  | 'net:fetch'
+  | 'credentials:read'
+  | 'credentials:write'
+  | 'mesh:read'
 
 export const PLUGIN_BRIDGE_SCOPES: ReadonlyArray<{
   id: PluginBridgeScope
@@ -48,14 +56,65 @@ export const PLUGIN_BRIDGE_SCOPES: ReadonlyArray<{
     description: '向工作台自主调度总线投递插件自定义事件',
     defaultEnabled: false,
   },
+  {
+    id: 'rpc',
+    label: '调用插件后端 RPC',
+    description: '通过宿主安全网关调用本插件托管后端或脚本 RPC 方法',
+    defaultEnabled: false,
+  },
+  {
+    id: 'chat:compose',
+    label: '对话协作注入',
+    description: '向当前聊天输入框插入上下文或直接发送指令给智能体',
+    defaultEnabled: false,
+  },
+  {
+    id: 'ui:statusbar',
+    label: '状态栏动态徽标',
+    description: '在工作台底部状态栏动态更新本插件的状态与计数',
+    defaultEnabled: false,
+  },
+  {
+    id: 'workspace:read',
+    label: '只读工作区文件',
+    description: '浏览和只读当前活跃工作区内的文件列表与内容',
+    defaultEnabled: false,
+  },
+  {
+    id: 'net:fetch',
+    label: '白名单网络代理',
+    description: '通过宿主安全代发声明域名白名单内的 HTTP 请求，支持服务端自动注入 Vault 密钥',
+    defaultEnabled: false,
+  },
+  {
+    id: 'credentials:read',
+    label: '读取凭证元数据',
+    description: '列出 Astmora 凭证库中授权可见的连接与凭据元信息（绝不包含明文密钥）',
+    defaultEnabled: false,
+  },
+  {
+    id: 'credentials:write',
+    label: '写入凭证库',
+    description: '向 Astmora 加密凭证库保存或更新本插件管理的连接与凭据',
+    defaultEnabled: false,
+  },
+  {
+    id: 'mesh:read',
+    label: '读取 Mesh 网络节点',
+    description: '列出当前 Astmora Mesh 组网在线节点以供选择访问网络出口或跳板节点',
+    defaultEnabled: false,
+  },
 ]
 
 const ALWAYS_ALLOWED_METHODS = new Set([
   'plugin.info',
   'theme.get',
+  'context.get',
   'ui.toast',
   'ui.setPageContext',
   'ui.navigate',
+  'ui.openPanel',
+  'commands.execute',
 ])
 
 const METHOD_SCOPE_MAP: Readonly<Record<string, PluginBridgeScope>> = {
@@ -73,6 +132,18 @@ const METHOD_SCOPE_MAP: Readonly<Record<string, PluginBridgeScope>> = {
   'queues.promote': 'queues:write',
   'board.get': 'board:read',
   'events.emit': 'events:emit',
+  'rpc.call': 'rpc',
+  'chat.insertContext': 'chat:compose',
+  'chat.send': 'chat:compose',
+  'statusBar.set': 'ui:statusbar',
+  'statusBar.clear': 'ui:statusbar',
+  'workspace.listFiles': 'workspace:read',
+  'workspace.readFile': 'workspace:read',
+  'net.fetch': 'net:fetch',
+  'credentials.list': 'credentials:read',
+  'credentials.upsert': 'credentials:write',
+  'credentials.delete': 'credentials:write',
+  'mesh.listNodes': 'mesh:read',
 }
 
 export function isBridgeMethodAllowed(method: string, scopes: readonly string[]): boolean {
@@ -170,6 +241,34 @@ function renderThemeCssText(theme: WorkbenchThemeSnapshot): string {
   return `:root {\n  color-scheme: ${theme.mode};\n${entries}\n}\n`
 }
 
+export type PluginWorkbenchContextSnapshot = {
+  surface: 'page' | 'workbench_panel'
+  agentId?: string
+  sessionId?: string
+  workspace?: string
+  activeFilePath?: string
+}
+
+export function readHostScriptNonce(): string {
+  if (typeof document === 'undefined') return ''
+  const scripts = document.querySelectorAll('script')
+  for (const el of scripts) {
+    const nonce = (el.nonce || el.getAttribute('nonce') || '').trim()
+    if (nonce && /^[A-Za-z0-9+/=_-]+$/.test(nonce)) {
+      return nonce
+    }
+  }
+  return ''
+}
+
+function attachNonceToScriptTags(html: string, nonce: string): string {
+  if (!nonce) return html
+  return html.replace(/<script\b([^>]*)>/gi, (match, attrs: string) => {
+    if (/\bnonce\s*=/i.test(attrs)) return match
+    return `<script nonce="${nonce}"${attrs}>`
+  })
+}
+
 export function buildSandboxedPluginHtml(
   rawHtml: string,
   opts: {
@@ -179,8 +278,14 @@ export function buildSandboxedPluginHtml(
     channelToken: string
     bridgeScopes: readonly string[]
     theme: WorkbenchThemeSnapshot
+    context?: PluginWorkbenchContextSnapshot
+    scriptNonce?: string
   },
 ): string {
+  const safeNonce =
+    opts.scriptNonce && /^[A-Za-z0-9+/=_-]+$/.test(opts.scriptNonce.trim())
+      ? opts.scriptNonce.trim()
+      : ''
   const configJson = safeInlineJson({
     token: opts.channelToken,
     plugin: {
@@ -190,20 +295,27 @@ export function buildSandboxedPluginHtml(
       bridgeScopes: opts.bridgeScopes,
     },
     theme: opts.theme,
+    context: opts.context ?? { surface: 'page' },
   })
 
-  const cspMeta =
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';">'
+  const scriptSrcDirective = safeNonce
+    ? `script-src 'unsafe-inline' 'nonce-${safeNonce}'`
+    : `script-src 'unsafe-inline'`
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${scriptSrcDirective}; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';">`
 
   const themeStyle = `<style id="astmora-theme-vars">\n${renderThemeCssText(opts.theme)}</style>`
 
-  const sdkScript = `<script id="astmora-bridge-sdk">
+  const nonceAttr = safeNonce ? ` nonce="${safeNonce}"` : ''
+  const sdkScript = `<script id="astmora-bridge-sdk"${nonceAttr}>
 (function () {
   var CFG = ${configJson};
   var currentTheme = CFG.theme;
+  var currentContext = CFG.context || { surface: 'page' };
   var seq = 0;
   var pending = Object.create(null);
   var themeListeners = [];
+  var contextListeners = [];
+  var eventListeners = Object.create(null);
 
   function applyTheme(next) {
     if (!next || typeof next !== 'object') return;
@@ -223,6 +335,14 @@ export function buildSandboxedPluginHtml(
     }
   }
 
+  function dispatchEvent(eventName, payload) {
+    var exact = eventListeners[eventName] || [];
+    var wild = eventListeners['*'] || [];
+    exact.concat(wild).forEach(function (fn) {
+      try { fn(payload, eventName); } catch (_) {}
+    });
+  }
+
   applyTheme(currentTheme);
 
   window.addEventListener('message', function (ev) {
@@ -231,11 +351,20 @@ export function buildSandboxedPluginHtml(
     if (!msg || typeof msg !== 'object') return;
     if (msg.token !== CFG.token) return;
 
-    if (msg.__astmoraPluginEvent === 'theme:changed') {
-      applyTheme(msg.payload);
-      themeListeners.forEach(function (fn) {
-        try { fn(currentTheme); } catch (_) {}
-      });
+    if (typeof msg.__astmoraPluginEvent === 'string') {
+      var evName = msg.__astmoraPluginEvent;
+      if (evName === 'theme:changed') {
+        applyTheme(msg.payload);
+        themeListeners.forEach(function (fn) {
+          try { fn(currentTheme); } catch (_) {}
+        });
+      } else if (evName === 'context:changed') {
+        currentContext = msg.payload || { surface: 'page' };
+        contextListeners.forEach(function (fn) {
+          try { fn(currentContext); } catch (_) {}
+        });
+      }
+      dispatchEvent(evName, msg.payload);
       return;
     }
 
@@ -269,7 +398,7 @@ export function buildSandboxedPluginHtml(
   }
 
   window.astmora = Object.freeze({
-    version: 1,
+    version: 2,
     plugin: Object.freeze(CFG.plugin),
     theme: Object.freeze({
       get: function () { return currentTheme; },
@@ -281,6 +410,17 @@ export function buildSandboxedPluginHtml(
         };
       }
     }),
+    context: Object.freeze({
+      get: function () { return currentContext; },
+      fetch: function () { return call('context.get', {}); },
+      onChange: function (cb) {
+        if (typeof cb !== 'function') return function () {};
+        contextListeners.push(cb);
+        return function () {
+          contextListeners = contextListeners.filter(function (fn) { return fn !== cb; });
+        };
+      }
+    }),
     storage: Object.freeze({
       list: function (prefix) { return call('storage.list', { prefix: prefix || '' }); },
       get: function (key) { return call('storage.get', { key: key }); },
@@ -289,6 +429,35 @@ export function buildSandboxedPluginHtml(
         return call('storage.set', { key: key, value: value, expectedVersion: exp });
       },
       delete: function (key) { return call('storage.delete', { key: key }); }
+    }),
+    rpc: Object.freeze({
+      call: function (method, params) { return call('rpc.call', { method: method, params: params || {} }); }
+    }),
+    chat: Object.freeze({
+      insertContext: function (text) { return call('chat.insertContext', { text: text }); },
+      send: function (text) { return call('chat.send', { text: text }); }
+    }),
+    statusBar: Object.freeze({
+      set: function (item) { return call('statusBar.set', item || {}); },
+      clear: function (id) { return call('statusBar.clear', { id: id || 'default' }); }
+    }),
+    workspace: Object.freeze({
+      listFiles: function (path) { return call('workspace.listFiles', { path: path || '' }); },
+      readFile: function (path) { return call('workspace.readFile', { path: path }); }
+    }),
+    net: Object.freeze({
+      fetch: function (req) { return call('net.fetch', req || {}); }
+    }),
+    credentials: Object.freeze({
+      list: function (filter) { return call('credentials.list', filter || {}); },
+      upsert: function (input) { return call('credentials.upsert', input || {}); },
+      delete: function (id) { return call('credentials.delete', { id: id }); }
+    }),
+    mesh: Object.freeze({
+      listNodes: function () { return call('mesh.listNodes', {}); }
+    }),
+    commands: Object.freeze({
+      execute: function (commandId, args) { return call('commands.execute', { commandId: commandId, args: args || '' }); }
     }),
     agents: Object.freeze({
       list: function () { return call('agents.list', {}); }
@@ -308,29 +477,39 @@ export function buildSandboxedPluginHtml(
     events: Object.freeze({
       emit: function (eventType, payload) {
         return call('events.emit', { eventType: eventType, payload: payload || {} });
+      },
+      on: function (eventType, cb) {
+        if (typeof cb !== 'function' || !eventType) return function () {};
+        if (!eventListeners[eventType]) eventListeners[eventType] = [];
+        eventListeners[eventType].push(cb);
+        return function () {
+          eventListeners[eventType] = (eventListeners[eventType] || []).filter(function (fn) { return fn !== cb; });
+        };
       }
     }),
     ui: Object.freeze({
       toast: function (message, tone) { return call('ui.toast', { message: message, tone: tone || 'info' }); },
       setPageContext: function (ctx) { return call('ui.setPageContext', ctx || {}); },
-      navigate: function (route, params) { return call('ui.navigate', { route: route, params: params || {} }); }
+      navigate: function (route, params) { return call('ui.navigate', { route: route, params: params || {} }); },
+      openPanel: function (panelId) { return call('ui.openPanel', { panelId: panelId || '' }); }
     })
   });
 })();
 </script>`
 
+  const preparedRawHtml = safeNonce ? attachNonceToScriptTags(rawHtml, safeNonce) : rawHtml
   const headInject = `${cspMeta}\n${themeStyle}\n${sdkScript}\n`
-  const headMatch = /<head\b[^>]*>/i.exec(rawHtml)
+  const headMatch = /<head\b[^>]*>/i.exec(preparedRawHtml)
   if (headMatch) {
     const insertAt = headMatch.index + headMatch[0].length
-    return `${rawHtml.slice(0, insertAt)}\n${headInject}${rawHtml.slice(insertAt)}`
+    return `${preparedRawHtml.slice(0, insertAt)}\n${headInject}${preparedRawHtml.slice(insertAt)}`
   }
-  const htmlMatch = /<html\b[^>]*>/i.exec(rawHtml)
+  const htmlMatch = /<html\b[^>]*>/i.exec(preparedRawHtml)
   if (htmlMatch) {
     const insertAt = htmlMatch.index + htmlMatch[0].length
-    return `${rawHtml.slice(0, insertAt)}\n<head>\n${headInject}</head>\n${rawHtml.slice(insertAt)}`
+    return `${preparedRawHtml.slice(0, insertAt)}\n<head>\n${headInject}</head>\n${preparedRawHtml.slice(insertAt)}`
   }
-  return `<!doctype html>\n<html>\n<head>\n<meta charset="utf-8">\n${headInject}</head>\n<body>\n${rawHtml}\n</body>\n</html>`
+  return `<!doctype html>\n<html>\n<head>\n<meta charset="utf-8">\n${headInject}</head>\n<body>\n${preparedRawHtml}\n</body>\n</html>`
 }
 
 export const STARTER_HTML_PLUGIN_TEMPLATE = `<!doctype html>

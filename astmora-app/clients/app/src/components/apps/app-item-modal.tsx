@@ -327,7 +327,7 @@ export function AppItemModal({
               <select
                 value={groupId}
                 onChange={(e) => setGroupId(e.target.value)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-[13px] text-foreground outline-none focus:border-ring"
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70"
               >
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>
@@ -493,7 +493,7 @@ export function AppItemModal({
                   const matched = agents.find((a) => a.id === id)
                   if (matched && !title) setTitle(displayName(matched))
                 }}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-[13px] text-foreground outline-none focus:border-ring"
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70"
               >
                 <option value="">请选择一个智能体…</option>
                 {agents.map((a) => (

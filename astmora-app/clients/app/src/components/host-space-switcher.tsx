@@ -123,7 +123,7 @@ export function HostSpaceSwitcher({
     if (!open) return
     void probeAllHosts()
 
-    const onPointerDown = (event: MouseEvent) => {
+    const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (!target) return
       if (panelRef.current?.contains(target) || triggerRef.current?.contains(target)) {
@@ -136,10 +136,10 @@ export function HostSpaceSwitcher({
         setOpen(false)
       }
     }
-    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
     return () => {
-      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
     }
   }, [open, probeAllHosts])
@@ -224,11 +224,18 @@ export function HostSpaceSwitcher({
           <div
             ref={panelRef}
             role="dialog"
+            data-state="open"
+            data-native-overlay="menu"
             aria-label="主机空间切换器"
+            onContextMenu={(event) => {
+              if (!(event.target instanceof Element && event.target.closest('input, textarea'))) {
+                event.preventDefault()
+              }
+            }}
             className={
               variant === 'statusbar'
-                ? 'fixed bottom-8 left-2 z-50 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-border bg-card shadow-xl'
-                : 'fixed left-3 right-3 top-14 z-50 w-auto rounded-lg border border-border bg-card shadow-lg sm:left-16 sm:right-auto sm:top-2 sm:w-80'
+                ? 'fixed bottom-8 left-2 z-50 w-80 max-w-[calc(100vw-1rem)] rounded-xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)]'
+                : 'fixed left-3 right-3 top-14 z-50 w-auto rounded-xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)] sm:left-16 sm:right-auto sm:top-2 sm:w-80'
             }
           >
             <div className="flex items-center justify-between border-b border-border px-3 py-2.5">

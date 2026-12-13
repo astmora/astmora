@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { Activity, Copy, MessageSquare, Pencil, Square, Trash2, User, X } from 'lucide-react'
 
 import { isGovernanceAgentId, type Agent, type AgentTriggerMode, type RetireSummary } from '@/api'
+import { AgentAvatarPicker } from '@/components/agent-avatar-picker'
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 
 export const TRIGGER_MODE_OPTIONS: { id: AgentTriggerMode; label: string; hint: string }[] = [
   { id: 'event_only', label: '事件触发 (EventOnly)', hint: '仅在对话、协作或定时闹钟触发时唤醒' },
@@ -73,13 +75,12 @@ export function AgentContextMenu({
   }
 
   return (
-    <div
-      style={{ left: x, top: y }}
-      role="menu"
-      aria-label={`${agent.nickname || agent.name || agent.id} 管理菜单`}
-      onPointerDown={(event) => event.stopPropagation()}
-      onContextMenu={(event) => event.preventDefault()}
-      className="fixed z-50 w-52 rounded-lg border border-border bg-popover p-1 text-[12px] text-popover-foreground shadow-xl"
+    <ContextMenuSurface
+      point={{ x, y }}
+      ariaLabel={`${agent.nickname || agent.name || agent.id} 管理菜单`}
+      onClose={onClose}
+      repositionKey={blocked ? 'blocked' : 'open'}
+      className="w-52"
     >
       <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
         {agent.nickname || agent.name || agent.id}
@@ -126,7 +127,7 @@ export function AgentContextMenu({
       {blocked && (
         <p className="px-2.5 pt-1 pb-0.5 text-[10.5px] leading-4 text-muted-foreground">{blocked}</p>
       )}
-    </div>
+    </ContextMenuSurface>
   )
 }
 
@@ -162,7 +163,14 @@ export function AgentRenameDialog({
   const [draft, setDraft] = useState(agent.nickname ?? '')
 
   return (
-    <div className={DIALOG_OVERLAY_CLASS} onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      data-state="open"
+      aria-label="修改昵称"
+      className={DIALOG_OVERLAY_CLASS}
+      onClick={onClose}
+    >
       <div className={DIALOG_CARD_CLASS} onClick={(event) => event.stopPropagation()}>
         <DialogHeader title="修改昵称" onClose={onClose} />
         <form
@@ -172,6 +180,15 @@ export function AgentRenameDialog({
             onSubmit(draft.trim())
           }}
         >
+          <div className="rounded-lg border border-border/70 bg-muted/25 p-3">
+            <p className="mb-2 text-[11px] font-medium text-muted-foreground">头像</p>
+            <AgentAvatarPicker
+              agentId={agent.id}
+              name={agent.nickname || agent.name || agent.id}
+              size={52}
+              compact
+            />
+          </div>
           <label className="block space-y-1">
             <span className="text-xs font-medium text-foreground">
               {agent.name || agent.id} 的昵称
@@ -223,7 +240,14 @@ export function AgentTriggerDialog({
   const [selected, setSelected] = useState<AgentTriggerMode>(current)
 
   return (
-    <div className={DIALOG_OVERLAY_CLASS} onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      data-state="open"
+      aria-label="切换触发模式"
+      className={DIALOG_OVERLAY_CLASS}
+      onClick={onClose}
+    >
       <div className={DIALOG_CARD_CLASS} onClick={(event) => event.stopPropagation()}>
         <DialogHeader title="切换触发模式" onClose={onClose} />
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-4">
@@ -300,7 +324,14 @@ export function AgentRetireDialog({
   const domains = agent.ownedProjects ?? []
 
   return (
-    <div className={DIALOG_OVERLAY_CLASS} onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      data-state="open"
+      aria-label={summary ? '退役完成' : '退役智能体'}
+      className={DIALOG_OVERLAY_CLASS}
+      onClick={onClose}
+    >
       <div className={DIALOG_CARD_CLASS} onClick={(event) => event.stopPropagation()}>
         <DialogHeader title={summary ? '退役完成' : '退役智能体'} onClose={onClose} />
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">

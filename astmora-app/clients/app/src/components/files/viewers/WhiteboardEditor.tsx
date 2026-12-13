@@ -522,6 +522,7 @@ export function WhiteboardEditor({
         <svg
           ref={svgRef}
           className={`h-full w-full select-none ${tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}`}
+          onContextMenu={(ev) => ev.preventDefault()}
           onPointerDown={onCanvasDown}
           onPointerMove={onCanvasMove}
           onPointerUp={onCanvasUp}
@@ -537,7 +538,7 @@ export function WhiteboardEditor({
               const fill = el.backgroundColor || 'transparent'
               const isSel = selectedId === el.id
               const startDrag = (ev: ReactPointerEvent<SVGGElement>) => {
-                if (tool !== 'select') return
+                if (tool !== 'select' || ev.button !== 0) return
                 ev.stopPropagation()
                 setSelectedId(el.id)
                 if (!writable) return

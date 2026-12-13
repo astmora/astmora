@@ -634,7 +634,7 @@ export function LibraryMaintenanceView({
                 <select
                   value={syncColId}
                   onChange={(e) => setSyncColId(e.target.value)}
-                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-foreground outline-none"
+                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
                 >
                   {collections.map((c) => (
                     <option key={c.id} value={c.id}>

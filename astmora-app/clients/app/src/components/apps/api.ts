@@ -224,6 +224,9 @@ export function resolveWebAppUrl(
 export function normalizeWebUrl(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
+  if (trimmed.startsWith('/api/plugins/') && !trimmed.startsWith('//') && !trimmed.includes('..')) {
+    return apiUrl(trimmed)
+  }
   if (/^https?:\/\//i.test(trimmed)) return trimmed
   if (/^[a-z0-9.-]+(:\d+)?(\/.*)?$/i.test(trimmed)) {
     const isLocal =

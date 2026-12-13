@@ -82,7 +82,7 @@ import {
   openVirtualScreenPip,
   setVirtualScreenPipMinimized,
   useVirtualScreenState,
-  type MoraLinkScreenAsset,
+  type ControlScreenAsset,
 } from '@/lib/virtual-screen-store'
 import {
   activeSpaceSummary,
@@ -107,7 +107,7 @@ type StatusBarDeviceItem = {
   online: boolean
   platform: string
   h264: boolean
-  controlAsset?: MoraLinkScreenAsset
+  controlAsset?: ControlScreenAsset
   meshNode?: MeshNodeSummary
   savedHost?: SavedHostProfile
 }
@@ -194,7 +194,7 @@ export function DesktopStatusBar() {
   const [activeSpace, setActiveSpace] = useState(() => activeSpaceSummary())
   const [devicesLoading, setDevicesLoading] = useState(false)
   const [devicesError, setDevicesError] = useState('')
-  const [controlDevices, setControlDevices] = useState<MoraLinkScreenAsset[]>([])
+  const [controlDevices, setControlDevices] = useState<ControlScreenAsset[]>([])
   const [meshNodes, setMeshNodes] = useState<MeshNodeSummary[]>([])
   const [savedHosts, setSavedHosts] = useState<SavedHostProfile[]>(() => listSavedHosts())
   const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
@@ -239,7 +239,7 @@ export function DesktopStatusBar() {
       setActiveSpace(activeSpaceSummary())
       setSavedHosts(listSavedHosts())
       const [ctrlRes, nodesRes] = await Promise.all([
-        fetchControlDevices(forceRefresh).catch(() => [] as MoraLinkScreenAsset[]),
+        fetchControlDevices(forceRefresh).catch(() => [] as ControlScreenAsset[]),
         listMeshNodes().catch(() => [] as MeshNodeSummary[]),
       ])
       setControlDevices(ctrlRes)
@@ -254,7 +254,7 @@ export function DesktopStatusBar() {
   useEffect(() => {
     if (!devicesOpen) return
     void refreshStatusBarDevices(false)
-    const onPointerDown = (ev: MouseEvent) => {
+    const onPointerDown = (ev: PointerEvent) => {
       if (devicesRef.current && !devicesRef.current.contains(ev.target as Node)) {
         setDevicesOpen(false)
       }
@@ -262,17 +262,17 @@ export function DesktopStatusBar() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') setDevicesOpen(false)
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [devicesOpen, refreshStatusBarDevices])
 
   useEffect(() => {
     if (!runsOpen) return
-    const onPointerDown = (ev: MouseEvent) => {
+    const onPointerDown = (ev: PointerEvent) => {
       if (runsRef.current && !runsRef.current.contains(ev.target as Node)) {
         setRunsOpen(false)
       }
@@ -280,17 +280,17 @@ export function DesktopStatusBar() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') setRunsOpen(false)
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [runsOpen])
 
   useEffect(() => {
     if (!uiLauncherOpen) return
-    const onPointerDown = (ev: MouseEvent) => {
+    const onPointerDown = (ev: PointerEvent) => {
       if (launcherRef.current && !launcherRef.current.contains(ev.target as Node)) {
         setUiLauncherOpen(false)
       }
@@ -298,10 +298,10 @@ export function DesktopStatusBar() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') setUiLauncherOpen(false)
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [uiLauncherOpen])
@@ -526,7 +526,7 @@ export function DesktopStatusBar() {
     [unifiedDevices],
   )
 
-  const handleOpenRemoteDevice = (asset: MoraLinkScreenAsset) => {
+  const handleOpenRemoteDevice = (asset: ControlScreenAsset) => {
     const phone = isPhoneAsset(asset)
     setDevicesOpen(false)
     openVirtualScreenPip({
@@ -658,7 +658,9 @@ export function DesktopStatusBar() {
 
           {devicesOpen ? (
             <div
-              className="absolute bottom-full left-0 z-50 mb-1.5 w-[356px] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-xl"
+              data-native-overlay="menu"
+              onContextMenu={(ev) => ev.preventDefault()}
+              className="absolute bottom-full left-0 z-50 mb-1.5 w-[356px] overflow-hidden rounded-xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)]"
               role="region"
               aria-label="设备与远程操控列表"
             >
@@ -871,7 +873,9 @@ export function DesktopStatusBar() {
 
               {runsOpen ? (
                 <div
-                  className="absolute bottom-full left-0 z-50 mb-1.5 w-80 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-xl"
+                  data-native-overlay="menu"
+                  onContextMenu={(ev) => ev.preventDefault()}
+                  className="absolute bottom-full left-0 z-50 mb-1.5 w-80 overflow-hidden rounded-xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)]"
                   role="region"
                   aria-label="跨窗口运行中的任务"
                 >
@@ -1047,12 +1051,14 @@ export function DesktopStatusBar() {
             <div
               role="region"
               aria-label="快速唤起 UI 面板"
-              className="absolute bottom-full right-0 z-50 mb-1.5 w-80 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-2xl"
+              data-native-overlay="menu"
+              onContextMenu={(ev) => ev.preventDefault()}
+              className="absolute bottom-full right-0 z-50 mb-1.5 w-80 overflow-hidden rounded-xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)]"
             >
               {/* Live Current Page Banner */}
               <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <MapPin size={12} className="shrink-0 text-violet-500" />
+                  <MapPin size={12} className="shrink-0 text-brand dark:text-brand-bright" />
                   <div className="min-w-0">
                     <p className="truncate text-[11.5px] font-medium text-foreground">
                       {pageCtx.title}
@@ -1068,7 +1074,7 @@ export function DesktopStatusBar() {
                     setUiLauncherOpen(false)
                     setGlobalCopilotDrawerOpen(true)
                   }}
-                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-violet-500/15 px-2 text-[10.5px] font-medium text-violet-600 transition-colors hover:bg-violet-500/25 dark:text-violet-300"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-brand/14 px-2 text-[10.5px] font-medium text-brand transition-colors hover:bg-brand/22 dark:bg-brand/20 dark:text-brand-bright"
                 >
                   <Sparkles size={10.5} />
                   <span>问 AI</span>
@@ -1137,7 +1143,7 @@ export function DesktopStatusBar() {
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             {isActive ? (
-                              <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-300">
+                              <span className="rounded-md bg-brand/15 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:text-brand-bright">
                                 当前
                               </span>
                             ) : isRunning ? (
@@ -1176,9 +1182,9 @@ export function DesktopStatusBar() {
                           setUiLauncherOpen(false)
                           void navigate({ to: entry.to })
                         }}
-                        className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px] transition-colors ${
+                        className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition-colors ${
                           entry.active
-                            ? 'border-violet-500/40 bg-violet-500/10 font-medium text-foreground'
+                            ? 'border-brand/35 bg-brand/12 font-medium text-brand dark:border-brand-bright/30 dark:text-brand-bright'
                             : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground'
                         }`}
                       >
@@ -1199,14 +1205,14 @@ export function DesktopStatusBar() {
           aria-pressed={copilotOpen}
           title={`唤起 AI 副驾驶 · 当前页面：${pageCtx.title} (${isMac ? '⌘J' : 'Ctrl+J'})`}
           onClick={() => toggleGlobalCopilotDrawer()}
-          className={`inline-flex h-5 max-w-[190px] items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
+          className={`inline-flex h-5 max-w-[190px] items-center gap-1 rounded-md px-1.5 text-[11px] leading-none transition-colors ${
             copilotOpen || pageCtx.embedded?.activeLease
-              ? 'bg-violet-500/15 font-medium text-violet-600 hover:bg-violet-500/25 dark:text-violet-300'
+              ? 'bg-brand/15 font-medium text-brand hover:bg-brand/22 dark:text-brand-bright'
               : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
           }`}
         >
           {pageCtx.embedded?.activeLease ? (
-            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-violet-500" aria-hidden />
+            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-brand dark:bg-brand-bright" aria-hidden />
           ) : (
             <Sparkles size={11} strokeWidth={1.8} className="shrink-0" />
           )}

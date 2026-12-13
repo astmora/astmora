@@ -86,6 +86,7 @@ export function FileExplorerViews({
   onRangeSelect,
   onOpenEntry,
   onContextMenu,
+  onBackgroundContextMenu,
   onChangeSort,
   onMoveEntryIntoDir,
   onDropLocalFiles,
@@ -103,6 +104,7 @@ export function FileExplorerViews({
   onRangeSelect: (targetPath: string) => void
   onOpenEntry: (entry: ExtendedFileEntry) => void
   onContextMenu: (entry: ExtendedFileEntry, point: { x: number; y: number }) => void
+  onBackgroundContextMenu?: (point: { x: number; y: number }) => void
   onChangeSort: (field: FileSortField) => void
   onMoveEntryIntoDir?: (srcPath: string, targetDir: string) => void
   onDropLocalFiles?: (targetDir: string, files: DroppedUploadItem[]) => void
@@ -150,6 +152,12 @@ export function FileExplorerViews({
   return (
     <div
       className="relative min-h-0 flex-1 overflow-auto"
+      onContextMenu={(ev) => {
+        if (!onBackgroundContextMenu) return
+        ev.preventDefault()
+        ev.stopPropagation()
+        onBackgroundContextMenu({ x: ev.clientX, y: ev.clientY })
+      }}
       onDragOver={(ev) => {
         ev.preventDefault()
         setDragOver(true)

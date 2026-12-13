@@ -25,14 +25,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 
 import type { VirtualScreenFitMode, VirtualScreenStatus } from '@/components/virtual-screen-stage'
-import {
-  invokeControlDeviceAction,
-  invokeMoraLinkAssetAction,
-} from '@/components/workbench-virtual-screen-pane'
+import { invokeControlDeviceAction } from '@/components/workbench-virtual-screen-pane'
 import {
   normalizeVirtualSession,
   type AndroidVirtualSession,
-  type MoraLinkScreenAsset,
+  type ControlScreenAsset,
 } from '@/lib/virtual-screen-store'
 import { openNativeRemoteControlWindow, writeDesktopClipboardText } from '@/server-base'
 
@@ -99,7 +96,7 @@ export function AndroidPhoneWorkbench({
   activeTab: PhoneWorkbenchTab
   onTabChange: (tab: PhoneWorkbenchTab) => void
   onClose: () => void
-  asset: MoraLinkScreenAsset
+  asset: ControlScreenAsset
   activeDisplayId: number
   onSelectDisplayId: (displayId: number) => void
   status: VirtualScreenStatus
@@ -140,12 +137,9 @@ export function AndroidPhoneWorkbench({
 
   const invokeAndroid = useCallback(
     async (action: string, params: Record<string, unknown> = {}) => {
-      if (asset.source === 'moralink') {
-        return invokeMoraLinkAssetAction(asset.id, action, params)
-      }
       return invokeControlDeviceAction(asset.id, action, params)
     },
-    [asset.id, asset.source],
+    [asset.id],
   )
 
   const loadAppsAndSessions = useCallback(async () => {
@@ -153,7 +147,7 @@ export function AndroidPhoneWorkbench({
     setAppsError(null)
     try {
       const [appsRes, sessRes] = await Promise.allSettled([
-        invokeAndroid(asset.source === 'moralink' ? 'apps.list' : 'android.apps'),
+        invokeAndroid('android.apps'),
         invokeAndroid('virtual.list'),
       ])
       if (appsRes.status === 'fulfilled') {

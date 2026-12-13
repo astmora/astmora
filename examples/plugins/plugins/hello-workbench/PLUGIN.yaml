@@ -1,0 +1,82 @@
+schema_version: 2
+id: hello-workbench
+name: 灵感便签（HTML 沙箱示例）
+version: 1.0.0
+category: engineering
+tags:
+  - example
+  - sandbox
+  - ui
+  - notes
+license: Apache-2.0
+authors:
+  - astmora-examples
+icon: sparkles
+description: 开发者入门示例 #1（纯前端零后端）：演示 HTML 隔离沙箱、双入口视图（侧栏主页面 + 右侧工作台面板）、window.astmora v2 持久化存储/实时事件同步/对话上下文注入/动态状态栏徽标，以及 5 类声明式工作台贡献点。
+capabilities:
+  - ui
+nav_entry:
+  url: ""
+  html_entry: ui/index.html
+  title: 灵感便签
+  icon: sparkles
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: "#20744a"
+  bridge_scopes:
+    - storage
+    - agents:read
+    - chat:compose
+    - ui:statusbar
+contributes:
+  commands:
+    - id: open-main
+      title: 打开灵感便签（全屏）
+      category: 示例插件
+      description: 跳转到灵感便签主页面
+      icon: sparkles
+      action:
+        type: open_ui
+    - id: open-panel
+      title: 在右侧工作台打开便签面板
+      category: 示例插件
+      description: 与当前对话并排查看便签并一键插入上下文
+      icon: sparkles
+      action:
+        type: open_panel
+        target: quick-notes
+  slash_commands:
+    - name: note
+      title: 便签协作助手
+      description: 让智能体把一段思路整理成结构化便签要点
+      arg_hint: "<要整理的内容>"
+      action:
+        type: run_prompt
+        prompt: "请帮我将以下内容提炼为 3 条简洁的行动便签（每条不超过 40 字）：{{args}}"
+  workbench_panels:
+    - id: quick-notes
+      title: 便签
+      icon: sparkles
+      html_entry: ui/panel.html
+      default_width: 380
+      bridge_scopes:
+        - storage
+        - chat:compose
+        - ui:statusbar
+  status_bar:
+    - id: notes-entry
+      side: right
+      priority: 90
+      label: 便签
+      title: 点击在右侧工作台打开灵感便签面板
+      tone: default
+      command: open-panel
+  composer_actions:
+    - id: insert-note
+      label: 便签
+      title: 打开右侧便签面板向当前对话插入内容
+      icon: sparkles
+      command: open-panel
+compatibility:
+  min_core_version: 0.1.0

@@ -137,7 +137,9 @@ test('shell, sidebar, overlays, and command menu cleanly integrate DesktopStatus
   assert.match(barSource, /<HostSpaceSwitcher\s+variant="statusbar"\s*\/>/)
   assert.match(appSidebarSource, /\{!statusBarVisible && <HostSpaceSwitcher variant="rail" \/>\}/)
 
-  // Ensure bottom status bar never uses role="dialog" or native-overlay markers that collapse Tauri native browser
+  // Ensure bottom status bar itself never uses role="dialog" or native-overlay markers that collapse Tauri native browser
   assert.doesNotMatch(barSource, /role="dialog"/)
-  assert.doesNotMatch(barSource, /data-native-overlay/)
+  const footerOpenTag = barSource.match(/<footer\b[\s\S]*?>/)?.[0] ?? ''
+  assert.ok(footerOpenTag.length > 0, 'DesktopStatusBar should render a <footer> root')
+  assert.doesNotMatch(footerOpenTag, /data-native-overlay/)
 })

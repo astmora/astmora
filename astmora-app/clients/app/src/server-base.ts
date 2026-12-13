@@ -134,7 +134,7 @@ export function isWebBrowserContext(): boolean {
 /**
  * 当前上下文是否允许向服务端发起设备控制 / Mesh 节点管理类请求。
  *
- * 服务端 `web_access.rs::is_trusted_web_control_allowed` 已放开本机/内网/MoraLink 同源浏览器
+ * 服务端 `web_access.rs::is_trusted_web_control_allowed` 已放开本机/内网/Mesh 同源浏览器
  * 以及通过 Web 访问口令认证的远程会话，仅拒绝跨站 CSRF、DNS 重绑定和未认证公网来源。
  * 因此前端仅对以下上下文短路零请求：
  * - 受限 Tauri 面板浏览器子 webview（`desktopBridgeState() === 'restricted'`）；
@@ -453,6 +453,37 @@ export async function resizeCurrentRemoteControlWindow(
   }
 }
 
+export async function launchNativeRdp(
+  host: string,
+  port: number,
+  title?: string,
+  username?: string,
+): Promise<{ ok: boolean; message: string }> {
+  if (!isTauriBridgePresent()) {
+    return { ok: false, message: '仅桌面客户端支持直接拉起原生 RDP' }
+  }
+  const label = desktopWebviewLabel()
+  if (label && !isAuthorizedDesktopLabel(label)) {
+    return { ok: false, message: '受限上下文禁止拉起外部客户端' }
+  }
+  try {
+    const call = rawTauriInvoke<string>('launch_native_rdp', {
+      host,
+      port,
+      title,
+      username,
+    })
+    if (!call) return { ok: false, message: 'Tauri IPC 不可用' }
+    const msg = await call
+    return { ok: true, message: msg || `已拉起原生 RDP (${host}:${port})` }
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
 export async function controlCurrentDesktopWindow(
   action:
     | 'minimize'
@@ -598,10 +629,25 @@ export type DesktopWebAccessState = {
   allow_lan: boolean
   require_token: boolean
   access_token: string
+  session_ttl_secs?: number
+  active_sessions_count?: number
   bind_address: string
   backend_base_url: string
   urls: string[]
   last_error: string | null
+}
+
+export type DesktopWebSession = {
+  id: string
+  ip: string
+  device_label: string
+  user_agent: string
+  auth_mode: 'token' | 'open' | string
+  created_at: number
+  last_seen_at: number
+  expires_at: number | null
+  active: boolean
+  is_local_desktop: boolean
 }
 
 export type SetDesktopWebAccessInput = {
@@ -610,6 +656,7 @@ export type SetDesktopWebAccessInput = {
   allow_lan?: boolean
   require_token?: boolean
   access_token?: string
+  session_ttl_secs?: number
   regenerate_token?: boolean
 }
 
@@ -625,6 +672,25 @@ export async function setDesktopWebAccess(
     throw new Error('Web 访问开关仅可在 Linux / Windows 原生桌面端操作')
   }
   return tauriInvoke<DesktopWebAccessState>('set_desktop_web_access', { input })
+}
+
+export async function fetchDesktopWebSessions(): Promise<DesktopWebSession[]> {
+  if (!isTauriDesktop()) return []
+  return tauriInvoke<DesktopWebSession[]>('list_desktop_web_sessions')
+}
+
+export async function revokeDesktopWebSession(sessionId: string): Promise<DesktopWebSession[]> {
+  if (!isTauriDesktop()) {
+    throw new Error('下线浏览器会话仅可在 Linux / Windows 原生桌面端操作')
+  }
+  return tauriInvoke<DesktopWebSession[]>('revoke_desktop_web_session', { sessionId })
+}
+
+export async function revokeAllDesktopWebSessions(): Promise<DesktopWebSession[]> {
+  if (!isTauriDesktop()) {
+    throw new Error('批量下线浏览器会话仅可在 Linux / Windows 原生桌面端操作')
+  }
+  return tauriInvoke<DesktopWebSession[]>('revoke_all_desktop_web_sessions')
 }
 
 export async function fetchDesktopConnectionState(): Promise<DesktopConnectionState | null> {
@@ -723,7 +789,6 @@ export type DaemonInfoView = {
   bind_addr: string
   port: number
   workspace_root: string
-  moralink_asset_id?: string | null
   endpoints: DaemonEndpointView[]
   acp_agents: string[]
   web_access_running: boolean
@@ -1001,7 +1066,6 @@ export type SharedHostDto = {
   endpoints: SharedEndpointDto[]
   device_id?: string | null
   device_token?: string | null
-  moralink_asset_id?: string | null
   last_working_url?: string | null
   node_id?: string | null
   hub_url?: string | null
@@ -1058,7 +1122,6 @@ function toSharedHostDto(host: SavedHostProfile): SharedHostDto {
     })),
     device_id: host.deviceId ?? null,
     device_token: host.deviceToken ?? null,
-    moralink_asset_id: null,
     last_working_url: normalizeBase(host.activeUrl) || null,
     node_id: host.nodeId ?? null,
     hub_url: host.hubUrl ?? null,
@@ -1401,18 +1464,44 @@ export function installAuthFetchInterceptor() {
   authInterceptorInstalled = true
   const originalFetch = window.fetch.bind(window)
 
+  let webKickReloadScheduled = false
+  const watchWebSessionRevoked = (promise: Promise<Response>, sameOriginApi: boolean): Promise<Response> => {
+    if (!sameOriginApi || isTauriDesktop()) return promise
+    return promise.then((resp) => {
+      if ((resp.status === 401 || resp.status === 403) && !webKickReloadScheduled) {
+        void resp
+          .clone()
+          .json()
+          .then((body: unknown) => {
+            const err =
+              body && typeof body === 'object' && 'error' in body
+                ? String((body as { error?: unknown }).error ?? '')
+                : ''
+            if (err === 'web_access_token_required' || err === 'web_session_revoked') {
+              webKickReloadScheduled = true
+              window.location.reload()
+            }
+          })
+          .catch(() => {})
+      }
+      return resp
+    })
+  }
+
   window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    let sameOriginApi = false
     try {
       const rawUrl =
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
       const parsedUrl = new URL(rawUrl, origin)
+      sameOriginApi = parsedUrl.origin === origin && parsedUrl.pathname.startsWith('/api/')
 
       if (!isRemoteAuthExemptPath(parsedUrl.pathname)) {
         const activeBase = activeRuntimeBaseUrl()
         const matchesActiveBase = activeBase
           ? rawUrl.startsWith(activeBase)
-          : parsedUrl.origin === origin && parsedUrl.pathname.startsWith('/api/')
+          : sameOriginApi
         const token = activeDeviceToken(activeBase ? parsedUrl.origin : undefined) || activeDeviceToken()
         if (matchesActiveBase && token) {
           const mergedHeaders = new Headers(
@@ -1426,16 +1515,22 @@ export function installAuthFetchInterceptor() {
           if (!mergedHeaders.has('Authorization')) {
             mergedHeaders.set('Authorization', `Bearer ${token}`)
             if (input instanceof Request) {
-              return originalFetch(new Request(input, { ...init, headers: mergedHeaders }))
+              return watchWebSessionRevoked(
+                originalFetch(new Request(input, { ...init, headers: mergedHeaders })),
+                sameOriginApi,
+              )
             }
-            return originalFetch(input, { ...init, headers: mergedHeaders })
+            return watchWebSessionRevoked(
+              originalFetch(input, { ...init, headers: mergedHeaders }),
+              sameOriginApi,
+            )
           }
         }
       }
     } catch {
       // fall through to original fetch on malformed URLs
     }
-    return originalFetch(input, init)
+    return watchWebSessionRevoked(originalFetch(input, init), sameOriginApi)
   }
 }
 
@@ -2021,6 +2116,44 @@ export async function listMeshNodes(): Promise<MeshNodeSummary[]> {
   return data.nodes ?? []
 }
 
+export async function setMeshNodeIp(
+  nodeId: string,
+  meshIp: string,
+  swap = true,
+): Promise<{ device: { node_id: string; mesh_ip?: string | null }; swapped_device?: { node_id: string; name?: string; mesh_ip?: string | null } | null }> {
+  assertDesktopControlContext('修改设备虚拟组网 IP')
+  const response = await fetch(localApiUrl(`/api/mesh/nodes/${encodeURIComponent(nodeId)}/ip`), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ mesh_ip: meshIp, swap }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '修改设备虚拟组网 IP 失败')
+  }
+  return (await response.json()) as {
+    device: { node_id: string; mesh_ip?: string | null }
+    swapped_device?: { node_id: string; name?: string; mesh_ip?: string | null } | null
+  }
+}
+
+export async function compactMeshNodeIps(): Promise<{
+  updated_count: number
+  changes: Array<{ node_id: string; name: string; old_ip?: string | null; new_ip: string }>
+}> {
+  assertDesktopControlContext('连号整理虚拟组网 IP')
+  const response = await fetch(localApiUrl('/api/mesh/nodes/compact-ips'), {
+    method: 'POST',
+    headers: { accept: 'application/json' },
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '连号整理虚拟组网 IP 失败')
+  }
+  return (await response.json()) as {
+    updated_count: number
+    changes: Array<{ node_id: string; name: string; old_ip?: string | null; new_ip: string }>
+  }
+}
+
 export async function pingMeshNode(nodeId: string): Promise<MeshPingReport> {
   const response = await fetch(
     localApiUrl(`/api/mesh/ping/${encodeURIComponent(nodeId)}`),
@@ -2385,6 +2518,7 @@ export type ExitNetworkConfig = {
   accept_routes: boolean
   allow_jump_lan: boolean
   exit_proxy_enabled: boolean
+  tun_exit_enabled?: boolean
   exit_proxy_bind: string
   exit_proxy_port: number
   exit_node_id?: string | null
@@ -2400,6 +2534,7 @@ export type ExitNetworkPatch = {
   accept_routes?: boolean
   allow_jump_lan?: boolean
   exit_proxy_enabled?: boolean
+  tun_exit_enabled?: boolean
   exit_proxy_bind?: string
   exit_proxy_port?: number
   exit_node_id?: string | null
@@ -2460,6 +2595,9 @@ export type MeshNetworkStatusView = {
   proxy_active: boolean
   proxy_addr?: string | null
   proxy_traffic: MeshTrafficSnapshot
+  tun_exit_active?: boolean
+  tun_exit_error?: string | null
+  tun_exit_traffic?: MeshTrafficSnapshot
   inbound_traffic: MeshTrafficSnapshot
   local_physical_subnets: string[]
   available_exit_nodes: ExitNodeCandidateView[]

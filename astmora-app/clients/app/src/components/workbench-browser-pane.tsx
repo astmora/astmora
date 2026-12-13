@@ -467,7 +467,9 @@ function isNodeVisiblyRendered(node: Element): boolean {
 function findVisibleOverlays(): Element[] {
   if (typeof document === 'undefined') return []
   return Array.from(
-    document.querySelectorAll('[role="dialog"][data-state="open"], [data-native-overlay="browser-menu"]'),
+    document.querySelectorAll(
+      '[role="dialog"][data-state="open"], [data-native-overlay="browser-menu"], [data-native-overlay="menu"]',
+    ),
   ).filter(isNodeVisiblyRendered)
 }
 
@@ -4104,7 +4106,8 @@ export function WorkbenchBrowserPane({
         {openMenu === 'more' && (
           <div
             data-native-overlay="browser-menu"
-            className="absolute end-2 top-full z-30 mt-1 w-64 rounded-xl border border-border-accent bg-popover p-1.5 text-popover-foreground shadow-xl shadow-black/45"
+            onContextMenu={(e) => e.preventDefault()}
+            className="absolute end-2 top-full z-30 mt-1 w-64 rounded-xl border border-border-accent bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-popover)]"
           >
             <button
               type="button"
@@ -4638,6 +4641,7 @@ export function WorkbenchBrowserPane({
 
           <div
             ref={stageRef}
+            onContextMenu={(e) => e.preventDefault()}
             className={`relative flex min-h-0 flex-1 overflow-hidden ${
               viewportMode === 'auto'
                 ? 'bg-white'
@@ -4650,6 +4654,7 @@ export function WorkbenchBrowserPane({
                   ref={canvasRef}
                   tabIndex={0}
                   aria-label="受控浏览器画布"
+                  onContextMenu={(e) => e.preventDefault()}
                   onPointerMove={handlePointerMove}
                   onPointerLeave={handlePointerLeave}
                   onPointerDown={handlePointerDown}
@@ -4707,6 +4712,7 @@ export function WorkbenchBrowserPane({
                     tabIndex={0}
                     aria-label="受控浏览器画布"
                     style={{ aspectRatio: `${viewport.width} / ${viewport.height}` }}
+                    onContextMenu={(e) => e.preventDefault()}
                     onPointerMove={handlePointerMove}
                     onPointerLeave={handlePointerLeave}
                     onPointerDown={handlePointerDown}

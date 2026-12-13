@@ -14,6 +14,7 @@ import {
   LogOut,
   MonitorPlay,
   Network,
+  Pencil,
   QrCode,
   RefreshCw,
   ScanLine,
@@ -30,12 +31,14 @@ import { formatTunBytes, summarizeMemberAddrs } from '@/lib/mesh-addr-utils'
 import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import {
   authenticateMeshHub,
+  compactMeshNodeIps,
   controlEventsSseUrl,
   createMeshGroupInvite,
   joinMeshGroupByCode,
   listMeshGroups,
   pingMeshNode,
   removeMeshGroupMember,
+  setMeshNodeIp,
   setMeshTunEnabled,
   switchToMeshNode,
   unbindMeshHubAccount,
@@ -128,6 +131,7 @@ export function MeshGroupsPanel({
   const [pingingNodeId, setPingingNodeId] = useState<string | null>(null)
   const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
   const [tunBusy, setTunBusy] = useState(false)
+  const [compactIpBusy, setCompactIpBusy] = useState(false)
 
   const [copiedKey, setCopiedKey] = useState('')
   const [notice, setNotice] = useState('')
@@ -430,6 +434,54 @@ export function MeshGroupsPanel({
     }
   }
 
+  const handleCompactMeshIps = async () => {
+    if (!window.confirm('确认将本账号下所有在线/有效设备的组网 IP 按当前顺序一键连号整理为 100.88.0.1, .2, .3 ...？（将自动释放已吊销设备的断号）')) {
+      return
+    }
+    setCompactIpBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const res = await compactMeshNodeIps()
+      setNotice(
+        res.updated_count > 0
+          ? `组网 IP 连号整理完成，共更新 ${res.updated_count} 台设备。`
+          : '所有有效设备 IP 已是紧凑连号，无需调整。',
+      )
+      await Promise.all([fetchGroups(), onAfterChange()])
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCompactIpBusy(false)
+    }
+  }
+
+  const handleEditMemberIp = async (member: MeshGroupMemberView) => {
+    const input = window.prompt(
+      `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 100.88.0.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
+      member.mesh_ip || '',
+    )
+    if (input === null || !input.trim()) return
+    const key = `ip:${member.node_id}`
+    setMemberActionKey(key)
+    setError('')
+    setNotice('')
+    try {
+      const res = await setMeshNodeIp(member.node_id, input.trim(), true)
+      const nextIp = res.device?.mesh_ip || input.trim()
+      setNotice(
+        res.swapped_device
+          ? `已将「${memberDisplayName(member)}」设为 ${nextIp}（已与「${res.swapped_device.name || res.swapped_device.node_id}」自动互换 IP）。`
+          : `已将「${memberDisplayName(member)}」的固定组网 IP 设为 ${nextIp}。`,
+      )
+      await Promise.all([fetchGroups(), onAfterChange()])
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setMemberActionKey(null)
+    }
+  }
+
   const handleToggleMemberRole = async (group: MeshGroupView, member: MeshGroupMemberView) => {
     const nextRole: MeshGroupRole = member.role === 'admin' ? 'member' : 'admin'
     const key = `role:${group.id}:${member.node_id}`
@@ -470,68 +522,151 @@ export function MeshGroupsPanel({
   if (!controlAllowed) return null
 
   return (
-    <div className="space-y-3 rounded-lg border border-border bg-card p-4">
-      {/* Optional Account Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border/80 bg-background/70 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-brand/12 text-brand">
-            <Shield size={14} />
-          </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-medium text-foreground">
+    <div className="space-y-3.5 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)]">
+      {/* Top Status Strip: Account & Virtual NIC side-by-side on wide screens */}
+      <div className={`grid grid-cols-1 gap-3 ${meshReady ? 'xl:grid-cols-2' : ''}`}>
+        {/* Optional Account Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-brand/12 text-brand dark:text-brand-bright">
+              <Shield size={14} />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-medium text-foreground">
+                  {isAccountBound
+                    ? `已登录账号：@${meshStatus?.account_handle}`
+                    : '未登录账号（免账号匿名模式）'}
+                </span>
+                {isAccountBound ? (
+                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                    账号专属分组
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                    匿名设备密钥
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
                 {isAccountBound
-                  ? `已登录账号：@${meshStatus?.account_handle}`
-                  : '未登录账号（免账号匿名模式）'}
-              </span>
-              {isAccountBound ? (
-                <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                  账号专属分组
-                </span>
-              ) : (
-                <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                  匿名设备密钥
-                </span>
-              )}
+                  ? '每个注册账号即一个专属组网分组；同账号设备自动入组，其他设备/服务器可通过下方固定邀请码加入。'
+                  : '每个注册账号即一个专属组网分组；注册或登录账号即自动拥有专属分组，也可免账号通过邀请码加入他人分组。'}
+              </p>
             </div>
-            <p className="text-[11px] text-muted-foreground">
-              {isAccountBound
-                ? '每个注册账号即一个专属组网分组；同账号设备自动入组，其他设备/服务器可通过下方固定邀请码加入。'
-                : '每个注册账号即一个专属组网分组；注册或登录账号即自动拥有专属分组，也可免账号通过邀请码加入他人分组。'}
-            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {isAccountBound ? (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => void handleUnbindAccount()}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+              >
+                {authBusy ? <Loader2 size={12} className="animate-spin" /> : <LogOut size={12} />}
+                <span>退出账号</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthPanelOpen((v) => !v)
+                  setError('')
+                }}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+              >
+                <LogIn size={12} />
+                <span>{authPanelOpen ? '收起账号表单' : '登录 / 注册账号'}</span>
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {isAccountBound ? (
-            <button
-              type="button"
-              disabled={authBusy}
-              onClick={() => void handleUnbindAccount()}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-            >
-              {authBusy ? <Loader2 size={12} className="animate-spin" /> : <LogOut size={12} />}
-              <span>退出账号</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setAuthPanelOpen((v) => !v)
-                setError('')
-              }}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
-            >
-              <LogIn size={12} />
-              <span>{authPanelOpen ? '收起账号表单' : '登录 / 注册账号'}</span>
-            </button>
-          )}
-        </div>
+        {/* Optional Virtual NIC (TUN) Bar */}
+        {meshReady && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <span
+                className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md ${
+                  meshStatus?.tun?.running
+                    ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-muted text-muted-foreground'
+                }`}
+              >
+                <Globe size={14} />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-medium text-foreground">虚拟网卡 (TUN)</span>
+                  {meshStatus?.mesh_ip && (
+                    <button
+                      type="button"
+                      onClick={() => copyText('self-mesh-ip', meshStatus.mesh_ip)}
+                      title="点击复制本机虚拟组网 IP"
+                      className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20 dark:text-brand-bright"
+                    >
+                      <span>{meshStatus.mesh_ip}</span>
+                      {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
+                    </button>
+                  )}
+                  {meshStatus?.tun?.running ? (
+                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                      运行中 · {meshStatus.tun.interface_name}
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                      未开启（默认免权限）
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {meshStatus?.tun?.running
+                    ? `已绑定 ${meshStatus.tun.mesh_ip || meshStatus.mesh_ip || ''}/16 · 已同步 ${meshStatus.tun.peer_count} 台同组路由 · 发送 ${formatTunBytes(meshStatus.tun.tx_bytes)} / 接收 ${formatTunBytes(meshStatus.tun.rx_bytes)}`
+                    : '可选功能（需管理员 / root 权限）：开启后可直接使用 100.88.0.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访。'}
+                </p>
+                {meshStatus?.tun?.last_error && !meshStatus.tun.running && (
+                  <p className="truncate text-[11px] text-amber-600 dark:text-amber-400" title={meshStatus.tun.last_error}>
+                    上次启动提示：{meshStatus.tun.last_error}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {isAccountBound && (
+                <button
+                  type="button"
+                  disabled={compactIpBusy}
+                  onClick={() => void handleCompactMeshIps()}
+                  title="将本账号下所有有效设备的组网 IP 紧凑重排为连续号码（100.88.0.1, .2, .3...）"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                >
+                  {compactIpBusy && <Loader2 size={11} className="animate-spin" />}
+                  <span>连号整理 IP</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={tunBusy || !meshStatus?.mesh_ip}
+                onClick={() => void handleToggleTun()}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                  meshStatus?.tun?.running
+                    ? 'border-destructive/35 bg-destructive/10 text-destructive hover:bg-destructive/15'
+                    : 'border-border bg-card text-foreground hover:bg-muted'
+                }`}
+              >
+                {tunBusy && <Loader2 size={12} className="animate-spin" />}
+                <span>{meshStatus?.tun?.running ? '关闭虚拟网卡' : '开启虚拟网卡'}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Collapsible Optional Account Form */}
       {authPanelOpen && !isAccountBound && (
-        <div className="space-y-3 rounded-lg border border-border bg-background p-3.5">
+        <div className="space-y-3 rounded-xl border border-border bg-background p-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
               <button
@@ -568,7 +703,7 @@ export function MeshGroupsPanel({
               value={authHandle}
               onChange={(e) => setAuthHandle(e.target.value)}
               placeholder="账号名（如 alice 或邮箱）"
-              className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground outline-none focus:border-foreground/50"
+              className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground outline-none focus:border-brand/60"
             />
             <input
               type="password"
@@ -578,84 +713,18 @@ export function MeshGroupsPanel({
                 if (e.key === 'Enter') void handleAccountSubmit()
               }}
               placeholder="密码（至少 6 位）"
-              className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground outline-none focus:border-foreground/50"
+              className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground outline-none focus:border-brand/60"
             />
             <button
               type="button"
               disabled={authBusy || !authHandle.trim() || authPassword.length < 6}
               onClick={() => void handleAccountSubmit()}
-              className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
             >
               {authBusy ? <Loader2 size={12.5} className="animate-spin" /> : <UserPlus size={12.5} />}
               <span>{authTab === 'register' ? '注册并绑定本机' : '登录并绑定本机'}</span>
             </button>
           </div>
-        </div>
-      )}
-
-      {/* Optional Virtual NIC (TUN) Bar */}
-      {meshReady && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border/80 bg-background/70 px-3.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span
-              className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md ${
-                meshStatus?.tun?.running
-                  ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                  : 'bg-muted text-muted-foreground'
-              }`}
-            >
-              <Globe size={14} />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-foreground">虚拟网卡 (TUN)</span>
-                {meshStatus?.mesh_ip && (
-                  <button
-                    type="button"
-                    onClick={() => copyText('self-mesh-ip', meshStatus.mesh_ip)}
-                    title="点击复制本机虚拟组网 IP"
-                    className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20"
-                  >
-                    <span>{meshStatus.mesh_ip}</span>
-                    {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
-                  </button>
-                )}
-                {meshStatus?.tun?.running ? (
-                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                    运行中 · {meshStatus.tun.interface_name}
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                    未开启（默认免权限）
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                {meshStatus?.tun?.running
-                  ? `已绑定 ${meshStatus.tun.mesh_ip || meshStatus.mesh_ip || ''}/16 · 已同步 ${meshStatus.tun.peer_count} 台同组路由 · 发送 ${formatTunBytes(meshStatus.tun.tx_bytes)} / 接收 ${formatTunBytes(meshStatus.tun.rx_bytes)}`
-                  : '可选功能（需管理员 / root 权限）：开启后可直接使用 100.88.0.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访。'}
-              </p>
-              {meshStatus?.tun?.last_error && !meshStatus.tun.running && (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                  上次启动提示：{meshStatus.tun.last_error}
-                </p>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={tunBusy || !meshStatus?.mesh_ip}
-            onClick={() => void handleToggleTun()}
-            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-              meshStatus?.tun?.running
-                ? 'border-destructive/35 bg-destructive/10 text-destructive hover:bg-destructive/15'
-                : 'border-border bg-card text-foreground hover:bg-muted'
-            }`}
-          >
-            {tunBusy && <Loader2 size={12} className="animate-spin" />}
-            <span>{meshStatus?.tun?.running ? '关闭虚拟网卡' : '开启虚拟网卡'}</span>
-          </button>
         </div>
       )}
 
@@ -693,7 +762,7 @@ export function MeshGroupsPanel({
                 void startCameraScan()
               }
             }}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-[11px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
           >
             {isLikelyMobileDevice() ? <ScanLine size={12} /> : <KeyRound size={12} />}
             <span>{isLikelyMobileDevice() ? '扫码 / 邀请码加入' : '邀请码加入'}</span>
@@ -775,7 +844,7 @@ export function MeshGroupsPanel({
               type="button"
               disabled={joining || !joinCode.trim()}
               onClick={() => void handleJoinGroup()}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-brand px-4 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
             >
               {joining ? <Loader2 size={12.5} className="animate-spin" /> : <Users size={12.5} />}
               <span>加入分组</span>
@@ -908,7 +977,7 @@ export function MeshGroupsPanel({
                                 title="展示手机扫码加入二维码"
                                 className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-[11px] transition-colors ${
                                   qrOpenGroupId === group.id
-                                    ? 'border-foreground bg-foreground text-background'
+                                    ? 'border-brand/35 bg-brand/12 text-brand dark:border-brand-bright/35 dark:bg-brand/20 dark:text-brand-bright'
                                     : 'border-border bg-card text-foreground hover:bg-muted'
                                 }`}
                               >
@@ -1022,7 +1091,7 @@ export function MeshGroupsPanel({
                     )}
 
                     {/* Members list with zero-auth Remote Control & Host Switch */}
-                    <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 gap-2 2xl:grid-cols-2">
                       {group.members.map((member) => {
                         const isSelf = member.node_id === selfNodeId
                         const phone = isPhoneOs(member.os)
@@ -1049,7 +1118,7 @@ export function MeshGroupsPanel({
                         return (
                           <div
                             key={member.node_id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-background px-3 py-2 text-xs"
+                            className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/75 bg-background/85 px-3.5 py-2.5 text-xs transition-colors hover:border-border-accent hover:bg-background sm:flex-row sm:items-center 2xl:flex-col 2xl:items-stretch"
                           >
                             <div className="flex min-w-0 items-center gap-2.5">
                               <span
@@ -1067,21 +1136,34 @@ export function MeshGroupsPanel({
                                     {memberDisplayName(member)}
                                   </span>
                                   {member.mesh_ip && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        copyText(`vip:${member.node_id}`, member.mesh_ip)
-                                      }
-                                      title="点击复制虚拟组网 IP（100.88.0.0/16）"
-                                      className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-brand hover:bg-brand/20"
-                                    >
-                                      <span>{member.mesh_ip}</span>
-                                      {copiedKey === `vip:${member.node_id}` ? (
-                                        <Check size={9.5} />
-                                      ) : (
-                                        <Copy size={9.5} />
+                                    <span className="inline-flex items-center gap-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          copyText(`vip:${member.node_id}`, member.mesh_ip)
+                                        }
+                                        title="点击复制虚拟组网 IP（100.88.0.0/16）"
+                                        className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-brand hover:bg-brand/20"
+                                      >
+                                        <span>{member.mesh_ip}</span>
+                                        {copiedKey === `vip:${member.node_id}` ? (
+                                          <Check size={9.5} />
+                                        ) : (
+                                          <Copy size={9.5} />
+                                        )}
+                                      </button>
+                                      {isAccountOwnedMember && (
+                                        <button
+                                          type="button"
+                                          disabled={memberActionKey === `ip:${member.node_id}`}
+                                          onClick={() => void handleEditMemberIp(member)}
+                                          title="修改固定组网 IP（支持直接填尾号或自动互换）"
+                                          className="inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                                        >
+                                          <Pencil size={10} />
+                                        </button>
                                       )}
-                                    </button>
+                                    </span>
                                   )}
                                   {isSelf && (
                                     <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
@@ -1159,21 +1241,28 @@ export function MeshGroupsPanel({
                               </div>
                             </div>
 
-                            {isSelf && !localActive && onSwitchLocal && (
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => void onSwitchLocal()}
-                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
-                                >
-                                  <Laptop size={11.5} />
-                                  <span>切回本机</span>
-                                </button>
+                            {isSelf && (
+                              <div className="flex shrink-0 items-center justify-end gap-1.5 2xl:border-t 2xl:border-border/50 2xl:pt-2">
+                                {!localActive && onSwitchLocal ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onSwitchLocal()}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                                  >
+                                    <Laptop size={11.5} />
+                                    <span>切回本机</span>
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex h-7 items-center gap-1.5 rounded-md border border-brand/25 bg-brand/8 px-2.5 text-[11px] font-medium text-brand dark:border-brand-bright/25 dark:bg-brand/12 dark:text-brand-bright">
+                                    <span className="size-1.5 rounded-full bg-brand dark:bg-brand-bright" />
+                                    <span>当前主控本机</span>
+                                  </span>
+                                )}
                               </div>
                             )}
 
                             {!isSelf && (
-                              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 2xl:border-t 2xl:border-border/50 2xl:pt-2">
                                 <button
                                   type="button"
                                   disabled={!member.online || pingingNodeId === member.node_id}
@@ -1203,7 +1292,7 @@ export function MeshGroupsPanel({
                                   disabled={!member.online || switchingNodeId !== null}
                                   onClick={() => void handleSwitchMemberHost(member)}
                                   title="同组免授权切换主机（挂载工作台与全盘）"
-                                  className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-45"
+                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-brand/30 bg-brand/10 px-2.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand hover:text-on-brand disabled:opacity-45 dark:border-brand-bright/30 dark:bg-brand/16 dark:text-brand-bright dark:hover:bg-brand dark:hover:text-on-brand"
                                 >
                                   {switchingNodeId === member.node_id ? (
                                     <Loader2 size={11.5} className="animate-spin" />

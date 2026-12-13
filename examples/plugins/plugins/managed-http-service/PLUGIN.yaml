@@ -1,0 +1,100 @@
+schema_version: 2
+id: managed-http-service
+name: 团队书签库（托管全栈服务示例）
+version: 1.0.0
+category: engineering
+tags:
+  - example
+  - http-service
+  - mcp
+  - sqlite
+  - fullstack
+license: Apache-2.0
+authors:
+  - astmora-examples
+icon: bookmark
+description: 开发者全栈示例 #3（托管常驻 HTTP/MCP/RPC/SQLite 服务）：纯 Python 标准库实现，Astmora 自动分配空闲端口拉起、健康探测、持久化 SQLite 到 ${DATA_DIR}、自动同步 Streamable HTTP MCP 工具给智能体，并将 ${runtime.base_url}/ui 挂到侧栏与右侧工作台面板。
+capabilities:
+  - ui
+  - tools
+  - prompt
+required_tools:
+  - read
+permissions:
+  network_domains:
+    - "127.0.0.1"
+    - "localhost"
+  filesystem_write: plugin_data_only
+  exec_scripts: true
+config_schema:
+  - key: default_tag
+    label: 默认书签分组标签
+    field_type: text
+    required: false
+    secret: false
+    default_value: general
+    placeholder: 例如 docs、ops、design
+contributes:
+  commands:
+    - id: open-bookmarks
+      title: 打开团队书签库
+      category: 示例插件
+      action:
+        type: open_ui
+    - id: open-bookmarks-panel
+      title: 在右侧工作台打开书签库
+      category: 示例插件
+      action:
+        type: open_panel
+        target: bookmarks
+    - id: stats-rpc
+      title: 查看书签库统计（RPC）
+      category: 示例插件
+      action:
+        type: rpc
+        method: stats
+  slash_commands:
+    - name: bm
+      title: 书签库 MCP 助手
+      description: 通过 MCP 工具搜索或收藏团队文档与链接
+      arg_hint: "<关键词或网址>"
+      action:
+        type: run_prompt
+        prompt: "请使用 managed-http-service 插件挂载的 MCP 工具处理以下书签请求：{{args}}"
+  workbench_panels:
+    - id: bookmarks
+      title: 书签库
+      icon: bookmark
+      url: "${runtime.base_url}/ui"
+      default_width: 460
+  status_bar:
+    - id: bm-pill
+      side: right
+      priority: 92
+      label: 书签库
+      title: 在右侧工作台打开团队书签库（托管服务示例）
+      tone: default
+      command: open-bookmarks-panel
+  composer_actions:
+    - id: bm-quick
+      label: 书签
+      title: 打开右侧书签库面板
+      icon: bookmark
+      command: open-bookmarks-panel
+runtime:
+  kind: http_service
+  command: python3
+  args:
+    - scripts/server.py
+    - --port
+    - "${PORT}"
+    - --db
+    - "${DATA_DIR}/bookmarks.db"
+  health_path: /health
+  mcp_path: /mcp
+  rpc_path: /rpc
+  ui_path: /ui
+  auto_start: true
+  timeout_secs: 10
+compatibility:
+  min_core_version: 0.1.0

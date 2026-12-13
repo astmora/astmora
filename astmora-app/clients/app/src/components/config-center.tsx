@@ -446,7 +446,7 @@ export function ConfigCenter() {
                   value={formCategory}
                   disabled={editingBuiltin}
                   onChange={(e) => setFormCategory(e.target.value)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
                 >
                   <option value="llm">LLM 默认配置</option>
                   <option value="runtime">运行时与调度</option>

@@ -303,7 +303,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
           <select
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
-            className="h-8 rounded-lg border border-border bg-background px-2.5 text-foreground outline-none"
+            className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
           >
             <option value="">全部项目</option>
             {knownProjects.map((p) => (
@@ -316,7 +316,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
           <select
             value={skillFilter}
             onChange={(e) => setSkillFilter(e.target.value)}
-            className="h-8 rounded-lg border border-border bg-background px-2.5 text-foreground outline-none"
+            className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
           >
             <option value="">全部 Skill</option>
             {knownSkills.map((s) => (
@@ -329,7 +329,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
           <select
             value={kindFilter}
             onChange={(e) => setKindFilter(e.target.value)}
-            className="h-8 rounded-lg border border-border bg-background px-2.5 text-foreground outline-none"
+            className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
           >
             <option value="">全部类型</option>
             <option value="pitfall">避坑 pitfall</option>
@@ -341,7 +341,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="h-8 rounded-lg border border-border bg-background px-2.5 text-foreground outline-none"
+            className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
           >
             <option value="">全部状态</option>
             <option value="verified">已验证 verified</option>
@@ -565,7 +565,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                     <select
                       value={formKind}
                       onChange={(e) => setFormKind(e.target.value)}
-                      className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-foreground"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
                     >
                       <option value="pitfall">避坑 pitfall</option>
                       <option value="debug">排障 debug</option>
@@ -578,7 +578,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                     <select
                       value={formStatus}
                       onChange={(e) => setFormStatus(e.target.value)}
-                      className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-foreground"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
                     >
                       <option value="verified">已验证 verified</option>
                       <option value="draft">待验证 draft</option>
@@ -590,7 +590,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                     <select
                       value={formLoad}
                       onChange={(e) => setFormLoad(e.target.value)}
-                      className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-foreground"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
                     >
                       <option value="auto">auto 语义按需</option>
                       <option value="always">always 激活必带</option>

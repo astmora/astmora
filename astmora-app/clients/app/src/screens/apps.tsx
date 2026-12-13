@@ -93,6 +93,7 @@ import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
 import { apiUrl } from '@/server-base'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
 import { BookmarkImportModal } from '@/components/apps/bookmark-import-modal'
 import { LocalAppsModal } from '@/components/apps/local-apps-modal'
@@ -258,18 +259,17 @@ export function AppsScreen() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [activeTabId, groupModal.open, itemModalOpen, localModalOpen])
 
-  // Close context menu / appearance popover on outside click
+  // Close appearance popover on outside click (context menu manages its own portal dismissal)
   useEffect(() => {
-    if (!contextMenu && !appearanceOpen) return
+    if (!appearanceOpen) return
     const onPointerDown = (e: PointerEvent) => {
-      if (contextMenu) setContextMenu(null)
-      if (appearanceOpen && appearanceRef.current && !appearanceRef.current.contains(e.target as Node)) {
+      if (appearanceRef.current && !appearanceRef.current.contains(e.target as Node)) {
         setAppearanceOpen(false)
       }
     }
     window.addEventListener('pointerdown', onPointerDown)
     return () => window.removeEventListener('pointerdown', onPointerDown)
-  }, [appearanceOpen, contextMenu])
+  }, [appearanceOpen])
 
   // Sync custom wallpaper draft when opening appearance popover
   useEffect(() => {
@@ -642,11 +642,7 @@ export function AppsScreen() {
   const openContextMenuAt = (e: ReactMouseEvent, item: AppItem) => {
     e.preventDefault()
     e.stopPropagation()
-    const menuW = 192
-    const menuH = 220
-    const x = Math.min(e.clientX, window.innerWidth - menuW - 12)
-    const y = Math.min(e.clientY, window.innerHeight - menuH - 12)
-    setContextMenu({ item, x: Math.max(8, x), y: Math.max(8, y) })
+    setContextMenu({ item, x: e.clientX, y: e.clientY })
   }
 
   // Filtered lists
@@ -1042,7 +1038,7 @@ export function AppsScreen() {
               )
               setItemModalOpen(true)
             }}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[12px] font-medium text-background transition-opacity hover:opacity-90"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-[12px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
           >
             <Plus size={13} strokeWidth={2} />
             <span>添加</span>
@@ -1081,7 +1077,7 @@ export function AppsScreen() {
             />
           )}
 
-          <div className="relative z-10 mx-auto max-w-6xl px-5 py-6 md:px-8 md:py-7">
+          <div className="relative z-10 mx-auto max-w-7xl px-5 py-6 md:px-8 md:py-7">
             {/* Compact Mobile Search */}
             <div className="relative mb-4 sm:hidden">
               <Search
@@ -1176,7 +1172,7 @@ export function AppsScreen() {
                   onClick={() => selectSection('web')}
                   className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
                     activeSection === 'web'
-                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      ? 'bg-brand font-medium text-on-brand shadow-xs'
                       : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
                   }`}
                 >
@@ -1191,7 +1187,7 @@ export function AppsScreen() {
                   onClick={() => selectSection('local')}
                   className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
                     activeSection === 'local'
-                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      ? 'bg-brand font-medium text-on-brand shadow-xs'
                       : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
                   }`}
                 >
@@ -1207,7 +1203,7 @@ export function AppsScreen() {
                     onClick={() => selectSection('workspace')}
                     className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
                       activeSection === 'workspace'
-                        ? 'bg-foreground font-medium text-background shadow-2xs'
+                        ? 'bg-brand font-medium text-on-brand shadow-xs'
                         : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
                     }`}
                   >
@@ -1225,7 +1221,7 @@ export function AppsScreen() {
                   onClick={() => selectSection('all')}
                   className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
                     activeSection === 'all'
-                      ? 'bg-foreground font-medium text-background shadow-2xs'
+                      ? 'bg-brand font-medium text-on-brand shadow-xs'
                       : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
                   }`}
                 >
@@ -1281,7 +1277,7 @@ export function AppsScreen() {
                 onClick={() => setSelectedGroupId('all')}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] transition-colors ${
                   selectedGroupId === 'all'
-                    ? 'bg-foreground font-medium text-background'
+                    ? 'bg-brand/12 font-medium text-brand ring-1 ring-brand/25 dark:bg-brand/20 dark:text-brand-bright'
                     : 'border border-border/75 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground'
                 }`}
               >
@@ -1299,7 +1295,7 @@ export function AppsScreen() {
                     onClick={() => setSelectedGroupId(g.id)}
                     className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] transition-colors ${
                       active
-                        ? 'bg-foreground font-medium text-background'
+                        ? 'bg-brand/12 font-medium text-brand ring-1 ring-brand/25 dark:bg-brand/20 dark:text-brand-bright'
                         : 'border border-border/75 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground'
                     }`}
                   >
@@ -1618,13 +1614,16 @@ export function AppsScreen() {
 
       {/* Context Menu */}
       {contextMenu && (
-        <div
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="fixed z-50 w-48 rounded-lg border border-border bg-popover p-1 text-[12.5px] text-popover-foreground shadow-xl"
+        <ContextMenuSurface
+          point={{ x: contextMenu.x, y: contextMenu.y }}
+          ariaLabel={`${contextMenu.item.title || '应用'} 操作菜单`}
+          onClose={() => setContextMenu(null)}
+          repositionKey={`${contextMenu.item.id}:${contextMenu.item.kind}:${contextMenu.item.open_mode}`}
+          className="w-48 text-[12.5px]"
         >
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu.item
               setContextMenu(null)
@@ -1647,6 +1646,7 @@ export function AppsScreen() {
               {contextMenu.item.open_mode === 'external' ? (
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     const target = contextMenu.item
                     setContextMenu(null)
@@ -1660,6 +1660,7 @@ export function AppsScreen() {
               ) : (
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     const target = contextMenu.item
                     setContextMenu(null)
@@ -1676,6 +1677,7 @@ export function AppsScreen() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu.item
               setContextMenu(null)
@@ -1698,6 +1700,7 @@ export function AppsScreen() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu.item
               setContextMenu(null)
@@ -1713,6 +1716,7 @@ export function AppsScreen() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu.item
               setContextMenu(null)
@@ -1727,6 +1731,7 @@ export function AppsScreen() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               const target = contextMenu.item
               setContextMenu(null)
@@ -1737,7 +1742,7 @@ export function AppsScreen() {
             <Trash2 size={13} />
             <span>删除</span>
           </button>
-        </div>
+        </ContextMenuSurface>
       )}
 
       {/* Add / Edit App Modal */}

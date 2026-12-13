@@ -537,7 +537,7 @@ export function LibraryScreen() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleCreateProject()
                 }}
-                placeholder="项目标识（例如：moralink / crm-v2）"
+                placeholder="项目标识（例如：astmora / crm-v2）"
                 className="w-full rounded-lg border border-border bg-panel px-3 py-2 text-foreground outline-none focus:border-foreground/40"
               />
               <input
@@ -602,7 +602,7 @@ export function LibraryScreen() {
               <select
                 value={albumSpace}
                 onChange={(e) => setAlbumSpace(e.target.value as 'personal' | 'work')}
-                className="w-full rounded-lg border border-border bg-panel px-3 py-2 text-foreground outline-none"
+                className="h-9 w-full rounded-lg border border-border bg-panel px-3 text-xs text-foreground outline-none"
               >
                 <option value="personal">个人空间 (personal)</option>
                 <option value="work">工作空间 (work)</option>

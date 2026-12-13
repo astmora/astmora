@@ -18,6 +18,7 @@ import {
 } from './h264-fmp4.ts'
 
 export type H264DecoderBackend = 'webcodecs' | 'mse' | 'none'
+export type H264DecoderPreference = 'auto' | 'webcodecs' | 'mse'
 
 export interface WebH264PlayerCallbacks {
   onBackendChange?: (backend: H264DecoderBackend) => void
@@ -26,6 +27,166 @@ export interface WebH264PlayerCallbacks {
   onFrameDecoded?: (width: number, height: number, frameCount?: number) => void
   onAutoplayBlocked?: (blocked: boolean) => void
   onError?: (message: string) => void
+  sharpen?: boolean
+  preferredBackend?: H264DecoderPreference
+}
+
+/**
+ * Zero-copy WebGL2 GPU texture presenter for `VideoFrame` and `ImageBitmap` with optional subtle
+ * CAS-style sharpening to restore crisp ClearType desktop text over YUV 4:2:0 H.264 streams
+ * while avoiding Linux WebKitGTK Canvas2D CPU readback overhead.
+ */
+class WebGlFramePresenter {
+  private gl: WebGL2RenderingContext
+  private program: WebGLProgram
+  private tex: WebGLTexture
+  private uTexelSize: WebGLUniformLocation | null
+  private uSharp: WebGLUniformLocation | null
+  private sharpenAmount = 0.28
+
+  private constructor(
+    gl: WebGL2RenderingContext,
+    program: WebGLProgram,
+    tex: WebGLTexture,
+    uTexelSize: WebGLUniformLocation | null,
+    uSharp: WebGLUniformLocation | null,
+    sharpen: boolean,
+  ) {
+    this.gl = gl
+    this.program = program
+    this.tex = tex
+    this.uTexelSize = uTexelSize
+    this.uSharp = uSharp
+    this.sharpenAmount = sharpen ? 0.28 : 0.0
+  }
+
+  static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean): WebGlFramePresenter | null {
+    try {
+      const gl = canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        desynchronized: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
+      })
+      if (!gl) return null
+
+      const vsSrc = `#version 300 es
+        const vec2 POS[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+        out vec2 vUv;
+        void main() {
+          vec2 p = POS[gl_VertexID];
+          vUv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+          gl_Position = vec4(p, 0.0, 1.0);
+        }`
+      const fsSrc = `#version 300 es
+        precision mediump float;
+        uniform sampler2D uTex;
+        uniform vec2 uTexelSize;
+        uniform float uSharp;
+        in vec2 vUv;
+        out vec4 fragColor;
+        void main() {
+          vec3 c = texture(uTex, vUv).rgb;
+          if (uSharp > 0.001) {
+            vec3 n = texture(uTex, vUv + vec2(0.0, -uTexelSize.y)).rgb;
+            vec3 s = texture(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb;
+            vec3 w = texture(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
+            vec3 e = texture(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb;
+            vec3 avg = (n + s + w + e) * 0.25;
+            vec3 hi = c - avg;
+            // Clamp overshoot so fine text gets crisp without ringing halos
+            c = clamp(c + clamp(hi, vec3(-0.18), vec3(0.18)) * uSharp * 2.2, 0.0, 1.0);
+          }
+          fragColor = vec4(c, 1.0);
+        }`
+
+      const compile = (type: number, src: string): WebGLShader | null => {
+        const sh = gl.createShader(type)
+        if (!sh) return null
+        gl.shaderSource(sh, src)
+        gl.compileShader(sh)
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh)
+          return null
+        }
+        return sh
+      }
+      const vs = compile(gl.VERTEX_SHADER, vsSrc)
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc)
+      if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs)
+        if (fs) gl.deleteShader(fs)
+        return null
+      }
+      const prog = gl.createProgram()
+      if (!prog) {
+        gl.deleteShader(vs)
+        gl.deleteShader(fs)
+        return null
+      }
+      gl.attachShader(prog, vs)
+      gl.attachShader(prog, fs)
+      gl.linkProgram(prog)
+      gl.deleteShader(vs)
+      gl.deleteShader(fs)
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog)
+        return null
+      }
+      const tex = gl.createTexture()
+      if (!tex) {
+        gl.deleteProgram(prog)
+        return null
+      }
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.useProgram(prog)
+      const uTex = gl.getUniformLocation(prog, 'uTex')
+      if (uTex) gl.uniform1i(uTex, 0)
+      const uTexelSize = gl.getUniformLocation(prog, 'uTexelSize')
+      const uSharp = gl.getUniformLocation(prog, 'uSharp')
+      return new WebGlFramePresenter(gl, prog, tex, uTexelSize, uSharp, sharpen)
+    } catch {
+      return null
+    }
+  }
+
+  setSharpen(enabled: boolean): void {
+    this.sharpenAmount = enabled ? 0.28 : 0.0
+  }
+
+  draw(source: TexImageSource, fw: number, fh: number): boolean {
+    const gl = this.gl
+    if (gl.isContextLost()) return false
+    try {
+      gl.viewport(0, 0, fw, fh)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, this.tex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
+      gl.useProgram(this.program)
+      if (this.uTexelSize) gl.uniform2f(this.uTexelSize, 1 / Math.max(1, fw), 1 / Math.max(1, fh))
+      if (this.uSharp) gl.uniform1f(this.uSharp, this.sharpenAmount)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  destroy(): void {
+    try {
+      this.gl.deleteTexture(this.tex)
+      this.gl.deleteProgram(this.program)
+    } catch {
+      // ignore
+    }
+  }
 }
 
 const MSE_TIMESCALE = 90000
@@ -63,9 +224,11 @@ export function isMseH264Available(): boolean {
 
 export class WebH264Player {
   private canvas: HTMLCanvasElement
-  private ctx: CanvasRenderingContext2D | null
+  private glPresenter: WebGlFramePresenter | null = null
+  private ctx: CanvasRenderingContext2D | null = null
   private video: HTMLVideoElement
   private callbacks: WebH264PlayerCallbacks
+  private preferredBackend: H264DecoderPreference = 'auto'
 
   private backend: H264DecoderBackend = 'none'
   private webcodecsFailed = false
@@ -90,7 +253,6 @@ export class WebH264Player {
   private wcWaitingKey = true
   private wcPendingFrame: VideoFrame | null = null
   private wcRafId = 0
-  private wcLastPaintMs = 0
   private lastIdrReqMs = 0
   private wcAccelMode: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
   private wcDecodedAnyFrame = false
@@ -123,16 +285,42 @@ export class WebH264Player {
     callbacks: WebH264PlayerCallbacks,
   ) {
     this.canvas = canvas
-    // Avoid `desynchronized: true` because Windows Edge WebView2 / DWM DirectComposition can
-    // stutter or drop back to CPU readback when pairing desynchronized Canvas2D with VideoFrame.
-    this.ctx = canvas.getContext('2d', { alpha: false, colorSpace: 'srgb' })
-    if (this.ctx) {
-      this.ctx.imageSmoothingEnabled = true
-      this.ctx.imageSmoothingQuality = 'high'
+    this.preferredBackend = callbacks.preferredBackend ?? 'auto'
+    const sharpen = callbacks.sharpen ?? true
+    this.glPresenter = WebGlFramePresenter.tryCreate(canvas, sharpen)
+    if (!this.glPresenter) {
+      // Fallback to Canvas2D when WebGL2 is unavailable.
+      this.ctx = canvas.getContext('2d', { alpha: false, colorSpace: 'srgb' })
+      if (this.ctx) {
+        this.ctx.imageSmoothingEnabled = true
+        this.ctx.imageSmoothingQuality = 'high'
+      }
     }
     this.video = video
     this.callbacks = callbacks
     this.selectBackend()
+  }
+
+  setSharpen(enabled: boolean): void {
+    this.glPresenter?.setSharpen(enabled)
+  }
+
+  drawBitmap(bitmap: ImageBitmap): boolean {
+    if (this.destroyed) return false
+    const fw = bitmap.width
+    const fh = bitmap.height
+    if (fw > 0 && fh > 0 && (this.canvas.width !== fw || this.canvas.height !== fh)) {
+      this.canvas.width = fw
+      this.canvas.height = fh
+    }
+    if (this.glPresenter && this.glPresenter.draw(bitmap, fw, fh)) {
+      return true
+    }
+    if (this.ctx) {
+      this.ctx.drawImage(bitmap, 0, 0, fw, fh)
+      return true
+    }
+    return false
   }
 
   getActiveBackend(): H264DecoderBackend {
@@ -146,7 +334,14 @@ export class WebH264Player {
     const canWc = isWebCodecsH264Available() && !this.webcodecsFailed
     const canMse = isMseH264Available()
 
-    const next: H264DecoderBackend = canWc ? 'webcodecs' : canMse ? 'mse' : 'none'
+    let next: H264DecoderBackend = 'none'
+    if (this.preferredBackend === 'mse') {
+      next = canMse ? 'mse' : canWc ? 'webcodecs' : 'none'
+    } else if (this.preferredBackend === 'webcodecs') {
+      next = canWc ? 'webcodecs' : canMse ? 'mse' : 'none'
+    } else {
+      next = canWc ? 'webcodecs' : canMse ? 'mse' : 'none'
+    }
     this.backend = next
     this.callbacks.onBackendChange?.(next)
     if (next === 'none') {
@@ -226,8 +421,9 @@ export class WebH264Player {
         this.canvas.width = fw
         this.canvas.height = fh
       }
-      this.ctx?.drawImage(frame, 0, 0)
-      this.wcLastPaintMs = performance.now()
+      if (!this.glPresenter || !this.glPresenter.draw(frame, fw, fh)) {
+        this.ctx?.drawImage(frame, 0, 0)
+      }
       this.wcDecodedAnyFrame = true
       this.callbacks.onFrameDecoded?.(fw, fh, 1)
     } finally {
@@ -281,8 +477,8 @@ export class WebH264Player {
               frame.close()
               return
             }
-            const now = performance.now()
-            if (!this.wcRafId && !this.wcPendingFrame && now - this.wcLastPaintMs >= 45) {
+            // Present immediately when no rAF paint is queued (cuts up to 16ms frame latency).
+            if (!this.wcRafId && !this.wcPendingFrame) {
               this.presentWebCodecsFrame(frame)
               return
             }
@@ -346,9 +542,8 @@ export class WebH264Player {
 
     if (!this.wcDecoder || this.wcDecoder.state !== 'configured') return
 
-    // Only flush on genuine sustained backlog (>10 frames, ~166ms at 60fps); transient WAN
-    // micro-bursts of 3–5 frames decode in <2ms on GPU and must NOT trigger a freezing reset.
-    if (this.wcDecoder.decodeQueueSize > 10 || (isIdr && this.wcDecoder.decodeQueueSize > 6)) {
+    // Keep decoder queue tight (<=8 frames, ~133ms at 60fps) so live interaction stays snappy.
+    if (this.wcDecoder.decodeQueueSize > 8 || (isIdr && this.wcDecoder.decodeQueueSize > 5)) {
       try {
         const avcC = buildAvcCRecord(this.sps, this.pps)
         this.wcDecoder.reset()
@@ -734,8 +929,9 @@ export class WebH264Player {
         // Ignore seek errors.
       }
     } else if (lag > 0.25) {
-      this.requestIdrThrottled()
-      v.playbackRate = 2.5
+      // Do NOT spam IDR requests on moderate jitter (large 20Mbps IDRs worsen Relay/WAN lag);
+      // smooth playbackRate catches up cleanly without freezing the decoder.
+      v.playbackRate = 2.0
     } else if (lag > 0.14) {
       v.playbackRate = 1.8
     } else if (lag > 0.08) {
@@ -843,5 +1039,7 @@ export class WebH264Player {
     this.lastIdrAu = null
     this.teardownWebCodecs()
     this.teardownMse()
+    this.glPresenter?.destroy()
+    this.glPresenter = null
   }
 }

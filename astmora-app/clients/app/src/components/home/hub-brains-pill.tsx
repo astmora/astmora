@@ -97,21 +97,24 @@ function forkBelongsToSession(
 
 export function HubBrainsFloatingPill({
   enabled,
+  agentId = 'intelligence-hub',
   activeSessionId,
   onOpenBrain,
 }: {
   enabled: boolean
+  agentId?: string
   activeSessionId?: string
   onOpenBrain: (sessionId: string) => void
 }) {
+  const effectiveAgentId = agentId.trim() || 'intelligence-hub'
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [actionError, setActionError] = useState('')
   const rootRef = useRef<HTMLDivElement>(null)
 
   const brainsQuery = useQuery({
-    queryKey: ['hub-brains'],
-    queryFn: getHubBrains,
+    queryKey: ['hub-brains', effectiveAgentId],
+    queryFn: () => getHubBrains(effectiveAgentId),
     enabled,
     staleTime: 5_000,
   })
@@ -124,18 +127,21 @@ export function HubBrainsFloatingPill({
     const onSignal = (ev: Event) => {
       const detail = (ev as CustomEvent<unknown>).detail
       if (isHubBrainsPayload(detail)) {
-        queryClient.setQueryData(['hub-brains'], detail)
+        const payloadAgentId = detail.agent_id?.trim() || 'intelligence-hub'
+        if (payloadAgentId === effectiveAgentId) {
+          queryClient.setQueryData(['hub-brains', effectiveAgentId], detail)
+        }
       } else {
-        void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
+        void queryClient.invalidateQueries({ queryKey: ['hub-brains', effectiveAgentId] })
       }
     }
     window.addEventListener('astmora:hub-brains', onSignal)
     return () => window.removeEventListener('astmora:hub-brains', onSignal)
-  }, [enabled, queryClient])
+  }, [enabled, effectiveAgentId, queryClient])
 
   useEffect(() => {
     setOpen(false)
-  }, [activeSessionId])
+  }, [activeSessionId, effectiveAgentId])
 
   useEffect(() => {
     if (!open) return
@@ -158,10 +164,11 @@ export function HubBrainsFloatingPill({
   }, [open])
 
   const stopMutation = useMutation({
-    mutationFn: (brainId: string) => stopHubBrain(brainId, '用户通过中枢浮标停止'),
+    mutationFn: (brainId: string) =>
+      stopHubBrain(brainId, '用户通过后台浮标停止', effectiveAgentId),
     onMutate: () => setActionError(''),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
+      void queryClient.invalidateQueries({ queryKey: ['hub-brains', effectiveAgentId] })
       void queryClient.invalidateQueries({ queryKey: ['hub-autonomy'] })
     },
     onError: (err) => {
@@ -180,7 +187,7 @@ export function HubBrainsFloatingPill({
   const isMainSession =
     !normalizedSession ||
     normalizedSession === 'main' ||
-    normalizedSession === 'user:intelligence-hub'
+    normalizedSession === `user:${effectiveAgentId}`
   const isBackBrainSession = normalizedSession === 'brain-ops'
   const forkParentMap = new Map(
     allForks.map((f) => [f.session_id, (f.parent_session_id ?? '').trim()]),
@@ -226,8 +233,9 @@ export function HubBrainsFloatingPill({
         {open && (
           <div
             role="dialog"
+            data-native-overlay="menu"
             aria-label="中枢后台分支与后台队列状态"
-            className="absolute bottom-full left-1/2 z-30 mb-2 w-[min(94vw,480px)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-xl shadow-black/30"
+            className="absolute bottom-full left-1/2 z-30 mb-2 w-[min(94vw,480px)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-[var(--shadow-popover)]"
           >
             <div className="flex items-center justify-between border-b border-border/70 px-3.5 py-2 text-xs">
               <div className="flex items-center gap-2 font-medium text-foreground">

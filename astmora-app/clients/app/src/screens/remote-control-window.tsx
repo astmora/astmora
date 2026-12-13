@@ -44,6 +44,7 @@ import {
   Sun,
   Volume1,
   Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
 import {
@@ -71,27 +72,28 @@ import {
 import {
   fetchControlDevices,
   invokeControlDeviceAction,
-  invokeMoraLinkAssetAction,
 } from '@/components/workbench-virtual-screen-pane'
 import {
   isPhoneAsset,
+  type ControlScreenAsset,
   type DesktopControlState,
   type DesktopDisplayInfo,
-  type MoraLinkScreenAsset,
   type ScreenAssetSource,
 } from '@/lib/virtual-screen-store'
 import {
+  apiUrl,
   controlCurrentDesktopWindow,
   desktopWebviewLabel,
   invokeControlSessionAction,
   isTauriBridgePresent,
+  launchNativeRdp,
   openNativeRemoteControlWindow,
   readDesktopClipboardText,
   resizeCurrentRemoteControlWindow,
   writeDesktopClipboardText,
 } from '@/server-base'
 
-const REMOTE_PREFS_STORAGE_KEY = 'astmora:remote-studio-prefs:v2'
+const REMOTE_PREFS_STORAGE_KEY = 'astmora:remote-studio-prefs:v3'
 
 type VirtualDisplayMode = 'off' | 'extend' | 'exclusive'
 
@@ -154,8 +156,8 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
   const defaultMatchLocal = isTauriBridgePresent()
   const defaults: PersistedRemotePrefs = {
     liveFps: 60,
-    phoneBitrateMbps: 12,
-    desktopBitrateMbps: 20,
+    phoneBitrateMbps: 8,
+    desktopBitrateMbps: 8,
     fitMode: 'contain',
     matchLocalResolution: defaultMatchLocal,
   }
@@ -165,12 +167,12 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
     if (!raw) return defaults
     const parsed = JSON.parse(raw) as Partial<PersistedRemotePrefs>
     const fps = [30, 60, 90, 120].includes(Number(parsed.liveFps)) ? Number(parsed.liveFps) : 60
-    const phoneMbps = [4, 8, 12, 20, 32].includes(Number(parsed.phoneBitrateMbps))
+    const phoneMbps = [4, 6, 8, 12, 20].includes(Number(parsed.phoneBitrateMbps))
       ? Number(parsed.phoneBitrateMbps)
-      : 12
-    const desktopMbps = [8, 12, 20, 32, 50].includes(Number(parsed.desktopBitrateMbps))
+      : 8
+    const desktopMbps = [4, 6, 8, 12, 20, 32].includes(Number(parsed.desktopBitrateMbps))
       ? Number(parsed.desktopBitrateMbps)
-      : 20
+      : 8
     const fit: VirtualScreenFitMode =
       parsed.fitMode === 'cover' || parsed.fitMode === 'stretch' || parsed.fitMode === 'contain'
         ? parsed.fitMode
@@ -208,11 +210,12 @@ function formatTelemetryPill(stats: VirtualScreenStats, codec?: string) {
         : ''
   const isJpeg = stats.backend === 'jpeg' || codec === 'jpeg'
   const isVfrIdle = stats.fps === 0 && !isJpeg
+  const isVfrLow = !isJpeg && stats.fps > 0 && stats.fps < 20
   const fpsDisplay = isVfrIdle ? '静止省流' : `${stats.fps} FPS`
   const toneClass =
-    isJpeg || (!isVfrIdle && stats.fps < 24)
+    isJpeg
       ? 'border-amber-400/30 bg-amber-500/12 text-amber-200'
-      : isVfrIdle
+      : isVfrIdle || isVfrLow
         ? 'border-sky-400/25 bg-sky-500/10 text-sky-200'
         : 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
   return { backendLabel, bitrateDisplay, fpsDisplay, toneClass }
@@ -246,11 +249,7 @@ function parseInitialTarget(): InitialTargetParams {
   const platform = (sp.get('platform') || '').trim().toLowerCase()
   const rawSource = (sp.get('source') || 'control').trim().toLowerCase()
   const source: ScreenAssetSource =
-    rawSource === 'moralink'
-      ? 'moralink'
-      : rawSource === 'control_session'
-        ? 'control_session'
-        : 'control'
+    rawSource === 'control_session' ? 'control_session' : 'control'
   const isPhone =
     sp.get('isPhone') === '1' ||
     sp.get('isPhone') === 'true' ||
@@ -284,7 +283,7 @@ export function RemoteControlWindowScreen() {
   const [displays, setDisplays] = useState<DesktopDisplayInfo[]>([])
   const [controlState, setControlState] = useState<DesktopControlState | null>(null)
 
-  // Phone Studio state (reusing MoraLink's optimized phone window ergonomics)
+  // Phone Studio state (optimized phone window ergonomics)
   const [phoneAreaSize, setPhoneAreaSize] = useState({ w: 0, h: 0 })
   const [sideRailOpen, setSideRailOpen] = useState(false)
   const [phoneWorkbenchOpen, setPhoneWorkbenchOpen] = useState(false)
@@ -325,7 +324,6 @@ export function RemoteControlWindowScreen() {
   }, [])
   const [alwaysOnTop, setAlwaysOnTop] = useState(false)
   const [isMaximized, setIsMaximized] = useState(false)
-  const appliedRailWidthRef = useRef(0)
   const appliedWorkbenchWidthRef = useRef(0)
   const desktopHeaderRef = useRef<HTMLElement | null>(null)
 
@@ -335,7 +333,26 @@ export function RemoteControlWindowScreen() {
   const [clipboardManualDraft, setClipboardManualDraft] = useState('')
   const [clipboardPulledText, setClipboardPulledText] = useState('')
   const [touchRightClickMode, setTouchRightClickMode] = useState(false)
+  const [remoteAudioEnabled, setRemoteAudioEnabled] = useState(false)
+  const [desktopSharpen, setDesktopSharpen] = useState(true)
+  const [autoBitrate, setAutoBitrate] = useState(true)
+  const [decoderPreference, setDecoderPreference] = useState<'auto' | 'webcodecs' | 'mse'>('auto')
+  const [rdpBusy, setRdpBusy] = useState(false)
+  const [rdpPopoverOpen, setRdpPopoverOpen] = useState(false)
+  const [rdpUsername, setRdpUsername] = useState('')
+  const [rdpPort, setRdpPort] = useState(3389)
   const [toast, setToast] = useState('')
+
+  // Load saved per-device RDP username from localStorage when target switches.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !target.assetId) return
+    try {
+      const saved = window.localStorage.getItem(`astmora:rdp-user:${target.assetId}`) || ''
+      setRdpUsername(saved)
+    } catch {
+      // ignore
+    }
+  }, [target.assetId])
 
   // Persist stream tuning preferences across sessions.
   useEffect(() => {
@@ -355,24 +372,26 @@ export function RemoteControlWindowScreen() {
 
   // Close desktop header popovers on outside click or Escape.
   useEffect(() => {
-    if (desktopPopover === 'none') return
-    const onPointerDown = (ev: MouseEvent) => {
+    if (desktopPopover === 'none' && !rdpPopoverOpen) return
+    const onPointerDown = (ev: PointerEvent) => {
       if (desktopHeaderRef.current && !desktopHeaderRef.current.contains(ev.target as Node)) {
         setDesktopPopover('none')
+        setRdpPopoverOpen(false)
       }
     }
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setDesktopPopover('none')
+        setRdpPopoverOpen(false)
       }
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [desktopPopover])
+  }, [desktopPopover, rdpPopoverOpen])
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -433,13 +452,11 @@ export function RemoteControlWindowScreen() {
             ? p.platform.trim().toLowerCase()
             : prev.platform,
         source:
-          p.source === 'moralink'
-            ? 'moralink'
-            : p.source === 'control_session'
-              ? 'control_session'
-              : p.source === 'control'
-                ? 'control'
-                : prev.source,
+          p.source === 'control_session'
+            ? 'control_session'
+            : p.source === 'control'
+              ? 'control'
+              : prev.source,
         display: typeof p.display === 'string' && p.display.trim() ? p.display.trim() : prev.display,
         displayId:
           typeof p.displayId === 'number' && Number.isFinite(p.displayId) && p.displayId >= 0
@@ -470,7 +487,7 @@ export function RemoteControlWindowScreen() {
     return (devicesQuery.data ?? []).find((d) => d.id === target.assetId) ?? null
   }, [devicesQuery.data, target.assetId])
 
-  const resolvedAsset = useMemo<MoraLinkScreenAsset | null>(() => {
+  const resolvedAsset = useMemo<ControlScreenAsset | null>(() => {
     if (!target.assetId) return null
     const kind = matchedDevice?.kind || (target.isPhone ? 'phone' : 'desktop')
     const hostPlatform =
@@ -507,6 +524,7 @@ export function RemoteControlWindowScreen() {
 
   const isPhone = resolvedAsset ? isPhoneAsset(resolvedAsset) : target.isPhone
   const isFloatingPhone = isPhone && isDesktopNative
+  const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
   const displayTitle = target.name || resolvedAsset?.name || target.assetId || '远程控制'
 
   // Sync native floating window transparency class on <html>.
@@ -570,36 +588,27 @@ export function RemoteControlWindowScreen() {
     void controlCurrentDesktopWindow('close')
   }, [])
 
-  // Dynamically adjust native Tauri Phone window width when opening/closing the left-docked
-  // workbench (+338px, anchored on the right so the phone stays pixel-still) or summoning the
-  // right control rail (+28px, anchored on the left).
+  // Dynamically adjust native Tauri Phone window width only when opening/closing the left-docked
+  // workbench (+338px, anchored on the right so the phone stays pixel-still).
+  // The right control rail reserves a constant transparent slot so summoning/collapsing it NEVER
+  // resizes the window or causes the phone screen to jump.
   useEffect(() => {
     if (!isPhone || !isDesktopNative) return
     const targetWorkbench = phoneWorkbenchOpen ? 338 : 0
-    const targetRail = sideRailOpen ? 28 : 0
     const wbDelta = targetWorkbench - appliedWorkbenchWidthRef.current
-    const railDelta = targetRail - appliedRailWidthRef.current
-    if (wbDelta === 0 && railDelta === 0) return
+    if (wbDelta === 0) return
     appliedWorkbenchWidthRef.current = targetWorkbench
-    appliedRailWidthRef.current = targetRail
     void (async () => {
-      let curW = window.innerWidth
-      if (wbDelta !== 0) {
-        curW = Math.max(280, curW + wbDelta)
-        await resizeCurrentRemoteControlWindow(curW, true)
-      }
-      if (railDelta !== 0) {
-        curW = Math.max(280, curW + railDelta)
-        await resizeCurrentRemoteControlWindow(curW, false)
-      }
+      const curW = Math.max(280, window.innerWidth + wbDelta)
+      await resizeCurrentRemoteControlWindow(curW, true)
     })()
-  }, [isDesktopNative, isPhone, phoneWorkbenchOpen, sideRailOpen])
+  }, [isDesktopNative, isPhone, phoneWorkbenchOpen])
 
   useEffect(() => {
     document.title = `${displayTitle} · Astmora 远控`
   }, [displayTitle])
 
-  // Measure center stage area so Titanium Phone Chassis matches exact screen aspect ratio (MoraLink algorithm).
+  // Measure center stage area so Titanium Phone Chassis matches exact screen aspect ratio.
   useEffect(() => {
     if (!isPhone) return
     const area = phoneAreaRef.current
@@ -620,6 +629,70 @@ export function RemoteControlWindowScreen() {
     }
   }, [isPhone, phoneWorkbenchOpen, phoneImeOpen])
 
+  const handleLaunchNativeRdp = useCallback(
+    async (explicitUser?: string) => {
+      if (!resolvedAsset || rdpBusy) return
+      setRdpBusy(true)
+      setRdpPopoverOpen(false)
+      const userToUse = (explicitUser ?? rdpUsername).trim()
+      if (userToUse && typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(`astmora:rdp-user:${resolvedAsset.id}`, userToUse)
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        showToast('正在通过 Astmora Mesh 建立加密 RDP 隧道…')
+        const resp = await fetch(
+          apiUrl(`/api/control/devices/${encodeURIComponent(resolvedAsset.id)}/rdp-tunnel`),
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              accept: 'application/json',
+            },
+            body: JSON.stringify({ port: rdpPort || 3389 }),
+          },
+        )
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean
+          port?: number
+          error?: string
+        } | null
+        if (!resp.ok || !body?.port) {
+          showToast(body?.error || '建立 Mesh RDP 隧道失败')
+          return
+        }
+        let host = '127.0.0.1'
+        try {
+          const parsed = new URL(apiUrl('/api/control/devices'), window.location.origin)
+          if (parsed.hostname) host = parsed.hostname
+        } catch {
+          // keep 127.0.0.1
+        }
+        const addr = `${host}:${body.port}`
+        if (isDesktopNative) {
+          const launched = await launchNativeRdp(
+            host,
+            body.port,
+            displayTitle,
+            userToUse || undefined,
+          )
+          showToast(launched.message)
+        } else {
+          void writeDesktopClipboardText(addr).catch(() => {})
+          showToast(`Mesh RDP 隧道已就绪：${addr}（已复制到剪贴板）`)
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '拉起原生 RDP 失败')
+      } finally {
+        setRdpBusy(false)
+      }
+    },
+    [displayTitle, isDesktopNative, rdpBusy, rdpPort, rdpUsername, resolvedAsset, showToast],
+  )
+
   const remoteDims = useMemo(() => {
     const w = meta?.screenWidth || meta?.imageWidth || (isPhone ? 1080 : 1920)
     const h = meta?.screenHeight || meta?.imageHeight || (isPhone ? 2340 : 1080)
@@ -631,7 +704,9 @@ export function RemoteControlWindowScreen() {
     const aspect =
       remoteDims.w > 0 && remoteDims.h > 0 ? remoteDims.w / remoteDims.h : 9 / 19.5
     const isLandscape = aspect > 1.05
-    const sideRailReserve = sideRailOpen ? 52 : 24
+    // Keep a constant right-rail slot regardless of `sideRailOpen` so toggling the rail never
+    // changes the phone screen dimensions by even a single pixel.
+    const sideRailReserve = 52
     const maxW = Math.max(150, phoneAreaSize.w - sideRailReserve)
     const maxH = Math.max(200, phoneAreaSize.h)
     let w = maxW
@@ -645,14 +720,11 @@ export function RemoteControlWindowScreen() {
       height: Math.max(180, Math.round(h)),
       isLandscape,
     }
-  }, [isPhone, phoneAreaSize.h, phoneAreaSize.w, remoteDims.h, remoteDims.w, sideRailOpen])
+  }, [isPhone, phoneAreaSize.h, phoneAreaSize.w, remoteDims.h, remoteDims.w])
 
   const invokeDeviceAction = useCallback(
     async (action: string, params: Record<string, unknown> = {}) => {
       if (!resolvedAsset) return {}
-      if (resolvedAsset.source === 'moralink') {
-        return invokeMoraLinkAssetAction(resolvedAsset.id, action, params)
-      }
       if (resolvedAsset.source === 'control_session') {
         return invokeControlSessionAction(resolvedAsset.id, action, params)
       }
@@ -660,6 +732,54 @@ export function RemoteControlWindowScreen() {
     },
     [resolvedAsset],
   )
+
+  const handleToggleTakeover = useCallback(
+    async (reasonLabel: string) => {
+      const nextMode = isHumanTakeover ? 'resume_agent' : 'human_takeover'
+      const reason = isHumanTakeover ? '' : reasonLabel
+      stageRef.current?.sendControl(nextMode, undefined, reason)
+      try {
+        const res = await invokeDeviceAction('device.control', {
+          mode: nextMode,
+          ...(reason ? { reason } : {}),
+        })
+        const nextCs = (res as { controlState?: DesktopControlState | null }).controlState
+        if (nextCs && typeof nextCs === 'object') {
+          setControlState(nextCs)
+        }
+      } catch {
+        // WS control frame already sent above.
+      }
+      showToast(
+        isHumanTakeover ? '已交还给 AI Agent 继续操控' : '已人工接管（AI 操作已暂停）',
+      )
+    },
+    [invokeDeviceAction, isHumanTakeover, showToast],
+  )
+
+  // Hydrate initial takeover state for phones & Mesh devices on mount and poll lightly while open.
+  useEffect(() => {
+    if (!resolvedAsset || resolvedAsset.source === 'control_session') return
+    let cancelled = false
+    const syncState = async () => {
+      try {
+        const res = await invokeDeviceAction('device.control', { mode: 'status' })
+        if (cancelled) return
+        const nextCs = (res as { controlState?: DesktopControlState | null }).controlState
+        if (nextCs && typeof nextCs === 'object') {
+          setControlState(nextCs)
+        }
+      } catch {
+        // Ignore on older servers.
+      }
+    }
+    void syncState()
+    const timer = window.setInterval(() => void syncState(), 4_000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [invokeDeviceAction, resolvedAsset])
 
   const sendPhoneControl = useCallback(
     (action: string) => {
@@ -791,7 +911,7 @@ export function RemoteControlWindowScreen() {
   )
 
   const refreshVirtualDisplayStatus = useCallback(async () => {
-    if (!resolvedAsset || isPhone || resolvedAsset.source === 'moralink') return
+    if (!resolvedAsset || isPhone) return
     setVirtualLoading(true)
     try {
       const res = await invokeDeviceAction('display.virtual.status', {})
@@ -1236,15 +1356,48 @@ export function RemoteControlWindowScreen() {
                       interactive={interactive}
                       active
                       compact={false}
-                      fitMode={fitMode === 'contain' ? 'cover' : fitMode}
+                      fitMode={fitMode}
                       fillContainer
+                      audioEnabled={remoteAudioEnabled}
                       onMetaChange={setMeta}
                       onStatusChange={setStreamStatus}
                       onStatsChange={setStats}
+                      onControlChange={(cs) => setControlState(cs)}
                     />
                   ) : (
                     <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
                       未指定远程控制目标设备
+                    </div>
+                  )}
+
+                  {/* Floating Human / Agent Takeover Switch Pill (shown whenever AI is operating or human took over) */}
+                  {(isHumanTakeover || controlState?.owner === 'agent') && (
+                    <div
+                      data-tauri-drag-region="false"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="absolute top-6 left-1/2 z-25 -translate-x-1/2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleTakeover('悬浮窗人工接管')}
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium shadow-lg backdrop-blur-md transition ${
+                          isHumanTakeover
+                            ? 'border-amber-400/50 bg-amber-950/90 text-amber-200 hover:bg-amber-900/95'
+                            : 'border-emerald-400/45 bg-emerald-950/88 text-emerald-200 hover:bg-emerald-900/95'
+                        }`}
+                        title={
+                          isHumanTakeover
+                            ? '当前人工接管中，点击交还给 AI Agent'
+                            : 'AI 正在操控手机，点击或直接触屏即可接管'
+                        }
+                      >
+                        <Hand className="h-3 w-3 shrink-0" />
+                        <span>
+                          {isHumanTakeover
+                            ? '人工接管中 · 交还 AI'
+                            : `AI 操控中${controlState?.last_ai_action ? ` (${controlState.last_ai_action})` : ''} · 点击接管`}
+                        </span>
+                      </button>
                     </div>
                   )}
 
@@ -1389,6 +1542,24 @@ export function RemoteControlWindowScreen() {
                           </button>
                           <button
                             type="button"
+                            onClick={() => void handleToggleTakeover('侧栏人工接管')}
+                            className={`${railBtnCls} ${
+                              isHumanTakeover
+                                ? 'bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/45'
+                                : controlState?.owner === 'agent'
+                                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                            }`}
+                            title={
+                              isHumanTakeover
+                                ? '当前人工接管中 · 点击交还给 AI Agent'
+                                : '切换为人工接管（暂停 AI 操控）'
+                            }
+                          >
+                            <Hand className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={handleMinimizeWindow}
                             className={`${railBtnCls} text-slate-300 hover:bg-white/10 hover:text-white`}
                             title="最小化"
@@ -1519,9 +1690,36 @@ export function RemoteControlWindowScreen() {
                       {/* Hardware & System Keys */}
                       <button
                         type="button"
+                        onClick={() => {
+                          const next = !remoteAudioEnabled
+                          if (next) {
+                            stageRef.current?.unlockAudio()
+                          }
+                          setRemoteAudioEnabled(next)
+                          showToast(next ? '已开启电脑端同步声音' : '已关闭电脑端同步声音')
+                        }}
+                        className={`${railBtnCls} ${
+                          remoteAudioEnabled
+                            ? 'bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-400/50'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title={
+                          remoteAudioEnabled
+                            ? '关闭电脑端远控声音'
+                            : '开启电脑端同步播放手机声音'
+                        }
+                      >
+                        {remoteAudioEnabled ? (
+                          <Volume2 className="h-4 w-4" />
+                        ) : (
+                          <VolumeX className="h-4 w-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => sendPhoneControl('volume_up')}
                         className={`${railBtnCls} hover:bg-white/10 hover:text-white`}
-                        title="音量 +"
+                        title="手机音量 +"
                       >
                         <Volume2 className="h-4 w-4" />
                       </button>
@@ -1702,7 +1900,6 @@ export function RemoteControlWindowScreen() {
     showToast(`已发送 ${label}`)
   }
 
-  const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
   const desktopTelemetry = formatTelemetryPill(stats, meta?.codec)
   const desktopDims =
     meta && meta.screenWidth > 0 && meta.screenHeight > 0
@@ -1833,7 +2030,7 @@ export function RemoteControlWindowScreen() {
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        {resolvedAsset && resolvedAsset.source !== 'moralink' && (
+        {resolvedAsset && (
           <button
             type="button"
             title="多虚拟屏管理（2K/4K 虚拟显示器 & 多窗口展开）"
@@ -1876,6 +2073,108 @@ export function RemoteControlWindowScreen() {
             <span className="hidden sm:inline">{isHumanTakeover ? '交还' : '接管'}</span>
           </button>
         )}
+
+        {resolvedAsset &&
+          (resolvedAsset.host_platform || '').toLowerCase() === 'windows' &&
+          resolvedAsset.source !== 'control_session' && (
+            <div className="relative inline-flex items-center">
+              <button
+                type="button"
+                disabled={rdpBusy}
+                title={
+                  rdpUsername
+                    ? `一键原生 RDP 登录 (${rdpUsername})`
+                    : '通过 Astmora Mesh 加密隧道一键拉起原生 RDP（4:4:4 无损文字 + 0ms 光标）'
+                }
+                onClick={() => void handleLaunchNativeRdp()}
+                className="inline-flex h-7 items-center gap-1 rounded-l-lg border border-r-0 border-emerald-400/40 bg-emerald-500/18 px-1.5 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/30 disabled:opacity-50 sm:px-2"
+              >
+                <ArrowUpRight size={12} />
+                <span className="hidden sm:inline">{rdpBusy ? '连接中…' : '原生 RDP'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={rdpBusy}
+                title="配置 RDP 用户名与端口（自动记住）"
+                onClick={() => setRdpPopoverOpen((v) => !v)}
+                className="inline-flex h-7 items-center justify-center rounded-r-lg border border-emerald-400/40 bg-emerald-500/14 px-1 text-emerald-200 transition-colors hover:bg-emerald-500/30 disabled:opacity-50"
+              >
+                <ChevronDown size={11} />
+              </button>
+              {rdpPopoverOpen && (
+                <form
+                  onSubmit={(ev) => {
+                    ev.preventDefault()
+                    void handleLaunchNativeRdp(rdpUsername)
+                  }}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  className="absolute top-9 right-0 z-50 w-60 rounded-xl border border-white/12 bg-[#0d1320]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-xl"
+                >
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-white">原生 RDP 连接选项</span>
+                    <button
+                      type="button"
+                      onClick={() => setRdpPopoverOpen(false)}
+                      className="inline-flex size-5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                  <label className="mb-2 block">
+                    <span className="mb-1 block text-[10px] text-slate-400">
+                      Windows 用户名（可选，自动记住）
+                    </span>
+                    <input
+                      type="text"
+                      value={rdpUsername}
+                      onChange={(ev) => setRdpUsername(ev.target.value)}
+                      placeholder="例如 Maxen 或 Might"
+                      className="h-7 w-full rounded-lg border border-white/12 bg-black/40 px-2 text-xs text-white outline-none focus:border-emerald-400/60"
+                    />
+                  </label>
+                  <label className="mb-2.5 block">
+                    <span className="mb-1 block text-[10px] text-slate-400">远端 RDP 端口</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={rdpPort}
+                      onChange={(ev) => setRdpPort(Math.max(1, Number(ev.target.value) || 3389))}
+                      className="h-7 w-full rounded-lg border border-white/12 bg-black/40 px-2 font-mono text-xs text-white outline-none focus:border-emerald-400/60"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={rdpBusy}
+                    className="h-7 w-full rounded-lg bg-emerald-500/85 text-[11px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    保存并连接原生 RDP
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
+        <button
+          type="button"
+          title={remoteAudioEnabled ? '关闭远控声音' : '开启远控声音同步播放'}
+          onClick={() => {
+            const next = !remoteAudioEnabled
+            if (next) {
+              stageRef.current?.unlockAudio()
+            }
+            setRemoteAudioEnabled(next)
+            showToast(next ? '已开启远控声音同步' : '已关闭远控声音')
+          }}
+          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
+            remoteAudioEnabled
+              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+              : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          {remoteAudioEnabled ? <Volume2 size={12} /> : <VolumeX size={12} />}
+          <span className="hidden md:inline">{remoteAudioEnabled ? '声音开' : '静音'}</span>
+        </button>
 
         <button
           type="button"
@@ -2565,10 +2864,10 @@ export function RemoteControlWindowScreen() {
           <div className="mb-2.5">
             <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
               <span>码率上限 (Mbps)</span>
-              <span className="text-slate-500">高清推荐 ≥ 20M</span>
+              <span className="text-slate-500">跨网流畅推荐 6–8M</span>
             </div>
-            <div className="grid grid-cols-5 gap-1">
-              {[8, 12, 20, 32, 50].map((mbps) => (
+            <div className="grid grid-cols-6 gap-1">
+              {[4, 6, 8, 12, 20, 32].map((mbps) => (
                 <button
                   key={mbps}
                   type="button"
@@ -2619,6 +2918,76 @@ export function RemoteControlWindowScreen() {
                 {matchLocalResolution ? '已开启' : '已关闭'}
               </span>
             </button>
+          </div>
+
+          <div className="mb-3">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>文字锐化 & 解码后端</span>
+              <span className="font-mono text-[10px] text-slate-500">WebGL2 / MSE</span>
+            </div>
+            <div className="mb-1.5 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDesktopSharpen((v) => {
+                    const next = !v
+                    showToast(next ? '已开启 GPU 文字锐化增强' : '已关闭文字锐化')
+                    return next
+                  })
+                }}
+                className={`flex h-7 flex-1 items-center justify-between rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                  desktopSharpen
+                    ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                    : 'border-white/10 bg-white/[0.05] text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                <span>文字锐化</span>
+                <span className="font-mono text-[10px]">{desktopSharpen ? '开' : '关'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoBitrate((v) => {
+                    const next = !v
+                    showToast(next ? '已开启跨网自适应码率 (ABR)' : '已切为固定码率上限')
+                    return next
+                  })
+                }}
+                className={`flex h-7 flex-1 items-center justify-between rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                  autoBitrate
+                    ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.05] text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                <span>自适应码率</span>
+                <span className="font-mono text-[10px]">{autoBitrate ? '开' : '关'}</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ['auto', '自动'],
+                  ['webcodecs', 'WebGL2'],
+                  ['mse', 'MSE 硬解'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    setDecoderPreference(mode)
+                    showToast(`解码模式已切为 ${label}`)
+                  }}
+                  className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                    decoderPreference === mode
+                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="mb-3">
@@ -2698,6 +3067,7 @@ export function RemoteControlWindowScreen() {
       <main
         onPointerDown={() => {
           if (desktopPopover !== 'none') setDesktopPopover('none')
+          if (rdpPopoverOpen) setRdpPopoverOpen(false)
         }}
         className="relative flex min-h-0 flex-1 flex-col bg-black"
       >
@@ -2713,6 +3083,10 @@ export function RemoteControlWindowScreen() {
             fitMode={fitMode}
             matchLocalResolution={matchLocalResolution}
             touchRightClickMode={touchRightClickMode}
+            audioEnabled={remoteAudioEnabled}
+            sharpen={desktopSharpen}
+            autoBitrate={autoBitrate}
+            decoderPreference={decoderPreference}
             interactive={interactive}
             active
             compact={false}

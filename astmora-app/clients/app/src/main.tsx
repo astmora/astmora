@@ -133,7 +133,7 @@ function WorldRouteScreen() {
   return (
     <Suspense
       fallback={
-        <div className="flex h-full w-full items-center justify-center bg-[#0b0f14] text-xs text-slate-400">
+        <div className="flex h-full w-full items-center justify-center bg-background text-xs text-muted-foreground">
           正在加载 3D 数字世界…
         </div>
       }

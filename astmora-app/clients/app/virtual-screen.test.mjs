@@ -30,7 +30,7 @@ import {
   isPhoneAsset,
   isScreenCapableAsset,
   mapClientPointToScreen,
-  mergeScreenAssets,
+  normalizeScreenAssets,
   normalizeVirtualSession,
   OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT,
   openVirtualScreenPip,
@@ -280,7 +280,7 @@ test('H.264 WS packet parser and SPS avc1 codec extraction handle Annex-B keyfra
   assert.equal(computeControlReconnectDelayMs(10), 8000)
 })
 
-test('mergeScreenAssets prefers native astmora-control devices and deduplicates MoraLink overlaps', () => {
+test('normalizeScreenAssets keeps native astmora-control devices and deduplicates by id', () => {
   const controlWin = {
     id: 'mesh-win-id',
     kind: 'desktop',
@@ -291,17 +291,9 @@ test('mergeScreenAssets prefers native astmora-control devices and deduplicates 
     h264_supported: true,
     actions: [{ name: 'screen.capture' }],
   }
-  const mlWinDup = {
-    id: 'ml-win-id',
-    kind: 'desktop',
-    name: 'DESKTOP-SK8HL3A',
-    alias: '',
-    host_platform: 'windows',
-    online: true,
-    actions: [{ name: 'screen.capture' }],
-  }
-  const mlPhone = {
-    id: 'ml-phone-id',
+  const controlWinDup = { ...controlWin }
+  const androidPhone = {
+    id: 'android-phone-id',
     kind: 'phone',
     name: 'PKU110',
     alias: '',
@@ -310,12 +302,12 @@ test('mergeScreenAssets prefers native astmora-control devices and deduplicates 
     actions: [{ name: 'screen.capture' }],
   }
 
-  const merged = mergeScreenAssets([controlWin], [mlWinDup, mlPhone])
-  assert.equal(merged.length, 2)
-  assert.equal(merged[0].id, 'mesh-win-id')
-  assert.equal(merged[0].source, 'control')
-  assert.equal(merged[1].id, 'ml-phone-id')
-  assert.equal(merged[1].source, 'moralink')
+  const normalized = normalizeScreenAssets([controlWin, controlWinDup, androidPhone])
+  assert.equal(normalized.length, 2)
+  assert.equal(normalized[0].id, 'mesh-win-id')
+  assert.equal(normalized[0].source, 'control')
+  assert.equal(normalized[1].id, 'android-phone-id')
+  assert.equal(normalized[1].source, 'control')
 
   // Stage wires native /api/control/devices stream + dual-backend WebH264Player (WebCodecs + HTTP MSE)
   assert.match(stageSource, /\/api\/control\/devices\//)

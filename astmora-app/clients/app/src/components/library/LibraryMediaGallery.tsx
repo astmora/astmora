@@ -697,7 +697,7 @@ export function LibraryMediaGallery({
                 <select
                   value={batchAlbumId}
                   onChange={(e) => setBatchAlbumId(e.target.value)}
-                  className="h-7 rounded border border-border bg-background px-2 text-xs outline-none"
+                  className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
                 >
                   <option value="">选择相册...</option>
                   {vault.albums.map((a) => (

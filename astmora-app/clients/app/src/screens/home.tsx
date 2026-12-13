@@ -43,7 +43,7 @@ import {
   listServiceNotices,
   SERVICE_NOTICES_ID,
 } from '@/api'
-import { isMoraLinkClient, listClients } from '@/client'
+import { listClients } from '@/client'
 import { resolveLlmReadiness } from '@/lib/llm-readiness'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
 import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
@@ -290,11 +290,7 @@ export function Home() {
     return primaryAgent?.id ?? ''
   }, [primaryAgent, selectedAgentId, sortedAgents])
 
-  const allClients = clientsQuery.data ?? []
-  const primaryClients = useMemo(
-    () => allClients.filter((c) => !isMoraLinkClient(c)),
-    [allClients],
-  )
+  const primaryClients = clientsQuery.data ?? []
   const onlineClients = useMemo(
     () => primaryClients.filter((c) => c.online),
     [primaryClients],
@@ -951,7 +947,7 @@ export function Home() {
                     e.preventDefault()
                     handleAddTodo(todoInput)
                   }}
-                  className="flex items-center gap-2 rounded-xl border border-border bg-background/70 px-3 py-1.5 focus-within:border-link/60"
+                  className="flex items-center gap-2 rounded-xl border border-border-accent/80 bg-background/85 px-3 py-1.5 transition-all focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/12 dark:bg-input/55 dark:focus-within:border-brand-bright/45"
                 >
                   <Plus size={14} className="shrink-0 text-muted-foreground" />
                   <input
@@ -1156,7 +1152,7 @@ export function Home() {
                   <div className="space-y-2.5">
                     <form
                       onSubmit={(e) => void handleSendCommand(e)}
-                      className="flex flex-wrap items-center gap-2 rounded-2xl border border-border-accent bg-background/75 p-2 shadow-xs focus-within:border-link/60 sm:flex-nowrap"
+                      className="flex flex-wrap items-center gap-2 rounded-2xl border border-border-accent/90 bg-card/90 p-2 shadow-[var(--shadow-card)] transition-all focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:bg-input/65 dark:focus-within:border-brand-bright/45 sm:flex-nowrap"
                     >
                       <select
                         aria-label="选择接收指令的智能体"
@@ -1186,7 +1182,7 @@ export function Home() {
                       <button
                         type="submit"
                         disabled={!commandInput.trim() || !activeCommandAgentId || sendingCommand}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-brand/30 bg-brand/18 px-3 text-xs font-medium text-link shadow-xs transition hover:bg-brand/26 disabled:opacity-40"
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-brand px-3.5 text-xs font-medium text-on-brand shadow-[0_1px_2px_rgba(0,0,0,0.16),inset_0_1px_0_rgba(255,255,255,0.16)] transition hover:bg-brand/90 disabled:opacity-40"
                       >
                         <Send size={12.5} />
                         <span>{sendingCommand ? '发送中...' : '发送'}</span>

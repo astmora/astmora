@@ -1321,7 +1321,9 @@ function LocationMenu({
           ref={menuRef}
           role="listbox"
           aria-label="位置"
-          className="fixed z-50 max-h-72 overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          data-native-overlay="menu"
+          onContextMenu={(event) => event.preventDefault()}
+          className="fixed z-50 max-h-72 overflow-y-auto rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
           style={{ left: box.left, top: box.top, width: box.width || undefined, visibility: box.ready ? 'visible' : 'hidden' }}
         >
           {options.map((item) => {
@@ -1555,15 +1557,25 @@ export function Files() {
 
   useEffect(() => {
     if (!newMenuOpen && !uploadMenuOpen && !sortMenuOpen) return
+    const closeAll = () => {
+      setNewMenuOpen(false)
+      setUploadMenuOpen(false)
+      setSortMenuOpen(false)
+    }
     const onDown = (ev: PointerEvent) => {
       if (!toolbarMenusRef.current?.contains(ev.target as Node)) {
-        setNewMenuOpen(false)
-        setUploadMenuOpen(false)
-        setSortMenuOpen(false)
+        closeAll()
       }
     }
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') closeAll()
+    }
     window.addEventListener('pointerdown', onDown)
-    return () => window.removeEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [newMenuOpen, sortMenuOpen, uploadMenuOpen])
 
   useEffect(() => {
@@ -2970,7 +2982,13 @@ export function Files() {
                         <WbChevronDown size={11} className="text-muted-foreground" />
                       </button>
                       {newMenuOpen && (
-                        <div className="absolute right-0 top-8 z-50 w-48 rounded-lg border border-border-accent bg-popover p-1 text-xs shadow-xl">
+                        <div
+                          role="menu"
+                          aria-label="新建文件菜单"
+                          data-native-overlay="menu"
+                          onContextMenu={(ev) => ev.preventDefault()}
+                          className="absolute right-0 top-8 z-50 w-48 rounded-xl border border-border-accent/90 bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
+                        >
                           <button
                             type="button"
                             onClick={() => {
@@ -3024,7 +3042,13 @@ export function Files() {
                         <WbChevronDown size={11} className="text-muted-foreground" />
                       </button>
                       {uploadMenuOpen && (
-                        <div className="absolute right-0 top-8 z-50 w-44 rounded-lg border border-border-accent bg-popover p-1 text-xs shadow-xl">
+                        <div
+                          role="menu"
+                          aria-label="上传菜单"
+                          data-native-overlay="menu"
+                          onContextMenu={(ev) => ev.preventDefault()}
+                          className="absolute right-0 top-8 z-50 w-44 rounded-xl border border-border-accent/90 bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
+                        >
                           <button
                             type="button"
                             onClick={() => {
@@ -3111,7 +3135,13 @@ export function Files() {
                     {sortDesc ? <WbSortDesc size={13} /> : <WbSortAsc size={13} />}
                   </button>
                   {sortMenuOpen && (
-                    <div className="absolute right-0 top-8 z-50 w-40 rounded-lg border border-border-accent bg-popover p-1 text-xs shadow-xl">
+                    <div
+                      role="menu"
+                      aria-label="排序方式"
+                      data-native-overlay="menu"
+                      onContextMenu={(ev) => ev.preventDefault()}
+                      className="absolute right-0 top-8 z-50 w-40 rounded-xl border border-border-accent/90 bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
+                    >
                       {(
                         [
                           { id: 'name', label: '按名称' },
@@ -3322,6 +3352,7 @@ export function Files() {
                   className="flex h-10 shrink-0 items-center gap-2.5 border-b border-border px-4"
                   onContextMenu={(event) => {
                     event.preventDefault()
+                    event.stopPropagation()
                     showMenu(entry, { x: event.clientX, y: event.clientY })
                   }}
                 >
@@ -3375,6 +3406,7 @@ export function Files() {
                 onRangeSelect={rangeSelect}
                 onOpenEntry={openEntry}
                 onContextMenu={showMenu}
+                onBackgroundContextMenu={(point) => setMenu({ kind: 'background', x: point.x, y: point.y })}
                 onChangeSort={handleSortHeader}
                 onMoveEntryIntoDir={(src, destDir) => void moveEntryIntoDir(src, destDir)}
                 onDropLocalFiles={(destDir, files) => void enqueueDroppedOrPickedFiles(destDir, files)}

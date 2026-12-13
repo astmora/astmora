@@ -11,6 +11,10 @@ import {
 const faceSource = readFileSync(new URL('./src/face.tsx', import.meta.url), 'utf8')
 const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
 const contactsSource = readFileSync(new URL('./src/screens/contacts.tsx', import.meta.url), 'utf8')
+const contextMenuSource = readFileSync(
+  new URL('./src/components/agent-context-menu.tsx', import.meta.url),
+  'utf8',
+)
 
 test('wechatGroupGridRows matches standard WeChat 1-to-9 mosaic row patterns', () => {
   assert.deepEqual(wechatGroupGridRows(0), [])
@@ -65,6 +69,7 @@ test('Face, GroupAvatar, Messages, and Contacts wire custom avatar uploads and W
   assert.match(faceSource, /data-custom-avatar="true"/)
   assert.match(faceSource, /data-group-avatar="mosaic"/)
   assert.match(messagesSource, /<GroupAvatar[\s\S]*groupAvatars\[g\.id\]/)
-  assert.match(messagesSource, /<AgentAvatarPicker/)
+  assert.match(messagesSource, /<AgentRenameDialog/)
+  assert.match(contextMenuSource, /<AgentAvatarPicker/)
   assert.match(contactsSource, /<AgentAvatarPicker/)
 })

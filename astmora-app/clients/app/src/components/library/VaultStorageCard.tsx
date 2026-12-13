@@ -177,7 +177,7 @@ export function VaultStorageCard() {
             <select
               value={pollMode}
               onChange={(e) => setPollMode(e.target.value as PollMode)}
-              className="h-8 w-full rounded border border-border bg-background px-2 text-foreground outline-none"
+              className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
             >
               <option value="auto">自动（网盘 60 秒 / 本地关闭）</option>
               <option value="30">每 30 秒巡检 mtime</option>

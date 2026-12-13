@@ -24,6 +24,7 @@ import {
   LockOpen,
   PanelLeft,
   Paperclip,
+  Phone,
   Plus,
   QrCode,
   RefreshCw,
@@ -62,6 +63,7 @@ import {
   effectiveGroupKind,
   getGroupEvents,
   getGroupInvite,
+  getGroupVoiceRoom,
   groupFileContentUrl,
   importGroupKey,
   isGovernanceAgentId,
@@ -102,6 +104,10 @@ import {
   GroupFileTypeIcon,
 } from '@/components/group-file-preview-dialog'
 import { GroupSettingsPanel } from '@/components/group-settings-panel'
+import {
+  joinGroupVoiceCall,
+  openGroupVoicePicker,
+} from '@/components/group-voice-call-overlay'
 import {
   getGlobalTriadOverview,
   phaseLabelZh,
@@ -184,6 +190,7 @@ function systemEventText(ev: GroupEventView): string {
   const who = ev.sender_name || shortNode(ev.sender_node_id)
   if (ev.kind === 'member.joined') return `${who} 加入了群聊`
   if (ev.kind === 'member.removed') return ev.body || `${who} 离开了群聊`
+  if (ev.kind === 'voice.call.record') return `📞 ${ev.body || '语音通话'}`
   if (ev.kind === 'triad.run_start') return ev.body || '启动三方进化状态机'
   if (ev.kind === 'triad.noop') return ev.body || '本轮审校无高杠杆变更'
   if (ev.body) return ev.body
@@ -1679,6 +1686,11 @@ export function GroupChatPane({
     const onSignal = (event: Event) => {
       const detail = (event as CustomEvent<GroupSignalEvent>).detail
       if (!detail || detail.groupId !== groupId) return
+      if (detail.event === 'voice_room') {
+        void queryClient.invalidateQueries({ queryKey: ['group-voice-room', groupId] })
+        void syncIncrementalEvents()
+        return
+      }
       if (
         detail.event === 'message' ||
         detail.event === 'updated' ||
@@ -1690,7 +1702,17 @@ export function GroupChatPane({
     }
     window.addEventListener('astmora:group-signal', onSignal)
     return () => window.removeEventListener('astmora:group-signal', onSignal)
-  }, [groupId, syncIncrementalEvents])
+  }, [groupId, queryClient, syncIncrementalEvents])
+
+  const voiceRoomQuery = useQuery({
+    queryKey: ['group-voice-room', groupId],
+    queryFn: () => getGroupVoiceRoom(groupId),
+    enabled: Boolean(groupId),
+    staleTime: 4_000,
+    refetchInterval: 10_000,
+    retry: false,
+  })
+  const activeVoiceRoom = voiceRoomQuery.data ?? null
 
   const handleLoadOlder = useCallback(async () => {
     const targetGroupId = groupId
@@ -2696,6 +2718,36 @@ export function GroupChatPane({
             )}
             <button
               type="button"
+              onClick={() => {
+                const gname = group?.name || groupId
+                if (activeVoiceRoom) {
+                  joinGroupVoiceCall({ groupId, groupName: gname })
+                } else {
+                  openGroupVoicePicker({
+                    groupId,
+                    groupName: gname,
+                    selfNodeId: effectiveSelfNodeId,
+                    isLocalOnly,
+                  })
+                }
+              }}
+              title={activeVoiceRoom ? '加入进行中的群语音通话' : '发起 P2P 群语音通话'}
+              className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                activeVoiceRoom
+                  ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+              }`}
+            >
+              <Phone size={14} strokeWidth={1.6} />
+              {!embeddedInDock && <span>{activeVoiceRoom ? '加入通话' : '语音'}</span>}
+              {activeVoiceRoom && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 text-[10px] font-semibold tabular-nums text-white">
+                  {Math.max(1, activeVoiceRoom.joined_count)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => openInspectorTab('settings')}
               title="群设置"
               className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
@@ -2744,6 +2796,34 @@ export function GroupChatPane({
             {dockHeaderActions}
           </div>
         </DesktopHeaderTag>
+
+        {/* WeChat-style Active Group Voice Call Banner */}
+        {activeVoiceRoom && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-brand/25 bg-brand/10 px-4 py-2 text-[12.5px]">
+            <div className="flex min-w-0 items-center gap-2 text-brand dark:text-brand-bright">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-bright opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-brand dark:bg-brand-bright" />
+              </span>
+              <span className="truncate font-medium">
+                {Math.max(1, activeVoiceRoom.joined_count)} 人正在语音通话
+                {activeVoiceRoom.e2ee_enabled ? '（P2P 端到端加密）' : '（P2P）'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                joinGroupVoiceCall({
+                  groupId,
+                  groupName: group?.name || activeVoiceRoom.group_name || groupId,
+                })
+              }
+              className="shrink-0 rounded-full bg-brand px-3.5 py-1 text-[11.5px] font-semibold text-on-brand shadow-xs transition hover:bg-brand/90"
+            >
+              {activeVoiceRoom.self_joined ? '返回通话' : '点击加入'}
+            </button>
+          </div>
+        )}
 
         {/* Compact 1-Click `@` Capsule Bar when embedded in Project Dock */}
         {embeddedInDock && !isStateMachine && (
@@ -3253,12 +3333,12 @@ export function GroupChatPane({
                           <div className="flex w-full justify-end">
                             <div className="group/mine relative flex min-w-0 max-w-[min(86%,40rem)] flex-col items-end">
                               <div
-                                className={`w-fit max-w-full rounded-[14px] border px-3.5 py-2.5 text-[14.5px] leading-[1.55] transition-shadow ${
+                                className={`w-fit max-w-full rounded-[16px] rounded-tr-[5px] border px-3.5 py-2.5 text-[14.5px] leading-[1.58] transition-shadow ${
                                   isHighlighted ? 'ring-2 ring-brand/60' : ''
                                 } ${
                                   isLocked
                                     ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                                    : 'border-user-bubble-border bg-user-bubble text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.02)] dark:shadow-none'
+                                    : 'border-user-bubble-border bg-user-bubble text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]'
                                 }`}
                               >
                                 {replySeq && (
@@ -3959,13 +4039,13 @@ export function GroupChatPane({
                     )}
                   </div>
                 ) : (
-                <div className="composer-shell relative rounded-xl border border-border-accent bg-card px-3.5 pt-3 pb-2 transition-colors focus-within:border-muted-foreground/45">
+                <div className="composer-shell relative rounded-2xl border border-border-accent/90 bg-card px-4 pt-3 pb-2.5 shadow-[var(--shadow-card)] transition-all duration-150 focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:focus-within:border-brand-bright/45 dark:focus-within:ring-brand-bright/14">
                   {/* Inline @ Autocomplete Popup — exact match to 1v1 slashPopupOpen */}
                   {mentionMenuOpen && (
                     <div
                       role="listbox"
                       aria-label="提及群智能体或成员"
-                      className="absolute inset-x-0 bottom-full z-30 mb-1.5 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-xl shadow-black/35"
+                      className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-2xl border border-border-accent/90 bg-popover/95 text-popover-foreground shadow-[var(--shadow-popover)] backdrop-blur-xl"
                     >
                       <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
                         <span className="inline-flex items-center gap-1.5 font-medium text-foreground">

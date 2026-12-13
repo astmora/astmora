@@ -36,7 +36,7 @@ function classifyIp(ip: string): 'lan' | 'wan' | 'ignore' {
     if (a === 0 || a === 127) return 'ignore'
     if (a === 169 && b === 254) return 'ignore'
     if (a >= 224) return 'ignore'
-    // Exclude overlay virtual subnets (Astmora 100.88/16, MoraLink 10.123.45/24)
+    // Exclude overlay virtual subnets (Astmora Mesh 100.88/16 and legacy overlay 10.123.45/24)
     if (a === 100 && b === 88) return 'ignore'
     if (a === 10 && b === 123 && c === 45) return 'ignore'
     // RFC 1918 private LAN ranges + CGNAT carrier LAN

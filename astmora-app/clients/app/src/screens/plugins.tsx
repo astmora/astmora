@@ -334,7 +334,7 @@ export function Plugins() {
               onClick={() => setActiveTab(item.key)}
               className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2.5 text-xs ${
                 active
-                  ? 'bg-foreground text-background'
+                  ? 'bg-brand font-medium text-on-brand shadow-xs'
                   : 'border border-border bg-card text-muted-foreground'
               }`}
             >
@@ -561,7 +561,7 @@ export function Plugins() {
                           setModalError('')
                           setAddingNavPlugin(true)
                         }}
-                        className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+                        className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
                       >
                         <AppWindow size={12} />
                         <span>新建导航插件</span>
@@ -618,7 +618,7 @@ export function Plugins() {
                               setMarketSubTab('plugins')
                               setActiveTab('market')
                             }}
-                            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background hover:opacity-90"
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90"
                           >
                             <Store size={13} />
                             <span>打开插件市场</span>
@@ -653,7 +653,7 @@ export function Plugins() {
                             setModalError('')
                             setAddingNavPlugin(true)
                           }}
-                          className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-[11.5px] font-medium text-background transition-opacity hover:opacity-90"
+                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2 text-[11.5px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
                         >
                           <Plus size={11.5} />
                           <span>导航</span>
@@ -945,7 +945,7 @@ export function Plugins() {
                         setMarketSubTab('blueprints')
                         setActiveTab('market')
                       }}
-                      className="mt-1 inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+                      className="mt-1 inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
                     >
                       <Store size={12.5} />
                       <span>浏览市场角色模板</span>
@@ -1068,7 +1068,7 @@ export function Plugins() {
                 type="button"
                 disabled={registerExternalMutation.isPending || !externalUrl.trim()}
                 onClick={() => registerExternalMutation.mutate(externalUrl.trim())}
-                className="h-8 rounded-lg bg-foreground px-3.5 text-xs font-medium text-background disabled:opacity-50"
+                className="h-8 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
               >
                 {registerExternalMutation.isPending ? '读取中…' : '读取并接入'}
               </button>
@@ -1181,7 +1181,7 @@ export function Plugins() {
               <button
                 type="submit"
                 disabled={createSkillMutation.isPending || !skillId.trim()}
-                className="h-8 rounded-lg bg-foreground px-3.5 text-xs font-medium text-background disabled:opacity-50"
+                className="h-8 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
               >
                 {createSkillMutation.isPending ? '写入中…' : '创建插件'}
               </button>

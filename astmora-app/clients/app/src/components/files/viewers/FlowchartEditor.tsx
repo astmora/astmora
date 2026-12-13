@@ -194,6 +194,7 @@ export function FlowchartEditor({
   }
 
   const onNodeDown = (ev: ReactPointerEvent<SVGGElement>, node: FlowNode) => {
+    if (ev.button !== 0) return
     ev.stopPropagation()
     if (connectFrom && writable) {
       if (connectFrom !== node.id) {
@@ -352,6 +353,7 @@ export function FlowchartEditor({
           className="min-h-full min-w-full"
           width={Math.max(1200, ...nodes.map((n) => (n.x + n.w + 120) * zoom))}
           height={Math.max(800, ...nodes.map((n) => (n.y + n.h + 120) * zoom))}
+          onContextMenu={(ev) => ev.preventDefault()}
           onPointerMove={onSvgMove}
           onPointerUp={() => { dragRef.current = null }}
           onClick={() => setSelectedId(null)}

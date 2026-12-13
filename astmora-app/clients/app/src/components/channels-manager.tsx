@@ -1007,7 +1007,7 @@ export function ChannelsManager() {
                 <select
                   value={formAgentId}
                   onChange={(e) => setFormAgentId(e.target.value)}
-                  className="flex h-9 w-full rounded-lg border border-border-accent bg-background px-3 text-sm text-foreground outline-none"
+                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
                 >
                   {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
                   {agents.map((a) => (
@@ -1023,7 +1023,7 @@ export function ChannelsManager() {
                 <select
                   value={formSessionMode}
                   onChange={(e) => setFormSessionMode(e.target.value as SessionMode)}
-                  className="flex h-9 w-full rounded-lg border border-border-accent bg-background px-3 text-sm text-foreground outline-none"
+                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
                 >
                   <option value="per_peer">按用户独立会话 (per_peer)</option>
                   <option value="main">共享主会话 (main)</option>
@@ -1333,7 +1333,7 @@ export function ChannelsManager() {
               <select
                 value={bindChannelId}
                 onChange={(e) => setBindChannelId(e.target.value)}
-                className="flex h-9 w-full rounded-lg border border-border-accent bg-background px-3 text-sm text-foreground outline-none"
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
               >
                 <option value="*">全部通道 (*)</option>
                 {channels.map((ch) => (
@@ -1356,7 +1356,7 @@ export function ChannelsManager() {
               <select
                 value={bindAgentId}
                 onChange={(e) => setBindAgentId(e.target.value)}
-                className="flex h-9 w-full rounded-lg border border-border-accent bg-background px-3 text-sm text-foreground outline-none"
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
               >
                 {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
                 {agents.map((a) => (
@@ -1418,7 +1418,7 @@ export function ChannelsManager() {
               <select
                 value={wecomAgentId}
                 onChange={(e) => setWecomAgentId(e.target.value)}
-                className="flex h-9 w-full rounded-lg border border-border-accent bg-background px-3 text-sm text-foreground outline-none"
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
               >
                 {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
                 {agents.map((a) => (

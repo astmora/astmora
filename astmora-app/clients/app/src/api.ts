@@ -230,27 +230,6 @@ export type Agent = {
   windows: AgentWindow[]
 }
 
-export type MoraLinkStatus = {
-  enabled: boolean
-  installed: boolean
-  supported?: boolean
-  cli_path?: string
-  local_node_running: boolean
-  local_profile_detected: boolean
-  local_device_id?: string
-  local_device_name?: string
-  configured: boolean
-  credential_saved: boolean
-  source?: string
-  server_url?: string
-  releases_url?: string
-  connected: boolean
-  total_assets: number
-  online_assets: number
-  hands_assets: number
-  error?: string
-}
-
 export type JournalEntry = {
   id: string
   kind: 'user' | 'assistant' | 'tool' | 'compression'
@@ -1168,19 +1147,6 @@ export async function probeAcpAgent(
   )
   if (!response.ok) return null
   return asAcpAgentOption(await response.json())
-}
-
-export async function getMoraLinkStatus(): Promise<MoraLinkStatus | null> {
-  try {
-    const response = await fetch(apiUrl('/api/moralink/status'), {
-      headers: jsonHeaders,
-      cache: 'no-store',
-    })
-    if (!response.ok) return null
-    return (await response.json()) as MoraLinkStatus
-  } catch {
-    return null
-  }
 }
 
 export async function listDeviceAcpAgents(
@@ -2495,16 +2461,11 @@ export type HubAutonomyPolicy = {
   hub_only_orchestration?: boolean
   sensor_interval_secs: number
   self_heal_cooldown_secs?: number
-  tactical_interval_secs?: number
-  reflect_interval_secs?: number
-  explore_interval_secs?: number
   cycle_timeout_secs: number
-  max_daily_cycles: number
   max_dirty_files_before_freeze?: number
-  allow_web_exploration?: boolean
   allow_self_evolution?: boolean
   allow_auto_circuit_reset?: boolean
-  notify_digest?: boolean
+  auto_promote_long_term?: boolean
   research_model?: string | null
   dispatch_model?: string | null
   action_model?: string | null
@@ -2598,6 +2559,7 @@ export type HubDirectiveRecord = {
 }
 
 export type HubBrainsStatusResponse = {
+  agent_id?: string
   brains: HubBrainStatus[]
   forks?: HubForkStatus[]
   recent_merges?: HubBranchMergeRecord[]
@@ -2623,26 +2585,6 @@ export type HubMainEventRecord = {
 
 export type HubAutonomyStatusResponse = {
   policy: HubAutonomyPolicy
-  state: {
-    budget_day: string
-    cycles_today: number
-    consecutive_error_cycles?: number
-    backoff_until?: string | null
-    last_self_heal_at?: string | null
-    last_tactical_at?: string | null
-    last_reflect_at?: string | null
-    last_explore_at?: string | null
-    last_cycle_mode?: string | null
-    last_cycle_status?: string | null
-    last_cycle_summary?: string | null
-    last_cycle_at?: string | null
-  }
-  active_run?: {
-    mode: string
-    session_id: string
-    trigger_reason: string
-    started_at: string
-  } | null
   brains?: HubBrainStatus[]
   active_directives?: HubDirectiveRecord[]
   pending_events_count?: number
@@ -2655,14 +2597,10 @@ export type HubAutonomyStatusResponse = {
       reason: string
       consecutive_failures: number
     }>
-    active_pipeline_count: number
-    queued_issues_count: number
-    backlog_tasks_count: number
     recent_incident_timeouts: number
     recent_friction_count: number
     health_alerts: string[]
     dirty_repo_debts?: Array<{ repo: string; dirty_files: number }>
-    open_urgent_bugs_count?: number
     feature_freeze_active?: boolean
     feature_freeze_reasons?: string[]
     actionable_self_heal_alerts?: string[]
@@ -2719,23 +2657,30 @@ export async function pulseHubAutonomy(body?: {
   return (await response.json()) as Record<string, unknown>
 }
 
-export async function getHubBrains(): Promise<HubBrainsStatusResponse> {
-  const response = await fetch(apiUrl('/api/hub/brains'), {
+export async function getHubBrains(agentId?: string): Promise<HubBrainsStatusResponse> {
+  const aid = agentId?.trim()
+  const qs = aid && aid !== 'intelligence-hub' ? `?agent_id=${encodeURIComponent(aid)}` : ''
+  const response = await fetch(apiUrl(`/api/hub/brains${qs}`), {
     headers: jsonHeaders,
     cache: 'no-store',
   })
-  if (!response.ok) throw new Error(await readError(response, '读取中枢执行脑状态失败'))
+  if (!response.ok) throw new Error(await readError(response, '读取执行脑状态失败'))
   return (await response.json()) as HubBrainsStatusResponse
 }
 
 export async function stopHubBrain(
   brainId: string,
   reason?: string,
+  agentId?: string,
 ): Promise<Record<string, unknown>> {
+  const body: Record<string, string> = {}
+  if (reason) body.reason = reason
+  const aid = agentId?.trim()
+  if (aid && aid !== 'intelligence-hub') body.agent_id = aid
   const response = await fetch(apiUrl(`/api/hub/brains/${encodeURIComponent(brainId)}/stop`), {
     method: 'POST',
     headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify(reason ? { reason } : {}),
+    body: JSON.stringify(body),
   })
   if (!response.ok) throw new Error(await readError(response, '停止执行脑失败'))
   return (await response.json()) as Record<string, unknown>
@@ -3409,6 +3354,22 @@ export function watchEvents(
               toolPreview: typeof row.tool_preview === 'string' ? row.tool_preview : undefined,
               startedAt: typeof row.started_at === 'string' ? row.started_at : undefined,
               routing: parseDecisionRouting(row.routing),
+            }
+          } else if (row.type === 'voice_call' && row.call && typeof row.call === 'object') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('astmora:voice-call', {
+                  detail: row.call,
+                }),
+              )
+            }
+          } else if (row.type === 'device_control' && row.payload && typeof row.payload === 'object') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('astmora:device-control', {
+                  detail: row.payload,
+                }),
+              )
             }
           } else if (row.type === 'browser' && typeof row.url === 'string' && row.url.trim()) {
             browserOpen = {
@@ -5558,6 +5519,7 @@ export type GroupMemberView = {
   group_id: string
   node_id: string
   account_id: string
+  account_handle?: string | null
   device_name: string
   role: GroupMemberRole
   speak_policy: string
@@ -6014,6 +5976,146 @@ export async function removeGroupMember(groupId: string, nodeId: string): Promis
     { method: 'DELETE', headers: jsonHeaders },
   )
   if (!response.ok) throw new Error(await readError(response, '移除成员失败'))
+}
+
+export type GroupVoiceTransport = 'local' | 'p2p_direct' | 'p2p_relay' | 'connecting'
+
+export type GroupVoiceParticipantView = {
+  participant_id: string
+  node_id: string
+  account_id?: string | null
+  display_name: string
+  kind: 'human' | 'agent'
+  agent_id?: string | null
+  status: 'joined' | 'ringing' | 'declined'
+  muted: boolean
+  speaking: boolean
+  level: number
+  transport: GroupVoiceTransport
+  rtt_ms?: number | null
+  is_self: boolean
+}
+
+export type GroupScreenShareState = {
+  sharer_node_id: string
+  sharer_account_id?: string | null
+  sharer_name: string
+  sharer_client_id?: string | null
+  width: number
+  height: number
+  codec: number
+  started_at: string
+}
+
+export type GroupVoiceRoomSnapshot = {
+  group_id: string
+  group_name: string
+  room_id: string
+  initiator_node_id: string
+  initiator_account_id?: string | null
+  initiator_name: string
+  started_at: string
+  max_participants: number
+  e2ee_enabled: boolean
+  joined_count: number
+  self_joined: boolean
+  self_ringing: boolean
+  participants: GroupVoiceParticipantView[]
+  screen_share?: GroupScreenShareState | null
+}
+
+export type GroupVoiceLevelView = {
+  participant_id: string
+  speaking: boolean
+  level: number
+  transport: GroupVoiceTransport
+  rtt_ms?: number | null
+}
+
+export type IncomingVoiceCallPayload = {
+  call_id: string
+  kind?: 'hub' | 'group'
+  agent_id: string
+  agent_name: string
+  session_id: string
+  reason: string
+  opening_line?: string
+  urgency?: 'normal' | 'urgent'
+  status: 'ringing' | 'answered' | 'declined' | 'missed' | 'cancelled'
+  group_id?: string | null
+  group_name?: string | null
+  room_id?: string | null
+  participant_count?: number | null
+}
+
+export async function listActiveGroupVoiceRooms(): Promise<GroupVoiceRoomSnapshot[]> {
+  const response = await fetch(apiUrl('/api/groups/voice/active'), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) return []
+  const body = (await response.json()) as { rooms?: GroupVoiceRoomSnapshot[] }
+  return Array.isArray(body.rooms) ? body.rooms : []
+}
+
+export async function getGroupVoiceRoom(groupId: string): Promise<GroupVoiceRoomSnapshot | null> {
+  const response = await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/voice/room`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) return null
+  const body = (await response.json()) as { room?: GroupVoiceRoomSnapshot | null }
+  return body.room ?? null
+}
+
+export async function startGroupVoiceCall(
+  groupId: string,
+  invitedAccountIds: string[] = [],
+  invitedNodeIds: string[] = [],
+): Promise<GroupVoiceRoomSnapshot> {
+  const response = await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/voice/start`), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      invited_account_ids: invitedAccountIds,
+      invited_node_ids: invitedNodeIds,
+    }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '发起群语音通话失败'))
+  const body = (await response.json()) as { room: GroupVoiceRoomSnapshot }
+  return body.room
+}
+
+export async function inviteGroupVoiceMembers(
+  groupId: string,
+  invitedAccountIds: string[],
+  invitedNodeIds: string[] = [],
+): Promise<GroupVoiceRoomSnapshot> {
+  const response = await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/voice/invite`), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      invited_account_ids: invitedAccountIds,
+      invited_node_ids: invitedNodeIds,
+    }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '邀请成员失败'))
+  const body = (await response.json()) as { room: GroupVoiceRoomSnapshot }
+  return body.room
+}
+
+export async function declineGroupVoiceCall(groupId: string): Promise<void> {
+  await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/voice/decline`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
+}
+
+export async function leaveGroupVoiceCall(groupId: string): Promise<void> {
+  await fetch(apiUrl(`/api/groups/${encodeURIComponent(groupId)}/voice/leave`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  })
 }
 
 export async function getGroupSettings(groupId: string): Promise<GroupSettingsOverview> {

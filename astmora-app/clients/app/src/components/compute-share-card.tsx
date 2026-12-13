@@ -329,7 +329,7 @@ export function ComputeShareCard() {
             type="button"
             disabled={loading}
             onClick={openCreateForm}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
           >
             {formOpen && editingId === null ? <X size={13.5} /> : <Plus size={13.5} />}
             <span>{formOpen && editingId === null ? '取消新增' : '新增分享'}</span>
@@ -453,7 +453,7 @@ export function ComputeShareCard() {
                 type="button"
                 disabled={savingForm || selectedCount === 0}
                 onClick={() => void submitForm()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
               >
                 {savingForm ? <Loader2 size={12.5} className="animate-spin" /> : null}
                 <span>{editingId ? '保存修改' : '创建并生成密钥'}</span>
@@ -686,7 +686,7 @@ export function ComputeShareCard() {
             type="button"
             disabled={addingPeer}
             onClick={() => void addPeer()}
-            className="inline-flex h-8 items-center justify-center rounded-md bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-50"
+            className="inline-flex h-8 items-center justify-center rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-50"
           >
             {addingPeer ? '添加中…' : '添加共享设备'}
           </button>

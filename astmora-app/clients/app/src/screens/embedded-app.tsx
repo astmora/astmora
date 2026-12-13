@@ -19,6 +19,7 @@ import { AppItemModal } from '@/components/apps/app-item-modal'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
 import { fetchPlugins } from '@/components/plugins/api'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
+import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
 import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import {
@@ -142,6 +143,7 @@ export function EmbeddedAppScreen() {
       !isRouteActive ||
       !activeItem ||
       activeItem.uiKind === 'html' ||
+      (activeItem.source === 'plugin' && activeItem.url.startsWith('/api/plugins/')) ||
       !resolvedTarget ||
       activeItem.openMode !== 'embed'
     ) {
@@ -359,6 +361,36 @@ export function EmbeddedAppScreen() {
           onSaved={() => setEditingPluginModalOpen(false)}
         />
       </>
+    )
+  }
+
+  if (activeItem.source === 'plugin' && activeItem.uiKind !== 'html' && activeItem.url.startsWith('/api/plugins/') && activeItem.openMode === 'embed') {
+    return (
+      <PluginAppFramePane
+        pluginId={activeItem.sourceId}
+        title={activeItem.title}
+        url={activeItem.url}
+        appChrome={activeItem.appChrome}
+        hidden={!isRouteActive}
+        leadingChrome={
+          <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
+        }
+        appIcon={
+          <AppTileIcon
+            size="sm"
+            item={{
+              title: activeItem.title,
+              kind: 'web',
+              target: '',
+              lan_url: '',
+              icon_kind: activeItem.iconKind,
+              icon_value: activeItem.iconValue,
+              accent_color: activeItem.accentColor,
+            }}
+          />
+        }
+        onOpenSettings={() => handleOpenSettings(activeItem)}
+      />
     )
   }
 

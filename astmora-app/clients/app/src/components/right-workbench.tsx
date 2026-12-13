@@ -1,4 +1,7 @@
+import { useQuery } from '@tanstack/react-query'
 import {
+  Check,
+  ChevronDown,
   FolderTree,
   GitBranch,
   Globe,
@@ -8,11 +11,13 @@ import {
   Minimize2,
   MonitorSmartphone,
   PanelRightClose,
+  Puzzle,
   Sparkles,
   SquareTerminal,
 } from 'lucide-react'
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -21,17 +26,26 @@ import {
 } from 'react'
 
 import { AssistantPanel } from '@/components/assistant-panel'
+import { fetchPlugins } from '@/components/plugins/api'
+import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
+import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
 import { WorkbenchBrowserPane } from '@/components/workbench-browser-pane'
 import { WorkbenchChangesPane, type ChangesSection } from '@/components/workbench-changes-pane'
 import { WorkbenchFilesPane, type WorkbenchFileMutation } from '@/components/workbench-files-pane'
 import { WorkbenchTerminalPane } from '@/components/workbench-terminal-pane'
 import { WorkbenchVirtualScreenPane } from '@/components/workbench-virtual-screen-pane'
+import {
+  collectPluginWorkbenchPanels,
+  isWorkbenchPluginTabId,
+} from '@/lib/plugin-contributions'
 
 export type ProcessBadge = {
   tone: 'goal' | 'soft' | 'hard'
   label?: string
   title?: string
 }
+
+export type RightWorkbenchPluginTab = `plugin:${string}:${string}`
 
 export type RightWorkbenchTab =
   | 'assistant'
@@ -41,6 +55,7 @@ export type RightWorkbenchTab =
   | 'browser'
   | 'screen'
   | 'files'
+  | RightWorkbenchPluginTab
 
 const WORKBENCH_WIDTH_KEY = 'astmora-workbench-width'
 const WORKBENCH_MIN = 300
@@ -148,11 +163,60 @@ export function RightWorkbench({
   mobileSheet?: boolean
   processBadge?: ProcessBadge
 }) {
-  const effectiveTab: RightWorkbenchTab =
-    tab === 'assistant' && !showAssistantTab ? 'process' : tab
-  const tabItems = showAssistantTab
-    ? [{ id: 'assistant' as const, label: '助理' }, ...BASE_TAB_ITEMS]
+  const pluginsQuery = useQuery({
+    queryKey: ['plugins'],
+    queryFn: fetchPlugins,
+    staleTime: 20_000,
+    retry: false,
+  })
+  const pluginPanels = useMemo(
+    () => collectPluginWorkbenchPanels(pluginsQuery.data?.plugins ?? []),
+    [pluginsQuery.data?.plugins],
+  )
+  const effectiveTab: RightWorkbenchTab = (() => {
+    if (tab === 'assistant' && !showAssistantTab) return 'process'
+    if (isWorkbenchPluginTabId(tab)) {
+      return pluginPanels.some((p) => p.tabId === tab) ? tab : 'process'
+    }
+    return tab
+  })()
+  const baseTabs = showAssistantTab
+    ? [{ id: 'assistant' as RightWorkbenchTab, label: '助理' }, ...BASE_TAB_ITEMS]
     : BASE_TAB_ITEMS
+  const activePluginPanel = useMemo(
+    () => pluginPanels.find((p) => p.tabId === effectiveTab) ?? null,
+    [effectiveTab, pluginPanels],
+  )
+  const [pluginMenuOpen, setPluginMenuOpen] = useState(false)
+  const pluginMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!pluginMenuOpen) return
+    const onPointerDown = (ev: PointerEvent) => {
+      if (pluginMenuRef.current && !pluginMenuRef.current.contains(ev.target as Node)) {
+        setPluginMenuOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPluginMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [pluginMenuOpen])
+  const workbenchCtx = useMemo(
+    () => ({
+      surface: 'workbench_panel' as const,
+      agentId,
+      sessionId,
+      workspace,
+      activeFilePath,
+    }),
+    [activeFilePath, agentId, sessionId, workspace],
+  )
   const [width, setWidth] = useState(readWorkbenchWidth)
   const widthRef = useRef(width)
   const restoreWidthRef = useRef<number | null>(null)
@@ -176,10 +240,21 @@ export function RightWorkbench({
 
   useEffect(() => {
     if (mobileSheet) return
-    if ((tab === 'terminal' || tab === 'browser' || tab === 'screen' || tab === 'changes') && widthRef.current < 380) {
+    if (activePluginPanel?.defaultWidth && widthRef.current < activePluginPanel.defaultWidth) {
+      writeWorkbenchWidth(applyWidth(activePluginPanel.defaultWidth))
+      return
+    }
+    if (
+      (tab === 'terminal' ||
+        tab === 'browser' ||
+        tab === 'screen' ||
+        tab === 'changes' ||
+        isWorkbenchPluginTabId(tab)) &&
+      widthRef.current < 380
+    ) {
       writeWorkbenchWidth(applyWidth(440))
     }
-  }, [mobileSheet, tab])
+  }, [activePluginPanel, mobileSheet, tab])
 
   function onResizeDown(event: ReactPointerEvent<HTMLDivElement>) {
     event.preventDefault()
@@ -252,7 +327,7 @@ export function RightWorkbench({
 
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border/80 bg-panel/35 px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
-          {tabItems.map((item) => {
+          {baseTabs.map((item) => {
             const active = effectiveTab === item.id
             return (
               <button
@@ -324,6 +399,76 @@ export function RightWorkbench({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {pluginPanels.length > 0 && (
+            <div ref={pluginMenuRef} className="relative mr-0.5">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={pluginMenuOpen}
+                data-workbench-tab={activePluginPanel ? activePluginPanel.tabId : 'plugins-menu'}
+                title="切换扩展插件面板"
+                onClick={() => {
+                  if (pluginPanels.length === 1 && !activePluginPanel) {
+                    onTabChange(pluginPanels[0].tabId)
+                    return
+                  }
+                  setPluginMenuOpen((v) => !v)
+                }}
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12.5px] transition-colors ${
+                  activePluginPanel
+                    ? 'bg-card font-medium text-foreground shadow-2xs ring-1 ring-border/75'
+                    : 'font-normal text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+                }`}
+              >
+                <Puzzle size={13} strokeWidth={1.6} className="text-brand dark:text-brand-bright" />
+                <span className="max-w-[92px] truncate">
+                  {activePluginPanel ? activePluginPanel.title : '扩展'}
+                </span>
+                {!activePluginPanel && (
+                  <span className="rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                    {pluginPanels.length}
+                  </span>
+                )}
+                <ChevronDown size={11.5} className="opacity-65" />
+              </button>
+
+              {pluginMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-border bg-popover p-1 shadow-lg"
+                >
+                  <div className="px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
+                    扩展工作台面板
+                  </div>
+                  {pluginPanels.map((panel) => {
+                    const isSelected = effectiveTab === panel.tabId
+                    return (
+                      <button
+                        key={panel.tabId}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setPluginMenuOpen(false)
+                          onTabChange(panel.tabId)
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                          isSelected
+                            ? 'bg-accent font-medium text-foreground'
+                            : 'text-foreground/85 hover:bg-muted/70'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Puzzle size={13} className="shrink-0 text-brand dark:text-brand-bright" />
+                          <span className="truncate">{panel.title}</span>
+                        </span>
+                        {isSelected && <Check size={13} className="shrink-0 text-brand dark:text-brand-bright" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           {!mobileSheet && (
             <button
               type="button"
@@ -432,6 +577,45 @@ export function RightWorkbench({
           />
         </div>
       )}
+
+      {pluginPanels.map((panel) => {
+        if (!visited.has(panel.tabId)) return null
+        const isActive = effectiveTab === panel.tabId
+        return (
+          <div
+            key={panel.tabId}
+            className={isActive ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}
+          >
+            {panel.htmlEntry ? (
+              <PluginHtmlSandboxPane
+                pluginId={panel.pluginId}
+                title={panel.title}
+                version={panel.pluginVersion}
+                htmlEntry={panel.htmlEntry}
+                compact
+                hidden={!isActive}
+                workbenchContext={workbenchCtx}
+                onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                onSendPrompt={onQuickReply}
+              />
+            ) : panel.url?.startsWith('/api/plugins/') ? (
+              <PluginAppFramePane
+                pluginId={panel.pluginId}
+                title={`${panel.pluginName} · ${panel.title}`}
+                url={panel.url}
+                compact
+                hidden={!isActive}
+              />
+            ) : panel.url ? (
+              <iframe
+                src={panel.url}
+                title={`${panel.pluginName} · ${panel.title}`}
+                className="h-full w-full border-0 bg-background"
+              />
+            ) : null}
+          </div>
+        )
+      })}
     </aside>
   )
 }

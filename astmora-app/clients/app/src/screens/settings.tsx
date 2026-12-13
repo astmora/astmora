@@ -247,30 +247,37 @@ export function Settings() {
 
         {/* Main category content pane */}
         <section className="flex min-h-0 min-w-0 flex-col overflow-hidden">
-          <div className="hidden h-11 shrink-0 items-center gap-2.5 border-b border-border px-6 md:flex">
-            <h1 className="shrink-0 text-sm font-medium text-foreground">{currentMeta.label}</h1>
-            <span className="text-muted-foreground/40">·</span>
-            <p className="min-w-0 truncate text-xs text-muted-foreground">{currentMeta.desc}</p>
+          <div className="hidden h-11 shrink-0 items-center border-b border-border px-6 md:flex">
+            <div
+              className={`mx-auto flex w-full items-center gap-2.5 ${
+                wideLayout ? 'max-w-[1440px]' : 'max-w-5xl'
+              }`}
+            >
+              <h1 className="shrink-0 text-sm font-medium text-foreground">{currentMeta.label}</h1>
+              <span className="text-muted-foreground/40">·</span>
+              <p className="min-w-0 truncate text-xs text-muted-foreground">{currentMeta.desc}</p>
+            </div>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 pb-[calc(env(safe-area-inset-bottom)+5rem)] md:px-6 md:py-6 md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            <div className={`w-full space-y-6 ${wideLayout ? 'max-w-5xl' : 'max-w-4xl'}`}>
+            <div className={`mx-auto w-full space-y-6 ${wideLayout ? 'max-w-[1440px]' : 'max-w-5xl'}`}>
               {activeTab === 'devices' && (
                 <div className="space-y-6">
                   <DeviceHostsHub />
                   <ComputeShareCard />
                   <Separator />
-                  <section className="space-y-2.5" aria-label="在线终端与手脚客户端">
-                    <div className="flex flex-col gap-0.5">
-                      <h2 className="text-sm font-medium text-foreground">当前主机在线终端</h2>
-                      <p className="text-xs text-muted-foreground">
-                        已连接到当前接入主机的网页、电脑工作端和手机端。
-                      </p>
-                    </div>
-                    <DeviceManager />
-                  </section>
-                  <Separator />
-                  <ClientManager />
+                  <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
+                    <section className="space-y-2.5" aria-label="在线终端与手脚客户端">
+                      <div className="flex flex-col gap-0.5">
+                        <h2 className="text-sm font-medium text-foreground">当前主机在线终端</h2>
+                        <p className="text-xs text-muted-foreground">
+                          已连接到当前接入主机的网页、电脑工作端和手机端。
+                        </p>
+                      </div>
+                      <DeviceManager />
+                    </section>
+                    <ClientManager />
+                  </div>
                 </div>
               )}
 

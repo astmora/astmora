@@ -24,7 +24,6 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 
-import { fetchMoraLinkStatus } from '@/components/moralink-plugin-card'
 import {
   VirtualScreenStage,
   type VirtualScreenStageHandle,
@@ -53,9 +52,9 @@ import {
   updateVirtualScreenPrefs,
   useVirtualScreenState,
   type AndroidVirtualSession,
+  type ControlScreenAsset,
   type DesktopControlState,
   type DesktopDisplayInfo,
-  type MoraLinkScreenAsset,
 } from '@/lib/virtual-screen-store'
 import { isTauriDesktop } from '@/server-base'
 
@@ -75,6 +74,67 @@ export function GlobalVirtualScreenPip() {
   const [virtualSessions, setVirtualSessions] = useState<AndroidVirtualSession[]>([])
   const [textDraft, setTextDraft] = useState('')
   const [expanded, setExpanded] = useState(false)
+  const lastAutoOpenRef = useRef<{ key: string; at: number }>({ key: '', at: 0 })
+
+  // Auto-open floating remote window on desktop/web whenever an AI agent operates a phone or desktop,
+  // and keep takeover state synchronized across windows.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onDeviceControl = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail
+      if (!detail || typeof detail !== 'object') return
+      const eventName = typeof detail.event === 'string' ? detail.event : ''
+      const devId = typeof detail.device_id === 'string' ? detail.device_id.trim() : ''
+      if (!devId) return
+      const nextCs =
+        detail.controlState && typeof detail.controlState === 'object'
+          ? (detail.controlState as DesktopControlState)
+          : null
+      if (nextCs && devId === state.assetId) {
+        setControlState(nextCs)
+      }
+      if (eventName !== 'ai_activity') return
+      const desktopNative = isTauriDesktop()
+      // When a native Tauri desktop client is online, let the desktop client pop the native
+      // floating window and keep ordinary Web browser tabs quiet (avoid duplicate popups).
+      if (!desktopNative && detail.has_desktop_client === true) {
+        return
+      }
+      const isPhoneEv = Boolean(detail.is_phone) || detail.kind === 'phone'
+      const displayId =
+        typeof detail.display_id === 'number' && Number.isFinite(detail.display_id)
+          ? Math.max(0, Math.floor(detail.display_id))
+          : 0
+      const display =
+        typeof detail.display === 'string' && detail.display.trim() ? detail.display.trim() : 'auto'
+      const key = `${devId}:${isPhoneEv ? displayId : display}`
+      const now = Date.now()
+      if (
+        lastAutoOpenRef.current.key === key &&
+        now - lastAutoOpenRef.current.at < 8_000 &&
+        (state.pipOpen || isTauriDesktop())
+      ) {
+        return
+      }
+      lastAutoOpenRef.current = { key, at: now }
+      openVirtualScreenPip({
+        assetId: devId,
+        name: typeof detail.name === 'string' ? detail.name : devId,
+        platform: typeof detail.platform === 'string' ? detail.platform : undefined,
+        source: 'control',
+        display,
+        displayId,
+        isPhone: isPhoneEv,
+        // On Tauri desktop, launch a floating always-on-top native window without stealing focus;
+        // on regular Web browsers, open the inline draggable PiP (never blocked by popup blockers).
+        forceInlinePip: !isTauriDesktop(),
+        alwaysOnTop: true,
+        focus: false,
+      })
+    }
+    window.addEventListener('astmora:device-control', onDeviceControl)
+    return () => window.removeEventListener('astmora:device-control', onDeviceControl)
+  }, [state.assetId, state.pipOpen])
 
   useEffect(() => {
     if (!state.pipOpen || typeof window === 'undefined') return
@@ -84,19 +144,9 @@ export function GlobalVirtualScreenPip() {
     return () => window.removeEventListener('resize', onResize)
   }, [state.pipOpen])
 
-  const statusQuery = useQuery({
-    queryKey: ['moralink-status'],
-    queryFn: fetchMoraLinkStatus,
-    enabled: state.pipOpen,
-    staleTime: 10_000,
-    retry: false,
-  })
-
-  const mlEnabled = statusQuery.data?.supported !== false && Boolean(statusQuery.data?.enabled)
-
   const assetsQuery = useQuery({
-    queryKey: ['control-screen-assets', mlEnabled],
-    queryFn: () => fetchScreenDevices(false, mlEnabled),
+    queryKey: ['control-screen-assets'],
+    queryFn: () => fetchScreenDevices(false),
     enabled: state.pipOpen,
     staleTime: 8_000,
     retry: false,
@@ -107,7 +157,7 @@ export function GlobalVirtualScreenPip() {
     [assetsQuery.data],
   )
 
-  const activeAsset = useMemo<MoraLinkScreenAsset | null>(() => {
+  const activeAsset = useMemo<ControlScreenAsset | null>(() => {
     const matched = screenAssets.find((a) => a.id === state.assetId)
     if (matched) return matched
     if (state.assetHint && state.assetHint.id === state.assetId) {
@@ -353,9 +403,11 @@ export function GlobalVirtualScreenPip() {
             !isPhone && displays.length > 1 ? (
               <select
                 aria-label="切换远端显示器"
+                data-select-variant="compact"
+                data-select-surface="dark"
                 value={state.display}
                 onChange={(e) => setVirtualScreenTarget({ display: e.target.value })}
-                className="h-5 max-w-[96px] shrink-0 rounded border border-zinc-700 bg-zinc-800 px-1 font-mono text-[10px] text-zinc-200 outline-none"
+                className="h-5 max-w-[104px] shrink-0 rounded border border-zinc-700 bg-zinc-800 px-1.5 font-mono text-[10px] text-zinc-200 outline-none"
               >
                 <option value="auto">主屏</option>
                 {displays.map((d, idx) => (
@@ -378,25 +430,41 @@ export function GlobalVirtualScreenPip() {
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {!isPhone && activeAsset && (
+          {activeAsset && (
             <button
               type="button"
-              title={isHumanTakeover ? '交还给 Agent' : '人工接管'}
+              title={
+                isHumanTakeover
+                  ? '当前为人工接管中（AI 已暂停），点击交还给 Agent'
+                  : controlState?.owner === 'agent'
+                    ? 'AI 正在操控中，点击立即人工接管'
+                    : '人工接管'
+              }
               onClick={() =>
                 stageRef.current?.sendControl(
                   isHumanTakeover ? 'resume_agent' : 'human_takeover',
                   undefined,
-                  isHumanTakeover ? '' : '小窗人工接管',
+                  isHumanTakeover ? '' : '悬浮窗人工接管',
                 )
               }
               className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-medium ${
                 isHumanTakeover
-                  ? 'bg-amber-500/20 text-amber-300'
-                  : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
+                  : controlState?.owner === 'agent'
+                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                    : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
               }`}
             >
               <Hand size={10.5} />
-              {!isNarrowPip && <span>{isHumanTakeover ? '交还' : '接管'}</span>}
+              {!isNarrowPip && (
+                <span>
+                  {isHumanTakeover
+                    ? '交还 AI'
+                    : controlState?.owner === 'agent'
+                      ? 'AI操控·接管'
+                      : '接管'}
+                </span>
+              )}
             </button>
           )}
 
@@ -534,9 +602,11 @@ export function GlobalVirtualScreenPip() {
             {virtualSessions.length > 0 && (
               <select
                 aria-label="切换手机虚拟屏"
+                data-select-variant="compact"
+                data-select-surface="dark"
                 value={state.displayId}
                 onChange={(e) => setVirtualScreenTarget({ displayId: Number(e.target.value) })}
-                className="ml-auto h-5.5 max-w-[120px] truncate rounded border border-zinc-700 bg-zinc-800 px-1 text-[10.5px] text-zinc-200 outline-none"
+                className="ml-auto h-5.5 max-w-[128px] truncate rounded border border-zinc-700 bg-zinc-800 px-1.5 text-[10.5px] text-zinc-200 outline-none"
               >
                 <option value={0}>主屏</option>
                 {virtualSessions.map((s) => (

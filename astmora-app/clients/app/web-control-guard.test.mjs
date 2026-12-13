@@ -107,7 +107,7 @@ test('受限 Tauri 上下文（面板浏览器子 webview）短路零请求', as
   assert.deepEqual(calls, [], '面板浏览器子 webview 必须零控制类请求')
 })
 
-test('同源 Web 浏览器（如内网/MoraLink 控制台）允许发起 Mesh 与设备列表请求', async () => {
+test('同源 Web 浏览器（如内网/Mesh 控制台）允许发起 Mesh 与设备列表请求', async () => {
   resetEnv()
   fakeWindow(undefined, {
     protocol: 'http:',

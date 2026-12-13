@@ -6,12 +6,14 @@ import { CommandMenu } from '@/components/command-menu'
 import { GlobalCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { GlobalDecisionCenter } from '@/components/decision-modal'
 import { GlobalGroupNotifier } from '@/components/group-notifier'
+import { GlobalGroupVoiceController } from '@/components/group-voice-call-overlay'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
 import { DESKTOP_TITLEBAR_HEIGHT_PX, DesktopTitlebar } from '@/components/layout/desktop-titlebar'
 import { GlobalCopilotDrawer } from '@/components/layout/global-copilot-drawer'
 import { MobileTabBar } from '@/components/mobile-tab-bar'
+import { GlobalPluginHostController } from '@/components/plugins/plugin-host-controller'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { DesktopUpdateController } from '@/components/update-manager'
 import { syncRoutePageContext } from '@/lib/page-context'
@@ -184,8 +186,10 @@ export function Shell({ children }: { children: ReactNode }) {
         <GlobalCredentialPromptModal />
         <GlobalDecisionCenter />
         <GlobalGroupNotifier />
+        <GlobalGroupVoiceController />
         <GlobalVirtualScreenPip />
         <DesktopUpdateController />
+        <GlobalPluginHostController />
       </SidebarProvider>
       <DesktopStatusBar />
     </div>

@@ -125,25 +125,19 @@ export async function clearWorkClient() {
 
 export function clientRoleLabel(role: string): string {
   if (role === 'hands') return '命令行'
-  if (role === 'moralink') return 'MoraLink'
   return ''
 }
 
-export function isMoraLinkClient(item: WorkClient): boolean {
-  return item.source === 'moralink' || item.role === 'moralink' || item.id.startsWith('ml:')
-}
-
 /**
- * Native devices joined to the active host via 主机模式 / 接入模式 (excluding MoraLink plugin assets
- * and ACP-only CLI records without mounted filesystem hands).
+ * Native devices joined to the active host via 主机模式 / 接入模式 (excluding
+ * ACP-only CLI records without mounted filesystem hands).
  */
 export function isJoinedFileClient(item: WorkClient): boolean {
-  if (isMoraLinkClient(item)) return false
   return item.hands || item.kind === 'desktop'
 }
 
 export function isRemotePeerClient(item: WorkClient, localDeviceId?: string): boolean {
-  if (item.isLocal || isMoraLinkClient(item)) return false
+  if (item.isLocal) return false
   if (localDeviceId && item.id === localDeviceId) return false
   return (
     item.role === 'hands' ||

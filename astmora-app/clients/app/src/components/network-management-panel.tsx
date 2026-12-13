@@ -699,24 +699,49 @@ export function NetworkManagementPanel() {
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={saving || !cfg}
-            onClick={() =>
-              void applyExitPatch(
-                { exit_proxy_enabled: !cfg?.exit_proxy_enabled },
-                !cfg?.exit_proxy_enabled ? '已启动本地出口/子网混合代理' : '已关闭本地混合代理',
-              )
-            }
-            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
-              cfg?.exit_proxy_enabled
-                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                : 'border border-border bg-background text-foreground hover:bg-muted'
-            }`}
-          >
-            <Globe size={13} />
-            {cfg?.exit_proxy_enabled ? '本地代理已开启（点击关闭）' : '开启本地混合代理'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={saving || !cfg}
+              onClick={() =>
+                void applyExitPatch(
+                  { tun_exit_enabled: !cfg?.tun_exit_enabled },
+                  !cfg?.tun_exit_enabled
+                    ? '已开启 Root 透明出口接管（免占 VPN 槽位）'
+                    : '已关闭 Root 透明出口接管',
+                )
+              }
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                status?.tun_exit_active || cfg?.tun_exit_enabled
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                  : 'border border-border bg-background text-foreground hover:bg-muted'
+              }`}
+            >
+              <Zap size={13} />
+              {status?.tun_exit_active
+                ? 'Root 透明出口运行中（点击关闭）'
+                : '开启 Root 透明出口'}
+            </button>
+
+            <button
+              type="button"
+              disabled={saving || !cfg}
+              onClick={() =>
+                void applyExitPatch(
+                  { exit_proxy_enabled: !cfg?.exit_proxy_enabled },
+                  !cfg?.exit_proxy_enabled ? '已启动本地出口/子网混合代理' : '已关闭本地混合代理',
+                )
+              }
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                cfg?.exit_proxy_enabled
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                  : 'border border-border bg-background text-foreground hover:bg-muted'
+              }`}
+            >
+              <Globe size={13} />
+              {cfg?.exit_proxy_enabled ? '本地代理已开启（点击关闭）' : '开启本地混合代理'}
+            </button>
+          </div>
         </div>
 
         {/* Local Proxy Bind Settings */}
@@ -960,7 +985,7 @@ export function NetworkManagementPanel() {
             智能分流与直连绕行策略（Bypass Policy）
           </h3>
           <p className="text-xs text-muted-foreground">
-            与 MoraLink 一致的分流逻辑：本地局域网、中国大陆 IP（6,217 条 geoip:cn）及自定义规则本地直连，海外域名交由出口节点远端解析防 DNS 污染。
+            智能分流规则：本地局域网、中国大陆 IP（6,217 条 geoip:cn）及自定义规则本地直连，海外域名交由出口节点远端解析防 DNS 污染。
           </p>
         </div>
 

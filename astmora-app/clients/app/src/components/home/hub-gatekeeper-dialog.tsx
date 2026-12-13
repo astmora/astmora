@@ -144,7 +144,7 @@ export function HubGatekeeperDialog({
 
   const brainsQuery = useQuery({
     queryKey: ['hub-brains'],
-    queryFn: getHubBrains,
+    queryFn: () => getHubBrains(),
     enabled: open,
     staleTime: 5_000,
   })
@@ -298,7 +298,7 @@ export function HubGatekeeperDialog({
                     onChange={(e) =>
                       patchMutation.mutate({ choice_timeout_secs: Number(e.target.value) })
                     }
-                    className="rounded border border-border bg-background px-2 py-0.5 text-xs"
+                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
                   >
                     <option value={30}>30s</option>
                     <option value={60}>60s</option>
@@ -330,7 +330,7 @@ export function HubGatekeeperDialog({
                         max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
                       })
                     }
-                    className="rounded border border-border bg-background px-2 py-0.5 text-xs"
+                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
                   >
                     <option value="low">仅 Low</option>
                     <option value="medium">Low / Medium（推荐）</option>
@@ -386,7 +386,6 @@ export function HubGatekeeperDialog({
                       后台（brain-ops）与并发上下文分支
                     </div>
                     <div className="text-[11px] text-muted-foreground tabular-nums">
-                      今日循环 {autonomy.state.cycles_today}/{autonomy.policy.max_daily_cycles} ·
                       活跃分支 {runningForksCount} · 共享记忆 {sharedFacts.length} 条 · 待整理合并{' '}
                       {unconsolidatedMerges}/5 · 告警 {autonomy.sensor.health_alerts.length} 条 ·
                       待汇总汇报 {pendingEventsCount} 条 · 活记忆 {autonomy.mind_files.length} 份

@@ -1,7 +1,7 @@
 import { Loader2, type LucideIcon } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useRef, useState } from 'react'
 
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import {
   Dialog,
   DialogContent,
@@ -43,49 +43,13 @@ export function FileActionContextMenu({
   items: ContextMenuEntry[]
   onClose: () => void
 }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const [box, setBox] = useState({ left: point.x, top: point.y, ready: false })
-
-  useLayoutEffect(() => {
-    const node = ref.current
-    if (!node) return
-    const rect = node.getBoundingClientRect()
-    const left = Math.max(8, Math.min(point.x, window.innerWidth - rect.width - 8))
-    const top = Math.max(8, Math.min(point.y, window.innerHeight - rect.height - 8))
-    setBox({ left, top, ready: true })
-  }, [point.x, point.y, items.length])
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    const onPointer = (event: PointerEvent) => {
-      if (ref.current?.contains(event.target as Node)) return
-      onClose()
-    }
-    const onScroll = () => onClose()
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('resize', onClose)
-    window.addEventListener('blur', onClose)
-    window.addEventListener('pointerdown', onPointer, true)
-    window.addEventListener('scroll', onScroll, true)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', onClose)
-      window.removeEventListener('blur', onClose)
-      window.removeEventListener('pointerdown', onPointer, true)
-      window.removeEventListener('scroll', onScroll, true)
-    }
-  }, [onClose])
-
-  return createPortal(
-    <div
-      ref={ref}
-      role="menu"
-      aria-label={ariaLabel}
-      onContextMenu={(event) => event.preventDefault()}
-      className="fixed z-50 min-w-44 rounded-lg border border-border-accent bg-popover p-1 text-popover-foreground shadow-xl shadow-black/40"
-      style={{ left: box.left, top: box.top, visibility: box.ready ? 'visible' : 'hidden' }}
+  return (
+    <ContextMenuSurface
+      point={point}
+      ariaLabel={ariaLabel}
+      onClose={onClose}
+      repositionKey={items.length}
+      className="min-w-44"
     >
       {items.map((item) => {
         if (item.kind === 'separator') {
@@ -120,8 +84,7 @@ export function FileActionContextMenu({
           </button>
         )
       })}
-    </div>,
-    document.body,
+    </ContextMenuSurface>
   )
 }
 
@@ -196,7 +159,7 @@ export function FileActionDialog({
   if (!dialog) return null
 
   const isDelete = dialog.kind === 'delete'
-  const isRemoteNative = Boolean(clientId && !clientId.startsWith('ml:'))
+  const isRemoteNative = Boolean(clientId)
 
   const title =
     dialog.kind === 'new-file'

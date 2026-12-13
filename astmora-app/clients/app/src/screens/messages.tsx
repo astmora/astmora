@@ -1,7 +1,8 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
+  Activity,
   AlarmClock,
   AlertTriangle,
   Archive,
@@ -15,6 +16,7 @@ import {
   BellOff,
   Brain,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   CircleStop,
@@ -38,6 +40,7 @@ import {
   Paperclip,
   Pencil,
   Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Scan,
@@ -46,14 +49,18 @@ import {
   ShieldCheck,
   Sparkles,
   Split,
+  Square,
+  SquarePlus,
   SquareTerminal,
   Terminal,
   Trash2,
+  User,
   UserPlus,
   Users,
   Wrench,
   X,
   Zap,
+  Puzzle,
 } from 'lucide-react'
 import {
   CreateGroupDialog,
@@ -68,6 +75,18 @@ import {
   TriadWindowHeaderBar,
 } from '@/components/triad-panel'
 import { RightWorkbench, type ProcessBadge, type RightWorkbenchTab } from '@/components/right-workbench'
+import { fetchPlugins } from '@/components/plugins/api'
+import {
+  collectPluginComposerActions,
+  dispatchPluginToast,
+  isWorkbenchPluginTabId,
+  matchPluginSlashCommands,
+  parsePluginSlashInput,
+  PLUGIN_CHAT_COMPOSE_EVENT,
+  PLUGIN_OPEN_PANEL_EVENT,
+  type ResolvedPluginSlashCommand,
+} from '@/lib/plugin-contributions'
+import { executePluginAction, executePluginCommandById } from '@/lib/plugin-runtime-host'
 import type { ChangesSection } from '@/components/workbench-changes-pane'
 import { type WorkbenchFileMutation } from '@/components/workbench-files-pane'
 import {
@@ -109,7 +128,14 @@ import {
   FirstAgentOnboarding,
   SlashHelpDialog,
 } from '@/components/agent-creator'
-import { AgentAvatarPicker } from '@/components/agent-avatar-picker'
+import {
+  AgentRenameDialog,
+  AgentRetireDialog,
+  AgentTriggerDialog,
+  retireBlockedReason,
+} from '@/components/agent-context-menu'
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
+import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import { openCommandMenu } from '@/components/command-menu'
 import { CredentialRequestBannerStack } from '@/components/credential-prompt-modal'
 import { normalizeBoardSession, ProcessBoardSplit } from '@/components/chat-board-pane'
@@ -148,10 +174,12 @@ import { classifyChatError, resolveLlmReadiness } from '@/lib/llm-readiness'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
 import {
   attachmentLimitMessage,
+  clearServiceNotices,
   closeWindow,
   composeAttachmentMessage,
   forkWindow,
   getBoardSnapshot,
+  getGroupSettings,
   getSecurityPolicy,
   getSessionContext,
   imageExtensionForMime,
@@ -164,6 +192,7 @@ import {
   effectiveGroupKind,
   type GroupKind,
   type GroupView,
+  type LocalGroupPolicy,
   listLlmProviders,
   listPendingApprovals,
   listServiceNotices,
@@ -171,23 +200,30 @@ import {
   loadJournal,
   loadModelCatalog,
   makeGroupAgentParam,
+  markGroupRead,
+  markServiceNoticesRead,
   openWindow,
   parseGroupChatId,
   probeAcpAgent,
+  retireAgent,
   SERVICE_NOTICES_ID,
   type AcpAgentOption,
+  type AgentTriggerMode,
   type ApiModelMeta,
   type ApiProviderGroup,
   type JournalPage,
   type ModelCatalog,
+  type RetireSummary,
   type SecurityPermissionMode,
   requestRunReplay,
   saveAgentEmpowerment,
+  saveAgentTrigger,
   saveModel,
   saveReasoning,
   saveWindowAcp,
   sendChat,
   steerChat,
+  updateGroupPolicy,
   updateSecurityPolicy,
   uploadChatFile,
   stopChat,
@@ -593,27 +629,173 @@ export function Messages() {
   const [creating, setCreating] = useState(false)
   const [agentCreatorOpen, setAgentCreatorOpen] = useState(false)
   const [agentCreatorBlueprint, setAgentCreatorBlueprint] = useState<string | undefined>(undefined)
-  const [nicknameTarget, setNicknameTarget] = useState<Agent | null>(null)
-  const [nicknameDraft, setNicknameDraft] = useState('')
-  const [nicknameSaving, setNicknameSaving] = useState(false)
-  const [nicknameError, setNicknameError] = useState('')
-  const saveQuickNickname = useCallback(async () => {
-    if (!nicknameTarget || nicknameSaving) return
-    setNicknameSaving(true)
-    setNicknameError('')
-    try {
-      await saveAgentEmpowerment(nicknameTarget.id, { nickname: nicknameDraft.trim() })
-      void queryClient.invalidateQueries({ queryKey: ['agents'] })
-      void queryClient.invalidateQueries({ queryKey: ['agent-document', nicknameTarget.id] })
-      void queryClient.invalidateQueries({ queryKey: ['agent-definition', nicknameTarget.id] })
-      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
-      setNicknameTarget(null)
-    } catch (err) {
-      setNicknameError(err instanceof Error ? err.message : '保存昵称失败')
-    } finally {
-      setNicknameSaving(false)
+  const [rosterMenu, setRosterMenu] = useState<
+    | { kind: 'agent'; agent: Agent; title: string; x: number; y: number }
+    | {
+        kind: 'group'
+        group: GroupView
+        groupKind: GroupKind
+        pinned: boolean
+        muted: boolean
+        unread: number
+        x: number
+        y: number
+      }
+    | { kind: 'notices'; unread: number; x: number; y: number }
+    | { kind: 'background'; x: number; y: number }
+    | null
+  >(null)
+  const [renameTarget, setRenameTarget] = useState<Agent | null>(null)
+  const [triggerTarget, setTriggerTarget] = useState<Agent | null>(null)
+  const [retireTarget, setRetireTarget] = useState<Agent | null>(null)
+  const [retireSummary, setRetireSummary] = useState<RetireSummary | null>(null)
+  const [rosterActionError, setRosterActionError] = useState('')
+  const [rosterNotice, setRosterNotice] = useState('')
+  const rosterNoticeTimerRef = useRef<number | null>(null)
+  const flashRosterNotice = useCallback((message: string) => {
+    setRosterNotice(message)
+    if (rosterNoticeTimerRef.current !== null) {
+      window.clearTimeout(rosterNoticeTimerRef.current)
     }
-  }, [nicknameTarget, nicknameDraft, nicknameSaving, queryClient])
+    rosterNoticeTimerRef.current = window.setTimeout(() => {
+      setRosterNotice('')
+      rosterNoticeTimerRef.current = null
+    }, 2000)
+  }, [])
+  useEffect(() => {
+    return () => {
+      if (rosterNoticeTimerRef.current !== null) {
+        window.clearTimeout(rosterNoticeTimerRef.current)
+      }
+    }
+  }, [])
+
+  const renameAgentMutation = useMutation({
+    mutationFn: (input: { agentId: string; nickname: string }) =>
+      saveAgentEmpowerment(input.agentId, { nickname: input.nickname }),
+    onSuccess: (_data, vars) => {
+      setRenameTarget(null)
+      setRosterActionError('')
+      flashRosterNotice('昵称已保存')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-document', vars.agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['agent-definition', vars.agentId] })
+      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
+    },
+    onError: (err) => setRosterActionError(err instanceof Error ? err.message : '保存昵称失败'),
+  })
+
+  const triggerAgentMutation = useMutation({
+    mutationFn: (input: { agentId: string; trigger: AgentTriggerMode }) =>
+      saveAgentTrigger(input.agentId, input.trigger),
+    onSuccess: () => {
+      setTriggerTarget(null)
+      setRosterActionError('')
+      flashRosterNotice('触发模式已保存')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+    onError: (err) => setRosterActionError(err instanceof Error ? err.message : '触发模式未保存'),
+  })
+
+  const stopAgentMutation = useMutation({
+    mutationFn: (input: { agentId: string; session: string }) => stopChat(input.agentId, input.session),
+    onSuccess: () => {
+      setRosterActionError('')
+      flashRosterNotice('已停止当前会话')
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+    },
+    onError: (err) => flashRosterNotice(err instanceof Error ? err.message : '停止会话失败'),
+  })
+
+  const retireAgentMutation = useMutation({
+    mutationFn: (targetId: string) => retireAgent(targetId),
+    onSuccess: (summary) => {
+      setRosterActionError('')
+      setRetireSummary(summary)
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      queryClient.removeQueries({ queryKey: ['agent-document', summary.retiredAgentId] })
+      queryClient.removeQueries({ queryKey: ['agent-definition', summary.retiredAgentId] })
+      if (agentId === summary.retiredAgentId) {
+        void navigate({ to: '/', search: { agent: '', window: '' } })
+      }
+    },
+    onError: (err) => setRosterActionError(err instanceof Error ? err.message : '退役失败'),
+  })
+
+  const openRosterInNewTab = useCallback(
+    (targetAgentParam: string) => {
+      createWorkspaceTab('/')
+      void navigate({ to: '/', search: { agent: targetAgentParam, window: '' } })
+    },
+    [navigate],
+  )
+
+  const toggleGroupPolicyFlag = useCallback(
+    async (targetGroupId: string, field: 'pinned' | 'muted', nextValue: boolean) => {
+      try {
+        const overview = await getGroupSettings(targetGroupId)
+        const base: LocalGroupPolicy = overview.policy ?? {
+          speak_policy: 'mention_only',
+          daily_wake_limit: 20,
+          wakes_today: 0,
+          wakes_date: '',
+          approval_timeout_secs: 300,
+          auto_upload_exports: true,
+          custom_space_dir: null,
+          pinned: false,
+          muted: false,
+        }
+        await updateGroupPolicy(targetGroupId, { ...base, [field]: nextValue })
+        void queryClient.invalidateQueries({ queryKey: ['groups'] })
+        void queryClient.invalidateQueries({ queryKey: ['group-settings', targetGroupId] })
+        flashRosterNotice(
+          field === 'pinned'
+            ? nextValue
+              ? '已置顶群聊'
+              : '已取消置顶'
+            : nextValue
+              ? '已开启免打扰'
+              : '已恢复消息提醒',
+        )
+      } catch (err) {
+        flashRosterNotice(err instanceof Error ? err.message : '更新群偏好失败')
+      }
+    },
+    [flashRosterNotice, queryClient],
+  )
+
+  const markGroupAsReadFromMenu = useCallback(
+    async (group: GroupView) => {
+      try {
+        await markGroupRead(group.id, group.latest_seq)
+        void queryClient.invalidateQueries({ queryKey: ['groups'] })
+        flashRosterNotice('已标为已读')
+      } catch (err) {
+        flashRosterNotice(err instanceof Error ? err.message : '标记已读失败')
+      }
+    },
+    [flashRosterNotice, queryClient],
+  )
+
+  const markAllNoticesReadFromMenu = useCallback(async () => {
+    try {
+      await markServiceNoticesRead({ all: true })
+      void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+      flashRosterNotice('服务通知已全部标为已读')
+    } catch (err) {
+      flashRosterNotice(err instanceof Error ? err.message : '操作失败')
+    }
+  }, [flashRosterNotice, queryClient])
+
+  const clearReadNoticesFromMenu = useCallback(async () => {
+    try {
+      await clearServiceNotices(true)
+      void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+      flashRosterNotice('已清空已读通知')
+    } catch (err) {
+      flashRosterNotice(err instanceof Error ? err.message : '清空失败')
+    }
+  }, [flashRosterNotice, queryClient])
   const [agentListOpen, setAgentListOpen] = useState(false)
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false)
   const [groupCreatorKind, setGroupCreatorKind] = useState<GroupKind>('local_chat')
@@ -828,13 +1010,26 @@ export function Messages() {
       setAgentCreatorBlueprint(detail?.blueprintId)
       setAgentCreatorOpen(true)
     }
+    const onOpenPluginPanel = (event: Event) => {
+      const detail = (event as CustomEvent<{ tabId?: string }>).detail
+      const tabId = detail?.tabId
+      if (!tabId || !isWorkbenchPluginTabId(tabId)) return
+      writeWorkbenchTab(tabId, setWorkbenchTab)
+      if (window.matchMedia('(min-width: 1280px)').matches) {
+        writeProcessOpen(true, setProcessOpen)
+      } else {
+        setProcessSheet(true)
+      }
+    }
     window.addEventListener('astmora:ensure-roster', onEnsureRoster)
     window.addEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
     window.addEventListener('astmora:open-agent-creator', onOpenCreator)
+    window.addEventListener(PLUGIN_OPEN_PANEL_EVENT, onOpenPluginPanel)
     return () => {
       window.removeEventListener('astmora:ensure-roster', onEnsureRoster)
       window.removeEventListener('astmora:toggle-right-workbench', onToggleRightWorkbench)
       window.removeEventListener('astmora:open-agent-creator', onOpenCreator)
+      window.removeEventListener(PLUGIN_OPEN_PANEL_EVENT, onOpenPluginPanel)
     }
   }, [])
   const [loadingEarlier, setLoadingEarlier] = useState(false)
@@ -3413,7 +3608,13 @@ export function Messages() {
             </div>
           )}
         </div>
-        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2">
+        <div
+          className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2 pb-[calc(env(safe-area-inset-bottom)+4.75rem)] md:pb-2"
+          onContextMenu={(event) => {
+            event.preventDefault()
+            setRosterMenu({ kind: 'background', x: event.clientX, y: event.clientY })
+          }}
+        >
           {(() => {
             const qLower = query.trim().toLowerCase()
             const allGroups = groupsQuery.data?.groups ?? []
@@ -3424,16 +3625,30 @@ export function Messages() {
             const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
             const previewsMap = previews.data ?? {}
 
-            const renderNoticeRow = () => (
+            const renderNoticeRow = () => {
+              const isMenuTarget = rosterMenu?.kind === 'notices'
+              return (
               <button
                 key="__service_notices__"
                 type="button"
                 className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                  isServiceNotices
-                    ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                    : 'hover:bg-sidebar-hover/85'
+                  isMenuTarget
+                    ? 'bg-sidebar-hover ring-1 ring-brand/50'
+                    : isServiceNotices
+                      ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                      : 'hover:bg-sidebar-hover/85'
                 }`}
                 onClick={() => openAgent(SERVICE_NOTICES_ID)}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setRosterMenu({
+                    kind: 'notices',
+                    unread: noticeUnread,
+                    x: event.clientX,
+                    y: event.clientY,
+                  })
+                }}
               >
                 <span className="relative shrink-0">
                   <span
@@ -3495,10 +3710,12 @@ export function Messages() {
                   </span>
                 </span>
               </button>
-            )
+              )
+            }
 
             const renderGroupRow = (g: GroupView, kind: GroupKind) => {
               const active = groupChatId === g.id
+              const isMenuTarget = rosterMenu?.kind === 'group' && rosterMenu.group.id === g.id
               const readSeq = readSeqs[g.id] ?? 0
               const unread = Math.max(0, g.latest_seq - readSeq)
               const encrypted = e2eeSet.has(g.id)
@@ -3515,10 +3732,26 @@ export function Messages() {
                   key={`group:${g.id}`}
                   type="button"
                   onClick={() => openAgent(makeGroupAgentParam(g.id))}
+                  onContextMenu={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setRosterMenu({
+                      kind: 'group',
+                      group: g,
+                      groupKind: kind,
+                      pinned,
+                      muted,
+                      unread,
+                      x: event.clientX,
+                      y: event.clientY,
+                    })
+                  }}
                   className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                    active
-                      ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
-                      : 'hover:bg-sidebar-hover/85'
+                    isMenuTarget
+                      ? 'bg-sidebar-hover ring-1 ring-brand/50'
+                      : active
+                        ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
+                        : 'hover:bg-sidebar-hover/85'
                   }`}
                 >
                   <span className="relative shrink-0">
@@ -3616,23 +3849,34 @@ export function Messages() {
                 actionText: agentMeta?.action,
               })
               const isHub = item.id === 'intelligence-hub'
+              const isMenuTarget = rosterMenu?.kind === 'agent' && rosterMenu.agent.id === item.id
               return (
-                <div
+                <button
                   key={`agent:${item.id}`}
-                  className="group/row relative flex items-center"
-                >
-                  <button
-                    type="button"
-                    title={title}
-                    className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
-                      item.id === agentId
+                  type="button"
+                  title={title}
+                  className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
+                    isMenuTarget
+                      ? 'bg-sidebar-hover ring-1 ring-brand/50'
+                      : item.id === agentId
                         ? 'bg-[var(--list-selected)] shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[var(--list-selected-border)] dark:shadow-none'
                         : isHub
                           ? 'bg-brand/[0.04] ring-1 ring-brand/15 hover:bg-sidebar-hover/85'
                           : 'hover:bg-sidebar-hover/85'
-                    }`}
-                    onClick={() => openAgent(item.id)}
-                  >
+                  }`}
+                  onClick={() => openAgent(item.id)}
+                  onContextMenu={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setRosterMenu({
+                      kind: 'agent',
+                      agent: item,
+                      title: baseTitle,
+                      x: event.clientX,
+                      y: event.clientY,
+                    })
+                  }}
+                >
                     <span className="relative shrink-0">
                       <Face
                         name={baseTitle}
@@ -3704,21 +3948,6 @@ export function Messages() {
                       </span>
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    title="设置头像与昵称"
-                    aria-label={`设置 ${baseTitle} 头像与昵称`}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      setNicknameTarget(item)
-                      setNicknameDraft(item.nickname || '')
-                      setNicknameError('')
-                    }}
-                    className="absolute end-1.5 top-2 inline-flex size-6 items-center justify-center rounded-md border border-border/60 bg-background/95 text-muted-foreground opacity-0 shadow-xs transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100"
-                  >
-                    <Pencil size={12} strokeWidth={1.6} />
-                  </button>
-                </div>
               )
             }
 
@@ -4462,8 +4691,14 @@ export function Messages() {
                     <div
                       role="menu"
                       aria-label="子窗口列表"
+                      data-native-overlay="menu"
+                      onContextMenu={(event) => {
+                        if (!(event.target instanceof Element && event.target.closest('input'))) {
+                          event.preventDefault()
+                        }
+                      }}
                       style={{ top: desktopTabsMenu.top, left: desktopTabsMenu.left }}
-                      className="fixed z-50 flex max-h-[65vh] w-84 max-w-[calc(100vw-1rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                      className="fixed z-50 flex max-h-[65vh] w-84 max-w-[calc(100vw-1rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-[var(--shadow-popover)]"
                     >
                       {(() => {
                         const parentWin = activeChildrenTab.window
@@ -4630,8 +4865,14 @@ export function Messages() {
                     <div
                       role="menu"
                       aria-label="归档窗口列表"
+                      data-native-overlay="menu"
+                      onContextMenu={(event) => {
+                        if (!(event.target instanceof Element && event.target.closest('input'))) {
+                          event.preventDefault()
+                        }
+                      }}
                       style={{ top: desktopTabsMenu.top, left: desktopTabsMenu.left }}
-                      className="fixed z-50 flex max-h-[65vh] w-84 max-w-[calc(100vw-1rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-xl shadow-black/30"
+                      className="fixed z-50 flex max-h-[65vh] w-84 max-w-[calc(100vw-1rem)] flex-col rounded-xl border border-border-accent bg-popover p-1.5 shadow-[var(--shadow-popover)]"
                     >
                       <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
                         <span>归档窗口（{archivedList.length}）</span>
@@ -5143,9 +5384,10 @@ export function Messages() {
             }}
           />
           <HubBrainsFloatingPill
-            enabled={chatAgentId === 'intelligence-hub'}
+            enabled={Boolean(chatAgentId)}
+            agentId={chatAgentId || 'intelligence-hub'}
             activeSessionId={sessionId}
-            onOpenBrain={(sid) => openAgent('intelligence-hub', sid)}
+            onOpenBrain={(sid) => openAgent(chatAgentId || 'intelligence-hub', sid)}
           />
           <Composer
             ref={composerRef}
@@ -5497,90 +5739,432 @@ export function Messages() {
         onOpenProfile={(id) => void navigate({ to: '/contacts', search: { agent: id } })}
         onOpenCreate={() => openAgentCreator()}
       />
-      <Dialog
-        open={Boolean(nicknameTarget)}
-        onOpenChange={(open) => {
-          if (!open && !nicknameSaving) {
-            setNicknameTarget(null)
-            setNicknameError('')
-          }
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>编辑智能体资料</DialogTitle>
-            <DialogDescription>
-              原角色名：{nicknameTarget?.name || nicknameTarget?.id || ''}（头像即时生效，昵称留空可恢复原名）
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 py-1">
-            {nicknameTarget && (
-              <div className="rounded-lg border border-border/70 bg-muted/25 p-3">
-                <p className="mb-2 text-[11px] font-medium text-muted-foreground">头像</p>
-                <AgentAvatarPicker
-                  agentId={nicknameTarget.id}
-                  name={nicknameTarget.nickname || nicknameTarget.name || nicknameTarget.id}
-                  size={52}
-                  compact
-                />
-              </div>
-            )}
-            <div className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-muted-foreground">
-                全局昵称
-              </label>
-              <Input
-                value={nicknameDraft}
-                maxLength={32}
-                placeholder={`留空显示「${nicknameTarget?.name || nicknameTarget?.id || ''}」`}
-                onChange={(event) => setNicknameDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault()
-                    void saveQuickNickname()
-                  }
-                }}
-              />
+      {rosterMenu?.kind === 'agent' && (() => {
+        const target = rosterMenu.agent
+        const blocked = retireBlockedReason(target.id)
+        const runningWindow = target.windows.find((w) => w.status === 'running')
+        const closeMenu = () => setRosterMenu(null)
+        return (
+          <ContextMenuSurface
+            point={{ x: rosterMenu.x, y: rosterMenu.y }}
+            ariaLabel={`${rosterMenu.title} 会话操作菜单`}
+            onClose={closeMenu}
+            repositionKey={`${target.id}:${blocked ? '1' : '0'}`}
+            className="w-52 p-1"
+          >
+            <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+              {rosterMenu.title}
             </div>
-            {nicknameError && (
-              <p className="text-xs text-destructive">{nicknameError}</p>
-            )}
-          </div>
-          <DialogFooter className="gap-2 sm:justify-between">
-            {(nicknameDraft.trim() || nicknameTarget?.nickname) ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openAgent(target.id)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <MessageSquare size={13} className="text-muted-foreground" />
+              <span>打开会话</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openRosterInNewTab(target.id)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <SquarePlus size={13} className="text-muted-foreground" />
+              <span>在新标签页打开</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void navigate({ to: '/contacts', search: { agent: target.id } })
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <User size={13} className="text-muted-foreground" />
+              <span>查看资料与头像</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void copyTextToClipboard(target.id).then((ok) =>
+                  flashRosterNotice(ok ? `已复制 ID：${target.id}` : '复制失败'),
+                )
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Copy size={13} className="text-muted-foreground" />
+              <span>复制 ID</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                setRosterActionError('')
+                setRenameTarget(target)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Pencil size={13} className="text-muted-foreground" />
+              <span>修改昵称</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                setRosterActionError('')
+                setTriggerTarget(target)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Activity size={13} className="text-muted-foreground" />
+              <span>切换触发模式</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                stopAgentMutation.mutate({
+                  agentId: target.id,
+                  session: runningWindow?.id || 'main',
+                })
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Square size={13} className="text-muted-foreground" />
+              <span>停止当前会话</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <span className="block" title={blocked || undefined}>
               <button
                 type="button"
-                disabled={nicknameSaving}
-                onClick={() => setNicknameDraft('')}
-                className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-              >
-                恢复原名
-              </button>
-            ) : <span />}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={nicknameSaving}
+                role="menuitem"
+                disabled={Boolean(blocked)}
+                title={blocked || undefined}
                 onClick={() => {
-                  setNicknameTarget(null)
-                  setNicknameError('')
+                  if (blocked) return
+                  closeMenu()
+                  setRosterActionError('')
+                  setRetireSummary(null)
+                  setRetireTarget(target)
                 }}
-                className="inline-flex h-8 items-center rounded-md border border-border px-3 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-destructive hover:bg-destructive/12 disabled:cursor-not-allowed disabled:text-muted-foreground disabled:opacity-60"
               >
-                取消
+                <Trash2 size={13} />
+                <span>退役</span>
               </button>
+            </span>
+            {blocked && (
+              <p className="px-2.5 pt-1 pb-0.5 text-[10.5px] leading-4 text-muted-foreground">
+                {blocked}
+              </p>
+            )}
+          </ContextMenuSurface>
+        )
+      })()}
+
+      {rosterMenu?.kind === 'group' && (() => {
+        const { group, pinned, muted, unread } = rosterMenu
+        const closeMenu = () => setRosterMenu(null)
+        const groupParam = makeGroupAgentParam(group.id)
+        return (
+          <ContextMenuSurface
+            point={{ x: rosterMenu.x, y: rosterMenu.y }}
+            ariaLabel={`${group.name} 群聊操作菜单`}
+            onClose={closeMenu}
+            repositionKey={`${group.id}:${pinned ? 1 : 0}:${muted ? 1 : 0}:${unread}`}
+            className="w-48 p-1"
+          >
+            <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+              {group.name}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openAgent(groupParam)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Users size={13} className="text-muted-foreground" />
+              <span>打开群聊</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openRosterInNewTab(groupParam)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <SquarePlus size={13} className="text-muted-foreground" />
+              <span>在新标签页打开</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void toggleGroupPolicyFlag(group.id, 'pinned', !pinned)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              {pinned ? (
+                <PinOff size={13} className="text-muted-foreground" />
+              ) : (
+                <Pin size={13} className="text-muted-foreground" />
+              )}
+              <span>{pinned ? '取消置顶' : '置顶群聊'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void toggleGroupPolicyFlag(group.id, 'muted', !muted)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              {muted ? (
+                <Bell size={13} className="text-muted-foreground" />
+              ) : (
+                <BellOff size={13} className="text-muted-foreground" />
+              )}
+              <span>{muted ? '恢复消息提醒' : '消息免打扰'}</span>
+            </button>
+            {unread > 0 && (
               <button
                 type="button"
-                disabled={nicknameSaving}
-                onClick={() => void saveQuickNickname()}
-                className="inline-flex h-8 items-center rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+                role="menuitem"
+                onClick={() => {
+                  closeMenu()
+                  void markGroupAsReadFromMenu(group)
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
               >
-                {nicknameSaving ? '正在保存…' : '保存'}
+                <CheckCheck size={13} className="text-muted-foreground" />
+                <span>标为已读（{unread}）</span>
               </button>
+            )}
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void copyTextToClipboard(group.id).then((ok) =>
+                  flashRosterNotice(ok ? `已复制群 ID：${group.id}` : '复制失败'),
+                )
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Copy size={13} className="text-muted-foreground" />
+              <span>复制群 ID</span>
+            </button>
+          </ContextMenuSurface>
+        )
+      })()}
+
+      {rosterMenu?.kind === 'notices' && (() => {
+        const { unread } = rosterMenu
+        const closeMenu = () => setRosterMenu(null)
+        return (
+          <ContextMenuSurface
+            point={{ x: rosterMenu.x, y: rosterMenu.y }}
+            ariaLabel="服务通知操作菜单"
+            onClose={closeMenu}
+            repositionKey={unread}
+            className="w-48 p-1"
+          >
+            <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+              服务通知
             </div>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openAgent(SERVICE_NOTICES_ID)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+            >
+              <Bell size={13} className="text-muted-foreground" />
+              <span>打开服务通知</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={unread === 0}
+              onClick={() => {
+                closeMenu()
+                void markAllNoticesReadFromMenu()
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover disabled:pointer-events-none disabled:opacity-45"
+            >
+              <CheckCheck size={13} className="text-muted-foreground" />
+              <span>全部标为已读</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void clearReadNoticesFromMenu()
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-destructive hover:bg-destructive/12"
+            >
+              <Trash2 size={13} />
+              <span>清空已读通知</span>
+            </button>
+          </ContextMenuSurface>
+        )
+      })()}
+
+      {rosterMenu?.kind === 'background' && (
+        <ContextMenuSurface
+          point={{ x: rosterMenu.x, y: rosterMenu.y }}
+          ariaLabel="消息列表操作菜单"
+          onClose={() => setRosterMenu(null)}
+          className="w-48 p-1"
+        >
+          <div className="truncate px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+            消息列表
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRosterMenu(null)
+              openAgentCreator()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+          >
+            <Plus size={13} className="text-muted-foreground" />
+            <span>创建智能体…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRosterMenu(null)
+              openGroupCreator('local_chat')
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+          >
+            <Users size={13} className="text-muted-foreground" />
+            <span>新建本地群聊…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRosterMenu(null)
+              openGroupCreator('mesh_e2ee')
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+          >
+            <Lock size={13} className="text-muted-foreground" />
+            <span>新建端到端群…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRosterMenu(null)
+              setGroupJoinOpen(true)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+          >
+            <UserPlus size={13} className="text-muted-foreground" />
+            <span>加入群聊…</span>
+          </button>
+          <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRosterMenu(null)
+              void queryClient.invalidateQueries({ queryKey: ['agents'] })
+              void queryClient.invalidateQueries({ queryKey: ['groups'] })
+              void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+              void queryClient.invalidateQueries({ queryKey: ['previews'] })
+              flashRosterNotice('已刷新消息列表')
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-menu-hover"
+          >
+            <RefreshCw size={13} className="text-muted-foreground" />
+            <span>刷新列表</span>
+          </button>
+        </ContextMenuSurface>
+      )}
+
+      {renameTarget && (
+        <AgentRenameDialog
+          agent={renameTarget}
+          busy={renameAgentMutation.isPending}
+          error={rosterActionError}
+          onClose={() => {
+            setRenameTarget(null)
+            setRosterActionError('')
+          }}
+          onSubmit={(nickname) =>
+            renameAgentMutation.mutate({ agentId: renameTarget.id, nickname })
+          }
+        />
+      )}
+      {triggerTarget && (
+        <AgentTriggerDialog
+          agent={triggerTarget}
+          busy={triggerAgentMutation.isPending}
+          error={rosterActionError}
+          onClose={() => {
+            setTriggerTarget(null)
+            setRosterActionError('')
+          }}
+          onSubmit={(trigger) =>
+            triggerAgentMutation.mutate({ agentId: triggerTarget.id, trigger })
+          }
+        />
+      )}
+      {retireTarget && (
+        <AgentRetireDialog
+          agent={retireTarget}
+          busy={retireAgentMutation.isPending}
+          error={rosterActionError}
+          summary={retireSummary}
+          onClose={() => {
+            setRetireTarget(null)
+            setRetireSummary(null)
+            setRosterActionError('')
+          }}
+          onConfirm={(targetId) => retireAgentMutation.mutate(targetId)}
+        />
+      )}
+      {rosterNotice && (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-border-accent/90 bg-popover px-3.5 py-1.5 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
+        >
+          {rosterNotice}
+        </div>
+      )}
       <SlashHelpDialog
         open={slashHelpOpen}
         onOpenChange={setSlashHelpOpen}
@@ -6715,6 +7299,7 @@ function readWorkbenchTab(): RightWorkbenchTab {
       raw === 'files'
     )
       return raw
+    if (raw && isWorkbenchPluginTabId(raw)) return raw
     return 'process'
   } catch {
     return 'process'
@@ -6821,6 +7406,16 @@ type SlashPopupItem =
       title: string
       description: string
     }
+  | {
+      kind: 'plugin-command'
+      key: string
+      cmd: string
+      argHint?: string
+      title: string
+      description: string
+      pluginName: string
+      command: ResolvedPluginSlashCommand
+    }
 
 const Composer = forwardRef<
   ComposerHandle,
@@ -6877,6 +7472,18 @@ const Composer = forwardRef<
   ref,
 ) {
   const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const pluginsQuery = useQuery({
+    queryKey: ['plugins'],
+    queryFn: fetchPlugins,
+    staleTime: 20_000,
+    retry: false,
+  })
+  const installedPlugins = pluginsQuery.data?.plugins ?? []
+  const pluginComposerActions = useMemo(
+    () => collectPluginComposerActions(installedPlugins),
+    [installedPlugins],
+  )
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<PendingAttachment[]>([])
   const [uploading, setUploading] = useState(false)
@@ -7081,17 +7688,29 @@ const Composer = forwardRef<
           : `${entry.title} ${entry.description}`.toLowerCase().includes(needle),
       )
     }
-    return matchSlashCommands(draft).map((spec) => ({
-      kind: 'command',
-      key: `cmd:${spec.id}`,
-      cmd: spec.cmd,
-      argHint: spec.argHint,
-      title: spec.title,
-      description: spec.description,
-      shortcut: spec.shortcut,
-      commandId: spec.id,
-    }))
-  }, [agents, clients, draft, onSlashCommand])
+    return [
+      ...matchSlashCommands(draft).map((spec) => ({
+        kind: 'command' as const,
+        key: `cmd:${spec.id}`,
+        cmd: spec.cmd,
+        argHint: spec.argHint,
+        title: spec.title,
+        description: spec.description,
+        shortcut: spec.shortcut,
+        commandId: spec.id,
+      })),
+      ...matchPluginSlashCommands(installedPlugins, draft).map((pc) => ({
+        kind: 'plugin-command' as const,
+        key: `plugin-slash:${pc.key}`,
+        cmd: pc.cmd,
+        argHint: pc.argHint,
+        title: pc.title,
+        description: pc.description,
+        pluginName: pc.pluginName,
+        command: pc,
+      })),
+    ]
+  }, [agents, clients, draft, installedPlugins, onSlashCommand])
 
   const slashPopupOpen = ready && !uploading && !slashDismissed && slashPopupItems.length > 0
 
@@ -7106,7 +7725,40 @@ const Composer = forwardRef<
     activeEl?.scrollIntoView({ block: 'nearest' })
   }, [slashIndex, slashPopupOpen])
 
+  function runPluginSlashCommand(command: ResolvedPluginSlashCommand, arg: string) {
+    setDraft('')
+    setSlashDismissed(false)
+    onError?.('')
+    void executePluginAction(command.pluginId, command.action, {
+      navigate: (opts) => navigate(opts as never),
+      plugins: installedPlugins,
+      args: arg,
+      onSendPrompt: (text) => {
+        if (busy) onEnqueue(text)
+        else onSend(text)
+      },
+      onInsertPrompt: (text) => {
+        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
+        requestAnimationFrame(() => draftRef.current?.focus())
+      },
+    }).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : '执行插件斜杠命令失败'
+      onError?.(msg)
+      dispatchPluginToast(msg, 'error')
+    })
+  }
+
   function runSlashPopupItem(item: SlashPopupItem) {
+    if (item.kind === 'plugin-command') {
+      if (item.argHint) {
+        setDraft(`${item.cmd} `)
+        requestAnimationFrame(() => draftRef.current?.focus())
+        return
+      }
+      runPluginSlashCommand(item.command, '')
+      requestAnimationFrame(() => draftRef.current?.focus())
+      return
+    }
     if (!onSlashCommand) return
     setDraft('')
     setSlashDismissed(false)
@@ -7124,7 +7776,7 @@ const Composer = forwardRef<
   }
 
   function autocompleteSlashItem(item: SlashPopupItem) {
-    if (item.kind === 'command') {
+    if (item.kind === 'command' || item.kind === 'plugin-command') {
       setDraft(item.argHint ? `${item.cmd} ` : item.cmd)
     } else if (item.kind === 'agent') {
       setDraft(`/agent ${item.agent.id}`)
@@ -7135,6 +7787,24 @@ const Composer = forwardRef<
     }
     requestAnimationFrame(() => draftRef.current?.focus())
   }
+
+  useEffect(() => {
+    const onPluginCompose = (event: Event) => {
+      if (!ready) return
+      const detail = (event as CustomEvent<{ mode?: string; text?: string }>).detail
+      const text = typeof detail?.text === 'string' ? detail.text.trim() : ''
+      if (!text) return
+      if (detail?.mode === 'send') {
+        if (busy) onEnqueue(text)
+        else onSend(text)
+      } else {
+        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
+        requestAnimationFrame(() => draftRef.current?.focus())
+      }
+    }
+    window.addEventListener(PLUGIN_CHAT_COMPOSE_EVENT, onPluginCompose)
+    return () => window.removeEventListener(PLUGIN_CHAT_COMPOSE_EVENT, onPluginCompose)
+  }, [busy, onEnqueue, onSend, ready])
 
   useEffect(() => {
     alive.current = true
@@ -7336,6 +8006,11 @@ const Composer = forwardRef<
         return
       }
       if (parsed.kind === 'unknown') {
+        const pluginSlash = parsePluginSlashInput(installedPlugins, draft)
+        if (pluginSlash) {
+          runPluginSlashCommand(pluginSlash.command, pluginSlash.arg)
+          return
+        }
         onError?.(
           `未识别的命令 ${parsed.rawCmd}，输入 /help 查看全部命令，或以 // 开头发送普通文本`,
         )
@@ -7421,7 +8096,7 @@ const Composer = forwardRef<
           </ul>
         )}
         <div
-          className="composer-shell relative rounded-xl border border-border-accent bg-card px-3.5 pt-3 pb-2 transition-colors focus-within:border-muted-foreground/45"
+          className="composer-shell relative rounded-2xl border border-border-accent/90 bg-card px-4 pt-3 pb-2.5 shadow-[var(--shadow-card)] transition-all duration-150 focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:focus-within:border-brand-bright/45 dark:focus-within:ring-brand-bright/14"
           onPaste={(event) => {
             lastPasteAtRef.current = Date.now()
             if (!ready || uploading) return
@@ -7445,7 +8120,7 @@ const Composer = forwardRef<
           <div
             role="listbox"
             aria-label="斜杠快捷命令"
-            className="absolute inset-x-0 bottom-full z-30 mb-1.5 overflow-hidden rounded-xl border border-border-accent bg-popover text-popover-foreground shadow-xl shadow-black/35"
+            className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-2xl border border-border-accent/90 bg-popover/95 text-popover-foreground shadow-[var(--shadow-popover)] backdrop-blur-xl"
           >
             <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
               <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
@@ -7507,6 +8182,24 @@ const Composer = forwardRef<
                             {item.shortcut}
                           </kbd>
                         ) : null}
+                      </>
+                    ) : item.kind === 'plugin-command' ? (
+                      <>
+                        <span className="min-w-28 shrink-0 font-mono text-xs font-medium text-brand dark:text-brand-bright">
+                          {item.cmd}
+                          {item.argHint ? (
+                            <span className="ms-1 font-normal text-[10.5px] text-muted-foreground">
+                              {item.argHint}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                          <span className="me-1.5 text-foreground/90">{item.title}</span>
+                          <span className="hidden sm:inline">· {item.description}</span>
+                        </span>
+                        <span className="shrink-0 rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:text-brand-bright">
+                          {item.pluginName}
+                        </span>
                       </>
                     ) : (
                       <>
@@ -7645,6 +8338,53 @@ const Composer = forwardRef<
           >
             {shooting ? <Loader2 size={15} strokeWidth={1.5} className="animate-spin" /> : <Scan size={15} strokeWidth={1.5} />}
           </button>
+          {pluginComposerActions.map((ca) => (
+            <button
+              key={`composer-plugin:${ca.key}`}
+              type="button"
+              disabled={!ready || uploading}
+              title={ca.title}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+              onClick={() => {
+                const run = ca.action
+                  ? executePluginAction(ca.pluginId, ca.action, {
+                      navigate: (opts) => navigate(opts as never),
+                      plugins: installedPlugins,
+                      onSendPrompt: (text) => {
+                        if (busy) onEnqueue(text)
+                        else onSend(text)
+                      },
+                      onInsertPrompt: (text) => {
+                        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
+                        requestAnimationFrame(() => draftRef.current?.focus())
+                      },
+                    })
+                  : ca.command
+                    ? executePluginCommandById(ca.pluginId, ca.command, {
+                        navigate: (opts) => navigate(opts as never),
+                        plugins: installedPlugins,
+                        onSendPrompt: (text) => {
+                          if (busy) onEnqueue(text)
+                          else onSend(text)
+                        },
+                        onInsertPrompt: (text) => {
+                          setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
+                          requestAnimationFrame(() => draftRef.current?.focus())
+                        },
+                      })
+                    : Promise.resolve()
+                void run.catch((err: unknown) => {
+                  dispatchPluginToast(
+                    err instanceof Error ? err.message : '执行插件操作失败',
+                    'error',
+                  )
+                })
+              }}
+            >
+              <Puzzle size={13} strokeWidth={1.6} className="shrink-0 text-brand dark:text-brand-bright" />
+              <span className="hidden sm:inline">{ca.label}</span>
+            </button>
+          ))}
           <button
             type="button"
             aria-label="选择模型与引擎"
@@ -9360,20 +10100,43 @@ function MenuSelect({
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLSpanElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [box, setBox] = useState<{ left: number; bottom: number; minWidth: number; maxWidth: number; maxHeight: number } | null>(null)
+  const [box, setBox] = useState<{
+    left: number
+    top?: number
+    bottom?: number
+    minWidth: number
+    maxWidth: number
+    maxHeight: number
+  } | null>(null)
 
   const place = () => {
     const node = rootRef.current
     if (!node) return
     const rect = node.getBoundingClientRect()
     const gap = 6
-    setBox({
-      left: Math.max(8, rect.left),
-      bottom: window.innerHeight - rect.top + gap,
-      minWidth: Math.max(rect.width, 196),
-      maxWidth: Math.max(196, Math.min(360, window.innerWidth - Math.max(8, rect.left) - 8)),
-      maxHeight: Math.max(160, Math.min(320, rect.top - gap - 8)),
-    })
+    const minWidth = Math.min(Math.max(rect.width, 196), window.innerWidth - 16)
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - minWidth - 8))
+    const maxWidth = Math.max(minWidth, Math.min(360, window.innerWidth - left - 8))
+    const spaceAbove = rect.top - gap - 8
+    const spaceBelow = window.innerHeight - rect.bottom - gap - 8
+    const openBelow = spaceAbove < 180 && spaceBelow > spaceAbove
+    if (openBelow) {
+      setBox({
+        left,
+        top: rect.bottom + gap,
+        minWidth,
+        maxWidth,
+        maxHeight: Math.max(140, Math.min(320, spaceBelow)),
+      })
+    } else {
+      setBox({
+        left,
+        bottom: window.innerHeight - rect.top + gap,
+        minWidth,
+        maxWidth,
+        maxHeight: Math.max(140, Math.min(320, spaceAbove)),
+      })
+    }
   }
 
   useEffect(() => {
@@ -9432,10 +10195,12 @@ function MenuSelect({
             ref={menuRef}
             role="listbox"
             aria-label={label}
-            className="native-menu fixed z-50 overflow-y-auto rounded-xl border border-border-accent bg-popover p-1 text-xs text-popover-foreground shadow-xl shadow-black/45"
+            data-native-overlay="menu"
+            onContextMenu={(event) => event.preventDefault()}
+            className="native-menu fixed z-50 overflow-y-auto rounded-xl border border-border-accent bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-popover)]"
             style={{
               left: box.left,
-              bottom: box.bottom,
+              ...(box.top !== undefined ? { top: box.top } : { bottom: box.bottom }),
               minWidth: box.minWidth,
               maxWidth: box.maxWidth,
               maxHeight: box.maxHeight,
@@ -9972,7 +10737,7 @@ function MineBubble({ text, source }: { text: string; source?: string }) {
   return (
     <div className="flex min-w-0 w-full justify-end">
       <div className="group/mine relative flex min-w-0 max-w-[min(88%,42rem)] flex-col items-end">
-        <div className="w-fit max-w-full rounded-[14px] border border-user-bubble-border bg-user-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.55] text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.02)] dark:shadow-none">
+        <div className="w-fit max-w-full rounded-[16px] rounded-tr-[5px] border border-user-bubble-border bg-user-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.58] text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
           <div className={overflowing && !expanded ? 'relative max-h-[220px] overflow-hidden' : ''}>
             <div ref={bodyRef}>
               <MessageBody text={text} mine />
@@ -10102,7 +10867,8 @@ function TurnFooter({
           {menuOpen && (
             <div
               data-native-overlay="fork-menu"
-              className="absolute bottom-full start-0 z-30 mb-1 min-w-36 rounded-xl border border-border-accent bg-popover p-1 text-popover-foreground shadow-xl shadow-black/45"
+              onContextMenu={(event) => event.preventDefault()}
+              className="absolute bottom-full start-0 z-30 mb-1 min-w-36 rounded-xl border border-border-accent bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
             >
               <button
                 type="button"

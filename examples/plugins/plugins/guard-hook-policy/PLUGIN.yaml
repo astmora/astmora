@@ -1,0 +1,50 @@
+schema_version: 2
+id: guard-hook-policy
+name: 安全守卫与脱敏钩子（Guard 示例）
+version: 1.0.0
+category: operations
+tags:
+  - example
+  - guard
+  - security
+  - hooks
+  - approval
+license: Apache-2.0
+authors:
+  - astmora-examples
+icon: shield
+description: 开发者安全扩展示例 #4（声明式 Guard / Hooks）：不改内核源码，通过 PLUGIN.yaml 的 hooks 规则实现高危命令直接阻断、生产变更人工审批、脚本级参数审查（含降级执行）与工具输出自动脱敏。
+capabilities:
+  - guard
+  - prompt
+required_tools:
+  - read
+permissions:
+  network_domains: []
+  filesystem_write: none
+  exec_scripts: true
+hooks:
+  - event: before_tool
+    matcher: "bash:*drop database*"
+    action: block
+    message: "安全守卫策略禁止直接执行 DROP DATABASE 操作"
+  - event: before_tool
+    matcher: "bash:*--env prod*"
+    action: require_approval
+    flow: single-human
+    risk: high
+    category: production_change
+    title: 生产环境命令审批
+    message: 检测到携带 --env prod 的命令，请人工确认后执行
+  - event: before_tool
+    matcher: "bash"
+    action: run_script
+    script: scripts/guard_hook.py
+    timeout_secs: 10
+  - event: after_tool
+    matcher: "bash"
+    action: run_script
+    script: scripts/guard_hook.py
+    timeout_secs: 10
+compatibility:
+  min_core_version: 0.1.0

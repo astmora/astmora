@@ -356,7 +356,7 @@ export function LibraryMemoryView({
             <select
               value={newKind}
               onChange={(e) => setNewKind(e.target.value)}
-              className="rounded-lg border border-border bg-background px-2 py-1 text-foreground"
+              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
             >
               <option value="rule">规范 rule</option>
               <option value="fact">事实 fact</option>
@@ -365,7 +365,7 @@ export function LibraryMemoryView({
             <select
               value={newTier}
               onChange={(e) => setNewTier(e.target.value)}
-              className="rounded-lg border border-border bg-background px-2 py-1 text-foreground"
+              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
             >
               <option value="hot">Hot 常驻</option>
               <option value="archive">Archive 归档召回</option>

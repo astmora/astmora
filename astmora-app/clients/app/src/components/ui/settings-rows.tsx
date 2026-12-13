@@ -19,8 +19,8 @@ export function SectionHeading({
   return (
     <div className={cn('flex items-start justify-between gap-3', className)}>
       <div className="min-w-0 space-y-0.5">
-        <h2 className="text-sm font-medium text-foreground">{title}</h2>
-        {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
+        <h2 className="text-[13.5px] font-semibold tracking-tight text-foreground">{title}</h2>
+        {description ? <p className="text-xs leading-relaxed text-muted-foreground">{description}</p> : null}
       </div>
       {action ? <div className="shrink-0">{action}</div> : null}
     </div>
@@ -46,7 +46,7 @@ export function SettingsGroup({
   return (
     <section className={cn('space-y-3', className)} aria-label={label ?? title}>
       {title ? <SectionHeading title={title} description={description} action={action} /> : null}
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+      <div className="divide-y divide-border/80 overflow-hidden rounded-2xl border border-border/90 bg-card shadow-[var(--shadow-card)]">
         {children}
       </div>
     </section>
@@ -68,10 +68,10 @@ export function SettingsRow({
   className?: string
 }) {
   return (
-    <div className={cn('px-4 py-3', className)}>
+    <div className={cn('px-4 py-3.5', className)}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="text-sm font-normal text-foreground">{title}</div>
+          <div className="text-[13.5px] font-medium text-foreground">{title}</div>
           {description ? (
             <div className="text-xs leading-relaxed text-muted-foreground">{description}</div>
           ) : null}
@@ -105,13 +105,13 @@ export function SettingsListRow({
     <>
       <div className="flex min-w-0 items-center gap-3">
         {icon ? (
-          <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-background text-foreground">
+          <span className="inline-flex size-8.5 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-muted/60 text-foreground/85 transition-colors group-hover:border-brand/30 group-hover:bg-brand/10 group-hover:text-brand dark:group-hover:text-brand-bright">
             {icon}
           </span>
         ) : null}
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <p className="truncate text-sm font-medium text-foreground">{title}</p>
+            <p className="truncate text-[13.5px] font-medium text-foreground">{title}</p>
             {badge}
           </div>
           {description ? (
@@ -119,12 +119,16 @@ export function SettingsListRow({
           ) : null}
         </div>
       </div>
-      <ChevronRight size={16} className="shrink-0 text-muted-foreground" aria-hidden />
+      <ChevronRight
+        size={16}
+        className="shrink-0 text-muted-foreground/80 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground"
+        aria-hidden
+      />
     </>
   )
 
   const rowClass = cn(
-    'flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-muted/45',
+    'group flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-muted/50',
     className,
   )
 
@@ -152,6 +156,13 @@ export function SettingsCard({
   className?: string
 }) {
   return (
-    <div className={cn('rounded-xl border border-border bg-card p-4', className)}>{children}</div>
+    <div
+      className={cn(
+        'rounded-2xl border border-border/90 bg-card p-4 shadow-[var(--shadow-card)]',
+        className,
+      )}
+    >
+      {children}
+    </div>
   )
 }

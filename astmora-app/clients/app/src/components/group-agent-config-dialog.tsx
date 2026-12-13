@@ -371,7 +371,7 @@ export function GroupAgentConfigDialog({
                   <select
                     value={selectedMemberNodeId}
                     onChange={(e) => setSelectedMemberNodeId(e.target.value)}
-                    className="h-7 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px]"
+                    className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"
                   >
                     <option value="">选择指定人类成员/设备…</option>
                     {members.map((m) => (
@@ -405,7 +405,7 @@ export function GroupAgentConfigDialog({
                   <select
                     value={selectedAgentKey}
                     onChange={(e) => setSelectedAgentKey(e.target.value)}
-                    className="h-7 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px]"
+                    className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"
                   >
                     <option value="">选择订阅其他智能体…</option>
                     {otherAgents.map((a) => {

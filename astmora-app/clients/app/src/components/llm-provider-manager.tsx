@@ -398,7 +398,7 @@ export function LlmProviderManager() {
           <button
             type="button"
             onClick={() => openAddProvider()}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+            className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
           >
             <Plus size={12.5} strokeWidth={1.8} />
             <span>添加 API 渠道</span>
@@ -1000,7 +1000,7 @@ export function LlmProviderManager() {
                                   }
                                   className={`max-w-full truncate rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
                                     selected
-                                      ? 'border-foreground bg-foreground text-background'
+                                      ? 'border-brand/35 bg-brand/14 font-medium text-brand dark:border-brand-bright/35 dark:bg-brand/20 dark:text-brand-bright'
                                       : 'border-border-accent bg-muted/40 text-foreground hover:bg-muted'
                                   }`}
                                   title={modelId}
@@ -1029,7 +1029,7 @@ export function LlmProviderManager() {
               <button
                 type="submit"
                 disabled={saveProviderMutation.isPending || !provId.trim() || !provBaseUrl.trim()}
-                className="inline-flex h-8 items-center rounded-lg bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-40"
+                className="inline-flex h-8 items-center rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-40"
               >
                 {saveProviderMutation.isPending ? '保存中…' : '保存渠道'}
               </button>
@@ -1137,7 +1137,7 @@ export function LlmProviderManager() {
               <button
                 type="submit"
                 disabled={saveModelMutation.isPending || !routeId.trim() || !routeProviderId.trim()}
-                className="inline-flex h-8 items-center rounded-lg bg-foreground px-3 text-xs font-medium text-background hover:opacity-90 disabled:opacity-40"
+                className="inline-flex h-8 items-center rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs hover:bg-brand/90 disabled:opacity-40"
               >
                 {saveModelMutation.isPending ? '保存中…' : '保存模型'}
               </button>

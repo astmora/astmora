@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { ChevronDown, ChevronRight, FolderOpen, Globe, Layers, Monitor, MonitorPlay, Smartphone } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
 
 import { watchEvents } from '@/api'
-import { forgetClient, isMoraLinkClient, listClients, type WorkClient } from '@/client'
+import { forgetClient, listClients, type WorkClient } from '@/client'
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { openDesktop, readDesktopTarget, writeDesktopTarget, type DesktopKind, type DesktopTarget } from '@/desktop-link'
 import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import { cleanDisplayPath } from '@/lib/utils'
@@ -54,7 +54,7 @@ export function DeviceManager() {
   const inGroup = (kind: DeviceGroup) => all.filter((device) => deviceGroup(device) === kind)
   const web = partition(inGroup('web'))
   const phone = partition(inGroup('phone'))
-  const hands = (clients.data ?? []).filter((c) => !isMoraLinkClient(c)).slice().sort(byClient)
+  const hands = (clients.data ?? []).slice().sort(byClient)
   const handIds = new Set(hands.map((c) => c.id))
   const legacy = inGroup('computer')
     .filter((d) => !handIds.has(d.id))
@@ -310,6 +310,7 @@ function openRowMenu(
   const target = event.target as HTMLElement
   if (target.closest('input, textarea, button, a')) return
   event.preventDefault()
+  event.stopPropagation()
   setFlash('')
   setMenu({ id, name, address, os, x: event.clientX, y: event.clientY })
 }
@@ -642,8 +643,6 @@ function DesktopMenu({
   onClose: () => void
   onDone: (message: string) => void
 }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const [box, setBox] = useState({ left: menu.x, top: menu.y, ready: false })
   const registered = menu.address.trim()
   const os = menu.os === 'windows' || menu.os === 'linux' ? menu.os : ''
   const showTerminal = os !== 'windows'
@@ -654,34 +653,6 @@ function DesktopMenu({
   })
   const [pending, setPending] = useState<DesktopKind | ''>('')
   const [error, setError] = useState('')
-  const close = useCallback(() => onClose(), [onClose])
-  useLayoutEffect(() => {
-    const node = ref.current
-    if (!node) return
-    const rect = node.getBoundingClientRect()
-    setBox({
-      left: Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8)),
-      top: Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8)),
-      ready: true,
-    })
-  }, [menu.x, menu.y, error])
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close()
-    }
-    const onPointer = (event: PointerEvent) => {
-      if (ref.current?.contains(event.target as Node)) return
-      close()
-    }
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('resize', close)
-    window.addEventListener('pointerdown', onPointer)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', close)
-      window.removeEventListener('pointerdown', onPointer)
-    }
-  }, [close])
 
   const launch = async (kind: DesktopKind) => {
     if (pending) return
@@ -698,13 +669,14 @@ function DesktopMenu({
     }
   }
 
-  return createPortal(
-    <div
-      ref={ref}
-      role="menu"
-      aria-label={menu.name}
-      className="fixed z-50 w-64 rounded-xl border border-border-accent bg-popover p-2.5 text-popover-foreground shadow-xl shadow-black/45"
-      style={{ left: box.left, top: box.top, visibility: box.ready ? 'visible' : 'hidden' }}
+  return (
+    <ContextMenuSurface
+      point={{ x: menu.x, y: menu.y }}
+      ariaLabel={menu.name}
+      onClose={onClose}
+      repositionKey={error}
+      allowInternalInputContextMenu
+      className="w-64 p-2.5"
     >
       <p className="truncate px-1 pb-2 text-xs text-muted-foreground">{menu.name}</p>
       {registered ? (
@@ -759,7 +731,6 @@ function DesktopMenu({
           {pending === 'rdp' ? '正在打开 RDP…' : 'RDP'}
         </button>
       )}
-    </div>,
-    document.body,
+    </ContextMenuSurface>
   )
 }

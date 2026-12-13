@@ -19,6 +19,22 @@ export type VoiceOption = {
   description?: string
 }
 
+export type VoiceprintStatus = {
+  available: boolean
+  model: string | null
+  enrolled: boolean
+  enabled: boolean
+  threshold: number
+  profilesCount: number
+  profiles: Array<{
+    id: string
+    name: string
+    role: string
+    samples_count: number
+    total_speech_secs: number
+  }>
+}
+
 export type AudioServiceStatus = {
   configured: boolean
   available: boolean
@@ -29,6 +45,8 @@ export type AudioServiceStatus = {
     model: string | null
     endpointHost: string | null
     streaming: boolean | null
+    vad: string | null
+    voiceprint: VoiceprintStatus | null
     probeError: string | null
   }
   tts: {
@@ -37,6 +55,7 @@ export type AudioServiceStatus = {
     model: string | null
     voice: string | null
     endpointHost: string | null
+    streaming: boolean | null
     probeError: string | null
   }
 }
@@ -68,6 +87,8 @@ export type VoiceSessionSnapshot = {
   error: string
   asrConfigured: boolean
   ttsConfigured: boolean
+  voiceprintEnabled: boolean
+  voiceprintNotice: string
 }
 
 export async function fetchAudioStatus(probe = true): Promise<AudioServiceStatus> {
@@ -95,6 +116,30 @@ export async function fetchAudioStatus(probe = true): Promise<AudioServiceStatus
             ? body.endpoint_host
             : null,
       streaming: typeof asr.streaming === 'boolean' ? asr.streaming : null,
+      vad: typeof asr.vad === 'string' && asr.vad.trim() ? asr.vad.trim() : null,
+      voiceprint:
+        asr.voiceprint && typeof asr.voiceprint === 'object'
+          ? {
+              available: Boolean((asr.voiceprint as Record<string, unknown>).available),
+              model:
+                typeof (asr.voiceprint as Record<string, unknown>).model === 'string'
+                  ? ((asr.voiceprint as Record<string, unknown>).model as string)
+                  : null,
+              enrolled: Boolean((asr.voiceprint as Record<string, unknown>).enrolled),
+              enabled: Boolean((asr.voiceprint as Record<string, unknown>).enabled ?? true),
+              threshold:
+                typeof (asr.voiceprint as Record<string, unknown>).threshold === 'number'
+                  ? ((asr.voiceprint as Record<string, unknown>).threshold as number)
+                  : 0.58,
+              profilesCount:
+                typeof (asr.voiceprint as Record<string, unknown>).profiles_count === 'number'
+                  ? ((asr.voiceprint as Record<string, unknown>).profiles_count as number)
+                  : 0,
+              profiles: Array.isArray((asr.voiceprint as Record<string, unknown>).profiles)
+                ? ((asr.voiceprint as Record<string, unknown>).profiles as VoiceprintStatus['profiles'])
+                : [],
+            }
+          : null,
       probeError: typeof asr.probe_error === 'string' ? asr.probe_error : null,
     },
     tts: {
@@ -103,6 +148,7 @@ export async function fetchAudioStatus(probe = true): Promise<AudioServiceStatus
       model: typeof tts.model === 'string' ? tts.model : null,
       voice: typeof tts.voice === 'string' ? tts.voice : null,
       endpointHost: typeof tts.endpoint_host === 'string' ? tts.endpoint_host : null,
+      streaming: typeof tts.streaming === 'boolean' ? tts.streaming : null,
       probeError: typeof tts.probe_error === 'string' ? tts.probe_error : null,
     },
   }
@@ -217,6 +263,8 @@ export type VoiceSessionOptions = {
   voice?: string
   language?: string
   mode?: VoiceInteractionMode
+  continuousVad?: boolean
+  streamPcm?: boolean
   onUpdate: (snapshot: VoiceSessionSnapshot) => void
   onTurnCompleted?: () => void
 }
@@ -226,6 +274,8 @@ export class HubVoiceSessionClient {
   private ws: WebSocket | null = null
   private disposed = false
 
+  private serverVad = false
+  private lastReportedPlayback = false
   private state: VoiceCallState = 'connecting'
   private mode: VoiceInteractionMode
   private connected = false
@@ -243,6 +293,8 @@ export class HubVoiceSessionClient {
   private error = ''
   private asrConfigured = false
   private ttsConfigured = false
+  private voiceprintEnabled = true
+  private voiceprintNotice = ''
 
   // Capture resources
   private mediaStream: MediaStream | null = null
@@ -299,6 +351,8 @@ export class HubVoiceSessionClient {
       error: this.error,
       asrConfigured: this.asrConfigured,
       ttsConfigured: this.ttsConfigured,
+      voiceprintEnabled: this.voiceprintEnabled,
+      voiceprintNotice: this.voiceprintNotice,
     }
   }
 
@@ -386,6 +440,13 @@ export class HubVoiceSessionClient {
     this.emit()
   }
 
+  public setVoiceprintEnabled(enabled: boolean): void {
+    this.voiceprintEnabled = enabled
+    if (!enabled) this.voiceprintNotice = ''
+    this.sendJson({ type: 'set_config', voiceprint_enabled: enabled })
+    this.emit()
+  }
+
   public startManualTalk(): void {
     if (this.micMuted || !this.micActive) return
     this.ensurePlaybackContext()
@@ -445,7 +506,10 @@ export class HubVoiceSessionClient {
     params.set('session_id', this.opts.sessionId)
     if (this.voice) params.set('voice', this.voice)
     if (this.opts.language) params.set('language', this.opts.language)
-    params.set('tts_format', 'wav')
+    params.set('tts_format', this.opts.streamPcm ? 'pcm' : 'wav')
+    if (this.opts.continuousVad) {
+      params.set('continuous', 'true')
+    }
 
     const url = websocketUrl(`/api/voice/session?${params.toString()}`)
     const ws = new WebSocket(url)
@@ -511,10 +575,32 @@ export class HubVoiceSessionClient {
       case 'ready': {
         this.asrConfigured = Boolean(msg.asr_configured)
         this.ttsConfigured = Boolean(msg.tts_configured)
+        this.serverVad = msg.vad_mode === 'silero_server'
+        if (typeof msg.voiceprint_enabled === 'boolean') {
+          this.voiceprintEnabled = msg.voiceprint_enabled
+        }
         if (typeof msg.voice === 'string' && msg.voice.trim()) {
           this.voice = msg.voice.trim()
         }
         this.state = 'idle'
+        this.emit()
+        break
+      }
+      case 'config_updated': {
+        if (typeof msg.voiceprint_enabled === 'boolean') {
+          this.voiceprintEnabled = msg.voiceprint_enabled
+          this.emit()
+        }
+        break
+      }
+      case 'speaker_rejected': {
+        const score = typeof msg.score === 'number' ? msg.score : 0
+        const thr = typeof msg.threshold === 'number' ? msg.threshold : 0.58
+        this.partialUserText = ''
+        this.serverListening = false
+        this.vadSpeaking = false
+        this.manualRecording = false
+        this.voiceprintNotice = `已过滤非主人声音（相似度 ${score.toFixed(2)} < ${thr.toFixed(2)}）`
         this.emit()
         break
       }
@@ -550,6 +636,7 @@ export class HubVoiceSessionClient {
       case 'asr_final': {
         const text = typeof msg.text === 'string' ? msg.text.trim() : ''
         this.partialUserText = ''
+        this.voiceprintNotice = ''
         this.serverListening = false
         this.vadSpeaking = false
         this.manualRecording = false
@@ -799,14 +886,22 @@ export class HubVoiceSessionClient {
     }
 
     if (this.mode === 'manual') {
-      if (this.manualRecording && this.serverListening) {
+      if (this.manualRecording && (this.serverListening || this.serverVad)) {
         this.sendBinary(pcm)
       }
       this.emit()
       return
     }
 
-    // Hands-free VAD mode
+    // Server-side neural Silero VAD + Smart Turn full-duplex mode:
+    // Stream continuous 16kHz PCM directly; server handles speech onset, echo rejection, and barge-in.
+    if (this.serverVad) {
+      this.sendBinary(pcm)
+      this.emit()
+      return
+    }
+
+    // Fallback client RMS VAD mode
     const assistantBusy = this.state === 'speaking' || this.activeSources.size > 0
     if (assistantBusy) {
       // Allow natural barge-in when user speaks clearly over assistant playback
@@ -928,13 +1023,18 @@ export class HubVoiceSessionClient {
         const now = ctx.currentTime
         const startAt = Math.max(now + 0.015, this.nextPlayTime)
         this.nextPlayTime = startAt + audioBuffer.duration
+        const wasIdle = this.activeSources.size === 0
         this.activeSources.add(src)
+        if (wasIdle) {
+          this.reportAssistantPlayback(true)
+        }
         this.state = 'speaking'
         this.emit()
 
         src.onended = () => {
           this.activeSources.delete(src)
           if (this.activeSources.size === 0 && !this.disposed) {
+            this.reportAssistantPlayback(false)
             this.assistantLevel = 0
             if (this.serverTtsDoneForTurn.has(meta.turnId) && this.state === 'speaking') {
               this.state = 'idle'
@@ -947,6 +1047,14 @@ export class HubVoiceSessionClient {
       .catch(() => {
         // Ignore decode errors from cancelled/empty audio chunks
       })
+  }
+
+  private reportAssistantPlayback(speaking: boolean): void {
+    if (this.lastReportedPlayback === speaking) return
+    this.lastReportedPlayback = speaking
+    if (this.serverVad) {
+      this.sendJson({ type: 'assistant_playback', speaking })
+    }
   }
 
   private stopPlayback(): void {
@@ -963,6 +1071,7 @@ export class HubVoiceSessionClient {
       }
     }
     this.activeSources.clear()
+    this.reportAssistantPlayback(false)
     this.assistantLevel = 0
   }
 

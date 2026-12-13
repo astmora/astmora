@@ -766,9 +766,10 @@ export function LibraryDocEditor({
             className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs"
           >
             {/* Collection Pill */}
-            <label className="inline-flex h-6.5 items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-[11px] text-foreground/85 transition hover:border-border-accent">
+            <label className="inline-flex h-6.5 items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-[11px] text-foreground/85 transition hover:border-border-accent focus-within:border-brand/60 focus-within:ring-[3px] focus-within:ring-brand/15">
               <Folder className="size-3 shrink-0 text-[var(--brand-bright)]" />
               <select
+                data-select-variant="bare"
                 value={colId}
                 onChange={(e) => {
                   const nextCol = e.target.value
@@ -776,7 +777,7 @@ export function LibraryDocEditor({
                   if (docMeta?.id) void handlePatchMeta({ collection_id: nextCol })
                   else setDirty(true)
                 }}
-                className="cursor-pointer bg-transparent pr-1 text-[11px] font-medium text-foreground outline-none"
+                className="cursor-pointer bg-transparent text-[11px] font-medium text-foreground outline-none"
                 title="所属文档集合"
               >
                 {collections.map((c) => (
@@ -1174,7 +1175,7 @@ export function LibraryDocEditor({
                     onChange={(e) =>
                       setDistillKind(e.target.value as 'fact' | 'rule' | 'decision' | 'preference')
                     }
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-foreground"
+                    className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none"
                   >
                     <option value="fact">事实 fact</option>
                     <option value="rule">规范 rule</option>

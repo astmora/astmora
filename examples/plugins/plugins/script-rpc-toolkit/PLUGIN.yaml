@@ -1,0 +1,88 @@
+schema_version: 2
+id: script-rpc-toolkit
+name: 脚本 RPC 工具箱（按需后端示例）
+version: 1.0.0
+category: engineering
+tags:
+  - example
+  - rpc
+  - vault
+  - scripts
+license: Apache-2.0
+authors:
+  - astmora-examples
+icon: wrench
+description: 开发者进阶示例 #2（按需脚本后端）：无需常驻进程，通过 runtime.kind=script_rpc 暴露后端 RPC 方法，演示 Vault 加密凭据环境变量注入、独立插件数据目录读写、Cmd+K 直接调用 RPC 与沙箱前端 window.astmora.rpc.call()。
+capabilities:
+  - ui
+  - tools
+  - prompt
+required_tools:
+  - read
+  - bash
+permissions:
+  network_domains: []
+  filesystem_write: plugin_data_only
+  exec_scripts: true
+config_schema:
+  - key: tag_prefix
+    label: 片段标签前缀
+    field_type: text
+    required: false
+    secret: false
+    default_value: dev
+    placeholder: 例如 dev 或 team
+  - key: api_secret
+    label: 签名密钥（加密存入 Vault，可选）
+    field_type: secret
+    required: false
+    secret: true
+    placeholder: 留空则使用无密钥模式（绝不在界面回显明文）
+nav_entry:
+  url: ""
+  html_entry: ui/index.html
+  title: RPC 工具箱
+  icon: wrench
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  bridge_scopes:
+    - rpc
+    - chat:compose
+contributes:
+  commands:
+    - id: open-toolkit
+      title: 打开脚本 RPC 工具箱
+      category: 示例插件
+      action:
+        type: open_ui
+    - id: ping-backend
+      title: 测试脚本 RPC 连通性
+      category: 示例插件
+      description: 不打开页面，直接通过 Cmd+K 调用后端 scripts/rpc.py
+      action:
+        type: rpc
+        method: ping
+  slash_commands:
+    - name: toolkit
+      title: RPC 工具箱助手
+      description: 让智能体调用 script-rpc-toolkit 脚本生成哈希或管理代码片段
+      arg_hint: "<指令>"
+      action:
+        type: run_prompt
+        prompt: "请使用 script-rpc-toolkit 插件处理：{{args}}"
+  workbench_panels:
+    - id: rpc-panel
+      title: 工具箱
+      icon: wrench
+      html_entry: ui/index.html
+      default_width: 440
+      bridge_scopes:
+        - rpc
+        - chat:compose
+runtime:
+  kind: script_rpc
+  rpc_script: scripts/rpc.py
+  timeout_secs: 15
+compatibility:
+  min_core_version: 0.1.0
