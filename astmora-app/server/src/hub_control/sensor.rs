@@ -137,6 +137,33 @@ pub fn detect_unreachable_gateways(urls: Vec<String>) -> Vec<String> {
     unreachable_gateways
 }
 
+/// Freshness gate for incident-timeout driven re-dispatch (fb_23651d943837).
+///
+/// `TimedOut` is a terminal state with no resolution/dedup path, so the 24h counting window
+/// alone stays truthy forever and re-triggers the same-fingerprint self-heal directive as soon
+/// as the in-memory cooldown expires (or the process restarts and forgets it entirely).
+/// Only keep the counted `recent_incident_timeouts` when the LATEST timeout is still fresh
+/// (within `INCIDENT_TIMEOUT_FRESHNESS` of `now`); once incidents stop occurring the counter
+/// decays to zero and both the sensor health alert and the gatekeeper re-dispatch go quiet
+/// together. `latest_incident_timeout_*` display fields stay untouched so "when did the last
+/// one happen" remains answerable. Pure DB-derived state recomputed each scan, hence immune
+/// to process-restart cooldown amnesia.
+pub fn incident_timeout_counter_after_freshness_gate(
+    recent_incident_timeouts: usize,
+    latest_incident_timeout_dt: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> usize {
+    match latest_incident_timeout_dt {
+        Some(latest) => (now.signed_duration_since(latest) <= INCIDENT_TIMEOUT_FRESHNESS)
+            .then_some(recent_incident_timeouts)
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Max age of the latest incident timeout for its 24h window count to still count.
+const INCIDENT_TIMEOUT_FRESHNESS: chrono::Duration = chrono::Duration::hours(1);
+
 impl HubControlService {
     /// Pure read-only 0-Token scan across LLM health, Triad circuits, Router quota, dirty git
     /// debt, recent timeouts, and friction events (emits zero bus notices).
@@ -251,6 +278,14 @@ impl HubControlService {
                 }
             }
         }
+        // Freshness gate (fb_23651d943837): stale latest timeout (>1h without new incidents)
+        // zeroes the 24h counter so terminal TimedOut records cannot keep re-triggering
+        // self-heal re-dispatch on every cooldown expiry or process restart.
+        recent_incident_timeouts = incident_timeout_counter_after_freshness_gate(
+            recent_incident_timeouts,
+            latest_incident_timeout_dt,
+            now,
+        );
 
         let cutoff_6h = now - chrono::Duration::hours(6);
         let mut recent_friction_count = 0usize;
@@ -584,9 +619,10 @@ impl HubControlService {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_unreachable_gateways, is_system_introspection_session, probe_git_dirty_repos,
-        scan_workspace_project_repos,
+        detect_unreachable_gateways, incident_timeout_counter_after_freshness_gate,
+        is_system_introspection_session, probe_git_dirty_repos, scan_workspace_project_repos,
     };
+    use chrono::{Duration, Utc};
     use std::process::Command;
     use std::time::Instant;
     use tempfile::tempdir;
@@ -604,6 +640,51 @@ mod tests {
         let port = live.local_addr().unwrap().port();
         let empty = detect_unreachable_gateways(vec![format!("http://127.0.0.1:{port}/v1")]);
         assert!(empty.is_empty(), "live gateway must produce no alerts: {empty:?}");
+    }
+
+    #[test]
+    fn incident_timeout_counter_kept_when_latest_timeout_is_fresh() {
+        // fb_23651d943837: latest timeout 59min ago (within 1h) → 24h count retained.
+        let now = Utc::now();
+        assert_eq!(
+            incident_timeout_counter_after_freshness_gate(6, Some(now - Duration::minutes(59)), now),
+            6,
+            "fresh latest timeout must keep the recent_incident_timeouts count"
+        );
+    }
+
+    #[test]
+    fn incident_timeout_counter_zeroed_when_latest_timeout_is_stale() {
+        // Latest timeout 61min ago → stale → count zeroed despite 24h window still containing
+        // the records (terminal TimedOut rows must not keep re-arming re-dispatch forever).
+        let now = Utc::now();
+        assert_eq!(
+            incident_timeout_counter_after_freshness_gate(6, Some(now - Duration::minutes(61)), now),
+            0,
+            "stale latest timeout (>1h) must zero the count"
+        );
+    }
+
+    #[test]
+    fn incident_timeout_counter_exactly_on_freshness_boundary_is_kept() {
+        // Exactly 1h: signed_duration == 1h, `<=` boundary is inclusive → retained.
+        let now = Utc::now();
+        assert_eq!(
+            incident_timeout_counter_after_freshness_gate(3, Some(now - Duration::hours(1)), now),
+            3,
+            "boundary case (exactly 1h) must retain the count (inclusive <=)"
+        );
+    }
+
+    #[test]
+    fn incident_timeout_counter_zero_without_any_timeout() {
+        // Zero-timeout baseline: no latest timeout → gate yields 0 regardless of input.
+        let now = Utc::now();
+        assert_eq!(
+            incident_timeout_counter_after_freshness_gate(0, None, now),
+            0,
+            "no timeout at all must yield 0"
+        );
     }
 
     #[test]
