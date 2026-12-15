@@ -707,6 +707,68 @@ fn netlink_ipv4_policy_rule(
 /// `fwmark 0x0/0xffff` (any non-zero lower 16 bits fall through to `FR_ACT_UNREACHABLE`!).
 pub const LINUX_EXIT_BYPASS_SOCKET_MARK: u32 = 0x0020_0000;
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cap_eff_has_net_admin(status_text: &str) -> bool {
+    const CAP_NET_ADMIN_BIT: u32 = 12;
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("CapEff:") else {
+            continue;
+        };
+        let hex = rest.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if let Ok(bits) = u64::from_str_radix(hex, 16) {
+            return (bits & (1u64 << CAP_NET_ADMIN_BIT)) != 0;
+        }
+    }
+    false
+}
+
+/// Returns `true` if the current Linux process runs as root (`UID 0`) or carries effective
+/// `CAP_NET_ADMIN` (e.g. via `sudo setcap cap_net_admin+ep` or systemd `AmbientCapabilities`).
+#[cfg(target_os = "linux")]
+pub fn has_linux_cap_net_admin() -> bool {
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| parse_cap_eff_has_net_admin(&text))
+        .unwrap_or(false)
+}
+
+/// Detects whether the current Linux process is running on Android (either natively or inside a
+/// Root Debian/Ubuntu chroot where `/system/build.prop` and `ANDROID_ROOT` are absent).
+#[cfg(target_os = "linux")]
+pub fn detect_is_android_linux() -> bool {
+    let host_platform = std::env::var("ASTMORA_HOST_PLATFORM").ok();
+    let proc_version = std::fs::read_to_string("/proc/version").ok();
+    detect_is_android_from_signals(
+        std::path::Path::new("/system/build.prop").exists(),
+        std::env::var_os("ANDROID_ROOT").is_some(),
+        std::path::Path::new("/data/adb").exists(),
+        host_platform.as_deref(),
+        proc_version.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_is_android_from_signals(
+    has_build_prop: bool,
+    has_android_root_env: bool,
+    has_data_adb: bool,
+    host_platform_env: Option<&str>,
+    proc_version: Option<&str>,
+) -> bool {
+    if has_build_prop || has_android_root_env || has_data_adb {
+        return true;
+    }
+    if let Some(p) = host_platform_env {
+        let lc = p.trim().to_ascii_lowercase();
+        if lc == "android" || lc == "harmonyos" {
+            return true;
+        }
+    }
+    proc_version.is_some_and(|v| v.to_ascii_lowercase().contains("android"))
+}
+
 #[cfg(target_os = "linux")]
 const LINUX_EXIT_BYPASS_MARK_MASK: u32 = 0x0020_0000;
 #[cfg(target_os = "linux")]
@@ -718,11 +780,29 @@ const LINUX_EXIT_ANCHOR_MARK: u32 = 0xdead_beef;
 #[cfg(target_os = "linux")]
 const LINUX_EXIT_RULE_BYPASS_MARK_PRIO: u32 = 5010;
 #[cfg(target_os = "linux")]
-const LINUX_EXIT_RULE_DNS_UDP_PRIO: u32 = 5030;
+const LINUX_EXIT_RULE_IROH_SPORT_BASE_PRIO: u32 = 5012;
 #[cfg(target_os = "linux")]
-const LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO: u32 = 5040;
+const LINUX_EXIT_RULE_UNDERLAY_BASE_PRIO: u32 = 5020;
 #[cfg(target_os = "linux")]
-const LINUX_EXIT_RULE_APP_UID_PRIO: u32 = 5060;
+const LINUX_EXIT_RULE_DNS_UDP_PRIO: u32 = 5100;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_REMOTE_SUBNET_BASE_PRIO: u32 = 5110;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO: u32 = 5130;
+#[cfg(target_os = "linux")]
+const LINUX_EXIT_RULE_CATCH_ALL_PRIO: u32 = 5180;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+pub struct LinuxExitRoutingOptions {
+    pub local_bypass_cidrs: Vec<crate::bypass::Ipv4Cidr>,
+    pub bypass_lan: bool,
+    pub remote_subnet_cidrs: Vec<crate::bypass::Ipv4Cidr>,
+    pub underlay_bypass_ips: Vec<Ipv4Addr>,
+    pub iroh_udp_local_ports: Vec<u16>,
+    pub bypass_mark: u32,
+    pub is_android: bool,
+}
 
 #[cfg(target_os = "linux")]
 fn nl_append_rta(buf: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
@@ -736,6 +816,16 @@ fn nl_append_rta(buf: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
 
 #[cfg(target_os = "linux")]
 fn build_netlink_default_route_msg(add: bool, table: u8, oif_index: u32) -> Vec<u8> {
+    build_netlink_default_route_msg_for_family(add, libc::AF_INET as u8, table, oif_index)
+}
+
+#[cfg(target_os = "linux")]
+fn build_netlink_default_route_msg_for_family(
+    add: bool,
+    family: u8,
+    table: u8,
+    oif_index: u32,
+) -> Vec<u8> {
     const RTM_NEWROUTE: u16 = 24;
     const RTM_DELROUTE: u16 = 25;
     const NLM_F_REQUEST: u16 = 0x0001;
@@ -766,8 +856,8 @@ fn build_netlink_default_route_msg(add: bool, table: u8, oif_index: u32) -> Vec<
     buf.extend_from_slice(&0u32.to_ne_bytes()); // pid
 
     // rtmsg (12 bytes): family, dst_len=0, src_len=0, tos=0, table, protocol, scope, type, flags
-    buf.push(libc::AF_INET as u8);
-    buf.push(0); // dst_len = 0 (default 0.0.0.0/0)
+    buf.push(family);
+    buf.push(0); // dst_len = 0 (default 0.0.0.0/0 or ::/0)
     buf.push(0); // src_len
     buf.push(0); // tos
     buf.push(table);
@@ -782,6 +872,7 @@ fn build_netlink_default_route_msg(add: bool, table: u8, oif_index: u32) -> Vec<
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 struct NetlinkRuleSpec {
+    family: u8,
     dst_len: u8,
     table: u8,
     action: u8,
@@ -812,7 +903,7 @@ impl NetlinkRuleSpec {
         buf.extend_from_slice(&1u32.to_ne_bytes());
         buf.extend_from_slice(&0u32.to_ne_bytes());
 
-        buf.push(libc::AF_INET as u8);
+        buf.push(self.family);
         buf.push(self.dst_len);
         buf.push(0); // src_len
         buf.push(0); // tos
@@ -827,9 +918,9 @@ impl NetlinkRuleSpec {
 }
 
 #[cfg(target_os = "linux")]
-fn build_linux_exit_rule_specs(
-    local_bypass_cidrs: &[crate::bypass::Ipv4Cidr],
-    bypass_mark: u32,
+fn build_linux_exit_rule_specs_with_options(
+    opts: &LinuxExitRoutingOptions,
+    is_root: bool,
 ) -> Vec<NetlinkRuleSpec> {
     const RT_TABLE_MAIN: u8 = 254;
     const FR_ACT_TO_TBL: u8 = 1;
@@ -841,6 +932,7 @@ fn build_linux_exit_rule_specs(
     const FRA_FWMASK: u16 = 16;
     const FRA_UID_RANGE: u16 = 20;
     const FRA_IP_PROTO: u16 = 22;
+    const FRA_SPORT_RANGE: u16 = 23;
     const FRA_DPORT_RANGE: u16 = 24;
 
     let mut rules = Vec::new();
@@ -854,6 +946,7 @@ fn build_linux_exit_rule_specs(
         nl_append_rta(&mut attrs, FRA_FWMARK, &LINUX_EXIT_ANCHOR_MARK.to_ne_bytes());
         nl_append_rta(&mut attrs, FRA_FWMASK, &u32::MAX.to_ne_bytes());
         rules.push(NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
             dst_len: 0,
             table: RT_TABLE_MAIN,
             action: FR_ACT_TO_TBL,
@@ -870,7 +963,7 @@ fn build_linux_exit_rule_specs(
             FRA_PRIORITY,
             &LINUX_EXIT_RULE_BYPASS_MARK_PRIO.to_ne_bytes(),
         );
-        nl_append_rta(&mut attrs, FRA_FWMARK, &bypass_mark.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_FWMARK, &opts.bypass_mark.to_ne_bytes());
         nl_append_rta(
             &mut attrs,
             FRA_FWMASK,
@@ -878,6 +971,7 @@ fn build_linux_exit_rule_specs(
         );
         nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
         rules.push(NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
             dst_len: 0,
             table: 0,
             action: FR_ACT_GOTO,
@@ -885,8 +979,66 @@ fn build_linux_exit_rule_specs(
         });
     }
 
-    // 3. prio 5030: Intercept ALL unmarked IPv4 UDP/53 DNS queries (including Android `netd` UID 0)
-    //    into table 200 -> `astmora0` anti-pollution Split DNS (which also strips AAAA/HTTPS).
+    // 3. When running non-root with `CAP_NET_ADMIN`, UID isolation cannot separate `astmora`
+    //    underlay traffic from user apps. Exempt `iroh`'s bound UDP QUIC ports via `FRA_SPORT_RANGE`
+    //    (prio 5012..5019) and public Hub/Relay/Peer underlay IPs via `/32` (prio 5020..5083) so
+    //    the Mesh tunnel itself never loops back into `astmora0`.
+    if !is_root {
+        let mut ports: Vec<u16> = Vec::new();
+        for &p in &opts.iroh_udp_local_ports {
+            if p != 0 && !ports.contains(&p) {
+                ports.push(p);
+                if ports.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        for (idx, port) in ports.into_iter().enumerate() {
+            let prio = LINUX_EXIT_RULE_IROH_SPORT_BASE_PRIO + idx as u32;
+            let mut attrs = Vec::new();
+            nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_IP_PROTO, &[17u8]);
+            let mut sport = [0u8; 4];
+            sport[0..2].copy_from_slice(&port.to_ne_bytes());
+            sport[2..4].copy_from_slice(&port.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_SPORT_RANGE, &sport);
+            nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+            rules.push(NetlinkRuleSpec {
+                family: libc::AF_INET as u8,
+                dst_len: 0,
+                table: 0,
+                action: FR_ACT_GOTO,
+                attrs,
+            });
+        }
+
+        let mut underlay: Vec<Ipv4Addr> = Vec::new();
+        for &ip in &opts.underlay_bypass_ips {
+            if crate::bypass::is_routable_public_ipv4(ip) && !underlay.contains(&ip) {
+                underlay.push(ip);
+                if underlay.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        for (idx, ip) in underlay.into_iter().enumerate() {
+            let prio = LINUX_EXIT_RULE_UNDERLAY_BASE_PRIO + idx as u32;
+            let mut attrs = Vec::new();
+            nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_DST, &ip.octets());
+            nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+            rules.push(NetlinkRuleSpec {
+                family: libc::AF_INET as u8,
+                dst_len: 32,
+                table: 0,
+                action: FR_ACT_GOTO,
+                attrs,
+            });
+        }
+    }
+
+    // 4. prio 5100: Intercept ALL unmarked IPv4 UDP/53 DNS queries into table 200 -> `astmora0`
+    //    anti-pollution Split DNS (which also strips AAAA/HTTPS).
     {
         let mut attrs = Vec::new();
         nl_append_rta(
@@ -900,6 +1052,7 @@ fn build_linux_exit_rule_specs(
         dport[2..4].copy_from_slice(&53u16.to_ne_bytes());
         nl_append_rta(&mut attrs, FRA_DPORT_RANGE, &dport);
         rules.push(NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
             dst_len: 0,
             table: LINUX_EXIT_ROUTE_TABLE,
             action: FR_ACT_TO_TBL,
@@ -907,26 +1060,65 @@ fn build_linux_exit_rule_specs(
         });
     }
 
-    // 4. prio 5040+: Keep multicast, broadcast, link-local, and local physical LAN subnets on
-    //    the physical NIC directly (note: router DNS :53 was already matched at prio 5030).
+    // 5. prio 5110..5125: Remote advertised SD-WAN subnets route into `astmora0` BEFORE LAN bypass!
+    {
+        let mut seen_remote: Vec<(Ipv4Addr, u8)> = Vec::new();
+        for c in &opts.remote_subnet_cidrs {
+            let pair = (c.network, c.prefix_len);
+            if !seen_remote.contains(&pair) {
+                seen_remote.push(pair);
+                if seen_remote.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        for (idx, (net, prefix_len)) in seen_remote.into_iter().enumerate() {
+            let prio = LINUX_EXIT_RULE_REMOTE_SUBNET_BASE_PRIO + idx as u32;
+            let mut attrs = Vec::new();
+            nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_DST, &net.octets());
+            rules.push(NetlinkRuleSpec {
+                family: libc::AF_INET as u8,
+                dst_len: prefix_len,
+                table: LINUX_EXIT_ROUTE_TABLE,
+                action: FR_ACT_TO_TBL,
+                attrs,
+            });
+        }
+    }
+
+    // 6. prio 5130..5169: Keep multicast, broadcast, link-local, local physical LAN subnets, and
+    //    RFC1918 private LANs (when `bypass_lan`) on the physical NIC directly.
     let mut bypass_cidrs: Vec<(Ipv4Addr, u8)> = vec![
         (Ipv4Addr::new(224, 0, 0, 0), 4),
         (Ipv4Addr::new(255, 255, 255, 255), 32),
         (Ipv4Addr::new(169, 254, 0, 0), 16),
     ];
-    for c in local_bypass_cidrs.iter().take(16) {
+    for c in opts.local_bypass_cidrs.iter().take(16) {
         let pair = (c.network, c.prefix_len);
         if !bypass_cidrs.contains(&pair) {
             bypass_cidrs.push(pair);
         }
     }
-    for (idx, (net, prefix_len)) in bypass_cidrs.into_iter().enumerate() {
+    if opts.bypass_lan {
+        for pair in [
+            (Ipv4Addr::new(10, 0, 0, 0), 8),
+            (Ipv4Addr::new(172, 16, 0, 0), 12),
+            (Ipv4Addr::new(192, 168, 0, 0), 16),
+        ] {
+            if !bypass_cidrs.contains(&pair) {
+                bypass_cidrs.push(pair);
+            }
+        }
+    }
+    for (idx, (net, prefix_len)) in bypass_cidrs.into_iter().take(40).enumerate() {
         let prio = LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO + idx as u32;
         let mut attrs = Vec::new();
         nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
         nl_append_rta(&mut attrs, FRA_DST, &net.octets());
         nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
         rules.push(NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
             dst_len: prefix_len,
             table: 0,
             action: FR_ACT_GOTO,
@@ -934,21 +1126,25 @@ fn build_linux_exit_rule_specs(
         });
     }
 
-    // 5. prio 5060: Capture all Android apps & non-root user processes (UID 1000..=u32::MAX-1)
-    //    into table 200 -> `astmora0` (`smoltcp` smart-exit). UID 0 (`astmora-server` / iroh QUIC)
-    //    is excluded so the tunnel itself can never loop back into `astmora0`.
+    // 7. prio 5180: Capture remaining IPv4 traffic into table 200 -> `astmora0` (`smoltcp` smart-exit).
+    //    - Root / Android Root keeps `FRA_UID_RANGE 1000..=u32::MAX-1` so UID 0 (`astmora-server`) is isolated.
+    //    - Non-root desktop with `CAP_NET_ADMIN` captures all traffic (`from all`) since its own
+    //      underlay sockets are already exempted at prio 5010 / 5012..5019 / 5020..5083.
     {
         let mut attrs = Vec::new();
         nl_append_rta(
             &mut attrs,
             FRA_PRIORITY,
-            &LINUX_EXIT_RULE_APP_UID_PRIO.to_ne_bytes(),
+            &LINUX_EXIT_RULE_CATCH_ALL_PRIO.to_ne_bytes(),
         );
-        let mut uid_range = [0u8; 8];
-        uid_range[0..4].copy_from_slice(&1000u32.to_ne_bytes());
-        uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
-        nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        if is_root {
+            let mut uid_range = [0u8; 8];
+            uid_range[0..4].copy_from_slice(&1000u32.to_ne_bytes());
+            uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        }
         rules.push(NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
             dst_len: 0,
             table: LINUX_EXIT_ROUTE_TABLE,
             action: FR_ACT_TO_TBL,
@@ -957,6 +1153,167 @@ fn build_linux_exit_rule_specs(
     }
 
     rules
+}
+
+/// Companion `AF_INET6` Netlink policy rules for Root transparent exit mode.
+///
+/// On dual-stack cellular networks (e.g. China Mobile 5G/4G where `rmnet_data1` ONLY advertises
+/// IPv6 DNS servers like `2409:8057:2000::8`!), IPv4-only rules let all carrier DNS and IPv6
+/// app traffic bypass `astmora0` completely. These rules:
+/// 1. Redirect unmarked IPv6 UDP/53 queries (`netd`) into `table 200` -> `astmora0` Split-DNS.
+/// 2. Keep link-local (`fe80::/10`), multicast (`ff00::/8`), and `bypass_mark` untouched.
+/// 3. Return immediate `FR_ACT_UNREACHABLE` for user-app IPv6 sockets (UID >= 2000 on Android so
+///    `root=0`, `system=1000`, `clatd=1029`, `dns=1051`, `network_stack=1073` keep full IPv6
+///    underlay/464XLAT plumbing!) so apps fall back cleanly to IPv4 through `astmora0`.
+#[cfg(target_os = "linux")]
+fn build_linux_exit_ipv6_rule_specs(
+    opts: &LinuxExitRoutingOptions,
+    is_root: bool,
+) -> Vec<NetlinkRuleSpec> {
+    if !is_root {
+        return Vec::new();
+    }
+    const RT_TABLE_MAIN: u8 = 254;
+    const FR_ACT_TO_TBL: u8 = 1;
+    const FR_ACT_GOTO: u8 = 2;
+    const FR_ACT_UNREACHABLE: u8 = 6;
+    const FRA_DST: u16 = 1;
+    const FRA_GOTO: u16 = 4;
+    const FRA_PRIORITY: u16 = 6;
+    const FRA_FWMARK: u16 = 10;
+    const FRA_FWMASK: u16 = 16;
+    const FRA_UID_RANGE: u16 = 20;
+    const FRA_IP_PROTO: u16 = 22;
+    const FRA_DPORT_RANGE: u16 = 24;
+
+    let fam = libc::AF_INET6 as u8;
+    let mut rules = Vec::new();
+
+    // 1. Anchor at prio 5200 (installed FIRST, removed LAST).
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(&mut attrs, FRA_PRIORITY, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_FWMARK, &LINUX_EXIT_ANCHOR_MARK.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_FWMASK, &u32::MAX.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            family: fam,
+            dst_len: 0,
+            table: RT_TABLE_MAIN,
+            action: FR_ACT_TO_TBL,
+            attrs,
+        });
+    }
+
+    // 2. prio 5010: bypass_mark jumps past table 200 / unreachable.
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_BYPASS_MARK_PRIO.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_FWMARK, &opts.bypass_mark.to_ne_bytes());
+        nl_append_rta(
+            &mut attrs,
+            FRA_FWMASK,
+            &LINUX_EXIT_BYPASS_MARK_MASK.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            family: fam,
+            dst_len: 0,
+            table: 0,
+            action: FR_ACT_GOTO,
+            attrs,
+        });
+    }
+
+    // 3. prio 5100: Intercept IPv6 UDP/53 DNS into table 200 -> `astmora0` Split-DNS.
+    {
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_DNS_UDP_PRIO.to_ne_bytes(),
+        );
+        nl_append_rta(&mut attrs, FRA_IP_PROTO, &[17u8]);
+        let mut dport = [0u8; 4];
+        dport[0..2].copy_from_slice(&53u16.to_ne_bytes());
+        dport[2..4].copy_from_slice(&53u16.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_DPORT_RANGE, &dport);
+        rules.push(NetlinkRuleSpec {
+            family: fam,
+            dst_len: 0,
+            table: LINUX_EXIT_ROUTE_TABLE,
+            action: FR_ACT_TO_TBL,
+            attrs,
+        });
+    }
+
+    // 4. prio 5130..5131: Keep IPv6 link-local (fe80::/10) and multicast (ff00::/8) untouched.
+    let v6_bypass: [([u8; 16], u8); 2] = [
+        ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+        ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
+    ];
+    for (idx, (net, pfx)) in v6_bypass.into_iter().enumerate() {
+        let prio = LINUX_EXIT_RULE_BYPASS_CIDR_BASE_PRIO + idx as u32;
+        let mut attrs = Vec::new();
+        nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_DST, &net);
+        nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        rules.push(NetlinkRuleSpec {
+            family: fam,
+            dst_len: pfx,
+            table: 0,
+            action: FR_ACT_GOTO,
+            attrs,
+        });
+    }
+
+    // 5. prio 5180: Fast-fail app IPv6 connections with ENETUNREACH so apps immediately use IPv4
+    //    via `astmora0` instead of leaking or hanging on GFW-blocked IPv6.
+    //    On Android start at UID 2000 (shell + all apps >= 10000), preserving root(0), system(1000),
+    //    clatd(1029) for 464XLAT IPv6-only carriers, dns(1051), and network_stack(1073).
+    {
+        let start_uid: u32 = if opts.is_android { 2000 } else { 1000 };
+        let mut attrs = Vec::new();
+        nl_append_rta(
+            &mut attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_CATCH_ALL_PRIO.to_ne_bytes(),
+        );
+        let mut uid_range = [0u8; 8];
+        uid_range[0..4].copy_from_slice(&start_uid.to_ne_bytes());
+        uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
+        nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        rules.push(NetlinkRuleSpec {
+            family: fam,
+            dst_len: 0,
+            table: 0,
+            action: FR_ACT_UNREACHABLE,
+            attrs,
+        });
+    }
+
+    rules
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn build_linux_exit_rule_specs(
+    local_bypass_cidrs: &[crate::bypass::Ipv4Cidr],
+    bypass_mark: u32,
+) -> Vec<NetlinkRuleSpec> {
+    build_linux_exit_rule_specs_with_options(
+        &LinuxExitRoutingOptions {
+            local_bypass_cidrs: local_bypass_cidrs.to_vec(),
+            bypass_lan: false,
+            bypass_mark,
+            is_android: true,
+            ..Default::default()
+        },
+        true,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1029,6 +1386,9 @@ fn netlink_send_raw(msg: &[u8], add: bool) -> Result<(), std::io::Error> {
 pub struct LinuxExitRoutingGuard {
     oif_index: u32,
     rules: Vec<NetlinkRuleSpec>,
+    ipv6_rules: Vec<NetlinkRuleSpec>,
+    ipv6_route_installed: bool,
+    saved_all_rp_filter: Option<String>,
     active: bool,
 }
 
@@ -1039,10 +1399,38 @@ impl LinuxExitRoutingGuard {
         local_bypass_cidrs: &[crate::bypass::Ipv4Cidr],
         bypass_mark: u32,
     ) -> Result<Self, TunError> {
-        if unsafe { libc::geteuid() } != 0 {
-            return Err(TunError::PermissionDenied(
-                "Root 透明出口模式需要以 root (UID 0) 身份运行以隔离进程路由环路；非 root 环境请使用本地混合代理或 Android 系统 VPN 模式".to_owned(),
-            ));
+        let is_android = detect_is_android_linux();
+        Self::install_with_options(
+            if_name,
+            &LinuxExitRoutingOptions {
+                local_bypass_cidrs: local_bypass_cidrs.to_vec(),
+                bypass_lan: !is_android,
+                bypass_mark,
+                is_android,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn install_with_options(
+        if_name: &str,
+        opts: &LinuxExitRoutingOptions,
+    ) -> Result<Self, TunError> {
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if opts.is_android {
+            if !is_root {
+                return Err(TunError::PermissionDenied(
+                    "Root 透明出口模式需要以 root (UID 0) 身份运行以隔离进程路由环路；非 root 环境请使用 Android 系统 VPN 模式或本地混合代理".to_owned(),
+                ));
+            }
+        } else if !has_linux_cap_net_admin() {
+            let exe_hint = std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "astmora".to_owned());
+            return Err(TunError::PermissionDenied(format!(
+                "Linux 桌面端开启 TUN 透明出口需要 CAP_NET_ADMIN 权限（无需 root 运行），可执行一次：sudo setcap cap_net_admin+ep {exe_hint} 并重启服务；或直接使用免权限的「一键开启系统代理」"
+            )));
         }
         let c_name = std::ffi::CString::new(if_name.trim())
             .map_err(|_| TunError::Other("invalid TUN interface name".to_owned()))?;
@@ -1053,17 +1441,31 @@ impl LinuxExitRoutingGuard {
             )));
         }
 
-        // Disable strict reverse-path filtering on the TUN interface so smoltcp replies are never dropped.
+        // Disable strict reverse-path filtering on the TUN interface when privileged so `smoltcp`
+        // replies are never dropped as martians. Linux computes `max(all/rp_filter, <if>/rp_filter)`,
+        // so when `all/rp_filter` is strict (`1`), relax it to loose (`2`) and restore on teardown.
         let rp_path = format!("/proc/sys/net/ipv4/conf/{}/rp_filter", if_name.trim());
         let _ = std::fs::write(&rp_path, b"0\n");
+        let mut saved_all_rp_filter: Option<String> = None;
+        if is_root {
+            const ALL_RP_PATH: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
+            if let Ok(cur) = std::fs::read_to_string(ALL_RP_PATH) {
+                if cur.trim() == "1" && std::fs::write(ALL_RP_PATH, b"2\n").is_ok() {
+                    saved_all_rp_filter = Some(cur);
+                }
+            }
+        }
 
         // Install default route `0.0.0.0/0 dev <if_name> table 200`.
         let route_msg = build_netlink_default_route_msg(true, LINUX_EXIT_ROUTE_TABLE, oif_index);
         netlink_send_raw(&route_msg, true).map_err(|e| {
-            TunError::Other(format!("写入 Root 出口路由表 (table 200) 失败：{e}"))
+            if let Some(ref orig) = saved_all_rp_filter {
+                let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", orig);
+            }
+            TunError::Other(format!("写入透明出口路由表 (table 200) 失败：{e}"))
         })?;
 
-        let specs = build_linux_exit_rule_specs(local_bypass_cidrs, bypass_mark);
+        let specs = build_linux_exit_rule_specs_with_options(opts, is_root);
         let mut installed: Vec<NetlinkRuleSpec> = Vec::with_capacity(specs.len());
         for spec in specs {
             let msg = spec.to_msg(true);
@@ -1075,22 +1477,77 @@ impl LinuxExitRoutingGuard {
                 let del_route =
                     build_netlink_default_route_msg(false, LINUX_EXIT_ROUTE_TABLE, oif_index);
                 let _ = netlink_send_raw(&del_route, false);
+                if let Some(ref orig) = saved_all_rp_filter {
+                    let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", orig);
+                }
                 return Err(TunError::Other(format!(
-                    "写入 Root 策略路由规则失败：{err}"
+                    "写入透明出口策略路由规则失败：{err}"
                 )));
             }
             installed.push(spec);
         }
 
+        // Best-effort companion IPv6 policy rules in Root mode so dual-stack / IPv6-only cellular
+        // DNS (e.g. China Mobile 5G/4G `2409:8057:2000::8`) routes into `astmora0` Split-DNS and
+        // user-app IPv6 connections fast-fail cleanly onto IPv4 instead of leaking past `astmora0`.
+        let mut ipv6_installed: Vec<NetlinkRuleSpec> = Vec::new();
+        let mut ipv6_route_installed = false;
+        let v6_specs = build_linux_exit_ipv6_rule_specs(opts, is_root);
+        if !v6_specs.is_empty() {
+            let v6_disable_path =
+                format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", if_name.trim());
+            let _ = std::fs::write(&v6_disable_path, b"0\n");
+            let v6_route = build_netlink_default_route_msg_for_family(
+                true,
+                libc::AF_INET6 as u8,
+                LINUX_EXIT_ROUTE_TABLE,
+                oif_index,
+            );
+            if let Err(err) = netlink_send_raw(&v6_route, true) {
+                debug!(%err, interface = %if_name, "best-effort IPv6 table 200 default route skipped");
+            } else {
+                ipv6_route_installed = true;
+                let mut v6_failed = false;
+                for spec in v6_specs {
+                    if let Err(err) = netlink_send_raw(&spec.to_msg(true), true) {
+                        debug!(%err, "best-effort IPv6 transparent exit rule skipped; rolling back IPv6 rules");
+                        v6_failed = true;
+                        break;
+                    }
+                    ipv6_installed.push(spec);
+                }
+                if v6_failed {
+                    for prev in ipv6_installed.iter().rev() {
+                        let _ = netlink_send_raw(&prev.to_msg(false), false);
+                    }
+                    ipv6_installed.clear();
+                    let del_v6_route = build_netlink_default_route_msg_for_family(
+                        false,
+                        libc::AF_INET6 as u8,
+                        LINUX_EXIT_ROUTE_TABLE,
+                        oif_index,
+                    );
+                    let _ = netlink_send_raw(&del_v6_route, false);
+                    ipv6_route_installed = false;
+                }
+            }
+        }
+
         info!(
             interface = %if_name,
             oif_index,
+            is_root,
+            is_android = opts.is_android,
             rule_count = installed.len(),
-            "installed Linux Root transparent exit Netlink routing rules"
+            ipv6_rule_count = ipv6_installed.len(),
+            "installed Linux transparent exit Netlink routing rules"
         );
         Ok(Self {
             oif_index,
             rules: installed,
+            ipv6_rules: ipv6_installed,
+            ipv6_route_installed,
+            saved_all_rp_filter,
             active: true,
         })
     }
@@ -1100,6 +1557,20 @@ impl LinuxExitRoutingGuard {
             return;
         }
         self.active = false;
+        // Remove IPv6 companion rules in reverse order (children before anchor) + IPv6 route.
+        for spec in self.ipv6_rules.iter().rev() {
+            let _ = netlink_send_raw(&spec.to_msg(false), false);
+        }
+        if self.ipv6_route_installed {
+            let del_v6_route = build_netlink_default_route_msg_for_family(
+                false,
+                libc::AF_INET6 as u8,
+                LINUX_EXIT_ROUTE_TABLE,
+                self.oif_index,
+            );
+            let _ = netlink_send_raw(&del_v6_route, false);
+            self.ipv6_route_installed = false;
+        }
         // Remove child rules in reverse order before removing the prio 5200 anchor rule.
         for spec in self.rules.iter().rev() {
             let _ = netlink_send_raw(&spec.to_msg(false), false);
@@ -1107,6 +1578,9 @@ impl LinuxExitRoutingGuard {
         let del_route =
             build_netlink_default_route_msg(false, LINUX_EXIT_ROUTE_TABLE, self.oif_index);
         let _ = netlink_send_raw(&del_route, false);
+        if let Some(orig) = self.saved_all_rp_filter.take() {
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", orig);
+        }
         info!(
             oif_index = self.oif_index,
             "removed Linux Root transparent exit Netlink routing rules"
@@ -1610,6 +2084,477 @@ pub fn configure_windows_tun(
     Ok(())
 }
 
+/// Returns `true` when the current Windows process holds elevated administrator privileges.
+#[cfg(target_os = "windows")]
+pub fn is_windows_elevated() -> bool {
+    use std::ffi::{c_char, c_void};
+    type IsUserAnAdminFn = unsafe extern "system" fn() -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(path: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    let wide: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+    unsafe {
+        let module = LoadLibraryW(wide.as_ptr());
+        if module.is_null() {
+            return false;
+        }
+        let sym = GetProcAddress(module, b"IsUserAnAdmin\0".as_ptr().cast());
+        let elevated = if !sym.is_null() {
+            let func: IsUserAnAdminFn = std::mem::transmute(sym);
+            func() != 0
+        } else {
+            false
+        };
+        let _ = FreeLibrary(module);
+        elevated
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug, Default)]
+pub struct WindowsExitRoutingOptions {
+    pub bypass_lan: bool,
+    pub bypass_china_ips: bool,
+    pub exclude_cidrs: Vec<crate::bypass::Ipv4Cidr>,
+    pub remote_subnet_cidrs: Vec<crate::bypass::Ipv4Cidr>,
+    pub underlay_bypass_ips: Vec<Ipv4Addr>,
+}
+
+/// RAII guard for Windows Wintun transparent exit split routing (`0.0.0.0/1` + `128.0.0.0/1`),
+/// bypass routes (`LAN` / `geoip:cn` / underlay `/32` via physical gateway), and Split DNS
+/// (`100.100.100.53` / `100.100.100.54`). Restores all owned routes on teardown or `Drop`.
+#[cfg(target_os = "windows")]
+pub struct WindowsExitRoutingGuard {
+    tun_idx: u32,
+    phys_idx: u32,
+    owned_bypass_routes: Vec<crate::bypass::Ipv4Cidr>,
+    owned_subnet_routes: Vec<crate::bypass::Ipv4Cidr>,
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+mod win_exit_routes {
+    use super::*;
+    use crate::bypass::Ipv4Cidr;
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpForwardRow {
+        dw_forward_dest: u32,
+        dw_forward_mask: u32,
+        dw_forward_policy: u32,
+        dw_forward_next_hop: u32,
+        dw_forward_if_index: u32,
+        dw_forward_type: u32,
+        dw_forward_proto: u32,
+        dw_forward_age: u32,
+        dw_forward_next_hop_as: u32,
+        dw_forward_metric1: u32,
+        dw_forward_metric2: u32,
+        dw_forward_metric3: u32,
+        dw_forward_metric4: u32,
+        dw_forward_metric5: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIpForwardTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+        fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
+    }
+
+    pub(super) fn lookup_interface_index(alias: &str) -> Option<u32> {
+        let wide: Vec<u16> = alias.encode_utf16().chain(Some(0)).collect();
+        let mut luid = 0u64;
+        let rc = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
+        if rc != 0 {
+            return None;
+        }
+        let mut idx = 0u32;
+        let rc = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut idx) };
+        if rc == 0 && idx > 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn read_forward_rows() -> Result<Vec<MibIpForwardRow>, String> {
+        let mut size = 0u32;
+        unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 0) };
+        if size == 0 {
+            return Err("GetIpForwardTable 返回空表".to_owned());
+        }
+        let mut buf = vec![0u8; size as usize + 4096];
+        let mut cap = buf.len() as u32;
+        let rc = unsafe { GetIpForwardTable(buf.as_mut_ptr(), &mut cap, 0) };
+        if rc != 0 {
+            return Err(format!("GetIpForwardTable 失败: error={rc}"));
+        }
+        if buf.len() < 4 {
+            return Ok(Vec::new());
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = std::mem::size_of::<MibIpForwardRow>();
+        let max_count = (buf.len().saturating_sub(4)) / row_size;
+        let actual = count.min(max_count);
+        let ptr = unsafe { buf.as_ptr().add(4) as *const MibIpForwardRow };
+        let slice = unsafe { std::slice::from_raw_parts(ptr, actual) };
+        Ok(slice.to_vec())
+    }
+
+    fn dotted_ne(v: u32) -> String {
+        let b = v.to_ne_bytes();
+        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+    }
+
+    pub(super) fn discover_physical_gateway(tun_ifindex: u32) -> Result<(u32, String), String> {
+        let rows = read_forward_rows()?;
+        let best = rows
+            .iter()
+            .filter(|r| {
+                r.dw_forward_dest == 0
+                    && r.dw_forward_mask == 0
+                    && r.dw_forward_next_hop != 0
+                    && r.dw_forward_if_index != 0
+                    && r.dw_forward_if_index != tun_ifindex
+            })
+            .min_by_key(|r| (r.dw_forward_metric1, r.dw_forward_if_index))
+            .ok_or_else(|| "Windows 未检测到可用的物理默认网卡网关".to_owned())?;
+        Ok((best.dw_forward_if_index, dotted_ne(best.dw_forward_next_hop)))
+    }
+
+    pub(super) fn local_direct_subnets(tun_idx: u32) -> Vec<Ipv4Cidr> {
+        let Ok(rows) = read_forward_rows() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            if r.dw_forward_type != 3 || (tun_idx != 0 && r.dw_forward_if_index == tun_idx) {
+                continue;
+            }
+            let mask_host = u32::from_be_bytes(r.dw_forward_mask.to_ne_bytes());
+            let pfx = mask_host.leading_ones();
+            if !(8..=30).contains(&pfx) || mask_host != (u32::MAX << (32 - pfx)) {
+                continue;
+            }
+            let dest_host = u32::from_be_bytes(r.dw_forward_dest.to_ne_bytes());
+            let Ok(cidr) = Ipv4Cidr::new(Ipv4Addr::from(dest_host), pfx as u8) else {
+                continue;
+            };
+            let [a, b, _, _] = cidr.network.octets();
+            if a == 0
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 100 && (64..=127).contains(&b))
+                || a >= 224
+            {
+                continue;
+            }
+            if !out.contains(&cidr) {
+                out.push(cidr);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    pub(super) fn existing_route_cidrs() -> HashSet<Ipv4Cidr> {
+        let Ok(rows) = read_forward_rows() else {
+            return HashSet::new();
+        };
+        let mut out = HashSet::new();
+        for r in rows {
+            let mask_host = u32::from_be_bytes(r.dw_forward_mask.to_ne_bytes());
+            if mask_host == 0 {
+                continue;
+            }
+            let pfx = mask_host.leading_ones();
+            if !(2..=32).contains(&pfx) || mask_host != (u32::MAX << (32 - pfx)) {
+                continue;
+            }
+            let dest_host = u32::from_be_bytes(r.dw_forward_dest.to_ne_bytes());
+            if let Ok(c) = Ipv4Cidr::new(Ipv4Addr::from(dest_host), pfx as u8) {
+                out.insert(c);
+            }
+        }
+        out
+    }
+
+    pub(super) fn has_split_routes(tun_idx: u32) -> bool {
+        let Ok(rows) = read_forward_rows() else {
+            return false;
+        };
+        let mut has_low = false;
+        let mut has_high = false;
+        for r in rows {
+            if r.dw_forward_if_index != tun_idx {
+                continue;
+            }
+            let dest_host = u32::from_be_bytes(r.dw_forward_dest.to_ne_bytes());
+            let mask_host = u32::from_be_bytes(r.dw_forward_mask.to_ne_bytes());
+            if dest_host == 0 && mask_host == 0x8000_0000 {
+                has_low = true;
+            } else if dest_host == 0x8000_0000 && mask_host == 0x8000_0000 {
+                has_high = true;
+            }
+        }
+        has_low && has_high
+    }
+
+    pub(super) fn flush_dns_cache() {
+        let _ = Command::new("ipconfig")
+            .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    pub(super) fn run_netsh_script(script: &str) -> Result<(), String> {
+        if script.trim().is_empty() {
+            return Ok(());
+        }
+        let mut child = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 netsh 失败: {e}"))?;
+        let bytes = script.as_bytes().to_vec();
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("等待 netsh 失败: {e}"))?;
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        }
+    }
+
+    pub(super) fn install_script(tun_idx: u32) -> String {
+        format!(
+            "interface ipv4 set interface interface={tun_idx} metric=3 store=active\r\n\
+             interface ipv4 set dnsservers name={tun_idx} source=static address=100.100.100.53 register=none validate=no\r\n\
+             interface ipv4 add dnsservers name={tun_idx} address=100.100.100.54 index=2 validate=no\r\n\
+             interface ipv4 add route prefix=100.100.100.53/32 interface={tun_idx} metric=1 store=active\r\n\
+             interface ipv4 add route prefix=100.100.100.54/32 interface={tun_idx} metric=1 store=active\r\n\
+             interface ipv4 add route prefix=0.0.0.0/1 interface={tun_idx} metric=5 store=active\r\n\
+             interface ipv4 add route prefix=128.0.0.0/1 interface={tun_idx} metric=5 store=active\r\n"
+        )
+    }
+
+    pub(super) fn teardown_script(tun_idx: u32) -> String {
+        format!(
+            "interface ipv4 delete route prefix=0.0.0.0/1 interface={tun_idx} store=active\r\n\
+             interface ipv4 delete route prefix=128.0.0.0/1 interface={tun_idx} store=active\r\n\
+             interface ipv4 delete route prefix=100.100.100.53/32 interface={tun_idx} store=active\r\n\
+             interface ipv4 delete route prefix=100.100.100.54/32 interface={tun_idx} store=active\r\n\
+             interface ipv4 delete dnsservers name={tun_idx} address=all validate=no\r\n"
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsExitRoutingGuard {
+    pub fn install(if_name: &str, opts: &WindowsExitRoutingOptions) -> Result<Self, TunError> {
+        use crate::bypass::{geoip_cn_ipv4, is_routable_public_ipv4, Ipv4Cidr};
+        use std::collections::HashSet;
+
+        if !is_windows_elevated() {
+            return Err(TunError::PermissionDenied(
+                "Windows 桌面端开启 TUN 透明出口需要管理员权限（及 wintun.dll）；免管理员可直接使用「一键开启系统代理」或本地混合代理"
+                    .to_owned(),
+            ));
+        }
+
+        let tun_idx = win_exit_routes::lookup_interface_index(if_name.trim()).ok_or_else(|| {
+            TunError::Other(format!("找不到 Windows Wintun 虚拟网卡 `{if_name}`"))
+        })?;
+        let (phys_idx, phys_gw) = win_exit_routes::discover_physical_gateway(tun_idx)
+            .map_err(TunError::Other)?;
+
+        let privates: Vec<Ipv4Cidr> = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        ]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+
+        let mut desired_bypass: Vec<Ipv4Cidr> = Vec::new();
+        for &ip in &opts.underlay_bypass_ips {
+            if is_routable_public_ipv4(ip) {
+                desired_bypass.push(Ipv4Cidr::host(ip));
+            }
+        }
+        // Domestic DNS resolvers used directly by `exit_stack` Split DNS must bypass Wintun.
+        desired_bypass.push(Ipv4Cidr::host(Ipv4Addr::new(223, 5, 5, 5)));
+        desired_bypass.push(Ipv4Cidr::host(Ipv4Addr::new(119, 29, 29, 29)));
+        if opts.bypass_lan {
+            desired_bypass.extend(privates.iter().copied());
+        }
+        if opts.bypass_china_ips {
+            for &c in geoip_cn_ipv4() {
+                if c.prefix_len >= 2
+                    && (!opts.bypass_lan
+                        || !privates
+                            .iter()
+                            .any(|p| p.prefix_len <= c.prefix_len && p.contains(c.network)))
+                {
+                    desired_bypass.push(c);
+                }
+            }
+        }
+        for &c in &opts.exclude_cidrs {
+            if c.prefix_len >= 2 {
+                desired_bypass.push(c);
+            }
+        }
+        desired_bypass.sort_unstable();
+        desired_bypass.dedup();
+
+        let existing = win_exit_routes::existing_route_cidrs();
+        let mut bypass_script = String::new();
+        let mut to_create = Vec::new();
+        for r in desired_bypass {
+            if !existing.contains(&r) {
+                bypass_script.push_str(&format!(
+                    "interface ipv4 add route prefix={r} interface={phys_idx} nexthop={phys_gw} metric=1 store=active\r\n"
+                ));
+                to_create.push(r);
+            }
+        }
+        let _ = win_exit_routes::run_netsh_script(&bypass_script);
+        let after_bypass = win_exit_routes::existing_route_cidrs();
+        let owned_bypass_routes: Vec<Ipv4Cidr> = to_create
+            .into_iter()
+            .filter(|r| after_bypass.contains(r))
+            .collect();
+
+        let split_res =
+            win_exit_routes::run_netsh_script(&win_exit_routes::install_script(tun_idx));
+        if !win_exit_routes::has_split_routes(tun_idx) {
+            let _ = win_exit_routes::run_netsh_script(&win_exit_routes::teardown_script(tun_idx));
+            let mut rollback = String::new();
+            for r in &owned_bypass_routes {
+                rollback.push_str(&format!(
+                    "interface ipv4 delete route prefix={r} interface={phys_idx} store=active\r\n"
+                ));
+            }
+            let _ = win_exit_routes::run_netsh_script(&rollback);
+            win_exit_routes::flush_dns_cache();
+            let err_msg = match split_res {
+                Err(e) if !e.is_empty() => format!("安装 Windows TUN 出口路由失败: {e}"),
+                _ => format!("安装 Windows TUN 出口路由失败（网卡 index={tun_idx}）"),
+            };
+            return Err(TunError::Other(err_msg));
+        }
+
+        let local_subnets = win_exit_routes::local_direct_subnets(tun_idx);
+        let overlay = ASTMORA_MESH_VIRTUAL_NET_CIDR
+            .parse::<Ipv4Cidr>()
+            .ok();
+        let mut subnet_candidates: Vec<Ipv4Cidr> = Vec::new();
+        let mut seen: HashSet<Ipv4Cidr> = HashSet::new();
+        for &c in &opts.remote_subnet_cidrs {
+            if c.prefix_len < 8 || overlay.is_some_and(|ov| ov.overlaps(c)) {
+                continue;
+            }
+            if local_subnets.iter().any(|l| l.overlaps(c)) {
+                continue;
+            }
+            if seen.insert(c) {
+                subnet_candidates.push(c);
+            }
+        }
+        let mut subnet_script = String::new();
+        for r in &subnet_candidates {
+            subnet_script.push_str(&format!(
+                "interface ipv4 add route prefix={r} interface={tun_idx} metric=10 store=active\r\n"
+            ));
+        }
+        let _ = win_exit_routes::run_netsh_script(&subnet_script);
+        let after_subnets = win_exit_routes::existing_route_cidrs();
+        let owned_subnet_routes: Vec<Ipv4Cidr> = subnet_candidates
+            .into_iter()
+            .filter(|r| after_subnets.contains(r))
+            .collect();
+
+        win_exit_routes::flush_dns_cache();
+        info!(
+            interface = %if_name,
+            tun_idx,
+            phys_idx,
+            bypass_routes = owned_bypass_routes.len(),
+            subnet_routes = owned_subnet_routes.len(),
+            "installed Windows Wintun transparent exit split routes"
+        );
+        Ok(Self {
+            tun_idx,
+            phys_idx,
+            owned_bypass_routes,
+            owned_subnet_routes,
+            active: true,
+        })
+    }
+
+    pub fn teardown(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut script = win_exit_routes::teardown_script(self.tun_idx);
+        for r in self.owned_subnet_routes.drain(..) {
+            script.push_str(&format!(
+                "interface ipv4 delete route prefix={r} interface={} store=active\r\n",
+                self.tun_idx
+            ));
+        }
+        for r in self.owned_bypass_routes.drain(..) {
+            script.push_str(&format!(
+                "interface ipv4 delete route prefix={r} interface={} store=active\r\n",
+                self.phys_idx
+            ));
+        }
+        let _ = win_exit_routes::run_netsh_script(&script);
+        win_exit_routes::flush_dns_cache();
+        info!(
+            tun_idx = self.tun_idx,
+            "removed Windows Wintun transparent exit split routes"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsExitRoutingGuard {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 /// Opens and configures the native OS TUN interface (`astmora0` / `100.88.0.x/16`) on Linux or Windows.
 pub fn open_system_tun(
     if_name: &str,
@@ -1997,8 +2942,8 @@ fn spawn_connection_readers(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = stop_dg.changed() => {
-                    if *stop_dg.borrow() {
+                changed = stop_dg.changed() => {
+                    if changed.is_err() || *stop_dg.borrow() {
                         break;
                     }
                 }
@@ -2023,8 +2968,8 @@ fn spawn_connection_readers(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = stop_uni.changed() => {
-                    if *stop_uni.borrow() {
+                changed = stop_uni.changed() => {
+                    if changed.is_err() || *stop_uni.borrow() {
                         break;
                     }
                 }
@@ -2058,8 +3003,8 @@ async fn read_framed_uni_stream(
     let mut pkt_buf = vec![0u8; MAX_TUN_PACKET_BYTES];
     loop {
         let read_len = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
                 continue;
@@ -2117,8 +3062,8 @@ async fn run_tun_outbound_loop(shared: Arc<RouterShared>, mut stop_rx: watch::Re
     let mut buf = vec![0u8; MAX_TUN_PACKET_BYTES];
     loop {
         let n = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
                 continue;
@@ -2166,8 +3111,8 @@ async fn run_peer_tx_worker(
 ) {
     loop {
         let pkt = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
                 continue;
@@ -2414,6 +3359,112 @@ mod tests {
                 u32::from_ne_bytes([add_msg[0], add_msg[1], add_msg[2], add_msg[3]]) as usize,
                 add_msg.len()
             );
+        }
+    }
+
+    #[test]
+    fn cap_eff_parser_detects_cap_net_admin_bit_12() {
+        let without = "Name:\tastmora\nUid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n";
+        let with_net_admin = "Name:\tastmora\nCapInh:\t0000000000003000\nCapEff:\t0000000000001000\n";
+        let with_both = "CapEff:\t0000000000003000\n";
+        assert!(!parse_cap_eff_has_net_admin(without));
+        assert!(parse_cap_eff_has_net_admin(with_net_admin));
+        assert!(parse_cap_eff_has_net_admin(with_both));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netlink_desktop_cap_net_admin_exit_rules_build_cleanly() {
+        let opts = LinuxExitRoutingOptions {
+            local_bypass_cidrs: vec!["192.168.31.0/24".parse::<crate::bypass::Ipv4Cidr>().unwrap()],
+            bypass_lan: true,
+            remote_subnet_cidrs: vec!["10.20.0.0/24".parse::<crate::bypass::Ipv4Cidr>().unwrap()],
+            underlay_bypass_ips: vec![
+                Ipv4Addr::new(144, 225, 124, 184),
+                Ipv4Addr::new(192, 168, 31, 1), // private LAN IP ignored in underlay list
+            ],
+            iroh_udp_local_ports: vec![45678, 0, 45678],
+            bypass_mark: LINUX_EXIT_BYPASS_SOCKET_MARK,
+            is_android: false,
+        };
+        let specs = build_linux_exit_rule_specs_with_options(&opts, false);
+        // 1 anchor (5200)
+        // + 1 bypass mark (5010)
+        // + 1 iroh sport (5012, deduped + zero skipped)
+        // + 1 public underlay /32 (5020, private IP ignored)
+        // + 1 DNS UDP/53 (5100)
+        // + 1 remote subnet (5110)
+        // + 7 bypass CIDRs (multicast, bcast, link-local, 192.168.31.0/24, 10/8, 172.16/12, 192.168/16)
+        // + 1 wildcard catch-all (5180)
+        // = 14 rules
+        assert_eq!(specs.len(), 14);
+        assert_eq!(specs[0].table, 254); // anchor first
+        assert_eq!(specs[1].action, 2); // bypass mark goto anchor
+        assert_eq!(specs[2].action, 2); // iroh sport goto anchor
+        assert_eq!(specs[3].dst_len, 32); // underlay /32
+        assert_eq!(specs[4].table, LINUX_EXIT_ROUTE_TABLE); // DNS UDP/53
+        assert_eq!(specs[5].table, LINUX_EXIT_ROUTE_TABLE); // remote subnet BEFORE LAN bypass
+        assert_eq!(specs[5].dst_len, 24);
+        let last = specs.last().unwrap();
+        assert_eq!(last.table, LINUX_EXIT_ROUTE_TABLE);
+        assert_eq!(last.dst_len, 0);
+
+        for spec in &specs {
+            let add_msg = spec.to_msg(true);
+            assert_eq!(add_msg.len() % 4, 0);
+            assert_eq!(
+                u32::from_ne_bytes([add_msg[0], add_msg[1], add_msg[2], add_msg[3]]) as usize,
+                add_msg.len()
+            );
+        }
+    }
+
+    #[test]
+    fn android_chroot_detection_handles_missing_build_prop_and_env() {
+        assert!(!detect_is_android_from_signals(
+            false,
+            false,
+            false,
+            None,
+            Some("Linux version 6.8.0-generic (ubuntu)"),
+        ));
+        // Android Debian chroot strips ANDROID_ROOT and lacks /system/build.prop, but /proc/version has "android".
+        assert!(detect_is_android_from_signals(
+            false,
+            false,
+            false,
+            None,
+            Some("Linux version 5.10.269-android12-9-gki"),
+        ));
+        assert!(detect_is_android_from_signals(
+            false,
+            false,
+            false,
+            Some("android"),
+            None,
+        ));
+        assert!(detect_is_android_from_signals(false, false, true, None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netlink_root_ipv6_exit_rules_intercept_dns_and_preserve_android_system_uids() {
+        let opts = LinuxExitRoutingOptions {
+            bypass_mark: LINUX_EXIT_BYPASS_SOCKET_MARK,
+            is_android: true,
+            ..Default::default()
+        };
+        assert!(build_linux_exit_ipv6_rule_specs(&opts, false).is_empty());
+        let specs = build_linux_exit_ipv6_rule_specs(&opts, true);
+        // anchor + bypass_mark + UDP/53 + fe80::/10 + ff00::/8 + unreachable uidrange
+        assert_eq!(specs.len(), 6);
+        assert_eq!(specs[0].family, libc::AF_INET6 as u8);
+        assert_eq!(specs[2].table, LINUX_EXIT_ROUTE_TABLE); // IPv6 UDP/53 -> table 200
+        assert_eq!(specs.last().unwrap().action, 6); // FR_ACT_UNREACHABLE
+        for spec in &specs {
+            let msg = spec.to_msg(true);
+            assert_eq!(msg.len() % 4, 0);
+            assert_eq!(msg[16], libc::AF_INET6 as u8);
         }
     }
 }

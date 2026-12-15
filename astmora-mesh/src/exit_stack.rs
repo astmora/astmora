@@ -17,9 +17,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         Arc, RwLock as StdRwLock,
     },
     time::{Duration, Instant},
@@ -49,12 +49,21 @@ use tracing::{debug, info, warn};
 
 const DNS_CACHE_MAX_ENTRIES: usize = 2048;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_NXDOMAIN_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_SNOOP_MAX_ENTRIES: usize = 4096;
 const TCP_SOCK_RX_BUF_SIZE: usize = 131072;
 const TCP_SOCK_TX_BUF_SIZE: usize = 262144;
 const TCP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_CONCURRENT_DNS_TASKS: usize = 64;
 const MAX_CONCURRENT_TCP_FLOWS: usize = 192;
+
+/// Virtual non-routable DNS server IP (RFC 2544 benchmarking block, adjacent to `smoltcp` virtual
+/// gateway `198.18.0.1`) configured on Android `VpnService.Builder.addDnsServer(...)`.
+///
+/// Using a private virtual IP instead of `1.1.1.1`/`8.8.8.8` prevents Android 9+ default
+/// Opportunistic Private DNS (DoT TCP/853) and Android 13+ hardcoded DoH (`kDohProviders`) from
+/// silently bypassing `exit_stack`'s Split-DNS resolver.
+pub const VIRTUAL_VPN_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 
 const DIRECT_CN_DNS_PRIMARY: &str = "223.5.5.5:53";
 const DIRECT_CN_DNS_FALLBACK: &str = "119.29.29.29:53";
@@ -184,7 +193,7 @@ impl DnsState {
         }
     }
 
-    fn put_cached(&mut self, key: (String, u16), response: Vec<u8>) {
+    fn put_cached_with_ttl(&mut self, key: (String, u16), response: Vec<u8>, ttl: Duration) {
         if self.cache.len() >= DNS_CACHE_MAX_ENTRIES {
             let now = Instant::now();
             self.cache.retain(|_, v| v.expires_at > now);
@@ -196,7 +205,7 @@ impl DnsState {
             key,
             DnsCacheEntry {
                 response,
-                expires_at: Instant::now() + DNS_CACHE_TTL,
+                expires_at: Instant::now() + ttl,
             },
         );
     }
@@ -363,8 +372,8 @@ pub fn start_exit_stack_with_tun(
     let write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = stop_w.changed() => {
-                    if *stop_w.borrow() { break; }
+                changed = stop_w.changed() => {
+                    if changed.is_err() || *stop_w.borrow() { break; }
                 }
                 maybe_pkt = tun_write_rx.recv() => {
                     let Some(pkt) = maybe_pkt else { break; };
@@ -387,8 +396,8 @@ pub fn start_exit_stack_with_tun(
         let mut buf = vec![0u8; safe_mtu as usize + 64];
         loop {
             tokio::select! {
-                _ = stop_m.changed() => {
-                    if *stop_m.borrow() { break; }
+                changed = stop_m.changed() => {
+                    if changed.is_err() || *stop_m.borrow() { break; }
                 }
                 res = mesh_rx.read_packet(&mut buf) => {
                     match res {
@@ -428,8 +437,8 @@ pub fn start_exit_stack_with_tun(
         let mut buf = vec![0u8; safe_mtu as usize + 64];
         loop {
             tokio::select! {
-                _ = stop_r.changed() => {
-                    if *stop_r.borrow() { break; }
+                changed = stop_r.changed() => {
+                    if changed.is_err() || *stop_r.borrow() { break; }
                 }
                 res = tun_for_read.read_packet(&mut buf) => {
                     let n = match res {
@@ -441,8 +450,46 @@ pub fn start_exit_stack_with_tun(
                         }
                     };
                     let pkt = &buf[..n];
-                    // IPv4 only
-                    if (pkt[0] >> 4) != 4 {
+                    let version = pkt[0] >> 4;
+                    if version == 6 {
+                        // Intercept IPv6 UDP/53 DNS queries (e.g. cellular 5G/4G IPv6-only DNS in
+                        // Root transparent mode) through our anti-pollution Split-DNS resolver.
+                        if n >= 48 && pkt[6] == 17 {
+                            let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+                            let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                            if dst_port == 53 {
+                                let mut src_bytes = [0u8; 16];
+                                let mut dst_bytes = [0u8; 16];
+                                src_bytes.copy_from_slice(&pkt[8..24]);
+                                dst_bytes.copy_from_slice(&pkt[24..40]);
+                                let src_ip6 = Ipv6Addr::from(src_bytes);
+                                let dst_ip6 = Ipv6Addr::from(dst_bytes);
+                                let dns_payload = pkt[48..].to_vec();
+                                let shared_c = shared_rx.clone();
+                                let tx_c = tun_tx_rx.clone();
+                                tokio::spawn(async move {
+                                    let Ok(_permit) = shared_c.dns_sem.try_acquire() else {
+                                        return;
+                                    };
+                                    if let Some(reply_dns) =
+                                        handle_dns_query(&shared_c, &dns_payload).await
+                                    {
+                                        let reply_pkt = build_ipv6_udp_packet(
+                                            dst_ip6,
+                                            dst_port,
+                                            src_ip6,
+                                            src_port,
+                                            &reply_dns,
+                                        );
+                                        let _ = tx_c.try_send(reply_pkt);
+                                    }
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    // IPv4 handling
+                    if version != 4 {
                         continue;
                     }
                     let ihl = ((pkt[0] & 0x0f) as usize) * 4;
@@ -569,8 +616,8 @@ async fn run_direct_udp_nat(
 
     loop {
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() { break; }
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() { break; }
             }
             _ = gc.tick() => {
                 let now = Instant::now();
@@ -617,8 +664,8 @@ async fn run_direct_udp_nat(
                     let mut buf = vec![0u8; 1500];
                     loop {
                         tokio::select! {
-                            _ = stop_r.changed() => {
-                                if *stop_r.borrow() { break; }
+                            changed = stop_r.changed() => {
+                                if changed.is_err() || *stop_r.borrow() { break; }
                             }
                             res = tokio::time::timeout(UDP_NAT_IDLE_TIMEOUT, sock_r.recv(&mut buf)) => {
                                 match res {
@@ -718,7 +765,8 @@ struct TcpFlowKey {
 
 struct TcpFlowEntry {
     handle: SocketHandle,
-    to_upstream: mpsc::Sender<Vec<u8>>,
+    to_upstream: Option<mpsc::Sender<Vec<u8>>>,
+    rx_paused: Arc<AtomicBool>,
     from_upstream: mpsc::Receiver<Vec<u8>>,
     pending_tx: VecDeque<u8>,
     upstream_eof: bool,
@@ -768,8 +816,8 @@ async fn run_smoltcp_reactor(
             .unwrap_or(100);
 
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() { break; }
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() { break; }
             }
             maybe_pkt = tcp_in_rx.recv() => {
                 let Some(first_pkt) = maybe_pkt else { break; };
@@ -839,6 +887,32 @@ fn ingest_tcp_packet(
     let tcp_flags = pkt[ihl + 13];
     let is_syn = (tcp_flags & 0x12) == 0x02; // SYN=1, ACK=0
 
+    // Immediately reject non-DNS TCP probes to our virtual VPN DNS IP (`198.18.0.2`, e.g.
+    // Android `dnsresolver` Opportunistic Private DNS DoT TCP/853 or DoH TCP/443) with an
+    // instant TCP RST so Android marks DoT unavailable in <1ms and uses UDP/53 Split-DNS.
+    if dst_ip == VIRTUAL_VPN_DNS_IP && dst_port != 53 {
+        if (tcp_flags & 0x04) == 0 {
+            let client_seq =
+                u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+            let client_ack =
+                u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
+            let tcp_hdr_len = (((pkt[ihl + 12] >> 4) as usize) * 4).max(20);
+            let payload_len = pkt.len().saturating_sub(ihl + tcp_hdr_len) as u32;
+            let rst = build_ipv4_tcp_rst(
+                dst_ip,
+                dst_port,
+                src_ip,
+                src_port,
+                client_seq,
+                client_ack,
+                tcp_flags,
+                payload_len,
+            );
+            let _ = device.tx_sink.try_send(rst);
+        }
+        return;
+    }
+
     let key = TcpFlowKey {
         src_ip,
         src_port,
@@ -867,12 +941,14 @@ fn ingest_tcp_packet(
 
         let (to_upstream_tx, to_upstream_rx) = mpsc::channel::<Vec<u8>>(128);
         let (from_upstream_tx, from_upstream_rx) = mpsc::channel::<Vec<u8>>(128);
+        let rx_paused = Arc::new(AtomicBool::new(false));
 
         flows.insert(
             key,
             TcpFlowEntry {
                 handle,
-                to_upstream: to_upstream_tx,
+                to_upstream: Some(to_upstream_tx),
+                rx_paused: Arc::clone(&rx_paused),
                 from_upstream: from_upstream_rx,
                 pending_tx: VecDeque::new(),
                 upstream_eof: false,
@@ -893,6 +969,7 @@ fn ingest_tcp_packet(
                 dst_ip,
                 dst_port,
                 to_upstream_rx,
+                rx_paused,
                 from_upstream_tx,
                 wake_c,
             )
@@ -915,17 +992,45 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
     for (key, flow) in flows.iter_mut() {
         let sock = sockets.get_mut::<TcpSocket>(flow.handle);
 
-        // 1. Read data received from Android app -> send to upstream relay task.
+        // 1. Read data received from app -> send to upstream relay task.
+        //    CRITICAL: reserve a channel permit BEFORE dequeuing from `smoltcp` so backpressure
+        //    shrinks the TCP receive window instead of silently dropping already-ACKed bytes.
+        let mut upstream_closed = false;
         while sock.can_recv() {
-            match sock.recv_slice(&mut scratch) {
-                Ok(n) if n > 0 => {
-                    flow.last_active = now;
-                    if flow.to_upstream.try_send(scratch[..n].to_vec()).is_err() {
-                        break;
+            let Some(ref tx) = flow.to_upstream else {
+                break;
+            };
+            match tx.try_reserve() {
+                Ok(permit) => match sock.recv_slice(&mut scratch) {
+                    Ok(n) if n > 0 => {
+                        flow.last_active = now;
+                        permit.send(scratch[..n].to_vec());
                     }
+                    _ => break,
+                },
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    flow.rx_paused.store(true, Ordering::Release);
+                    break;
                 }
-                _ => break,
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    upstream_closed = true;
+                    break;
+                }
             }
+        }
+        if upstream_closed {
+            flow.to_upstream = None;
+        }
+        // Propagate client TCP half-close (FIN) to upstream relay so `send.finish()` / `wr.shutdown()`
+        // runs immediately instead of hanging half-close protocols until the 180s idle timeout.
+        if flow.to_upstream.is_some()
+            && !sock.can_recv()
+            && matches!(
+                sock.state(),
+                TcpState::CloseWait | TcpState::Closing | TcpState::LastAck | TcpState::Closed
+            )
+        {
+            flow.to_upstream = None;
         }
 
         // 2. First flush any previously buffered `pending_tx` bytes into smoltcp TX buffer.
@@ -1091,28 +1196,121 @@ fn decide_tcp_route(
     }
 }
 
+async fn recv_upstream_chunk(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    rx_paused: &AtomicBool,
+    wake: &Notify,
+) -> Option<Vec<u8>> {
+    let chunk = rx.recv().await;
+    if rx_paused.swap(false, Ordering::AcqRel) {
+        wake.notify_one();
+    }
+    chunk
+}
+
+/// Handles RFC 1035 DNS-over-TCP (2-byte length-prefixed framing) to `VIRTUAL_VPN_DNS_IP:53`
+/// (triggered when an answer sets TC=1 truncated or exceeds UDP payload limits).
+async fn run_virtual_tcp_dns(
+    shared: &StackShared,
+    to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
+    rx_paused: &AtomicBool,
+    from_upstream_tx: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
+) {
+    let mut buf = Vec::<u8>::new();
+    while let Ok(Some(chunk)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        recv_upstream_chunk(to_upstream_rx, rx_paused, wake),
+    )
+    .await
+    {
+        buf.extend_from_slice(&chunk);
+        while buf.len() >= 2 {
+            let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            if msg_len == 0 || msg_len > 4096 {
+                let _ = from_upstream_tx.send(Vec::new()).await;
+                wake.notify_one();
+                return;
+            }
+            if buf.len() < 2 + msg_len {
+                break;
+            }
+            let query: Vec<u8> = buf.drain(..2 + msg_len).skip(2).collect();
+            if let Some(reply) = handle_dns_query(shared, &query).await {
+                if reply.len() <= u16::MAX as usize {
+                    let mut framed = Vec::with_capacity(2 + reply.len());
+                    framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&reply);
+                    if from_upstream_tx.send(framed).await.is_err() {
+                        wake.notify_one();
+                        return;
+                    }
+                    wake.notify_one();
+                }
+            }
+        }
+    }
+    let _ = from_upstream_tx.send(Vec::new()).await;
+    wake.notify_one();
+}
+
 async fn run_tcp_upstream_relay(
     shared: StackShared,
     dst_ip: Ipv4Addr,
     dst_port: u16,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
+    rx_paused: Arc<AtomicBool>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<Notify>,
 ) {
+    if dst_ip == VIRTUAL_VPN_DNS_IP && dst_port == 53 {
+        run_virtual_tcp_dns(&shared, &mut to_upstream_rx, &rx_paused, &from_upstream_tx, &wake)
+            .await;
+        return;
+    }
+
     let mut snooped = shared
         .dns_state
         .read()
         .ok()
         .and_then(|s| s.lookup_domain(dst_ip));
 
-    // If port 443 or 80 and we didn't snoop DNS (e.g. Chrome DoH, cached IP, or Private DNS),
-    // peek the first client chunk briefly (up to 400ms) to extract TLS SNI or HTTP Host header.
+    // Peek initial client bytes on port 443 (ALWAYS — overrides stale shared-CDN IP->domain
+    // entries with the exact TLS SNI AND enables 0-RTT ClientHello pipelining on every HTTPS
+    // connection) and on port 80 when DNS wasn't snooped.
+    // Reassemble fragmented post-quantum TLS 1.3 ClientHellos (e.g. Chrome X25519MLKEM768
+    // spanning 2 TCP segments at MTU 1380) so SNI is never missed when extension order permutes.
     let mut initial_chunk: Option<Vec<u8>> = None;
-    if snooped.is_none() && (dst_port == 443 || dst_port == 80) {
-        if let Ok(Some(first)) =
-            tokio::time::timeout(Duration::from_millis(400), to_upstream_rx.recv()).await
+    if dst_port == 443 || (dst_port == 80 && snooped.is_none()) {
+        let first_wait = if dst_port == 443 {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(250)
+        };
+        if let Ok(Some(mut first)) =
+            tokio::time::timeout(first_wait, recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake))
+                .await
         {
             if dst_port == 443 {
+                if first.len() >= 5 && first[0] == 0x16 {
+                    let record_len = u16::from_be_bytes([first[3], first[4]]) as usize;
+                    let target_len = (5 + record_len).min(4096);
+                    let deadline = Instant::now() + Duration::from_millis(60);
+                    while first.len() < target_len {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        match tokio::time::timeout(
+                            rem,
+                            recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake),
+                        )
+                        .await
+                        {
+                            Ok(Some(more)) => first.extend_from_slice(&more),
+                            _ => break,
+                        }
+                    }
+                }
                 if let Some(sni) = extract_tls_sni(&first) {
                     snooped = Some(sni);
                 }
@@ -1151,8 +1349,12 @@ async fn run_tcp_upstream_relay(
                     return;
                 }
             }
+            let wake_w = Arc::clone(&wake);
+            let rx_paused_w = Arc::clone(&rx_paused);
             let write_fut = async {
-                while let Some(chunk) = to_upstream_rx.recv().await {
+                while let Some(chunk) =
+                    recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w).await
+                {
                     if wr.write_all(&chunk).await.is_err() {
                         break;
                     }
@@ -1222,6 +1424,8 @@ async fn run_tcp_upstream_relay(
                 }
             }
             let counters_w = shared.traffic_counters.clone();
+            let wake_w = Arc::clone(&wake);
+            let rx_paused_w = Arc::clone(&rx_paused);
             let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let write_fut = async {
                 loop {
@@ -1231,7 +1435,7 @@ async fn run_tcp_upstream_relay(
                             let _ = send.reset(0u32.into());
                             return;
                         }
-                        maybe = to_upstream_rx.recv() => {
+                        maybe = recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w) => {
                             let Some(chunk) = maybe else { break; };
                             if send.write_all(&chunk).await.is_err() {
                                 return;
@@ -1432,16 +1636,30 @@ async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>>
         (r, ips)
     };
 
-    // 5. Cache response + snoop returned IPv4 A records -> domain mapping (before dropping
-    //    `_inflight_guard` so coalesced waiters immediately hit the cache).
-    if let Ok(mut st) = shared.dns_state.write() {
-        st.put_cached(cache_key, response.clone());
-        for ip in resolved_ips {
-            st.record_ip_domain(ip, &qname_lc);
+    // 5. Cache valid responses (NEVER cache SERVFAIL/REFUSED) + snoop returned IPv4 A records ->
+    //    domain mapping (before dropping `_inflight_guard` so coalesced waiters hit the cache).
+    if let Some(ttl) = dns_response_cache_ttl(&response) {
+        if let Ok(mut st) = shared.dns_state.write() {
+            st.put_cached_with_ttl(cache_key, response.clone(), ttl);
+            for ip in resolved_ips {
+                st.record_ip_domain(ip, &qname_lc);
+            }
         }
     }
 
     Some(response)
+}
+
+fn dns_response_cache_ttl(resp: &[u8]) -> Option<Duration> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let rcode = resp[3] & 0x0F;
+    match rcode {
+        0 => Some(DNS_CACHE_TTL),          // NOERROR
+        3 => Some(DNS_NXDOMAIN_CACHE_TTL), // NXDOMAIN (short TTL)
+        _ => None,                         // SERVFAIL / REFUSED / FORMERR: never cache
+    }
 }
 
 async fn query_dns_udp_domestic(
@@ -1892,6 +2110,120 @@ fn build_icmp_port_unreachable(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, orig_pkt: &[u
     pkt
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_ipv4_tcp_rst(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    peer_seq: u32,
+    peer_ack: u32,
+    peer_flags: u8,
+    peer_payload_len: u32,
+) -> Vec<u8> {
+    let total_len: u16 = 40;
+    let mut pkt = vec![0u8; 40];
+
+    // IPv4 header
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[6] = 0x40; // DF
+    pkt[8] = 64; // TTL
+    pkt[9] = 6; // TCP
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_cksum = internet_checksum(&pkt[0..20]);
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    // RFC 793 RST generation: if ACK set, seq=peer_ack & RST; otherwise seq=0, ack=peer_seq+len+syn/fin & RST|ACK.
+    let has_ack = (peer_flags & 0x10) != 0;
+    let (seq, ack, flags) = if has_ack {
+        (peer_ack, 0u32, 0x04u8)
+    } else {
+        let extra = u32::from((peer_flags & 0x02) != 0) + u32::from((peer_flags & 0x01) != 0);
+        (0u32, peer_seq.wrapping_add(peer_payload_len).wrapping_add(extra), 0x14u8)
+    };
+
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = 0x50; // data offset = 5 (20 bytes)
+    pkt[33] = flags;
+
+    // TCP checksum with IPv4 pseudo-header
+    let mut sum: u32 = 0;
+    for chunk in src_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    for chunk in dst_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    sum += 6u32;
+    sum += 20u32;
+    for chunk in pkt[20..40].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let tcp_cksum = !(sum as u16);
+    pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
+    pkt
+}
+
+fn build_ipv6_udp_packet(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut pkt = vec![0u8; 40 + udp_len as usize];
+
+    // IPv6 fixed header (40 bytes)
+    pkt[0] = 0x60; // version 6
+    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[6] = 17; // Next Header = UDP
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+
+    // UDP header + payload
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+
+    // Mandatory IPv6 UDP checksum with IPv6 pseudo-header
+    let mut sum: u32 = 0;
+    for chunk in src_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    for chunk in dst_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    sum += u32::from(udp_len);
+    sum += 17u32;
+    let udp_slice = &pkt[40..];
+    let mut i = 0;
+    while i + 1 < udp_slice.len() {
+        sum += u32::from(u16::from_be_bytes([udp_slice[i], udp_slice[i + 1]]));
+        i += 2;
+    }
+    if i < udp_slice.len() {
+        sum += u32::from(udp_slice[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let udp_cksum = !(sum as u16);
+    let final_cksum = if udp_cksum == 0 { 0xFFFF } else { udp_cksum };
+    pkt[46..48].copy_from_slice(&final_cksum.to_be_bytes());
+    pkt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1991,11 +2323,205 @@ mod tests {
         let pkt = build_ipv4_udp_packet(
             Ipv4Addr::new(1, 1, 1, 1),
             53,
-            Ipv4Addr::new(100, 88, 0, 12),
+            Ipv4Addr::new(10, 123, 45, 12),
             54321,
             b"hello",
         );
         assert_eq!(pkt.len(), 20 + 8 + 5);
         assert_eq!(internet_checksum(&pkt[0..20]), 0);
+    }
+
+    #[test]
+    fn ipv4_tcp_rst_for_virtual_dns_dot_probe_is_valid() {
+        let rst = build_ipv4_tcp_rst(
+            VIRTUAL_VPN_DNS_IP,
+            853,
+            Ipv4Addr::new(10, 123, 45, 12),
+            51234,
+            1000,
+            0,
+            0x02, // SYN
+            0,
+        );
+        assert_eq!(rst.len(), 40);
+        assert_eq!(internet_checksum(&rst[0..20]), 0);
+        assert_eq!(&rst[12..16], &VIRTUAL_VPN_DNS_IP.octets());
+        assert_eq!(&rst[16..20], &[10, 123, 45, 12]);
+        assert_eq!(u16::from_be_bytes([rst[20], rst[21]]), 853);
+        assert_eq!(u16::from_be_bytes([rst[22], rst[23]]), 51234);
+        assert_eq!(u32::from_be_bytes([rst[28], rst[29], rst[30], rst[31]]), 1001);
+        assert_eq!(rst[33], 0x14); // RST | ACK
+    }
+
+    #[test]
+    fn ipv6_udp_packet_builds_with_nonzero_checksum() {
+        let src: Ipv6Addr = "2409:8057:2000::8".parse().unwrap();
+        let dst: Ipv6Addr = "2409:815b:392c:5b74::1".parse().unwrap();
+        let pkt = build_ipv6_udp_packet(src, 53, dst, 49152, b"dns-reply");
+        assert_eq!(pkt.len(), 40 + 8 + 9);
+        assert_eq!(pkt[0] >> 4, 6);
+        assert_eq!(pkt[6], 17);
+        assert_ne!(u16::from_be_bytes([pkt[46], pkt[47]]), 0);
+    }
+
+    #[test]
+    fn dns_response_cache_ttl_skips_servfail_and_refused() {
+        let mut noerror = vec![0u8; 12];
+        noerror[3] = 0x80; // RCODE=0
+        assert_eq!(dns_response_cache_ttl(&noerror), Some(DNS_CACHE_TTL));
+
+        let mut nxdomain = vec![0u8; 12];
+        nxdomain[3] = 0x83; // RCODE=3
+        assert_eq!(dns_response_cache_ttl(&nxdomain), Some(DNS_NXDOMAIN_CACHE_TTL));
+
+        let mut servfail = vec![0u8; 12];
+        servfail[3] = 0x82; // RCODE=2
+        assert_eq!(dns_response_cache_ttl(&servfail), None);
+
+        let mut refused = vec![0u8; 12];
+        refused[3] = 0x85; // RCODE=5
+        assert_eq!(dns_response_cache_ttl(&refused), None);
+    }
+
+    #[test]
+    fn pump_tcp_flows_preserves_bytes_under_backpressure_and_propagates_fin() {
+        fn build_tcp_pkt(
+            src: Ipv4Addr,
+            sport: u16,
+            dst: Ipv4Addr,
+            dport: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let total_len = (40 + payload.len()) as u16;
+            let mut pkt = vec![0u8; total_len as usize];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            let ip_ck = internet_checksum(&pkt[0..20]);
+            pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+            pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+            pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+            pkt[32] = 0x50;
+            pkt[33] = flags;
+            pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
+            pkt[40..].copy_from_slice(payload);
+            let mut pseudo = Vec::with_capacity(12 + 20 + payload.len());
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&[0, 6]);
+            pseudo.extend_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+            pseudo.extend_from_slice(&pkt[20..]);
+            let tcp_ck = internet_checksum(&pseudo);
+            pkt[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+            pkt
+        }
+
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        let mut device = VirtualIpDevice {
+            mtu: 1380,
+            rx_queue: VecDeque::new(),
+            tx_sink: tx,
+        };
+        let cfg = IfaceConfig::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::from_millis(0));
+        iface.set_any_ip(true);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 0));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        sock.set_ack_delay(None);
+        sock.listen(IpEndpoint::new(IpAddress::v4(1, 1, 1, 1), 443))
+            .unwrap();
+        let handle = sockets.add(sock);
+
+        // Channel capacity = 1 so the second chunk hits backpressure.
+        let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(1);
+        let (_from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(4);
+        let rx_paused = Arc::new(AtomicBool::new(false));
+        let key = TcpFlowKey {
+            src_ip: Ipv4Addr::new(10, 123, 45, 2),
+            src_port: 50000,
+            dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+            dst_port: 443,
+        };
+        let mut flows = HashMap::new();
+        flows.insert(
+            key,
+            TcpFlowEntry {
+                handle,
+                to_upstream: Some(to_up_tx),
+                rx_paused: Arc::clone(&rx_paused),
+                from_upstream: from_up_rx,
+                pending_tx: VecDeque::new(),
+                upstream_eof: false,
+                last_active: Instant::now(),
+            },
+        );
+
+        let src = key.src_ip;
+        let dst = key.dst_ip;
+        // 1. Handshake
+        device
+            .rx_queue
+            .push_back(build_tcp_pkt(src, 50000, dst, 443, 100, 0, 0x02, b""));
+        iface.poll(SmolInstant::from_millis(1), &mut device, &mut sockets);
+        let syn_ack = rx.try_recv().expect("SYN-ACK");
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        // 2. ACK + first payload ("hello-") fills the 1-slot channel
+        device.rx_queue.push_back(build_tcp_pkt(
+            src,
+            50000,
+            dst,
+            443,
+            101,
+            srv_seq.wrapping_add(1),
+            0x10,
+            b"hello-",
+        ));
+        iface.poll(SmolInstant::from_millis(2), &mut device, &mut sockets);
+        pump_tcp_flows(&mut sockets, &mut flows);
+
+        // 3. Second payload ("world") + FIN arrives while channel is FULL -> must NOT be dropped!
+        device.rx_queue.push_back(build_tcp_pkt(
+            src,
+            50000,
+            dst,
+            443,
+            107,
+            srv_seq.wrapping_add(1),
+            0x11, // FIN | ACK
+            b"world",
+        ));
+        iface.poll(SmolInstant::from_millis(3), &mut device, &mut sockets);
+        pump_tcp_flows(&mut sockets, &mut flows);
+        assert!(rx_paused.load(Ordering::Acquire));
+
+        // 4. Drain first chunk and pump again -> second chunk arrives intact AND channel closes (FIN).
+        let first = to_up_rx.try_recv().expect("first chunk");
+        assert_eq!(first, b"hello-");
+        pump_tcp_flows(&mut sockets, &mut flows);
+        let second = to_up_rx.try_recv().expect("second chunk preserved");
+        assert_eq!(second, b"world");
+        assert!(matches!(
+            to_up_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }

@@ -132,7 +132,7 @@ pub type TunnelReconnectFn = Arc<
 pub struct LoopbackTunnel {
     local_addr: std::net::SocketAddr,
     stop_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl LoopbackTunnel {
@@ -153,8 +153,8 @@ impl LoopbackTunnel {
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
@@ -192,12 +192,12 @@ impl LoopbackTunnel {
         Ok(Self {
             local_addr,
             stop_tx,
-            task,
+            task: Some(task),
         })
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -217,9 +217,21 @@ impl LoopbackTunnel {
         format!("ws://{}{}", self.local_addr, clean)
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LoopbackTunnel {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 

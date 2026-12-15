@@ -116,6 +116,13 @@ impl Ipv4Cidr {
         })
     }
 
+    pub const fn host(ip: Ipv4Addr) -> Self {
+        Self {
+            network: ip,
+            prefix_len: 32,
+        }
+    }
+
     pub fn range_u32(self) -> (u32, u32) {
         let start = u32::from(self.network);
         let mask = prefix_mask(self.prefix_len);

@@ -848,6 +848,35 @@ impl MeshNode {
         Ok(observe_selected_path(&conn))
     }
 
+    /// Notifies the underlying `iroh` endpoint of a physical network transition (e.g. Android
+    /// WiFi <-> 5G/Cellular switch or Doze wakeup), evicting stale pooled `/astmora/fwd/1`
+    /// connections so new Exit/Jump streams reconnect immediately without waiting for QUIC
+    /// idle/open_bi timeouts, and republishing fresh endpoint addresses to Hub.
+    pub async fn notify_network_change(&self) {
+        self.endpoint.network_change().await;
+        let stale_fwd: Vec<Connection> = {
+            let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
+            let mut evicted = Vec::new();
+            for conns in guard.values_mut() {
+                conns.retain(|c| {
+                    if c.close_reason().is_some() || c.alpn() == ALPN_FWD {
+                        evicted.push(c.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            evicted
+        };
+        for conn in stale_fwd {
+            if conn.close_reason().is_none() {
+                conn.close(0u32.into(), b"network change");
+            }
+        }
+        let _ = self.publish_now().await;
+    }
+
     /// Opens an encrypted P2P TCP port-forwarding bi-stream (`/astmora/fwd/1`) to a trusted
     /// same-account or same-Mesh-group peer, multiplexing over a pooled persistent QUIC session.
     pub async fn open_forward_stream(
@@ -1066,6 +1095,16 @@ impl MeshNode {
         &self,
         peer: EndpointId,
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), MeshError> {
+        let (send, recv, _) = self.open_control_stream_with_conn(peer).await?;
+        Ok((send, recv))
+    }
+
+    /// Opens a bidirectional QUIC stream on `/astmora/control/1` to `peer` and also returns
+    /// the underlying `Connection` for live path (Direct vs Relay) and QUIC RTT inspection.
+    pub async fn open_control_stream_with_conn(
+        &self,
+        peer: EndpointId,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, Connection), MeshError> {
         let peer_str = peer.to_string();
         if self.authorizer.authorize(&peer_str, ALPN_CONTROL).is_none() {
             let _ = self.authorizer.sync_from_hub(&self.hub).await;
@@ -1097,7 +1136,7 @@ impl MeshNode {
                 && matches!(observe_selected_path(&conn), PathKind::Relay(_));
             if !stuck_on_relay {
                 match tokio::time::timeout(Duration::from_millis(1500), conn.open_bi()).await {
-                    Ok(Ok(pair)) => return Ok(pair),
+                    Ok(Ok((send, recv))) => return Ok((send, recv, conn)),
                     Ok(Err(err)) => {
                         debug!(%peer, %err, "cached ALPN_CONTROL open_bi failed; evicting stale conn");
                     }
@@ -1129,9 +1168,11 @@ impl MeshNode {
             }
         }
         info!(%peer, path = %describe_path(&observe_selected_path(&conn)), "opened ALPN_CONTROL stream");
-        conn.open_bi()
+        let (send, recv) = conn
+            .open_bi()
             .await
-            .map_err(|e| MeshError::Stream(format!("{e:#}")))
+            .map_err(|e| MeshError::Stream(format!("{e:#}")))?;
+        Ok((send, recv, conn))
     }
 
     /// Opens a standalone `/astmora/control/1` QUIC bi-stream directly to an explicit
@@ -1141,6 +1182,16 @@ impl MeshNode {
         &self,
         target_addr: &NodeAddrResponse,
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), MeshError> {
+        let (send, recv, _) = self.open_control_stream_direct_with_conn(target_addr).await?;
+        Ok((send, recv))
+    }
+
+    /// Opens a standalone `/astmora/control/1` QUIC bi-stream directly to an explicit
+    /// `NodeAddrResponse` and also returns the underlying `Connection` for live path/RTT inspection.
+    pub async fn open_control_stream_direct_with_conn(
+        &self,
+        target_addr: &NodeAddrResponse,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, Connection), MeshError> {
         let peer: EndpointId = target_addr
             .node_id
             .trim()
@@ -1161,7 +1212,7 @@ impl MeshNode {
         };
         if let Some(conn) = existing {
             match tokio::time::timeout(Duration::from_millis(1500), conn.open_bi()).await {
-                Ok(Ok(pair)) => return Ok(pair),
+                Ok(Ok((send, recv))) => return Ok((send, recv, conn)),
                 _ => {
                     conn.close(0u32.into(), b"direct control stream stale");
                     let dead_id = conn.stable_id();
@@ -1216,9 +1267,11 @@ impl MeshNode {
         }
 
         info!(%peer, path = %describe_path(&observe_selected_path(&conn)), "opened direct ticket ALPN_CONTROL stream");
-        conn.open_bi()
+        let (send, recv) = conn
+            .open_bi()
             .await
-            .map_err(|e| MeshError::Stream(format!("{e:#}")))
+            .map_err(|e| MeshError::Stream(format!("{e:#}")))?;
+        Ok((send, recv, conn))
     }
 
     pub async fn shutdown(self) {
@@ -1420,8 +1473,8 @@ async fn run_accept_loop(
 
     loop {
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }

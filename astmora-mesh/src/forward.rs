@@ -746,7 +746,7 @@ pub struct TcpForwardProxy {
     local_addr: SocketAddr,
     counters: Arc<TrafficCounters>,
     stop_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl TcpForwardProxy {
@@ -781,10 +781,11 @@ impl TcpForwardProxy {
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
+                    // `wait_for` only resolves once the stop flag is actually set (or the sender
+                    // is dropped). Unlike `changed()` + `borrow()`, it can never complete
+                    // spuriously, so this branch cannot spin the accept loop.
+                    _ = stop_rx.wait_for(|v| *v) => {
+                        break;
                     }
                     accepted = listener.accept() => {
                         match accepted {
@@ -828,7 +829,7 @@ impl TcpForwardProxy {
             local_addr,
             counters,
             stop_tx,
-            task,
+            task: Some(task),
         })
     }
 
@@ -841,13 +842,24 @@ impl TcpForwardProxy {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
-        self.task.abort();
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for TcpForwardProxy {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -992,7 +1004,7 @@ pub struct MixedSocksHttpProxy {
     local_addr: SocketAddr,
     counters: Arc<TrafficCounters>,
     stop_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl MixedSocksHttpProxy {
@@ -1016,10 +1028,11 @@ impl MixedSocksHttpProxy {
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
+                    // `wait_for` only resolves once the stop flag is actually set (or the sender
+                    // is dropped). Unlike `changed()` + `borrow()`, it can never complete
+                    // spuriously, so this branch cannot spin the accept loop.
+                    _ = stop_rx.wait_for(|v| *v) => {
+                        break;
                     }
                     accepted = listener.accept() => {
                         match accepted {
@@ -1046,7 +1059,7 @@ impl MixedSocksHttpProxy {
             local_addr,
             counters,
             stop_tx,
-            task,
+            task: Some(task),
         })
     }
 
@@ -1094,13 +1107,24 @@ impl MixedSocksHttpProxy {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
-        self.task.abort();
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for MixedSocksHttpProxy {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1575,5 +1599,48 @@ mod tests {
             }
             _ => panic!("expected Exit MeshPeer for github.com"),
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_proxies_without_shutdown_terminates_accept_loop_and_releases_port() {
+        let peer = crate::identity::DeviceKeypair::generate("drop-test").node_id();
+        let dial: ForwardDialFn = Arc::new(|_peer| {
+            Box::pin(async { Err::<(SendStream, RecvStream), String>("unused".to_owned()) })
+        });
+
+        let tcp_proxy = TcpForwardProxy::start(
+            Arc::clone(&dial),
+            peer,
+            "127.0.0.1:0",
+            "127.0.0.1".to_owned(),
+            9,
+        )
+        .await
+        .expect("start tcp proxy");
+        let tcp_addr = tcp_proxy.local_addr();
+        drop(tcp_proxy);
+
+        // Give tokio a moment to run the aborted task destructor and drop the TcpListener.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rebound_tcp = TcpListener::bind(tcp_addr)
+            .await
+            .expect("dropping TcpForwardProxy must terminate accept loop and free port");
+        drop(rebound_tcp);
+
+        let mixed_proxy = MixedSocksHttpProxy::start(
+            dial,
+            "127.0.0.1:0",
+            MixedProxyMode::DirectJump { peer },
+        )
+        .await
+        .expect("start mixed proxy");
+        let mixed_addr = mixed_proxy.local_addr();
+        drop(mixed_proxy);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rebound_mixed = TcpListener::bind(mixed_addr)
+            .await
+            .expect("dropping MixedSocksHttpProxy must terminate accept loop and free port");
+        drop(rebound_mixed);
     }
 }
