@@ -18640,6 +18640,36 @@ async fn attention_gate_exempts_consumer_main_ops_brain_and_hub_forks_while_stan
     );
 }
 
+#[test]
+fn hub_queue_background_sessions_currently_hit_attention_gate_and_exemption_check_is_documented(
+) {
+    // fb_169095182878: hub_queue creates `job-{id}-a{attempt}` Background sessions
+    // (autonomy/pump.rs) whose write-class bash calls are blocked by the kernel
+    // [Attention Gate] once the window loses focus, while their tool surface has no
+    // `window_attention` to declare focus with. `is_hub_mind_session_id` only matches
+    // BRAIN_OPS_SESSION_ID, so job-* sessions are NOT exempt today (engine/mod.rs
+    // `is_attention_gate_exempt`). The behavioral fix lives in engine files that are
+    // owner-WIP right now; this test pins the CURRENT contract pieces that the fix
+    // must respect so a future change cannot silently widen the exemption set.
+    use crate::domain::{is_hub_mind_session_id, SessionKind, BRAIN_OPS_SESSION_ID};
+
+    // job-* ids must never ride the hub-mind exemption (that is exactly the bug's
+    // escape hatch): only brain-ops itself matches.
+    assert!(is_hub_mind_session_id(BRAIN_OPS_SESSION_ID));
+    for job_id in ["job-job_247bec27f87d-a1", "job-x-a3"] {
+        assert!(
+            !is_hub_mind_session_id(job_id),
+            "`{job_id}` must not be treated as a hub-mind session"
+        );
+    }
+
+    // Background kind stays a distinct, non-exempt kind: pin the enum discriminant the
+    // future exemption arm must match (and only that kind).
+    assert_ne!(SessionKind::Background, SessionKind::Fork);
+    assert_ne!(SessionKind::Background, SessionKind::Main);
+    assert_ne!(SessionKind::Background, SessionKind::Compact);
+}
+
 #[tokio::test]
 async fn context_fork_inherits_bounded_parent_history_and_shared_memory_facts() {
     struct StaticDummyLlm;
