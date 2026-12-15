@@ -550,6 +550,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     mesh.attach_router(app.clone()).await;
     let _group_bell_task = groups.spawn_bell_listener();
     let mesh_peer_sync_task = mesh.spawn_peer_sync();
+    let mesh_exit_health_task = mesh.spawn_exit_health_probe();
     tokio::spawn({
         let mesh_boot = mesh.clone();
         async move {
@@ -695,6 +696,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         tracing::warn!("groups shutdown timed out");
     }
     mesh_peer_sync_task.abort();
+    mesh_exit_health_task.abort();
     if tokio::time::timeout(step_timeout, mesh.shutdown()).await.is_err() {
         tracing::warn!("mesh shutdown timed out");
     }

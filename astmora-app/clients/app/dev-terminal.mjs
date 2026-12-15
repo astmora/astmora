@@ -7,8 +7,8 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
 const SCROLLBACK_LIMIT = 64 * 1024
-const MAX_SESSIONS_PER_AGENT = 6
-const MAX_SESSIONS_TOTAL = 24
+const MAX_SESSIONS_PER_AGENT = 20
+const MAX_SESSIONS_TOTAL = 64
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 

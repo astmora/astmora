@@ -3842,6 +3842,68 @@ internal fun isRemoteAcpPeer(item: WorkClient, localDeviceId: String = ""): Bool
     return item.online && item.acpAgents.any { it.available }
 }
 
+private fun normalizePeerWorkDeviceName(raw: String): String {
+    var s = sanitizeHostDisplayName(raw)
+    while (s.endsWith("桌面端")) {
+        s = s.removeSuffix("桌面端").trim()
+    }
+    return s.lowercase()
+}
+
+internal fun dedupePeerWorkClients(
+    items: List<WorkClient>,
+    pinnedIds: Set<String> = emptySet(),
+): List<WorkClient> {
+    class Bucket(
+        var winner: WorkClient,
+        val meshIds: MutableSet<String> = LinkedHashSet(),
+        val normNames: MutableSet<String> = LinkedHashSet(),
+        var os: String = "",
+    )
+
+    fun isBetter(candidate: WorkClient, current: WorkClient): Boolean {
+        val cPinned = if (candidate.id in pinnedIds) 1 else 0
+        val wPinned = if (current.id in pinnedIds) 1 else 0
+        if (cPinned != wPinned) return cPinned > wPinned
+        if (candidate.online != current.online) return candidate.online
+        val cAcp = candidate.acpAgents.count { it.available }
+        val wAcp = current.acpAgents.count { it.available }
+        if (cAcp != wAcp) return cAcp > wAcp
+        val cNative = if (!candidate.id.startsWith("mesh:")) 1 else 0
+        val wNative = if (!current.id.startsWith("mesh:")) 1 else 0
+        return cNative > wNative
+    }
+
+    val buckets = ArrayList<Bucket>()
+    for (item in items) {
+        val strippedId = if (item.id.startsWith("mesh:")) item.id.removePrefix("mesh:") else ""
+        val meshId = item.meshNodeId.ifBlank {
+            strippedId.ifBlank { if (!item.id.contains('-') && item.id.length >= 32) item.id else "" }
+        }.trim()
+        val normName = normalizePeerWorkDeviceName(item.name)
+        val os = item.os.trim().lowercase()
+
+        val existing = buckets.firstOrNull { b ->
+            (meshId.isNotEmpty() && meshId in b.meshIds) ||
+                (normName.isNotEmpty() && normName in b.normNames && (os.isEmpty() || b.os.isEmpty() || os == b.os))
+        }
+        if (existing != null) {
+            if (meshId.isNotEmpty()) existing.meshIds.add(meshId)
+            if (normName.isNotEmpty()) existing.normNames.add(normName)
+            if (existing.os.isEmpty() && os.isNotEmpty()) existing.os = os
+            if (isBetter(item, existing.winner)) {
+                existing.winner = item
+            }
+        } else {
+            val b = Bucket(winner = item, os = os)
+            if (meshId.isNotEmpty()) b.meshIds.add(meshId)
+            if (normName.isNotEmpty()) b.normNames.add(normName)
+            buckets.add(b)
+        }
+    }
+    return buckets.map { it.winner }
+}
+
 internal fun workDeviceLabel(id: String, clients: List<WorkClient>): String {
     if (id.isBlank() || id == "server" || id == "local") return "本机"
     val found = clients.firstOrNull { it.id == id }
@@ -3851,9 +3913,11 @@ internal fun workDeviceLabel(id: String, clients: List<WorkClient>): String {
 
 internal fun workDeviceOptions(id: String, clients: List<WorkClient>): List<Pair<String, String>> {
     val options = mutableListOf("local" to "本机")
-    for (item in clients) {
-        if (!isSelectableWorkClient(item)) continue
-        if (!item.online && item.id != id) continue
+    val filtered = dedupePeerWorkClients(
+        clients.filter { item -> isSelectableWorkClient(item) && (item.online || item.id == id) },
+        pinnedIds = setOfNotNull(id.takeIf { it.isNotBlank() }),
+    )
+    for (item in filtered) {
         options.add(item.id to workDeviceLabel(item.id, clients))
     }
     if (id.isNotBlank() && id != "server" && id != "local" && options.none { it.first == id }) {

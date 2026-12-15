@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
@@ -169,10 +170,11 @@ export function Plugins() {
 
   const activePlugin = useMemo(() => {
     if (filteredPlugins.length === 0) return null
+    const targetId = selectedPluginId || searchPluginId
     return (
-      filteredPlugins.find((p) => p.manifest.id === selectedPluginId) ?? filteredPlugins[0]
+      filteredPlugins.find((p) => p.manifest.id === targetId) ?? filteredPlugins[0]
     )
-  }, [filteredPlugins, selectedPluginId])
+  }, [filteredPlugins, searchPluginId, selectedPluginId])
 
   useEffect(() => {
     if (searchPluginId) {
@@ -204,11 +206,11 @@ export function Plugins() {
   useEffect(() => {
     if (activePlugin && activePlugin.manifest.id !== selectedPluginId) {
       setSelectedPluginId(activePlugin.manifest.id)
-    } else if (!activePlugin && selectedPluginId) {
+    } else if (!pluginsQuery.isLoading && !activePlugin && selectedPluginId && !searchPluginId) {
       setSelectedPluginId('')
       setMobilePluginDetailOpen(false)
     }
-  }, [activePlugin, selectedPluginId])
+  }, [activePlugin, pluginsQuery.isLoading, searchPluginId, selectedPluginId])
 
   const registerExternalMutation = useMutation({
     mutationFn: (url: string) => registerExternalPlugin(url),
@@ -716,40 +718,32 @@ export function Plugins() {
                         )}
                       </label>
                       <div className="flex items-center gap-1.5">
-                        <select
-                          aria-label="按能力领域筛选"
-                          value={categoryFilter}
-                          onChange={(e) => setCategoryFilter(e.target.value)}
-                          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-border-accent"
-                        >
-                          <option value="all">全部领域 ({plugins.length})</option>
-                          {CANONICAL_CATEGORIES.map((cat) => {
-                            const count = plugins.filter(
-                              (p) => normalizeCategorySlug(p.manifest.category) === cat.slug,
-                            ).length
-                            if (count === 0) return null
-                            return (
-                              <option key={cat.slug} value={cat.slug}>
-                                {cat.label} ({count})
-                              </option>
-                            )
-                          })}
-                        </select>
+                        <Select aria-label="按能力领域筛选"
+                        value={categoryFilter}
+                        onChange={(e) => setCategoryFilter(e.target.value)}
+                        className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-border-accent"><option value="all">全部领域 ({plugins.length})</option>
+                        {CANONICAL_CATEGORIES.map((cat) => {
+                          const count = plugins.filter(
+                            (p) => normalizeCategorySlug(p.manifest.category) === cat.slug,
+                          ).length
+                          if (count === 0) return null
+                          return (
+                            <option key={cat.slug} value={cat.slug}>
+                              {cat.label} ({count})
+                            </option>
+                          )
+                        })}</Select>
                         {nonAllOrigins.length > 1 && (
-                          <select
-                            aria-label="按插件来源筛选"
-                            value={originFilter}
-                            onChange={(e) => setOriginFilter(e.target.value as 'all' | PluginOrigin)}
-                            className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-border-accent"
-                          >
-                            {originItems
-                              .filter((item) => item.key === 'all' || item.count > 0)
-                              .map((item) => (
-                                <option key={item.key} value={item.key}>
-                                  {item.label} ({item.count})
-                                </option>
-                              ))}
-                          </select>
+                          <Select aria-label="按插件来源筛选"
+                          value={originFilter}
+                          onChange={(e) => setOriginFilter(e.target.value as 'all' | PluginOrigin)}
+                          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-border-accent">{originItems
+                            .filter((item) => item.key === 'all' || item.count > 0)
+                            .map((item) => (
+                              <option key={item.key} value={item.key}>
+                                {item.label} ({item.count})
+                              </option>
+                            ))}</Select>
                         )}
                         {(categoryFilter !== 'all' || originFilter !== 'all' || pluginSearch) && (
                           <button
@@ -1126,17 +1120,13 @@ export function Plugins() {
               </label>
               <label className="block text-xs text-muted-foreground">
                 所属领域
-                <select
-                  value={skillCategory}
-                  onChange={(e) => setSkillCategory(e.target.value)}
-                  className="mt-1 h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none"
-                >
-                  {CANONICAL_CATEGORIES.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
+                <Select value={skillCategory}
+                onChange={(e) => setSkillCategory(e.target.value)}
+                className="mt-1 h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none">{CANONICAL_CATEGORIES.map((c) => (
+                  <option key={c.slug} value={c.slug}>
+                    {c.label}
+                  </option>
+                ))}</Select>
               </label>
             </div>
             <div className="grid gap-2.5 sm:grid-cols-2">

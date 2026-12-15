@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AudioLines,
@@ -367,18 +368,14 @@ export function VoiceCallDialog({
               </button>
             </div>
             {voices.length > 0 && (
-              <select
-                aria-label="选择语音音色"
-                value={snap.voice}
-                onChange={(e) => handleVoiceChange(e.target.value)}
-                className="h-7 max-w-[130px] truncate rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-emerald-600"
-              >
-                {voices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))}
-              </select>
+              <Select aria-label="选择语音音色"
+              value={snap.voice}
+              onChange={(e) => handleVoiceChange(e.target.value)}
+              className="h-7 max-w-[130px] truncate rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-emerald-600">{voices.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name}
+                </option>
+              ))}</Select>
             )}
           </div>
         </div>

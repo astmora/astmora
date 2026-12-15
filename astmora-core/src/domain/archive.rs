@@ -421,6 +421,49 @@ impl ArchiveStore {
         Ok(seqs)
     }
 
+    /// Delete specific chat_history entries (and their FTS5 index rows) strictly belonging
+    /// to `(agent_id, session_id)`. Intended only for rolling back unanswered system-injected
+    /// prompts (such as timed-out main-event digests) before retry so transcripts never spam.
+    pub fn delete_entries_by_seq(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        seqs: &[i64],
+    ) -> Result<usize, DomainError> {
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("archive sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("begin archive delete tx: {e}")))?;
+        let mut removed = 0usize;
+        {
+            let mut del_history = tx
+                .prepare_cached(
+                    "DELETE FROM chat_history WHERE seq = ?1 AND agent_id = ?2 AND session_id = ?3",
+                )
+                .map_err(|e| DomainError::Storage(format!("prepare chat_history delete: {e}")))?;
+            let mut del_fts = tx
+                .prepare_cached("DELETE FROM chat_history_fts WHERE seq = ?1")
+                .map_err(|e| {
+                    DomainError::Storage(format!("prepare chat_history_fts delete: {e}"))
+                })?;
+            for &seq in seqs {
+                let n = del_history
+                    .execute(params![seq, agent_id, session_id])
+                    .map_err(|e| DomainError::Storage(format!("delete chat_history seq {seq}: {e}")))?;
+                if n > 0 {
+                    removed += n;
+                    let _ = del_fts.execute(params![seq]);
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("commit archive delete tx: {e}")))?;
+        Ok(removed)
+    }
+
     pub fn get_by_seq(&self, seq: i64) -> Result<Option<HistoryRow>, DomainError> {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
         conn.query_row(
@@ -3123,5 +3166,74 @@ mod tests {
             .list_review_tickets(Some("data-analyst"), Some("pending"), 10)
             .unwrap();
         assert!(pending_list.is_empty());
+    }
+
+    #[test]
+    fn delete_entries_by_seq_removes_only_matching_session_and_fts_rows() {
+        let store = ArchiveStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let seq1 = store
+            .append(&NewHistoryEntry {
+                agent_id: "intelligence-hub",
+                session_id: "main",
+                session_kind: SessionKind::Main,
+                role: MessageRole::User,
+                content: "你好中枢",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            })
+            .unwrap();
+        let seq2 = store
+            .append(&NewHistoryEntry {
+                agent_id: "intelligence-hub",
+                session_id: "main",
+                session_kind: SessionKind::Main,
+                role: MessageRole::User,
+                content: "[事件 · 执行脑回报汇总]\n重复测试 token_xyz_991",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            })
+            .unwrap();
+        let seq_other = store
+            .append(&NewHistoryEntry {
+                agent_id: "other-agent",
+                session_id: "main",
+                session_kind: SessionKind::Main,
+                role: MessageRole::User,
+                content: "不要删这条",
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            })
+            .unwrap();
+
+        let removed = store
+            .delete_entries_by_seq("intelligence-hub", "main", &[seq2, seq_other])
+            .unwrap();
+        assert_eq!(removed, 1);
+
+        let rows = store
+            .list_session_history("intelligence-hub", Some("main"), 10, None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seq, seq1);
+
+        let fts_hits = store
+            .search_history("token_xyz_991", Some("intelligence-hub"), Some("main"), 10)
+            .unwrap();
+        assert!(fts_hits.is_empty());
+
+        assert!(store.get_by_seq(seq_other).unwrap().is_some());
     }
 }

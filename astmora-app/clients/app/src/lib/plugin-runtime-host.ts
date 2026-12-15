@@ -8,7 +8,13 @@ import {
   interpolatePromptTemplate,
 } from '@/lib/plugin-contributions'
 import { makeSidebarEntryKey } from '@/lib/sidebar-nav'
-import { activeDeviceToken, apiUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
+import {
+  activeDeviceToken,
+  activePluginRuntimeBaseUrl,
+  apiUrl,
+  pluginApiUrl,
+  SPACE_SWITCHED_EVENT,
+} from '@/server-base'
 
 export type PluginRealtimeEventMessage = {
   event_type: string
@@ -48,11 +54,11 @@ function connectSseIfNeeded() {
     })
   }
   try {
-    const token = activeDeviceToken()
+    const token = activeDeviceToken(activePluginRuntimeBaseUrl())
     const eventsPath = token
       ? `/api/plugins/events?device_token=${encodeURIComponent(token)}`
       : '/api/plugins/events'
-    const es = new EventSource(apiUrl(eventsPath))
+    const es = new EventSource(pluginApiUrl(eventsPath))
     const forward = (rawEvent: MessageEvent) => {
       try {
         const parsed = JSON.parse(String(rawEvent.data)) as PluginRealtimeEventMessage

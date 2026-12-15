@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Bookmark,
   Check,
@@ -462,18 +463,14 @@ export function BookmarkImportModal({
                   <span>全部放进指定分组</span>
                 </label>
                 {groupMode === 'single' && (
-                  <select
-                    value={targetGroupId}
-                    onChange={(e) => setTargetGroupId(e.target.value)}
-                    aria-label="指定导入分组"
-                    className="h-7 rounded-md border border-border-accent/90 bg-card/85 px-2 text-[12px] text-foreground outline-none dark:bg-input/70"
-                  >
-                    {groups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name}
-                      </option>
-                    ))}
-                  </select>
+                  <Select value={targetGroupId}
+                  onChange={(e) => setTargetGroupId(e.target.value)}
+                  aria-label="指定导入分组"
+                  className="h-7 rounded-md border border-border-accent/90 bg-card/85 px-2 text-[12px] text-foreground outline-none dark:bg-input/70">{groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}</Select>
                 )}
               </div>
               <span className="text-[11px] text-muted-foreground">

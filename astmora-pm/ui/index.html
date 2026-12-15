@@ -6,6 +6,7 @@
 <title>Astmora 项目管理系统</title>
 <style>
   :root {
+    color-scheme: light;
     --bg: #f6f8fa;
     --surface: #ffffff;
     --surface-2: #f0f3f7;
@@ -21,6 +22,7 @@
     --radius: 10px;
   }
   [data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0f1419;
     --surface: #171e26;
     --surface-2: #1f2833;
@@ -52,6 +54,7 @@
     background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
     padding: 6px 9px; outline: none;
   }
+  option, optgroup { background: var(--surface); color: var(--text); }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
@@ -282,8 +285,8 @@ function initTheme() {
 
 function applyTheme(t) {
   document.documentElement.setAttribute('data-theme', t);
+  document.documentElement.style.colorScheme = t === 'dark' ? 'dark' : 'light';
   localStorage.setItem('astmora_pm_theme', t);
-  const btn = document.getElementById('themeBtn');
   if (btn) btn.textContent = t === 'dark' ? '浅色主题' : '深色主题';
 }
 
@@ -304,10 +307,19 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function resolveApiPath(path) {
+  if (!path || path.charAt(0) !== '/' || path.charAt(1) === '/') return path;
+  const prefix = typeof window.__ASTMORA_PLUGIN_PROXY_PREFIX__ === 'string'
+    ? window.__ASTMORA_PLUGIN_PROXY_PREFIX__.replace(/\/+$/, '')
+    : ((window.location.pathname.match(/^(\/api\/plugins\/[^/]+\/app)(?:\/|$)/) || [])[1] || '');
+  if (!prefix || path === prefix || path.startsWith(prefix + '/')) return path;
+  return prefix + path;
+}
+
 async function api(path, opts = {}) {
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
-  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  const resp = await fetch(resolveApiPath(path), Object.assign({}, opts, { headers }));
   if (resp.status === 401) {
     openAuthModal();
     throw new Error('需要输入访问令牌 (Bearer Token)');

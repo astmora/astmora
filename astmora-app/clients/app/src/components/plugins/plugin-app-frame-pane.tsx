@@ -4,17 +4,22 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { openExternalUrl } from '@/components/apps/api'
 import { readWorkbenchThemeSnapshot } from '@/lib/plugin-html-bridge'
 import { registerPageContextOverride } from '@/lib/page-context'
-import { activeDeviceToken, apiUrl } from '@/server-base'
+import {
+  activeDeviceToken,
+  activePluginRuntimeBaseUrl,
+  pluginApiUrl,
+  SPACE_SWITCHED_EVENT,
+} from '@/server-base'
 
 export function resolvePluginAppFrameUrl(rawPath: string): string {
   const trimmed = rawPath.trim()
   if (!trimmed) return ''
-  const resolved = trimmed.startsWith('/') ? apiUrl(trimmed) : trimmed
+  const resolved = trimmed.startsWith('/') ? pluginApiUrl(trimmed) : trimmed
   try {
     const u = new URL(resolved, typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:8000')
-    const token = activeDeviceToken()
-    if (token && !u.searchParams.has('token') && !u.searchParams.has('device_token')) {
-      u.searchParams.set('token', token)
+    const token = activeDeviceToken(activePluginRuntimeBaseUrl())
+    if (token && !u.searchParams.has('device_token') && !u.searchParams.has('token')) {
+      u.searchParams.set('device_token', token)
     }
     const theme = readWorkbenchThemeSnapshot()
     if (!u.searchParams.has('theme')) {
@@ -49,8 +54,23 @@ export function PluginAppFramePane({
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const [reloadSeq, setReloadSeq] = useState(0)
+  const [activeHostBase, setActiveHostBase] = useState(() => activePluginRuntimeBaseUrl())
 
-  const frameSrc = useMemo(() => resolvePluginAppFrameUrl(url), [url])
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onSpaceSwitched = () => {
+      setActiveHostBase(activePluginRuntimeBaseUrl())
+    }
+    window.addEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    return () => {
+      window.removeEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    }
+  }, [])
+
+  const frameSrc = useMemo(
+    () => resolvePluginAppFrameUrl(url),
+    [url, activeHostBase],
+  )
 
   const sendThemeToFrame = useCallback(() => {
     const win = iframeRef.current?.contentWindow

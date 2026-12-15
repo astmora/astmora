@@ -31,7 +31,6 @@ import { formatTunBytes, summarizeMemberAddrs } from '@/lib/mesh-addr-utils'
 import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import {
   authenticateMeshHub,
-  compactMeshNodeIps,
   controlEventsSseUrl,
   createMeshGroupInvite,
   joinMeshGroupByCode,
@@ -131,7 +130,6 @@ export function MeshGroupsPanel({
   const [pingingNodeId, setPingingNodeId] = useState<string | null>(null)
   const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
   const [tunBusy, setTunBusy] = useState(false)
-  const [compactIpBusy, setCompactIpBusy] = useState(false)
 
   const [copiedKey, setCopiedKey] = useState('')
   const [notice, setNotice] = useState('')
@@ -434,28 +432,6 @@ export function MeshGroupsPanel({
     }
   }
 
-  const handleCompactMeshIps = async () => {
-    if (!window.confirm('确认将本账号下所有在线/有效设备的组网 IP 按当前顺序一键连号整理为 10.123.45.1, .2, .3 ...？（将自动释放已吊销设备的断号）')) {
-      return
-    }
-    setCompactIpBusy(true)
-    setError('')
-    setNotice('')
-    try {
-      const res = await compactMeshNodeIps()
-      setNotice(
-        res.updated_count > 0
-          ? `组网 IP 连号整理完成，共更新 ${res.updated_count} 台设备。`
-          : '所有有效设备 IP 已是紧凑连号，无需调整。',
-      )
-      await Promise.all([fetchGroups(), onAfterChange()])
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
-    } finally {
-      setCompactIpBusy(false)
-    }
-  }
-
   const handleEditMemberIp = async (member: MeshGroupMemberView) => {
     const input = window.prompt(
       `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 10.123.45.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
@@ -634,18 +610,6 @@ export function MeshGroupsPanel({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              {isAccountBound && (
-                <button
-                  type="button"
-                  disabled={compactIpBusy}
-                  onClick={() => void handleCompactMeshIps()}
-                  title="将本账号下所有有效设备的组网 IP 紧凑重排为连续号码（10.123.45.1, .2, .3...）"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
-                >
-                  {compactIpBusy && <Loader2 size={11} className="animate-spin" />}
-                  <span>连号整理 IP</span>
-                </button>
-              )}
               <button
                 type="button"
                 disabled={tunBusy || !meshStatus?.mesh_ip}

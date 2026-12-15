@@ -307,6 +307,20 @@ impl WgcCapture {
             }
         }
     }
+    pub fn is_cursor_hidden(&self) -> bool {
+        match &self.backend {
+            CaptureBackend::Wgc(w) => w.is_cursor_hidden(),
+            CaptureBackend::Dxgi(d) => d.is_cursor_hidden(),
+            CaptureBackend::Gdi(g) => g.is_cursor_hidden(),
+        }
+    }
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            CaptureBackend::Wgc(_) => "wgc",
+            CaptureBackend::Dxgi(_) => "dxgi",
+            CaptureBackend::Gdi(_) => "gdi",
+        }
+    }
     pub fn capture_display(&self) -> Option<&crate::CaptureDisplay> {
         match &self.backend {
             CaptureBackend::Wgc(w) => w.capture_display(),
@@ -482,6 +496,9 @@ impl WgcInner {
     }
     pub fn display_name(&self) -> Option<&str> {
         self.pool.display().map(|d| d.device_name.as_str())
+    }
+    pub fn is_cursor_hidden(&self) -> bool {
+        self.pool.is_cursor_hidden()
     }
     pub fn dxgi_manager(&self) -> Option<&IMFDXGIDeviceManager> {
         self.dxgi_manager.as_ref()
@@ -1000,10 +1017,11 @@ impl WgcInner {
             }
         }
         let period = Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1)));
-        if !refresh_pending {
-            // Leave generous headroom before DWM's 60Hz VSync so capture+encode never drifts past
-            // a 16.67ms present tick and halves to 30fps.
-            let min_gap = period.mul_f64(0.50);
+        let recently_active = self.last_fresh_at.is_some_and(|t| t.elapsed() < period);
+        if !refresh_pending && recently_active {
+            // Only apply brief pacing headroom during active continuous motion; never delay
+            // the first active frame waking up from a static desktop or refine frame.
+            let min_gap = period.mul_f64(0.35);
             if let Some(prev) = self.last_emit_at {
                 let earliest = prev + min_gap;
                 if Instant::now() < earliest {
@@ -1053,7 +1071,6 @@ impl WgcInner {
                 .is_some_and(|t| t.elapsed() >= period + Duration::from_millis(6))
         {
             self.refine_remaining -= 1;
-            self.last_emit_at = Some(Instant::now());
         } else {
             return Ok(None);
         }

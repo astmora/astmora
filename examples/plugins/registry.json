@@ -2,7 +2,7 @@
   "schema_version": 2,
   "repo_name": "astmora-plugin-examples",
   "tap_name": "examples",
-  "generated_at": "2026-12-13T10:02:13Z",
+  "generated_at": "2026-12-15T01:41:54Z",
   "plugins": {
     "guard-hook-policy": {
       "name": "安全守卫与脱敏钩子（Guard 示例）",
@@ -34,12 +34,12 @@
       }
     },
     "hello-workbench": {
-      "name": "灵感便签（HTML 沙箱示例）",
-      "latest": "1.0.0",
+      "name": "灵感便签（原生零 iframe 示例）",
+      "latest": "1.1.0",
       "category": "engineering",
       "tags": [
         "example",
-        "sandbox",
+        "native-esm",
         "ui",
         "notes"
       ],
@@ -51,9 +51,9 @@
       "config_schema": [],
       "has_adapter": false,
       "versions": {
-        "1.0.0": {
+        "1.1.0": {
           "path": "plugins/hello-workbench",
-          "tree_sha256": "sha256:be81d95e2ccc7242167cabedabb1079469bf030a2033283aec164a4be4df4563",
+          "tree_sha256": "sha256:6e3cc6d11f2eba4a0345a038793f228456f5d96f9293d0d6804a7ae514377c6d",
           "trained_targets": []
         }
       }
@@ -93,7 +93,7 @@
       "versions": {
         "1.0.0": {
           "path": "plugins/managed-http-service",
-          "tree_sha256": "sha256:6a91f7eae6f70384942ddb0459a27bdf1f47c4a3b7797475cfecdcb982c42f55",
+          "tree_sha256": "sha256:94a90f06524ef0823c79dbf5a8fbdc5f7b90557a321a97b13c073d6c1636959e",
           "trained_targets": []
         }
       }

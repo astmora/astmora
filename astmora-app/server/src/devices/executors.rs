@@ -13,7 +13,10 @@ use crate::{
     },
 };
 
-use super::{control_tool::DeviceControlToolProvider, DeviceHub};
+use super::{
+    control_tool::{DeviceControlToolProvider, OriginDevicePromptHook},
+    DeviceHub,
+};
 
 const DEFAULT_REMOTE_TOOL_TIMEOUT: Duration = Duration::from_secs(315);
 const DEFAULT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -323,6 +326,9 @@ impl DeviceHub {
         ))));
         runtime.set_remote_acp_executor(Some(Arc::new(DeviceRemoteAcpExecutor::new(self.clone()))));
         runtime.register_tool_provider(DeviceControlToolProvider::new(self.clone(), None).into_arc());
+        runtime.register_hook(Arc::new(OriginDevicePromptHook::new(
+            runtime.session_origin_device_store(),
+        )));
     }
 
     /// Attach remote executors + native `device_control` tool provider with built-in Astmora Mesh
@@ -352,6 +358,9 @@ impl DeviceHub {
         runtime.register_tool_provider(
             DeviceControlToolProvider::with_bus(self.clone(), Some(mesh), bus).into_arc(),
         );
+        runtime.register_hook(Arc::new(OriginDevicePromptHook::new(
+            runtime.session_origin_device_store(),
+        )));
     }
 }
 

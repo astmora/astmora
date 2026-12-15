@@ -506,6 +506,12 @@ impl SseDecoder {
             "response.output_item.done" => {
                 self.note_streamed_call(json, true, out);
             }
+            "response.content_part.added"
+            | "response.content_part.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done" => {
+                self.progress_ticks += 1;
+            }
             "response.function_call_arguments.delta" => {
                 self.note_argument_delta(json, false);
             }
@@ -536,7 +542,20 @@ impl SseDecoder {
         let Some(item) = json.get("item") else {
             return;
         };
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+        let Some(item_type) = item
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if item_type != "function_call" {
+            // Encrypted-reasoning Responses models emit `reasoning`/`message` output items
+            // (often with `summary: []` and `encrypted_content`) without `*.delta` events.
+            // Count real output-item transitions as semantic progress, matching Anthropic's
+            // `content_block_start`/`content_block_stop`, so long thinking is not misclassified
+            // as a stalled stream.
+            self.progress_ticks += 1;
             return;
         }
         let index = json
@@ -1489,5 +1508,49 @@ mod tests {
         assert_eq!(explicit.prompt_tokens, u32::MAX);
         assert_eq!(explicit.completion_tokens, 1);
         assert_eq!(explicit.total_tokens, u32::MAX);
+    }
+
+    #[test]
+    fn responses_encrypted_reasoning_output_items_advance_progress_ticks() {
+        let mut decoder = SseDecoder::new(Protocol::OpenAiResponses, "gpt-6.3-astra", "openai");
+        let setup = concat!(
+            ": keepalive\n\n",
+            "event: response.created\n",
+            r#"data: {"type":"response.created","sequence_number":0,"response":{"id":"r1","status":"in_progress"}}"#,
+            "\n\n",
+            "event: response.in_progress\n",
+            r#"data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"r1","status":"in_progress"}}"#,
+            "\n\n"
+        );
+        decoder.push(setup.as_bytes());
+        assert_eq!(
+            decoder.progress_ticks(),
+            0,
+            "keepalive and lifecycle headers must not reset stall timeout"
+        );
+
+        let reasoning_added = concat!(
+            "event: response.output_item.added\n",
+            r#"data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"content":[],"encrypted_content":"gAAAAABr1"}}"#,
+            "\n\n"
+        );
+        decoder.push(reasoning_added.as_bytes());
+        assert_eq!(decoder.progress_ticks(), 1);
+
+        let reasoning_done = concat!(
+            "event: response.output_item.done\n",
+            r#"data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"content":[],"encrypted_content":"gAAAAABr2"}}"#,
+            "\n\n"
+        );
+        decoder.push(reasoning_done.as_bytes());
+        assert_eq!(decoder.progress_ticks(), 2);
+
+        let message_added = concat!(
+            "event: response.output_item.added\n",
+            r#"data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#,
+            "\n\n"
+        );
+        decoder.push(message_added.as_bytes());
+        assert_eq!(decoder.progress_ticks(), 3);
     }
 }

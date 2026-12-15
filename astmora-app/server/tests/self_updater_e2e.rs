@@ -308,7 +308,9 @@ async fn app_self_updater_verifies_sha256_backups_db_and_swaps_rollback_slots() 
         bin_name: "astmora".to_owned(),
         restart_cmd: None,
     };
-    let app_db = tmp.path().join(".data").join("astmora-next.db");
+    let app_db = DataPaths::from_data_dir(tmp.path().join(".data"))
+        .db_path()
+        .to_path_buf();
     let check_only = astmora_server::updater::auto_update_tick(&cfg, &app_db, false, false)
         .await
         .unwrap();

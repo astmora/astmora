@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Camera,
   Eye,
@@ -347,20 +348,16 @@ export function AppAgentDrawer({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Sparkles size={15} className="shrink-0 text-violet-500" />
           <span className="shrink-0 text-[12.5px] font-semibold text-foreground">问 Agent</span>
-          <select
-            aria-label="选择协作 Agent"
-            value={selectedAgentId}
-            disabled={loadingAgents || streaming}
-            onChange={(e) => handleSelectAgent(e.target.value)}
-            className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[12px] text-foreground outline-none focus:border-primary"
-          >
-            {loadingAgents && <option value="">加载 Agent…</option>}
-            {agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.nickname || a.name || a.id}
-              </option>
-            ))}
-          </select>
+          <Select aria-label="选择协作 Agent"
+          value={selectedAgentId}
+          disabled={loadingAgents || streaming}
+          onChange={(e) => handleSelectAgent(e.target.value)}
+          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[12px] text-foreground outline-none focus:border-primary">{loadingAgents && <option value="">加载 Agent…</option>}
+          {agents.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.nickname || a.name || a.id}
+            </option>
+          ))}</Select>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">

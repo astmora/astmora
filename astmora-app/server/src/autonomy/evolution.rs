@@ -61,6 +61,9 @@ pub struct EvolutionDigest {
     /// L4 Escalation signal: identical tool friction hitting >=2 distinct agents (platform/tool flaw).
     #[serde(default)]
     pub cross_agent_systemic_frictions: Vec<Value>,
+    /// Agents whose `GUIDE.md` is currently in 6h evolution cooldown (Proposer should avoid proposing `guide_clause` for them).
+    #[serde(default)]
+    pub guide_cooldown_agents: Vec<String>,
     #[serde(default)]
     pub max_harvested_span_id: i64,
     #[serde(default)]
@@ -68,34 +71,56 @@ pub struct EvolutionDigest {
     pub existing_active_gene_titles: Vec<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_global_scope<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_global_scope))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvolutionProposal {
     /// `noop` | `guide_clause` | `memory_rule` | `sop_card` | `plugin_evolve` | `code_job`
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub action: String,
-    #[serde(default = "default_global_scope")]
+    #[serde(
+        default = "default_global_scope",
+        deserialize_with = "deserialize_null_global_scope"
+    )]
     pub target_scope: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content_markdown: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub target_agent_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub work_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reasoning: String,
     /// For `guide_clause`: `add` (default) | `replace` | `remove` | `compact`
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub guide_op: String,
     /// For `guide_clause` (`replace` / `remove`): substring matching target existing clause
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub match_pattern: String,
     /// For `guide_clause` (`compact`): compacted bullet list (<= 8 items)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub compact_clauses: Vec<String>,
 }
 
@@ -106,11 +131,11 @@ fn default_global_scope() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuardianVerdict {
     /// `approve` | `reject`
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub verdict: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub note: String,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvolutionRunRecord {
     pub id: String,
@@ -371,6 +396,30 @@ fn mark_agent_guide_cooldown(db: &SharedSqlite, agent_id: &str) {
     }
 }
 
+fn list_active_guide_cooldown_agents(conn: &rusqlite::Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT key, value FROM autonomy_watermarks WHERE key LIKE 'guide_cooldown:%'",
+    ) else {
+        return Vec::new();
+    };
+    let now = Utc::now();
+    let mut out = Vec::new();
+    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        for (key, ts_str) in rows.filter_map(|r| r.ok()) {
+            if let Some(agent_id) = key.strip_prefix("guide_cooldown:") {
+                if let Ok(last_ts) = DateTime::parse_from_rfc3339(&ts_str) {
+                    let elapsed = now.signed_duration_since(last_ts.with_timezone(&Utc));
+                    if elapsed.num_seconds() < GUIDE_COOLDOWN_SECS {
+                        out.push(agent_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn advance_chat_watermarks(db: &SharedSqlite, max_span_id: i64, max_chat_seq: i64) {
     if let Ok(conn) = db.lock() {
         if max_span_id > 0 {
@@ -423,6 +472,7 @@ pub fn harvest_evolution_digest(
         user_corrections,
         cost_anomalies,
         cross_agent_systemic_frictions,
+        guide_cooldown_agents,
         max_harvested_span_id,
         max_harvested_chat_seq,
     ) = {
@@ -430,7 +480,7 @@ pub fn harvest_evolution_digest(
         let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
         let last_span_id = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
         let last_chat_seq = read_watermark_i64(&conn, WM_LAST_CHAT_SEQ);
-
+        let guide_cooldown_agents = list_active_guide_cooldown_agents(&conn);
         let mut stmt = conn
             .prepare(
                 "SELECT error_sig, failure_class, COUNT(*) AS cnt, MAX(last_error)
@@ -456,14 +506,16 @@ pub fn harvest_evolution_digest(
 
         // ── Signal 2: Chat tool friction & L4 cross-agent systemic friction from `trace_spans` ──
         let mut max_span_seen = last_span_id;
+        let tool_spans_sql = format!(
+            "SELECT id, agent_id, session_id, name, status, error_code, input_summary_json, output_summary_json
+             FROM trace_spans
+             WHERE id > ?1 AND kind = 'tool_exec'
+               AND agent_id != 'intelligence-hub'
+               AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+             ORDER BY id ASC LIMIT 600"
+        );
         let span_rows: Vec<(i64, String, String, String, String, String, String, String)> = conn
-            .prepare(
-                "SELECT id, agent_id, session_id, name, status, error_code, input_summary_json, output_summary_json
-                 FROM trace_spans
-                 WHERE id > ?1 AND kind = 'tool_exec'
-                   AND agent_id != 'intelligence-hub'
-                 ORDER BY id ASC LIMIT 600",
-            )
+            .prepare(&tool_spans_sql)
             .ok()
             .and_then(|mut s| {
                 s.query_map(params![last_span_id], |r| {
@@ -582,13 +634,15 @@ pub fn harvest_evolution_digest(
         cross_agent_systemic_frictions.truncate(4);
 
         // ── Signal 3: High-churn / bloated turns from `trace_spans` (`kind='turn'`) ──
+        let cost_spans_sql = format!(
+            "SELECT id, agent_id, session_id, metrics_json
+             FROM trace_spans
+             WHERE id > ?1 AND kind = 'turn' AND agent_id != 'intelligence-hub'
+               AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+             ORDER BY id DESC LIMIT 100"
+        );
         let cost_anomalies: Vec<Value> = conn
-            .prepare(
-                "SELECT id, agent_id, session_id, metrics_json
-                 FROM trace_spans
-                 WHERE id > ?1 AND kind = 'turn' AND agent_id != 'intelligence-hub'
-                 ORDER BY id DESC LIMIT 100",
-            )
+            .prepare(&cost_spans_sql)
             .ok()
             .and_then(|mut s| {
                 s.query_map(params![last_span_id], |r| {
@@ -636,12 +690,14 @@ pub fn harvest_evolution_digest(
         // ── Signal 4: Explicit user corrections in `chat_history` ──
         let mut max_chat_seen = last_chat_seq;
         let mut user_corrections: Vec<Value> = Vec::new();
-        if let Ok(mut cstmt) = conn.prepare(
+        let chat_corr_sql = format!(
             "SELECT seq, agent_id, session_id, role, content
              FROM chat_history
              WHERE seq > ?1 AND role IN ('user', 'assistant') AND agent_id != 'intelligence-hub'
-             ORDER BY seq ASC LIMIT 5000",
-        ) {
+               AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+             ORDER BY seq ASC LIMIT 5000"
+        );
+        if let Ok(mut cstmt) = conn.prepare(&chat_corr_sql) {
             let mut last_assistant_by_sess: HashMap<(String, String), String> = HashMap::new();
             if let Ok(rows) = cstmt.query_map(params![last_chat_seq], |r| {
                 Ok((
@@ -687,6 +743,7 @@ pub fn harvest_evolution_digest(
             user_corrections,
             cost_anomalies,
             cross_agent_systemic_frictions,
+            guide_cooldown_agents,
             max_span_seen,
             max_chat_seen,
         )
@@ -712,9 +769,11 @@ pub fn harvest_evolution_digest(
         .map(|g| format!("[{}:{}] {}", g.kind, g.target_scope, g.title))
         .collect();
 
+    // Note: `demoted_genes` is provided strictly as anti-duplication context, NOT a standalone
+    // wake signal — otherwise once any gene is demoted, `has_signals` stays permanently true and
+    // burns Proposer+Guardian LLM turns on empty windows.
     let has_signals = !golden_samples.is_empty()
         || !repeated_failures.is_empty()
-        || !demoted_genes.is_empty()
         || !chat_tool_frictions.is_empty()
         || !user_corrections.is_empty()
         || !cross_agent_systemic_frictions.is_empty();
@@ -729,6 +788,7 @@ pub fn harvest_evolution_digest(
         user_corrections,
         cost_anomalies,
         cross_agent_systemic_frictions,
+        guide_cooldown_agents,
         max_harvested_span_id,
         max_harvested_chat_seq,
         existing_active_gene_titles,
@@ -1115,12 +1175,13 @@ pub async fn commit_approved_proposal(
                 "kind": "guide_clause",
                 "agent_id": target_agent,
                 "guide_op": if op_name.is_empty() { "add" } else { op_name.as_str() },
-                "added_clause": if op_name.is_empty() || op_name == "add" {
+                "added_clause": if op_name.is_empty() || op_name == "add" || op_name == "replace" {
                     clause_text.as_str()
                 } else {
                     ""
                 },
                 "previous_content": outcome.previous_content,
+                "new_content": outcome.new_content,
                 "clause_count": outcome.clause_count,
                 "evicted_clauses": outcome.evicted_clauses,
             });
@@ -1322,6 +1383,9 @@ pub async fn commit_approved_proposal(
             } else {
                 proposal.target_agent_id.trim().to_owned()
             };
+            let inferred_work_dir = (!proposal.work_dir.trim().is_empty())
+                .then(|| proposal.work_dir.trim().to_owned())
+                .or_else(|| infer_agent_work_dir(runtime, &target_agent));
             let out = jobs.enqueue(EnqueueJobInput {
                 agent_id: target_agent,
                 lane: Some("immediate".to_owned()),
@@ -1331,7 +1395,7 @@ pub async fn commit_approved_proposal(
                 priority: Some(65),
                 concurrency_key: Some(format!("plugin_staging:{}", proposal.title)),
                 dedup_key: Some(format!("evo_plugin:{}", proposal.title)),
-                work_dir: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                work_dir: inferred_work_dir,
                 source: Some("hub_evolution".to_owned()),
                 max_retries: Some(2),
                 ..Default::default()
@@ -1344,6 +1408,9 @@ pub async fn commit_approved_proposal(
             } else {
                 proposal.target_agent_id.trim().to_owned()
             };
+            let inferred_work_dir = (!proposal.work_dir.trim().is_empty())
+                .then(|| proposal.work_dir.trim().to_owned())
+                .or_else(|| infer_agent_work_dir(runtime, &target_agent));
             let out = jobs.enqueue(EnqueueJobInput {
                 agent_id: target_agent,
                 lane: Some("long_term".to_owned()),
@@ -1351,9 +1418,9 @@ pub async fn commit_approved_proposal(
                 title: format!("[Evolution Code Fix] {}", proposal.title),
                 prompt: proposal.content_markdown.clone(),
                 priority: Some(45),
-                concurrency_key: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                concurrency_key: inferred_work_dir.clone(),
                 dedup_key: Some(format!("evo_code:{}", proposal.title)),
-                work_dir: (!proposal.work_dir.trim().is_empty()).then(|| proposal.work_dir.clone()),
+                work_dir: inferred_work_dir,
                 source: Some("hub_strategy_evolution".to_owned()),
                 max_retries: Some(2),
                 ..Default::default()
@@ -1362,6 +1429,24 @@ pub async fn commit_approved_proposal(
         }
         other => Err(format!("unsupported evolution proposal action: {other}")),
     }
+}
+
+fn infer_agent_work_dir(runtime: &Runtime, agent_id: &str) -> Option<String> {
+    let agent = runtime.agents().get(agent_id).ok()?;
+    agent
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            agent
+                .owned_projects
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned)
 }
 
 pub fn list_evolution_runs(db: &SharedSqlite, limit: usize) -> Result<Vec<EvolutionRunRecord>, String> {
@@ -1597,7 +1682,7 @@ fn build_proposer_prompt(digest: &EvolutionDigest) -> String {
 - `cross_agent_systemic_frictions`（同一工具摩擦命中 >=2 个不同智能体 → **L4 平台根因信号**）
 
 请按**进化升级阶梯**选出最高杠杆的一条提案：
-1. **L2 指南条款 (`action: "guide_clause"`)**：单智能体反复工具摩擦、用户明确纠偏、或高轮次习惯问题 → 提炼一条**简洁通用、不含具体临时文件名/工单号/单次日期**的规则，写入目标智能体 `GUIDE.md` 的受控区（`## 已内化进化条款`）。支持 `guide_op`: `"add"` / `"replace"` / `"remove"`（修订/清除过时规则）。
+1. **L2 指南条款 (`action: "guide_clause"`)**：单智能体反复工具摩擦、用户明确纠偏、或高轮次习惯问题 → 提炼一条**简洁通用、不含具体临时文件名/工单号/单次日期**的规则，写入目标智能体 `GUIDE.md` 的受控区（`## 已内化进化条款`）。支持 `guide_op`: `"add"` / `"replace"` / `"remove"`（修订/清除过时规则）。注意：若目标智能体出现在 `guide_cooldown_agents` 冷却名单中，禁止再对其提 `guide_clause`，请改选 `memory_rule` / `sop_card` / `code_job` 或返回 `noop`。
 2. **L3 记忆/SOP (`memory_rule` / `sop_card`)**：跨项目通用工程契约（如 JSON 信封、退出码、API 规范），设 `target_scope: "global"` + 精准 `tags`。
 3. **L4 平台根因升级 (`action: "code_job"`)**：若 `cross_agent_systemic_frictions` 非空（同一工具/路径问题跨 >=2 个智能体反复报错），优先向 `target_agent_id: "proj-astmora"` 长期队列提交代码根治任务，而不是给每个员工贴临时提示词膏药！
 4. **严格防过拟合与红线**：禁止把一次性日期、`_bench-*` 临时路径、单次工单号写成规则；严禁弱化任何安全/只读/防幻觉红线；若已覆盖或无复用价值，返回 `"action": "noop"`。
@@ -1947,5 +2032,70 @@ mod tests {
         .expect("manual noop");
         assert_eq!(manual.id, "evo-test-manual-noop");
         assert_eq!(list_evolution_runs(&db, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn evolution_proposal_and_verdict_accept_explicit_json_nulls() {
+        let raw_proposal = r#"{
+            "action": "code_job",
+            "target_scope": null,
+            "target_agent_id": "proj-astmora",
+            "guide_op": null,
+            "match_pattern": null,
+            "compact_clauses": null,
+            "work_dir": null,
+            "tags": null,
+            "title": "区分 Attention Gate 与命令失败",
+            "summary": "独立 error_code",
+            "content_markdown": "内核侧拆分 error_code",
+            "reasoning": null
+        }"#;
+        let parsed: EvolutionProposal =
+            parse_json_payload(raw_proposal).expect("null optional fields must parse cleanly");
+        assert_eq!(parsed.action, "code_job");
+        assert_eq!(parsed.target_scope, "global");
+        assert_eq!(parsed.guide_op, "");
+        assert_eq!(parsed.match_pattern, "");
+        assert!(parsed.tags.is_empty());
+        assert!(parsed.compact_clauses.is_empty());
+
+        let raw_verdict = r#"{"verdict": "approve", "note": null}"#;
+        let v: GuardianVerdict =
+            parse_json_payload(raw_verdict).expect("null verdict note must parse cleanly");
+        assert_eq!(v.verdict, "approve");
+        assert_eq!(v.note, "");
+    }
+
+    #[test]
+    fn demoted_genes_do_not_pin_has_signals_and_cooldown_agents_are_surfaced() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).expect("jobs");
+        let fitness = GeneStore::open(db.clone()).expect("fitness");
+
+        let g = fitness
+            .create_gene(CreateGeneReq {
+                kind: "guide_clause".into(),
+                target_scope: "agent:proj-astmora".into(),
+                target_ref: "/tmp/guide.md".into(),
+                title: "Old demoted rule".into(),
+                summary: "old".into(),
+                content_markdown: "old".into(),
+                tags: vec![],
+                source_job_ids: vec![],
+                rollback_snapshot: json!({}),
+            })
+            .unwrap();
+        for _ in 0..3 {
+            let _ = fitness.record_gene_outcome(&[g.gene_id.clone()], false);
+        }
+        mark_agent_guide_cooldown(&db, "proj-astmora");
+
+        let digest = harvest_evolution_digest(&db, &jobs, &fitness).expect("harvest");
+        assert_eq!(digest.demoted_genes.len(), 1);
+        assert!(
+            !digest.has_signals,
+            "stale demoted_genes alone must NOT trigger LLM evolution runs"
+        );
+        assert_eq!(digest.guide_cooldown_agents, vec!["proj-astmora".to_owned()]);
     }
 }

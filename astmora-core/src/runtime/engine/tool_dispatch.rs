@@ -76,6 +76,7 @@ impl Runtime {
             session_kind: session.kind,
             base_cwd: base_cwd.to_path_buf(),
             workspace_root: self.workspace_root.clone(),
+            origin_device: self.get_session_origin_device(&agent.id, &session.id),
         };
         let mut before_review_decision = "none".to_owned();
         let effective_args = match self

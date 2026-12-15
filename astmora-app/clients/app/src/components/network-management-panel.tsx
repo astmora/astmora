@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +8,7 @@ import {
   Copy,
   Globe,
   Loader2,
+  Monitor,
   Network,
   Plus,
   Power,
@@ -56,6 +58,37 @@ function formatPingBadge(report: MeshPingReport): { direct: boolean; label: stri
 
 function displayProxyHost(boundAddr: string): string {
   return boundAddr.startsWith('0.0.0.0:') ? `127.0.0.1:${boundAddr.slice('0.0.0.0:'.length)}` : boundAddr
+}
+
+function formatHostBadge(status: MeshNetworkStatusView | null): string | null {
+  const hostOs = (status?.host_os || '').trim().toLowerCase()
+  if (!hostOs) return null
+  if (hostOs === 'linux') {
+    if (status?.is_root) return 'Linux Root'
+    return status?.is_desktop_host === false ? 'Linux 主机' : 'Linux 桌面'
+  }
+  if (hostOs === 'windows') return 'Windows 桌面'
+  if (hostOs === 'macos') return 'macOS 桌面'
+  if (hostOs === 'android') return status?.is_root ? 'Android Root' : 'Android'
+  if (hostOs === 'harmonyos') return 'HarmonyOS'
+  return hostOs
+}
+
+function formatSystemProxyBackend(backend?: string | null): string {
+  switch ((backend || '').trim().toLowerCase()) {
+    case 'gnome':
+      return 'GNOME / dconf'
+    case 'kde':
+      return 'KDE Plasma'
+    case 'kde+gnome':
+      return 'KDE + GNOME'
+    case 'windows':
+      return 'Windows WinINet'
+    case 'macos':
+      return 'macOS networksetup'
+    default:
+      return backend || '系统代理'
+  }
 }
 
 const TCP_PRESETS: ReadonlyArray<{ label: string; port: number }> = [
@@ -379,6 +412,19 @@ export function NetworkManagementPanel() {
     () => (status?.active_subnet_routes ?? []).filter((r) => r.active),
     [status?.active_subnet_routes],
   )
+  const exitHealth = status?.exit_health
+  const exitHealthByNode = useMemo(() => {
+    const map: Record<string, NonNullable<MeshNetworkStatusView['exit_health']>['nodes'][number]> = {}
+    for (const node of exitHealth?.nodes ?? []) {
+      map[node.node_id] = node
+    }
+    return map
+  }, [exitHealth?.nodes])
+  const pinnedMismatch = Boolean(
+    cfg?.exit_node_id &&
+      status?.effective_exit_node_id &&
+      cfg.exit_node_id !== status.effective_exit_node_id,
+  )
   const advertisedRoutes = cfg?.advertise_routes ?? []
   const proxyHostPort = status?.proxy_addr ? displayProxyHost(status.proxy_addr) : null
   const socksUrl = proxyHostPort ? `socks5h://${proxyHostPort}` : ''
@@ -386,6 +432,25 @@ export function NetworkManagementPanel() {
   const exportCmd = proxyHostPort
     ? `export HTTP_PROXY=http://${proxyHostPort} HTTPS_PROXY=http://${proxyHostPort} ALL_PROXY=socks5h://${proxyHostPort}`
     : ''
+  const hostBadge = formatHostBadge(status)
+  const isAndroidHost = status?.host_os === 'android' || status?.host_os === 'harmonyos'
+  const showSystemProxyButton = Boolean(status?.system_proxy_supported || status?.system_proxy_active)
+  const showTunExitButton = Boolean(
+    status?.tun_exit_supported || status?.tun_exit_active || cfg?.tun_exit_enabled,
+  )
+  const bannerActive = Boolean(status?.proxy_active || status?.tun_exit_active)
+  const errorMessages = Array.from(
+    new Set(
+      [
+        error,
+        status?.last_error,
+        status?.system_proxy_error,
+        status?.tun_exit_error,
+      ]
+        .map((msg) => (msg || '').trim())
+        .filter(Boolean),
+    ),
+  )
 
   if (!controlAllowed || forbiddenByServer) {
     return (
@@ -404,7 +469,7 @@ export function NetworkManagementPanel() {
       {/* Top Status Banner */}
       <section
         className={`rounded-xl border p-4 transition-colors ${
-          status?.proxy_active
+          bannerActive
             ? 'border-emerald-500/35 bg-emerald-500/[0.04]'
             : 'border-border bg-card'
         }`}
@@ -413,7 +478,7 @@ export function NetworkManagementPanel() {
           <div className="flex min-w-0 items-start gap-3">
             <div
               className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
-                status?.proxy_active
+                bannerActive
                   ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500'
                   : 'border-border bg-muted/50 text-muted-foreground'
               }`}
@@ -423,12 +488,23 @@ export function NetworkManagementPanel() {
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">
-                  {status?.proxy_active && status.effective_exit_node_name
-                    ? `出口代理在线 · 当前出口：${status.effective_exit_node_name}`
-                    : status?.proxy_active
-                      ? '本地混合代理在线（内网子网跳板就绪）'
-                      : '出口代理未启用'}
+                  {status?.tun_exit_active && status.effective_exit_node_name
+                    ? `Root 透明出口运行中 · 当前出口：${status.effective_exit_node_name}`
+                    : status?.system_proxy_active && status.effective_exit_node_name
+                      ? `桌面系统代理在线 · 当前出口：${status.effective_exit_node_name}`
+                      : status?.proxy_active && status.effective_exit_node_name
+                        ? `出口代理在线 · 当前出口：${status.effective_exit_node_name}`
+                        : status?.proxy_active
+                          ? '本地混合代理在线（内网子网跳板就绪）'
+                          : status?.tun_exit_active
+                            ? 'Root 透明出口运行中（智能分流就绪）'
+                            : '出口代理未启用'}
                 </h2>
+                {hostBadge && (
+                  <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                    {hostBadge}
+                  </span>
+                )}
                 {status?.mesh_ready ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
@@ -437,6 +513,16 @@ export function NetworkManagementPanel() {
                 ) : (
                   <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
                     Mesh 未连接
+                  </span>
+                )}
+                {status?.system_proxy_active && (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                    系统代理接管中
+                  </span>
+                )}
+                {status?.tun_exit_active && (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                    Root 透明出口
                   </span>
                 )}
                 {cfg?.advertise_exit && (
@@ -452,13 +538,27 @@ export function NetworkManagementPanel() {
               </div>
 
               <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
-                <span>免 root / 免 TUN，单端口同时支持 SOCKS5（远端防污染解析）与 HTTP/HTTPS 代理</span>
-                {status?.proxy_active && (
+                <span>
+                  {status?.tun_exit_active
+                    ? '已接管系统级出网流量与防污染 DNS，国内与局域网自动直连绕行'
+                    : status?.system_proxy_active
+                      ? `桌面系统代理已接管（${formatSystemProxyBackend(status.system_proxy_backend)}），浏览器与桌面应用自动走智能分流`
+                      : '免 root / 免 TUN，单端口同时支持 SOCKS5（远端防污染解析）与 HTTP/HTTPS 代理'}
+                </span>
+                {status?.tun_exit_active && status.tun_exit_traffic ? (
                   <span className="font-mono text-foreground/80">
-                    活跃 {status.proxy_traffic.active_connections} · ↑
-                    {formatBytes(status.proxy_traffic.bytes_tx)} / ↓
-                    {formatBytes(status.proxy_traffic.bytes_rx)}
+                    TUN 活跃 {status.tun_exit_traffic.active_connections} · ↑
+                    {formatBytes(status.tun_exit_traffic.bytes_tx)} / ↓
+                    {formatBytes(status.tun_exit_traffic.bytes_rx)}
                   </span>
+                ) : (
+                  status?.proxy_active && (
+                    <span className="font-mono text-foreground/80">
+                      活跃 {status.proxy_traffic.active_connections} · ↑
+                      {formatBytes(status.proxy_traffic.bytes_tx)} / ↓
+                      {formatBytes(status.proxy_traffic.bytes_rx)}
+                    </span>
+                  )
                 )}
               </div>
             </div>
@@ -525,10 +625,10 @@ export function NetworkManagementPanel() {
         </div>
       )}
 
-      {(error || status?.last_error) && (
+      {errorMessages.length > 0 && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>{[error, status?.last_error].filter(Boolean).join(' · ')}</span>
+          <span>{errorMessages.join(' · ')}</span>
         </div>
       )}
 
@@ -695,33 +795,66 @@ export function NetworkManagementPanel() {
               出口代理与目标出口节点（Exit Client）
             </h3>
             <p className="text-xs text-muted-foreground">
-              开启本机 SOCKS5 / HTTP 混合代理，选择首选出口节点（支持掉线自动故障切换与远端子网直通）。
+              {status?.system_proxy_supported && !status?.tun_exit_supported
+                ? '开启本机 SOCKS5 / HTTP 混合代理，支持桌面一键设置系统代理与掉线自动故障切换。'
+                : status?.tun_exit_supported
+                  ? '选择首选出口节点，支持 Root 透明接管与本地 SOCKS5 / HTTP 混合代理（支持掉线自动故障切换与远端子网直通）。'
+                  : '开启本机 SOCKS5 / HTTP 混合代理，选择首选出口节点（支持掉线自动故障切换与远端子网直通）。'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={saving || !cfg}
-              onClick={() =>
-                void applyExitPatch(
-                  { tun_exit_enabled: !cfg?.tun_exit_enabled },
-                  !cfg?.tun_exit_enabled
-                    ? '已开启 Root 透明出口接管（免占 VPN 槽位）'
-                    : '已关闭 Root 透明出口接管',
-                )
-              }
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
-                status?.tun_exit_active || cfg?.tun_exit_enabled
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                  : 'border border-border bg-background text-foreground hover:bg-muted'
-              }`}
-            >
-              <Zap size={13} />
-              {status?.tun_exit_active
-                ? 'Root 透明出口运行中（点击关闭）'
-                : '开启 Root 透明出口'}
-            </button>
+            {showSystemProxyButton && (
+              <button
+                type="button"
+                disabled={saving || !cfg}
+                onClick={() =>
+                  void applyExitPatch(
+                    { system_proxy_enabled: !cfg?.system_proxy_enabled },
+                    !cfg?.system_proxy_enabled
+                      ? '已一键开启桌面系统代理（关闭或退出时自动还原）'
+                      : '已关闭并还原桌面系统代理',
+                  )
+                }
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  status?.system_proxy_active || cfg?.system_proxy_enabled
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'border border-border bg-background text-foreground hover:bg-muted'
+                }`}
+              >
+                <Monitor size={13} />
+                {status?.system_proxy_active
+                  ? '系统代理已开启（点击关闭）'
+                  : '一键开启系统代理'}
+              </button>
+            )}
+
+            {showTunExitButton && (
+              <button
+                type="button"
+                disabled={saving || !cfg}
+                onClick={() =>
+                  void applyExitPatch(
+                    { tun_exit_enabled: !cfg?.tun_exit_enabled },
+                    !cfg?.tun_exit_enabled
+                      ? isAndroidHost
+                        ? '已开启 Root 透明出口接管（免占 VPN 槽位）'
+                        : '已开启 Linux Root 透明出口接管（全机智能分流）'
+                      : '已关闭 Root 透明出口接管',
+                  )
+                }
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  status?.tun_exit_active || cfg?.tun_exit_enabled
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'border border-border bg-background text-foreground hover:bg-muted'
+                }`}
+              >
+                <Zap size={13} />
+                {status?.tun_exit_active
+                  ? 'Root 透明出口运行中（点击关闭）'
+                  : '开启 Root 透明出口'}
+              </button>
+            )}
 
             <button
               type="button"
@@ -729,7 +862,11 @@ export function NetworkManagementPanel() {
               onClick={() =>
                 void applyExitPatch(
                   { exit_proxy_enabled: !cfg?.exit_proxy_enabled },
-                  !cfg?.exit_proxy_enabled ? '已启动本地出口/子网混合代理' : '已关闭本地混合代理',
+                  !cfg?.exit_proxy_enabled
+                    ? '已启动本地出口/子网混合代理'
+                    : cfg?.system_proxy_enabled
+                      ? '已关闭本地混合代理并同步还原系统代理'
+                      : '已关闭本地混合代理',
                 )
               }
               className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
@@ -743,6 +880,30 @@ export function NetworkManagementPanel() {
             </button>
           </div>
         </div>
+
+        {(status?.system_proxy_active || status?.tun_exit_active) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+            {status?.tun_exit_active ? (
+              <>
+                <span>
+                  Root 透明出口已接管：内核策略路由 + 防污染 Split DNS，已自动绕行局域网与中国大陆 IP。
+                </span>
+                {status.tun_exit_traffic && (
+                  <span className="font-mono">
+                    活跃 {status.tun_exit_traffic.active_connections} · ↑
+                    {formatBytes(status.tun_exit_traffic.bytes_tx)} / ↓
+                    {formatBytes(status.tun_exit_traffic.bytes_rx)}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span>
+                桌面系统代理已接管（{formatSystemProxyBackend(status?.system_proxy_backend)}
+                {proxyHostPort ? ` → ${proxyHostPort}` : ''}），关闭开关或退出程序时将自动还原原系统设置。
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Local Proxy Bind Settings */}
         <div className="grid gap-2.5 sm:grid-cols-2">
@@ -794,6 +955,24 @@ export function NetworkManagementPanel() {
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground">
                 <input
                   type="checkbox"
+                  checked={Boolean(cfg?.exit_health_failover ?? true)}
+                  disabled={saving || !cfg || !cfg?.auto_select_exit}
+                  onChange={() =>
+                    void applyExitPatch(
+                      { exit_health_failover: !(cfg?.exit_health_failover ?? true) },
+                      !(cfg?.exit_health_failover ?? true)
+                        ? '已开启健康度故障转移'
+                        : '已关闭健康度故障转移',
+                    )
+                  }
+                />
+                <span title="周期探测首选出口节点：连续失败或 RTT 持续超阈值才降级到其他在线出口节点，并带冷却防抖">
+                  健康度故障转移
+                </span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground">
+                <input
+                  type="checkbox"
                   checked={Boolean(cfg?.accept_routes)}
                   disabled={saving || !cfg}
                   onChange={() =>
@@ -823,12 +1002,43 @@ export function NetworkManagementPanel() {
 
         {/* Available Exit Nodes Grid */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-foreground">
               Mesh 节点与出口状态（已开启出口 {onlineExitServers.length} / 在线{' '}
               {onlineCandidates.length} / 总计 {status?.available_exit_nodes.length ?? 0}）
             </span>
+            {exitHealth && (
+              <span className="text-[11px] text-muted-foreground">
+                健康探测 {exitHealth.probe_interval_secs}s · RTT 阈值 {exitHealth.rtt_threshold_ms}ms
+                {exitHealth.failover_enabled ? '' : ' · 故障转移已关闭'}
+              </span>
+            )}
           </div>
+
+          {exitHealth?.degraded && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <div className="space-y-0.5">
+                <div className="font-medium">
+                  首选出口节点已降级，当前出口：{status?.effective_exit_node_name || '无'}
+                </div>
+                <div>{exitHealth.degraded_reason}</div>
+                <div className="text-[10.5px] opacity-80">
+                  冷却 {exitHealth.cooldown_secs}s 且连续 {exitHealth.recover_good_probes}{' '}
+                  次探测正常后自动恢复首选节点
+                </div>
+              </div>
+            </div>
+          )}
+          {!exitHealth?.degraded && pinnedMismatch && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <div>
+                固定首选出口与当前生效出口不一致（当前：
+                {status?.effective_exit_node_name || status?.effective_exit_node_id || '无'}）
+              </div>
+            </div>
+          )}
 
           {!status || status.available_exit_nodes.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
@@ -857,7 +1067,9 @@ export function NetworkManagementPanel() {
                         void applyExitPatch(
                           {
                             exit_node_id: node.node_id,
-                            ...(node.advertise_exit && !cfg?.exit_proxy_enabled
+                            ...(node.advertise_exit &&
+                            !cfg?.exit_proxy_enabled &&
+                            !cfg?.tun_exit_enabled
                               ? { exit_proxy_enabled: true }
                               : {}),
                           },
@@ -902,6 +1114,17 @@ export function NetworkManagementPanel() {
                         >
                           {node.advertise_exit ? '出口就绪' : '未开启出口'}
                         </span>
+                        {node.mesh_ip && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className="font-mono text-[10.5px] text-foreground/80"
+                              title="Hub 分配的组网虚拟 IP"
+                            >
+                              组网 IP {node.mesh_ip}
+                            </span>
+                          </>
+                        )}
                         {node.advertise_routes.length > 0 && (
                           <>
                             <span>·</span>
@@ -921,6 +1144,26 @@ export function NetworkManagementPanel() {
                               }`}
                             >
                               {pingInfo.label}
+                            </span>
+                          </>
+                        )}
+                        {exitHealthByNode[node.node_id] && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className={`font-mono text-[10.5px] ${
+                                exitHealthByNode[node.node_id].ok
+                                  ? 'text-muted-foreground'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                              title={
+                                exitHealthByNode[node.node_id].error ??
+                                '后台出口健康探测（最近一次）'
+                              }
+                            >
+                              {exitHealthByNode[node.node_id].ok
+                                ? `探测 ${exitHealthByNode[node.node_id].rtt_ms ?? '-'}ms`
+                                : '探测失败'}
                             </span>
                           </>
                         )}
@@ -1145,18 +1388,14 @@ export function NetworkManagementPanel() {
             <div className="grid gap-2.5 sm:grid-cols-2">
               <div className="space-y-1">
                 <label className="text-[11px] font-medium text-muted-foreground">跳板节点</label>
-                <select
-                  value={jumpNodeId}
-                  onChange={(e) => setJumpNodeId(e.target.value)}
-                  className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground focus:border-brand focus:outline-none"
-                >
-                  <option value="">请选择跳板节点…</option>
-                  {(status?.available_exit_nodes ?? []).map((n) => (
-                    <option key={n.node_id} value={n.node_id}>
-                      {n.name}（{n.online ? '在线' : '离线'} · {n.os || 'mesh'}）
-                    </option>
-                  ))}
-                </select>
+                <Select value={jumpNodeId}
+                onChange={(e) => setJumpNodeId(e.target.value)}
+                className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground focus:border-brand focus:outline-none"><option value="">请选择跳板节点…</option>
+                {(status?.available_exit_nodes ?? []).map((n) => (
+                  <option key={n.node_id} value={n.node_id}>
+                    {n.name}（{n.online ? '在线' : '离线'} · {n.os || 'mesh'}）
+                  </option>
+                ))}</Select>
               </div>
 
               <div className="space-y-1">

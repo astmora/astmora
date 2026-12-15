@@ -73,7 +73,7 @@ import remarkGfm from 'remark-gfm'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
-import { isJoinedFileClient, listClients } from '@/client'
+import { dedupePeerClients, isJoinedFileClient, listClients } from '@/client'
 import {
   FileActionContextMenu,
   FileActionDialog,
@@ -2327,8 +2327,10 @@ export function Files() {
   const locationOptions = useMemo(() => {
     const hostLabel = space.isRemote ? `主机 · ${space.name}` : '本机主机'
     const options = [{ id: '', label: hostLabel }]
-    const joined = (clients.data ?? [])
-      .filter(isJoinedFileClient)
+    const joined = dedupePeerClients(
+      (clients.data ?? []).filter(isJoinedFileClient),
+      [client],
+    )
       .slice()
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name, 'zh'))
     for (const item of joined) {

@@ -11,7 +11,9 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use astmora_mesh::LinuxExitRoutingGuard;
+use astmora_mesh::{
+    detect_is_android_linux, Ipv4Cidr, LinuxExitRoutingGuard, LinuxExitRoutingOptions,
+};
 use astmora_mesh::{
     alpn::PeerAuthInfo,
     identity::{load_or_create_at, DeviceKeypair},
@@ -48,8 +50,9 @@ use crate::{
     config::ConfigStore,
     llm::{AcpAgentInfo, AcpError, AcpEvent, AcpMcpServer, AcpTurnOutcome, AcpTurnRequest},
     mesh_network::{
-        format_probe_summary, CreateJumpRuleRequest, ExitNetworkPatch, MeshNetworkManager,
-        MeshNetworkStatusView, UpdateJumpRuleRequest,
+        format_probe_summary, CreateJumpRuleRequest, ExitNetworkPatch, ExitProbeOutcome,
+        MeshNetworkManager, MeshNetworkStatusView, UpdateJumpRuleRequest,
+        EXIT_PROBE_INTERVAL_SECS, EXIT_PROBE_TIMEOUT_SECS,
     },
     runtime::{ApprovalDecision, ApprovalRequest, RiskLevel, Runtime, ToolExecutionOutput},
 };
@@ -248,6 +251,27 @@ pub fn is_authorized_compute_share_peer(extensions: &Extensions) -> Option<MeshP
     } else {
         None
     }
+}
+
+/// Relay-only forwarders and embedded Android VPN peers do not host an HTTP workbench
+/// server, so compute-share discovery must skip them instead of hanging on tunnel dial.
+pub fn is_non_workbench_peer(node: &NodeSummary) -> bool {
+    if node
+        .capabilities
+        .extra
+        .get("embedded_android")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    matches!(
+        node.capabilities
+            .extra
+            .get("node_flavor")
+            .and_then(|v| v.as_str()),
+        Some("mesh-relay-fwd" | "relay-only" | "relay")
+    )
 }
 
 fn is_remote_reachable_mcp_server(server: &AcpMcpServer) -> bool {
@@ -1286,6 +1310,11 @@ pub struct MeshManager {
     /// `close_tunnel` or other concurrent in-memory operations. Never nest the two locks.
     node: Arc<tokio::sync::RwLock<Option<Arc<MeshNode>>>>,
     tun: Arc<Mutex<Option<ActiveTunHandle>>>,
+    /// Set when a persisted transparent-exit start failed at boot (typically a missing
+    /// `CAP_NET_ADMIN` right after a binary upgrade). Suppresses exit for THIS process only so
+    /// Mesh-only TUN can still come up, while keeping the persisted user intent — fixing the
+    /// capability and restarting restores transparent exit instead of silently losing it.
+    exit_suppressed: Arc<std::sync::atomic::AtomicBool>,
     store: ConfigStore,
     home: PathBuf,
     router_slot: Arc<RwLock<Option<Router>>>,
@@ -1395,6 +1424,7 @@ impl MeshManager {
             })),
             node: Arc::new(tokio::sync::RwLock::new(None)),
             tun: Arc::new(Mutex::new(None)),
+            exit_suppressed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             store,
             home,
             router_slot: Arc::new(RwLock::new(None)),
@@ -1619,6 +1649,87 @@ impl MeshManager {
         }
     }
 
+    /// Builds the Linux transparent-exit Netlink policy routing options.
+    ///
+    /// Non-root hosts carrying only `CAP_NET_ADMIN` cannot isolate `astmora-server` by UID, so the
+    /// Mesh underlay MUST be exempted explicitly — `iroh`'s bound QUIC UDP source ports plus the
+    /// public Hub / Relay / Peer underlay IPs — otherwise the tunnel loops back into `astmora0`.
+    #[cfg(target_os = "linux")]
+    async fn build_linux_exit_routing_options(
+        &self,
+        node: &Arc<MeshNode>,
+        local_cidrs: &[Ipv4Cidr],
+    ) -> LinuxExitRoutingOptions {
+        async fn push_resolved_ipv4(host: &str, port: u16, out: &mut Vec<Ipv4Addr>) {
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+                return;
+            }
+            if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+                for addr in addrs {
+                    if let SocketAddr::V4(v4) = addr {
+                        let ip = *v4.ip();
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_android = detect_is_android_linux();
+
+        // 1. `iroh` bound local UDP ports: QUIC underlay must never be captured into `astmora0`.
+        let mut iroh_udp_local_ports: Vec<u16> = node
+            .raw_endpoint()
+            .bound_sockets()
+            .iter()
+            .map(|addr| addr.port())
+            .filter(|port| *port != 0)
+            .collect();
+        iroh_udp_local_ports.sort_unstable();
+        iroh_udp_local_ports.dedup();
+
+        // 2. Public underlay IPs: Hub + every active Relay + peers' direct addrs.
+        let mut underlay_bypass_ips: Vec<Ipv4Addr> = Vec::new();
+        let hub_url = node.hub_client().hub_url();
+        if let Some(host) = hub_url.host_str() {
+            let port = hub_url.port_or_known_default().unwrap_or(80);
+            push_resolved_ipv4(host, port, &mut underlay_bypass_ips).await;
+        }
+        for relay in node.active_relay_urls() {
+            let url: &Url = &relay;
+            if let Some(host) = url.host_str() {
+                let port = url.port_or_known_default().unwrap_or(80);
+                push_resolved_ipv4(host, port, &mut underlay_bypass_ips).await;
+            }
+        }
+        if let Ok(cache) = self.peer_cache.read() {
+            for peer in &cache.nodes {
+                for addr in &peer.direct_addrs {
+                    if let SocketAddr::V4(v4) = addr {
+                        let ip = *v4.ip();
+                        if !underlay_bypass_ips.contains(&ip) {
+                            underlay_bypass_ips.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+
+        LinuxExitRoutingOptions {
+            local_bypass_cidrs: local_cidrs.to_vec(),
+            bypass_lan: !is_android,
+            remote_subnet_cidrs: self.network.active_remote_subnets(),
+            underlay_bypass_ips,
+            iroh_udp_local_ports,
+            bypass_mark: LINUX_EXIT_BYPASS_SOCKET_MARK,
+            is_android,
+        }
+    }
+
     async fn start_tun_internal(&self) -> Result<TunStatusSnapshot, String> {
         self.stop_tun_internal().await;
         let node = self
@@ -1669,7 +1780,8 @@ impl MeshManager {
             })
             .collect();
 
-        let want_tun_exit = self.network.tun_exit_enabled();
+        let want_tun_exit =
+            self.network.tun_exit_enabled() && !self.exit_suppressed.load(Ordering::Relaxed);
         let active_handle = if want_tun_exit {
             let real_tun = match open_system_tun(
                 &if_name,
@@ -1717,11 +1829,10 @@ impl MeshManager {
             #[cfg(target_os = "linux")]
             {
                 let local_cidrs = self.network.local_physical_cidrs();
-                match LinuxExitRoutingGuard::install(
-                    &if_name,
-                    &local_cidrs,
-                    LINUX_EXIT_BYPASS_SOCKET_MARK,
-                ) {
+                let routing_opts = self
+                    .build_linux_exit_routing_options(&node, &local_cidrs)
+                    .await;
+                match LinuxExitRoutingGuard::install_with_options(&if_name, &routing_opts) {
                     Ok(routing_guard) => {
                         self.inner.lock().await.tun_exit_last_error = None;
                         ActiveTunHandle::ExitStack {
@@ -1739,7 +1850,14 @@ impl MeshManager {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let msg = "Root 透明出口策略路由目前仅支持 Linux / Android Root 内核".to_owned();
+                let msg = if cfg!(target_os = "windows") {
+                    "Windows 桌面端不支持 Linux Root 透明出口策略路由，请使用「一键开启系统代理」或本地混合代理"
+                } else if cfg!(target_os = "macos") {
+                    "macOS 桌面端不支持 Linux Root 透明出口策略路由，请使用「一键开启系统代理」或本地混合代理"
+                } else {
+                    "当前平台不支持 Linux Root 透明出口策略路由，请使用本地混合代理"
+                }
+                .to_owned();
                 stack.shutdown().await;
                 self.inner.lock().await.tun_exit_last_error = Some(msg.clone());
                 return Err(msg);
@@ -2217,8 +2335,11 @@ impl MeshManager {
                     if let Err(err) = this.start_tun_internal().await {
                         tracing::warn!(%err, "persisted Mesh TUN failed to auto-start on boot");
                         if this.network.tun_exit_enabled() {
-                            // Fall back to Mesh-only TUN if Root exit policy routing failed on boot.
-                            this.network.set_tun_exit_enabled_persisted(false);
+                            // Fall back to Mesh-only TUN if transparent exit policy routing failed on boot.
+                            // Keep the persisted intent (never write `tun_exit_enabled = false` here) so a
+                            // capability lost during a binary upgrade cannot silently disable the feature —
+                            // re-applying `sudo setcap cap_net_admin+ep` and restarting brings it straight back.
+                            this.exit_suppressed.store(true, Ordering::Relaxed);
                             if this.inner.lock().await.persisted.tun_enabled {
                                 let _ = this.start_tun_internal().await;
                             }
@@ -2657,6 +2778,23 @@ impl MeshManager {
         raw_node_id: &str,
         start: astmora_control::ControlStreamStart,
     ) -> Result<astmora_control::RemoteControlStream<SendStream, RecvStream>, String> {
+        let (stream, _) = self.open_control_stream_with_conn(raw_node_id, start).await?;
+        Ok(stream)
+    }
+
+    /// Opens a live control stream over `/astmora/control/1` and returns the underlying QUIC
+    /// `Connection` for live Direct/Relay path and RTT monitoring.
+    pub async fn open_control_stream_with_conn(
+        &self,
+        raw_node_id: &str,
+        start: astmora_control::ControlStreamStart,
+    ) -> Result<
+        (
+            astmora_control::RemoteControlStream<SendStream, RecvStream>,
+            Connection,
+        ),
+        String,
+    > {
         let clean = parse_mesh_node_id(raw_node_id).unwrap_or(raw_node_id.trim());
         let peer: EndpointId = clean
             .parse()
@@ -2664,13 +2802,13 @@ impl MeshManager {
 
         let mut last_err = String::new();
         for attempt in 0..2 {
-            let (send, recv) = {
+            let (send, recv, conn) = {
                 let slot = self.node.read().await;
                 let node = slot
                     .as_ref()
                     .ok_or_else(|| "Mesh 尚未连接，无法打开远端屏幕流".to_owned())?;
-                match node.open_control_stream(peer).await {
-                    Ok(pair) => pair,
+                match node.open_control_stream_with_conn(peer).await {
+                    Ok(triple) => triple,
                     Err(err) => {
                         last_err = format!("连接远端控制流失败：{err}");
                         if attempt == 0 {
@@ -2686,7 +2824,7 @@ impl MeshManager {
             )
             .await
             {
-                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Ok(stream)) => return Ok((stream, conn)),
                 Ok(Err(err)) => {
                     last_err = format!("初始化远端屏幕流失败：{err}");
                     if attempt == 0 {
@@ -2726,6 +2864,7 @@ impl MeshManager {
             .iter()
             .filter(|n| {
                 n.node_id != cache.self_node_id
+                    && !is_non_workbench_peer(n)
                     && (matches!(n.relation, PeerRelation::SelfAccount | PeerRelation::MeshGroup)
                         || n.scopes.iter().any(|s| s == SCOPE_COMPUTE))
             })
@@ -3285,6 +3424,24 @@ impl MeshManager {
         session_id: &str,
         start: astmora_control::ControlStreamStart,
     ) -> Result<astmora_control::RemoteControlStream<SendStream, RecvStream>, String> {
+        let (stream, _) = self
+            .open_control_stream_by_session_with_conn(session_id, start)
+            .await?;
+        Ok(stream)
+    }
+
+    /// Opens a standalone invite-code control stream and also returns its QUIC `Connection`.
+    pub async fn open_control_stream_by_session_with_conn(
+        &self,
+        session_id: &str,
+        start: astmora_control::ControlStreamStart,
+    ) -> Result<
+        (
+            astmora_control::RemoteControlStream<SendStream, RecvStream>,
+            Connection,
+        ),
+        String,
+    > {
         let session = self
             .standalone_control
             .get_outbound(session_id)
@@ -3292,12 +3449,12 @@ impl MeshManager {
         let auth_bytes = serde_json::to_vec(&session.ticket)
             .map_err(|e| format!("序列化远控票据失败：{e}"))?;
 
-        let (send, recv) = {
+        let (send, recv, conn) = {
             let slot = self.node.read().await;
             let node = slot
                 .as_ref()
                 .ok_or_else(|| "Mesh 尚未连接，无法打开远控画面".to_owned())?;
-            node.open_control_stream_direct(&session.host_addr)
+            node.open_control_stream_direct_with_conn(&session.host_addr)
                 .await
                 .map_err(|e| format!("连接远控主机画面流失败：{e}"))?
         };
@@ -3307,7 +3464,7 @@ impl MeshManager {
         )
         .await
         {
-            Ok(Ok(stream)) => Ok(stream),
+            Ok(Ok(stream)) => Ok((stream, conn)),
             Ok(Err(err)) => Err(format!("初始化远控画面流失败：{err}")),
             Err(_) => Err("初始化远控画面流超时".to_owned()),
         }
@@ -3910,6 +4067,93 @@ impl MeshManager {
             .map_err(|e| format!("Mesh Ping 失败：{e}"))
     }
 
+    /// Pings one node with a hard timeout for background Exit Node health probing.
+    async fn probe_exit_node_rtt(&self, node_id: &str) -> Result<(u64, String), String> {
+        let peer_id: EndpointId = node_id
+            .trim()
+            .parse()
+            .map_err(|e| format!("无效的节点 ID：{e}"))?;
+        let slot = self.node.read().await;
+        let node = slot
+            .as_ref()
+            .ok_or_else(|| "Mesh 尚未连接，请先登录 Astmora Hub".to_owned())?;
+        match tokio::time::timeout(
+            Duration::from_secs(EXIT_PROBE_TIMEOUT_SECS),
+            node.ping(peer_id),
+        )
+        .await
+        {
+            Ok(Ok(report)) => {
+                let path = match report.path_kind {
+                    astmora_mesh::PathKind::Direct(ref addr) => format!("direct:{addr}"),
+                    astmora_mesh::PathKind::Relay(ref addr) => format!("relay:{addr}"),
+                    astmora_mesh::PathKind::Unknown => "unknown".to_owned(),
+                };
+                Ok((report.rtt_ms, path))
+            }
+            Ok(Err(err)) => Err(format!("Mesh Ping 失败：{err}")),
+            Err(_) => Err(format!("Mesh Ping 超时（{EXIT_PROBE_TIMEOUT_SECS}s）")),
+        }
+    }
+
+    /// Runs one health-probe cycle over the pinned + currently effective Exit Nodes and
+    /// reconciles routing when the health state flips (degrade / recover).
+    async fn probe_exit_health_once(&self) {
+        if self.node.read().await.is_none() {
+            return;
+        }
+        let targets = self.network.exit_probe_targets();
+        if targets.is_empty() {
+            return;
+        }
+        // Keep peer authorizations fresh so a probe failure reflects link health, not stale grants.
+        {
+            let slot = self.node.read().await;
+            if let Some(node) = slot.as_ref() {
+                let _ = node.sync_authorizations().await;
+            }
+        }
+        let mut reconcile_needed = false;
+        for node_id in targets {
+            let name = self.network.candidate_name(&node_id);
+            let outcome = match self.probe_exit_node_rtt(&node_id).await {
+                Ok((rtt_ms, path)) => ExitProbeOutcome {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    path: Some(path),
+                    error: None,
+                },
+                Err(err) => ExitProbeOutcome {
+                    ok: false,
+                    rtt_ms: None,
+                    path: None,
+                    error: Some(err),
+                },
+            };
+            let decision = self.network.record_exit_probe(&node_id, &name, outcome);
+            reconcile_needed |= decision.reconcile_needed;
+        }
+        if reconcile_needed {
+            let nodes = self.load_fresh_or_cached_nodes().await;
+            let _ = self.reconcile_network_with_nodes(&nodes).await;
+        }
+    }
+
+    /// Background task that probes the pinned / effective Exit Node so unhealthy exits are
+    /// detected and failed over even when the node stays "online" from Hub's point of view.
+    pub fn spawn_exit_health_probe(&self) -> tokio::task::JoinHandle<()> {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(EXIT_PROBE_INTERVAL_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                manager.probe_exit_health_once().await;
+            }
+        })
+    }
+
     pub async fn create_pair_invite(
         &self,
         scopes: Vec<String>,
@@ -4210,9 +4454,23 @@ impl MeshManager {
         } else {
             None
         };
-        self.network
+        let (exit_changed, effective_ep) = self
+            .network
             .reconcile(mesh_ready, dial, &self_node_id, nodes)
             .await;
+        if exit_changed {
+            // Flush Split-DNS cache whenever the effective exit node changes (e.g. boot
+            // `None -> Some(exit)`, health failover, or recovery) so stale/poisoned answers
+            // resolved before the switch do not linger for 5 minutes.
+            if let Some(handle) = self.tun.lock().await.as_ref() {
+                handle.clear_dns_cache();
+            }
+            if let (Some(node), Some(ep)) = (self.node.read().await.clone(), effective_ep) {
+                tokio::spawn(async move {
+                    let _ = node.warm_forward_connection(ep).await;
+                });
+            }
+        }
         let tun_exit_active = self
             .tun
             .lock()
@@ -4221,8 +4479,12 @@ impl MeshManager {
             .is_some_and(ActiveTunHandle::is_exit_active);
         let tun_exit_error = if tun_exit_active {
             None
-        } else {
+        } else if self.network.tun_exit_enabled() {
+            // Transparent exit is still wanted but not running: always surface the reason, even when
+            // the host probe says "unsupported" (e.g. `CAP_NET_ADMIN` lost after an upgrade).
             self.inner.lock().await.tun_exit_last_error.clone()
+        } else {
+            None
         };
         self.network
             .status_view(mesh_ready, &self_node_id, nodes, tun_exit_active, tun_exit_error)
@@ -4248,10 +4510,34 @@ impl MeshManager {
         &self,
         patch: ExitNetworkPatch,
     ) -> Result<MeshNetworkStatusView, String> {
+        let caps = self.network.host_capabilities().clone();
+        if patch.tun_exit_enabled == Some(true) && !caps.tun_exit_supported {
+            return Err(caps
+                .tun_exit_unavailable_reason
+                .unwrap_or_else(|| "当前环境不支持 Root 透明出口".to_owned()));
+        }
+        // An explicit user toggle always clears any boot-time suppression.
+        if patch.tun_exit_enabled.is_some() {
+            self.exit_suppressed.store(false, Ordering::Relaxed);
+        }
+        if patch.system_proxy_enabled == Some(true) && !caps.system_proxy_supported {
+            return Err(caps
+                .system_proxy_unavailable_reason
+                .unwrap_or_else(|| "当前环境不支持桌面系统代理".to_owned()));
+        }
+        if patch.system_proxy_enabled == Some(true) && self.node.read().await.is_none() {
+            return Err("Mesh 尚未连接，请先连接 Astmora Hub 后再开启桌面系统代理".to_owned());
+        }
+
         let self_node_id = self.node_id().await;
         let prev_tun_exit = self.network.tun_exit_enabled();
+        let prev_sys_proxy = self.network.system_proxy_enabled();
         let caps_changed = self.network.update_exit_config(patch, &self_node_id)?;
         let next_tun_exit = self.network.tun_exit_enabled();
+        let next_sys_proxy = self.network.system_proxy_enabled();
+        if prev_sys_proxy && !next_sys_proxy {
+            self.network.mark_system_proxy_force_clear();
+        }
         if caps_changed {
             let mut caps = {
                 let mut guard = self.inner.lock().await;
@@ -4312,7 +4598,17 @@ impl MeshManager {
             }
         }
 
-        Ok(self.reconcile_network_with_nodes(&nodes).await)
+        let view = self.reconcile_network_with_nodes(&nodes).await;
+        if !prev_sys_proxy && next_sys_proxy && !view.system_proxy_active {
+            self.network.set_system_proxy_enabled_persisted(false);
+            let err = view
+                .system_proxy_error
+                .clone()
+                .or_else(|| view.last_error.clone())
+                .unwrap_or_else(|| "应用桌面系统代理失败".to_owned());
+            return Err(err);
+        }
+        Ok(view)
     }
 
     pub async fn create_jump_rule(
@@ -4429,7 +4725,18 @@ impl MeshManager {
         .await?;
         let local_port = proxy.local_addr().port();
         let mut guard = EPHEMERAL_FWDS.lock().await;
-        guard.insert(key, proxy);
+        if let Some(existing) = guard.get(&key) {
+            if existing.is_alive() {
+                let existing_port = existing.local_addr().port();
+                drop(guard);
+                proxy.shutdown().await;
+                return Ok(existing_port);
+            }
+        }
+        if let Some(prev) = guard.insert(key, proxy) {
+            drop(guard);
+            prev.shutdown().await;
+        }
         Ok(local_port)
     }
 
@@ -4495,7 +4802,18 @@ impl MeshManager {
         .await?;
         let local_port = proxy.local_addr().port();
         let mut guard = LOOPBACK_FWDS.lock().await;
-        guard.insert(key, proxy);
+        if let Some(existing) = guard.get(&key) {
+            if existing.is_alive() {
+                let existing_port = existing.local_addr().port();
+                drop(guard);
+                proxy.shutdown().await;
+                return Ok(existing_port);
+            }
+        }
+        if let Some(prev) = guard.insert(key, proxy) {
+            drop(guard);
+            prev.shutdown().await;
+        }
         Ok(local_port)
     }
 }

@@ -606,8 +606,8 @@ pub async fn run_headless_node_with_options(
                 heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
                                 break;
                             }
                         }

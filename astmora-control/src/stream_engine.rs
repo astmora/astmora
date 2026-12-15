@@ -7,7 +7,7 @@
 //! - Automatic graceful fallback to `screen.capture` JPEG streaming when no hardware capture/encoder
 //!   session is available (e.g. headless server, X11 without Wayland, or explicit `codec="jpeg"`).
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
@@ -73,8 +73,281 @@ enum PendingResolutionOp {
     Restore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoTrySendError {
+    Full,
+    Closed,
+}
+
+struct VideoQueueState {
+    queue: VecDeque<ControlStreamPacket>,
+    closed: bool,
+}
+
+struct VideoQueueShared {
+    state: StdMutex<VideoQueueState>,
+    notify: Notify,
+}
+
+struct VideoQueueTxInner(Arc<VideoQueueShared>);
+
+impl Drop for VideoQueueTxInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.state.lock() {
+            guard.closed = true;
+        }
+        self.0.notify.notify_waiters();
+    }
+}
+
+/// Low-latency 2-slot video queue with instant IDR superseding:
+/// - Delta P-frames are rejected when 2 frames are already queued so encoder requests a fresh IDR
+///   instead of building queue latency.
+/// - Keyframes (IDRs) flush all stale queued frames immediately so recovery never waits behind
+///   old queued frames.
+/// - JPEG fallback frames always replace any older pending image (depth 1).
+#[derive(Clone)]
+pub struct VideoQueueTx {
+    inner: Arc<VideoQueueTxInner>,
+    max_delta_depth: usize,
+}
+
+impl VideoQueueTx {
+    pub fn send_idr(&self, pkt: ControlStreamPacket) -> Result<(), ()> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(());
+        }
+        guard.queue.clear();
+        guard.queue.push_back(pkt);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn try_send_delta(&self, pkt: ControlStreamPacket) -> Result<(), VideoTrySendError> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(VideoTrySendError::Closed);
+        }
+        if guard.queue.len() >= self.max_delta_depth {
+            return Err(VideoTrySendError::Full);
+        }
+        guard.queue.push_back(pkt);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn send_latest_image(&self, pkt: ControlStreamPacket) -> Result<(), ()> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(());
+        }
+        guard.queue.clear();
+        guard.queue.push_back(pkt);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner
+            .0
+            .state
+            .lock()
+            .map(|g| g.closed)
+            .unwrap_or(true)
+    }
+}
+
+pub struct VideoQueueRx {
+    shared: Arc<VideoQueueShared>,
+}
+
+impl Drop for VideoQueueRx {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.closed = true;
+        }
+        self.shared.notify.notify_waiters();
+    }
+}
+
+impl VideoQueueRx {
+    /// Receives the next video packet in FIFO order (cancel-safe for `tokio::select!`).
+    pub async fn recv(&mut self) -> Option<ControlStreamPacket> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pkt) = guard.queue.pop_front() {
+                    return Some(pkt);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+pub fn video_queue_channel(max_delta_depth: usize) -> (VideoQueueTx, VideoQueueRx) {
+    let shared = Arc::new(VideoQueueShared {
+        state: StdMutex::new(VideoQueueState {
+            queue: VecDeque::with_capacity(max_delta_depth.max(1)),
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    let tx = VideoQueueTx {
+        inner: Arc::new(VideoQueueTxInner(Arc::clone(&shared))),
+        max_delta_depth: max_delta_depth.max(1),
+    };
+    let rx = VideoQueueRx { shared };
+    (tx, rx)
+}
+
+#[derive(Default)]
+struct PacingState {
+    in_flight: VecDeque<(u64, Instant)>,
+    smoothed_rtt_ms: f64,
+    last_ack_at: Option<Instant>,
+}
+
+fn budget_for_rtt(smoothed_rtt_ms: f64, fps: u32) -> usize {
+    if smoothed_rtt_ms <= 0.0 {
+        return 3;
+    }
+    let frame_ms = 1000.0 / f64::from(fps.clamp(5, 120));
+    ((smoothed_rtt_ms / frame_ms).ceil() as usize + 2).clamp(3, 24)
+}
+
+/// Receiver-driven RTT-aware in-flight video frame pacer that keeps `/astmora/control/1` QUIC
+/// buffers near empty instead of letting 8MB stream windows build multi-second bufferbloat.
+pub(crate) struct FramePacingTracker {
+    enabled: AtomicBool,
+    state: StdMutex<PacingState>,
+}
+
+impl FramePacingTracker {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            state: StdMutex::new(PacingState::default()),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn budget(&self, fps: u32) -> usize {
+        let rtt = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .smoothed_rtt_ms;
+        budget_for_rtt(rtt, fps)
+    }
+
+    pub(crate) fn allow_delta(&self, fps: u32) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while st
+            .in_flight
+            .front()
+            .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(2))
+        {
+            st.in_flight.pop_front();
+        }
+        let rtt = st.smoothed_rtt_ms;
+        if let Some(last_ack) = st.last_ack_at {
+            let stall_thresh = Duration::from_millis((rtt * 4.0).clamp(600.0, 2000.0) as u64);
+            if !st.in_flight.is_empty() && now.duration_since(last_ack) > stall_thresh {
+                return false;
+            }
+        }
+        st.in_flight.len() < budget_for_rtt(rtt, fps)
+    }
+
+    pub(crate) fn allow_idr(&self, fps: u32) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while st
+            .in_flight
+            .front()
+            .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(2))
+        {
+            st.in_flight.pop_front();
+        }
+        let b = budget_for_rtt(st.smoothed_rtt_ms, fps);
+        st.in_flight.len() <= b + 1
+            || st
+                .in_flight
+                .front()
+                .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_millis(250))
+    }
+
+    pub(crate) fn on_frame_sent(&self, pts_us: u64) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_flight.len() >= 32 {
+            st.in_flight.pop_front();
+        }
+        st.in_flight.push_back((pts_us, Instant::now()));
+    }
+
+    pub(crate) fn on_ack(&self, acked_pts_us: u64) {
+        self.enabled.store(true, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        st.last_ack_at = Some(now);
+        let mut matched_sent: Option<Instant> = None;
+        while let Some(&(pts, sent_at)) = st.in_flight.front() {
+            if pts <= acked_pts_us {
+                st.in_flight.pop_front();
+                matched_sent = Some(sent_at);
+            } else {
+                break;
+            }
+        }
+        if let Some(sent_at) = matched_sent {
+            let sample_ms = (now.duration_since(sent_at).as_secs_f64() * 1000.0).clamp(0.5, 2000.0);
+            st.smoothed_rtt_ms = if st.smoothed_rtt_ms <= 0.0 {
+                sample_ms
+            } else {
+                st.smoothed_rtt_ms * 0.75 + sample_ms * 0.25
+            };
+        }
+    }
+}
+
 /// Thread-safe, cloneable handle for mutating an active stream's parameters or requesting
-/// keyframes from a dedicated reader task without touching `mpsc::Receiver`.
+/// keyframes from a dedicated reader task without touching receivers.
 #[derive(Clone)]
 pub struct LocalStreamController {
     stop: Arc<AtomicBool>,
@@ -88,9 +361,14 @@ pub struct LocalStreamController {
     reconfig_notify: Arc<Notify>,
     fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
+    pacing: Arc<FramePacingTracker>,
 }
 
 impl LocalStreamController {
+    pub fn on_frame_ack(&self, pts_us: u64) {
+        self.pacing.on_ack(pts_us);
+    }
+
     pub fn try_send_fast_input(&self, payload: Value) -> bool {
         let tx = self
             .fast_input_tx
@@ -172,7 +450,10 @@ impl LocalStreamController {
 }
 
 pub struct LocalStreamHandle {
-    pub rx: mpsc::Receiver<ControlStreamPacket>,
+    pub ctrl_rx: mpsc::Receiver<ControlStreamPacket>,
+    pub video_rx: VideoQueueRx,
+    ctrl_closed: bool,
+    video_closed: bool,
     ctrl: LocalStreamController,
 }
 
@@ -183,6 +464,37 @@ impl LocalStreamHandle {
 
     pub fn send_command(&self, cmd: ControlStreamCommand) {
         self.ctrl.send_command(cmd);
+    }
+
+    /// Receives the next packet across prioritized `ctrl_rx` (`Meta`, `Event`, `Audio`) and
+    /// `video_rx` (`Video`, `Image`), returning `None` once both channels have closed.
+    pub async fn recv(&mut self) -> Option<ControlStreamPacket> {
+        while !(self.ctrl_closed && self.video_closed) {
+            if !self.ctrl_closed && !self.video_closed {
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = self.ctrl_rx.recv() => match maybe_ctrl {
+                        Some(p) => return Some(p),
+                        None => self.ctrl_closed = true,
+                    },
+                    maybe_vid = self.video_rx.recv() => match maybe_vid {
+                        Some(p) => return Some(p),
+                        None => self.video_closed = true,
+                    },
+                }
+            } else if !self.ctrl_closed {
+                match self.ctrl_rx.recv().await {
+                    Some(p) => return Some(p),
+                    None => self.ctrl_closed = true,
+                }
+            } else {
+                match self.video_rx.recv().await {
+                    Some(p) => return Some(p),
+                    None => self.video_closed = true,
+                }
+            }
+        }
+        None
     }
 
     pub fn stop(&self) {
@@ -197,9 +509,10 @@ impl Drop for LocalStreamHandle {
 }
 
 pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
-    // Keep outbound buffer deep enough (16 frames, ~266ms at 60fps) so 20Mbps IDR bursts over
-    // WAN/Relay jitter do not falsely drop P-frames while still bounding worst-case latency.
-    let (tx, rx) = mpsc::channel::<ControlStreamPacket>(16);
+    // Separate control/audio events (`ctrl_tx`, cap 32) from video frames (`video_tx`, depth 2 with
+    // IDR flush) so heavy 20Mbps video bursts can never delay or drop cursor shapes, meta, or audio.
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlStreamPacket>(32);
+    let (video_tx, video_rx) = video_queue_channel(2);
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let target_fps = Arc::new(AtomicU32::new(start.fps.clamp(1, 120)));
@@ -214,6 +527,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
     let fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>> = Arc::new(StdMutex::new(None));
     let pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>> =
         Arc::new(StdMutex::new(None));
+    let pacing = Arc::new(FramePacingTracker::new(start.pacing_ack));
 
     let ctrl = LocalStreamController {
         stop: stop.clone(),
@@ -227,8 +541,15 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         reconfig_notify: reconfig_notify.clone(),
         fast_input_tx: fast_input_tx.clone(),
         pending_resolution: pending_resolution.clone(),
+        pacing: pacing.clone(),
     };
-    let handle = LocalStreamHandle { rx, ctrl };
+    let handle = LocalStreamHandle {
+        ctrl_rx,
+        video_rx,
+        ctrl_closed: false,
+        video_closed: false,
+        ctrl,
+    };
 
     let is_mobile = is_mobile_platform(host_platform());
     let want_desktop_h264 = start.codec.eq_ignore_ascii_case("h264")
@@ -247,7 +568,9 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                 if allow_mobile_h264 {
                     match run_android_shell_h264_stream(
                         initial_status.clone(),
-                        tx.clone(),
+                        ctrl_tx.clone(),
+                        video_tx.clone(),
+                        pacing.clone(),
                         stop.clone(),
                         keyframe_req.clone(),
                         target_fps.clone(),
@@ -265,7 +588,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                         Err(err) => {
                             allow_mobile_h264 = false;
                             warn!(%err, "Android shell H.264 stream unavailable; falling back to JPEG stream");
-                            let _ = tx
+                            let _ = ctrl_tx
                                 .send(ControlStreamPacket::Event(json!({
                                     "type": "notice",
                                     "message": format!("Android H.264 硬件串流不可用，已自动回退 JPEG 模式：{err}"),
@@ -277,7 +600,8 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                 let exit_to_h264 = run_jpeg_fallback_stream(
                     start.clone(),
                     initial_status.clone(),
-                    tx.clone(),
+                    ctrl_tx.clone(),
+                    video_tx.clone(),
                     stop.clone(),
                     keyframe_req.clone(),
                     target_fps.clone(),
@@ -294,7 +618,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
             return;
         }
         desktop_audio::spawn_desktop_audio_loop(
-            tx.clone(),
+            ctrl_tx.clone(),
             stop.clone(),
             audio_enabled.clone(),
             reconfig_notify.clone(),
@@ -303,7 +627,9 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
             let h264_res = run_h264_stream(
                 start.clone(),
                 initial_status.clone(),
-                tx.clone(),
+                ctrl_tx.clone(),
+                video_tx.clone(),
+                pacing.clone(),
                 stop.clone(),
                 keyframe_req.clone(),
                 target_fps.clone(),
@@ -315,7 +641,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                 Ok(()) => return,
                 Err(err) => {
                     warn!(%err, "hardware H.264 desktop stream unavailable; falling back to JPEG stream");
-                    let _ = tx
+                    let _ = ctrl_tx
                         .send(ControlStreamPacket::Event(json!({
                             "type": "notice",
                             "message": format!("H.264 硬件串流不可用，已自动回退 JPEG 模式：{err}"),
@@ -327,7 +653,8 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         let _ = run_jpeg_fallback_stream(
             start,
             initial_status,
-            tx,
+            ctrl_tx,
+            video_tx,
             stop,
             keyframe_req,
             target_fps,
@@ -356,7 +683,9 @@ const MAX_SHELL_STREAM_PAYLOAD: usize = 16 * 1024 * 1024;
 #[allow(clippy::too_many_arguments)]
 async fn run_android_shell_h264_stream(
     initial_status: Value,
-    tx: mpsc::Sender<ControlStreamPacket>,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
+    pacing: Arc<FramePacingTracker>,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -421,10 +750,15 @@ async fn run_android_shell_h264_stream(
     let reader_stop = stop.clone();
     let reader_kf = keyframe_req.clone();
     let reader_notify = reconfig_notify.clone();
-    let reader_tx = tx.clone();
+    let reader_ctrl_tx = ctrl_tx.clone();
+    let reader_video_tx = video_tx.clone();
+    let reader_pacing = pacing.clone();
+    let reader_fps = target_fps.clone();
 
     let reader_task = tokio::spawn(async move {
         let mut received_any = false;
+        let mut dropped_since_idr = false;
+        let mut last_drop_idr_at = Instant::now() - Duration::from_secs(5);
         let outcome: Result<(), String> = loop {
             if reader_stop.load(Ordering::Acquire) {
                 break Ok(());
@@ -520,7 +854,7 @@ async fn run_android_shell_h264_stream(
                             .unwrap_or_else(|| json!([])),
                         cursor_hidden: false,
                     };
-                    if reader_tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
+                    if reader_ctrl_tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
                         break Ok(());
                     }
                 }
@@ -530,6 +864,19 @@ async fn run_android_shell_h264_stream(
                         continue;
                     }
                     let keyframe = (payload[1] & VIDEO_FLAG_KEYFRAME) != 0;
+                    if dropped_since_idr && !keyframe {
+                        continue;
+                    }
+                    let cur_fps = reader_fps.load(Ordering::Acquire).clamp(15, 120);
+                    if !keyframe && !reader_pacing.allow_delta(cur_fps) {
+                        dropped_since_idr = true;
+                        if last_drop_idr_at.elapsed() >= Duration::from_millis(400) {
+                            last_drop_idr_at = Instant::now();
+                            reader_kf.store(true, Ordering::Release);
+                            reader_notify.notify_one();
+                        }
+                        continue;
+                    }
                     let width = u16::from_be_bytes([payload[2], payload[3]]);
                     let height = u16::from_be_bytes([payload[4], payload[5]]);
                     let pts_us = u64::from_be_bytes([
@@ -549,13 +896,30 @@ async fn run_android_shell_h264_stream(
                         pts_us,
                         data: payload[H264_HEADER_BYTES..].to_vec(),
                     };
-                    match reader_tx.try_send(ControlStreamPacket::Video(frame)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            reader_kf.store(true, Ordering::Release);
-                            reader_notify.notify_one();
+                    if keyframe {
+                        if reader_video_tx
+                            .send_idr(ControlStreamPacket::Video(frame))
+                            .is_err()
+                        {
+                            break Ok(());
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
+                        reader_pacing.on_frame_sent(pts_us);
+                        dropped_since_idr = false;
+                    } else {
+                        match reader_video_tx.try_send_delta(ControlStreamPacket::Video(frame)) {
+                            Ok(()) => {
+                                reader_pacing.on_frame_sent(pts_us);
+                            }
+                            Err(VideoTrySendError::Full) => {
+                                dropped_since_idr = true;
+                                if last_drop_idr_at.elapsed() >= Duration::from_millis(400) {
+                                    last_drop_idr_at = Instant::now();
+                                    reader_kf.store(true, Ordering::Release);
+                                    reader_notify.notify_one();
+                                }
+                            }
+                            Err(VideoTrySendError::Closed) => break Ok(()),
+                        }
                     }
                 }
                 SHELL_FRAME_AUDIO => {
@@ -563,7 +927,7 @@ async fn run_android_shell_h264_stream(
                         continue;
                     }
                     if let Ok(audio) = AudioPcmFrame::decode_ws_packet(&payload) {
-                        match reader_tx.try_send(ControlStreamPacket::Audio(audio)) {
+                        match reader_ctrl_tx.try_send(ControlStreamPacket::Audio(audio)) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                             Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
                         }
@@ -685,7 +1049,9 @@ async fn run_android_shell_h264_stream(
 async fn run_h264_stream(
     start: ControlStreamStart,
     initial_status: Value,
-    tx: mpsc::Sender<ControlStreamPacket>,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
+    pacing: Arc<FramePacingTracker>,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -700,7 +1066,9 @@ async fn run_h264_stream(
             h264_worker_loop(
                 start,
                 initial_status,
-                tx,
+                ctrl_tx,
+                video_tx,
+                pacing,
                 stop_worker,
                 keyframe_req,
                 target_fps,
@@ -849,7 +1217,9 @@ fn tx_closed_or_stopped(stop: &AtomicBool) -> bool {
 async fn run_h264_stream(
     _start: ControlStreamStart,
     _initial_status: Value,
-    _tx: mpsc::Sender<ControlStreamPacket>,
+    _ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    _video_tx: VideoQueueTx,
+    _pacing: Arc<FramePacingTracker>,
     _stop: Arc<AtomicBool>,
     _keyframe_req: Arc<AtomicBool>,
     _target_fps: Arc<AtomicU32>,
@@ -859,12 +1229,48 @@ async fn run_h264_stream(
     anyhow::bail!("H.264 hardware stream is not supported on this platform")
 }
 
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+enum EmitVideoOutcome {
+    Sent,
+    DropDeltaRequestIdr,
+    Closed,
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+fn push_h264_packet(
+    video_tx: &VideoQueueTx,
+    pacing: &FramePacingTracker,
+    frame: H264VideoFrame,
+) -> EmitVideoOutcome {
+    let is_idr = frame.keyframe;
+    let pts_us = frame.pts_us;
+    let pkt = ControlStreamPacket::Video(frame);
+    if is_idr {
+        if video_tx.send_idr(pkt).is_err() {
+            return EmitVideoOutcome::Closed;
+        }
+        pacing.on_frame_sent(pts_us);
+        EmitVideoOutcome::Sent
+    } else {
+        match video_tx.try_send_delta(pkt) {
+            Ok(()) => {
+                pacing.on_frame_sent(pts_us);
+                EmitVideoOutcome::Sent
+            }
+            Err(VideoTrySendError::Full) => EmitVideoOutcome::DropDeltaRequestIdr,
+            Err(VideoTrySendError::Closed) => EmitVideoOutcome::Closed,
+        }
+    }
+}
+
 #[cfg(all(feature = "desktop-host", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn h264_worker_loop(
     start: ControlStreamStart,
     initial_status: Value,
-    tx: mpsc::Sender<ControlStreamPacket>,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
+    pacing: Arc<FramePacingTracker>,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -948,11 +1354,12 @@ fn h264_worker_loop(
         let fps = target_fps.load(Ordering::Acquire).clamp(5, 120);
         let bitrate = target_bitrate.load(Ordering::Acquire);
 
+        let hide_remote_cursor = start.hide_cursor;
         let mut source = match capture::LinuxCapture::for_display(
             Arc::clone(&clock),
             fps,
             resolved_display.as_deref(),
-            true,
+            !hide_remote_cursor,
         ) {
             Ok(src) => src,
             Err(first_err) => {
@@ -964,7 +1371,7 @@ fn h264_worker_loop(
                             Arc::clone(&clock),
                             fps,
                             retry_disp.as_deref(),
-                            true,
+                            !hide_remote_cursor,
                         ) {
                             Ok(src) => src,
                             Err(retry_err) => {
@@ -1044,7 +1451,14 @@ fn h264_worker_loop(
 
         let hub_virtuals = session::desktop_bridge::SharedDesktopHub::global().virtual_displays();
         let live_displays: Value = {
-            let list = capture::capture_displays().unwrap_or_default();
+            let list = if virtual_session.is_none()
+                && !existing_displays.is_empty()
+                && init_tx.is_some()
+            {
+                existing_displays.clone()
+            } else {
+                capture::capture_displays().unwrap_or_default()
+            };
             if list.is_empty() {
                 initial_status
                     .get("displays")
@@ -1091,9 +1505,9 @@ fn h264_worker_loop(
                 .cloned()
                 .unwrap_or(Value::Null),
             displays: live_displays,
-            cursor_hidden: false,
+            cursor_hidden: hide_remote_cursor && source.is_cursor_hidden(),
         });
-        if tx.blocking_send(meta_pkt).is_err() {
+        if ctrl_tx.blocking_send(meta_pkt).is_err() {
             if let Some(tx_init) = init_tx.take() {
                 let _ = tx_init.send(Ok(()));
             }
@@ -1110,6 +1524,9 @@ fn h264_worker_loop(
         let mut dropped_since_idr = false;
         let mut last_drop_idr_at = Instant::now() - Duration::from_secs(5);
         let mut reopen_needed = false;
+        let mut last_encoded_nv12: Option<Arc<Vec<u8>>> = None;
+        let mut refine_remaining: u8 = 0;
+        let mut last_sent = Instant::now() - Duration::from_secs(2);
 
         while !stop.load(Ordering::Acquire) {
             if let Some(res_op) = pending_resolution.lock().ok().and_then(|mut s| s.take()) {
@@ -1127,7 +1544,7 @@ fn h264_worker_loop(
                     ) {
                         Ok((applied_name, aw, ah)) => {
                             resolved_display = Some(applied_name);
-                            let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                                 "type": "notice",
                                 "message": format!(
                                     "已切换分辨率：{aw}×{ah}{}",
@@ -1138,7 +1555,7 @@ fn h264_worker_loop(
                             break;
                         }
                         Err(err) => {
-                            let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                                 "type": "notice",
                                 "message": format!("切换分辨率失败：{err}"),
                             })));
@@ -1146,7 +1563,7 @@ fn h264_worker_loop(
                     },
                     PendingResolutionOp::Restore => {
                         res_guard.restore_all();
-                        let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                        let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                             "type": "notice",
                             "message": "已恢复原始分辨率",
                         })));
@@ -1168,10 +1585,20 @@ fn h264_worker_loop(
                         cur_bitrate = desired_bps;
                     }
                     Ok(media::BitrateUpdate::RestartRequired) => {
-                        if let Ok((replacement, _)) = open_linux_h264_encoder(w, h, cur_fps, desired_bps) {
-                            encoder = replacement;
-                            cur_bitrate = desired_bps;
-                            force_idr_remaining = 1;
+                        // Hysteresis for VAAPI restarts: avoid tearing down the hardware context
+                        // every 5s on tiny ABR ramp ticks unless the change is material.
+                        let diff = cur_bitrate.abs_diff(desired_bps);
+                        let significant = diff * 100 >= cur_bitrate.saturating_mul(18)
+                            && diff >= 1_000_000;
+                        let hit_floor = desired_bps <= 2_000_000 && cur_bitrate > 2_000_000;
+                        if significant || hit_floor {
+                            if let Ok((replacement, _)) =
+                                open_linux_h264_encoder(w, h, cur_fps, desired_bps)
+                            {
+                                encoder = replacement;
+                                cur_bitrate = desired_bps;
+                                force_idr_remaining = 1;
+                            }
                         }
                     }
                     Err(_) => {}
@@ -1179,6 +1606,9 @@ fn h264_worker_loop(
             }
             if keyframe_req.swap(false, Ordering::AcqRel) {
                 force_idr_remaining = force_idr_remaining.max(1);
+            }
+            if video_tx.is_closed() {
+                break 'session;
             }
 
             let interval = Duration::from_secs_f64(1.0 / f64::from(cur_fps));
@@ -1200,6 +1630,40 @@ fn h264_worker_loop(
                 break;
             }
             let need_idr = force_idr_remaining > 0 || dropped_since_idr;
+            let cur_nv12_arc = match &frame {
+                media::GpuFrame::CpuNv12(nv12) => Some(Arc::clone(&nv12.data)),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            };
+            if need_idr {
+                if !pacing.allow_idr(cur_fps) {
+                    std::thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+            } else {
+                let keepalive = last_sent.elapsed() >= Duration::from_secs(1);
+                if let Some(cur_nv12) = &cur_nv12_arc {
+                    let unchanged = last_encoded_nv12
+                        .as_ref()
+                        .is_some_and(|prev| prev.as_slice() == cur_nv12.as_slice());
+                    if unchanged {
+                        if !keepalive {
+                            if refine_remaining > 0 {
+                                refine_remaining -= 1;
+                            } else {
+                                continue;
+                            }
+                        }
+                    } else {
+                        refine_remaining = 1;
+                    }
+                }
+                // Pre-encode pacing skip: encoder never saw this raw frame so the H.264 DPB
+                // reference chain remains 100% intact. Never force an IDR here!
+                if !pacing.allow_delta(cur_fps) {
+                    continue;
+                }
+            }
             match encoder.encode(frame, fmeta, need_idr) {
                 Ok(au) => {
                     if dropped_since_idr && !au.meta.idr {
@@ -1211,31 +1675,32 @@ fn h264_worker_loop(
                     } else {
                         force_idr_remaining = force_idr_remaining.saturating_sub(1);
                     }
+                    if cur_nv12_arc.is_some() {
+                        last_encoded_nv12 = cur_nv12_arc;
+                    }
+                    last_sent = Instant::now();
                     let is_idr = au.meta.idr;
-                    let pkt = ControlStreamPacket::Video(H264VideoFrame {
+                    let h264_frame = H264VideoFrame {
                         keyframe: is_idr,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
                         data: au.data,
-                    });
-                    if is_idr {
-                        if tx.blocking_send(pkt).is_err() {
-                            break 'session;
-                        }
-                        dropped_since_idr = false;
-                    } else {
-                        match tx.try_send(pkt) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                dropped_since_idr = true;
-                                if last_drop_idr_at.elapsed() >= Duration::from_millis(350) {
-                                    last_drop_idr_at = Instant::now();
-                                    force_idr_remaining = force_idr_remaining.max(1);
-                                }
+                    };
+                    match push_h264_packet(&video_tx, &pacing, h264_frame) {
+                        EmitVideoOutcome::Sent => {
+                            if is_idr {
+                                dropped_since_idr = false;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
                         }
+                        EmitVideoOutcome::DropDeltaRequestIdr => {
+                            dropped_since_idr = true;
+                            if last_drop_idr_at.elapsed() >= Duration::from_millis(250) {
+                                last_drop_idr_at = Instant::now();
+                                force_idr_remaining = force_idr_remaining.max(1);
+                            }
+                        }
+                        EmitVideoOutcome::Closed => break 'session,
                     }
                 }
                 Err(err) => {
@@ -1261,7 +1726,9 @@ fn open_linux_h264_encoder(
     fps: u32,
     bitrate: u32,
 ) -> anyhow::Result<(vaapi::Encoder, &'static str)> {
-    for dev in vaapi::probe_devices() {
+    static PREFERRED_VAAPI_DEV: StdMutex<Option<Option<String>>> = StdMutex::new(None);
+    let cached_dev = PREFERRED_VAAPI_DEV.lock().ok().and_then(|g| g.clone());
+    if let Some(dev) = &cached_dev {
         if let Ok(enc) = vaapi::Encoder::with_rate_control(
             vaapi::Backend::VAAPI,
             w,
@@ -1271,6 +1738,25 @@ fn open_linux_h264_encoder(
             dev.as_deref(),
             vaapi::RateControl::BitratePriority,
         ) {
+            return Ok((enc, "vaapi-h264"));
+        }
+    }
+    for dev in vaapi::probe_devices() {
+        if cached_dev.as_ref() == Some(&dev) {
+            continue;
+        }
+        if let Ok(enc) = vaapi::Encoder::with_rate_control(
+            vaapi::Backend::VAAPI,
+            w,
+            h,
+            fps,
+            bitrate,
+            dev.as_deref(),
+            vaapi::RateControl::BitratePriority,
+        ) {
+            if let Ok(mut g) = PREFERRED_VAAPI_DEV.lock() {
+                *g = Some(dev);
+            }
             return Ok((enc, "vaapi-h264"));
         }
     }
@@ -1291,7 +1777,9 @@ fn open_linux_h264_encoder(
 fn h264_worker_loop(
     start: ControlStreamStart,
     initial_status: Value,
-    tx: mpsc::Sender<ControlStreamPacket>,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
+    pacing: Arc<FramePacingTracker>,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -1434,7 +1922,8 @@ fn h264_worker_loop(
         let _ = source.set_gpu_output(encoder.is_d3d11_hardware());
         let (src_w, src_h) = source.src_dims();
         let display_name = source.display_name().map(str::to_owned);
-        let backend = format!("wgc+{}", encoder.backend_name());
+        let actual_cursor_hidden = hide_remote_cursor && source.is_cursor_hidden();
+        let backend = format!("{}+{}", source.backend_name(), encoder.backend_name());
         static ACTIVE_WIN_STREAMS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         ACTIVE_WIN_STREAMS.fetch_add(1, Ordering::AcqRel);
@@ -1481,9 +1970,9 @@ fn h264_worker_loop(
             .or_else(|| initial_status.get("controlState").cloned())
             .unwrap_or(Value::Null),
             displays: live_displays,
-            cursor_hidden: hide_remote_cursor,
+            cursor_hidden: actual_cursor_hidden,
         });
-        if tx.blocking_send(meta_pkt).is_err() {
+        if ctrl_tx.blocking_send(meta_pkt).is_err() {
             if let Some(tx_init) = init_tx.take() {
                 let _ = tx_init.send(Ok(()));
             }
@@ -1529,7 +2018,7 @@ fn h264_worker_loop(
                             session::control::CursorShape::NeswResize => "nesw-resize",
                             session::control::CursorShape::NwseResize => "nwse-resize",
                         };
-                        let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                        let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                             "type": "cursor",
                             "shape": css,
                         })));
@@ -1539,7 +2028,7 @@ fn h264_worker_loop(
             if let Some(res_op) = pending_resolution.lock().ok().and_then(|mut s| s.take()) {
                 let _ = winmedia::sync_thread_to_input_desktop();
                 if winmedia::is_input_desktop_secure() {
-                    let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                    let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                         "type": "notice",
                         "message": "锁屏界面下无法切换分辨率，请先解锁 Windows 桌面",
                     })));
@@ -1574,7 +2063,7 @@ fn h264_worker_loop(
                                                 .unwrap_or_default()
                                         )
                                     };
-                                    let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                                    let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                                         "type": "notice",
                                         "message": note,
                                     })));
@@ -1582,7 +2071,7 @@ fn h264_worker_loop(
                                     break;
                                 }
                                 Err(err) => {
-                                    let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                                    let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                                         "type": "notice",
                                         "message": format!("切换分辨率失败：{err}"),
                                     })));
@@ -1591,7 +2080,7 @@ fn h264_worker_loop(
                         }
                         PendingResolutionOp::Restore => {
                             res_guard.restore_all();
-                            let _ = tx.try_send(ControlStreamPacket::Event(json!({
+                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
                                 "type": "notice",
                                 "message": "已恢复原始分辨率与缩放",
                             })));
@@ -1635,6 +2124,9 @@ fn h264_worker_loop(
             if keyframe_req.swap(false, Ordering::AcqRel) {
                 force_idr_remaining = force_idr_remaining.max(2);
             }
+            if video_tx.is_closed() {
+                break 'session;
+            }
 
             let interval = Duration::from_secs_f64(1.0 / f64::from(cur_fps));
             let now = Instant::now();
@@ -1665,6 +2157,16 @@ fn h264_worker_loop(
                 break;
             }
             let want_idr = force_idr_remaining > 0 || dropped_since_idr;
+            if want_idr {
+                if !pacing.allow_idr(cur_fps) {
+                    std::thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+            } else if !pacing.allow_delta(cur_fps) {
+                // Pre-encode pacing skip: encoder never saw this raw frame so H.264 DPB stays
+                // intact; skip cleanly instead of triggering a congestion-amplifying IDR storm.
+                continue;
+            }
             match encoder.encode(frame, fmeta, want_idr) {
                 Ok(au) => {
                     if dropped_since_idr && !au.meta.idr {
@@ -1680,30 +2182,27 @@ fn h264_worker_loop(
                     }
                     last_sent = Instant::now();
                     let is_idr = au.meta.idr;
-                    let pkt = ControlStreamPacket::Video(H264VideoFrame {
+                    let h264_frame = H264VideoFrame {
                         keyframe: is_idr,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
                         data: au.data,
-                    });
-                    if is_idr {
-                        if tx.blocking_send(pkt).is_err() {
-                            break 'session;
-                        }
-                        dropped_since_idr = false;
-                    } else {
-                        match tx.try_send(pkt) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                dropped_since_idr = true;
-                                if last_drop_idr_at.elapsed() >= Duration::from_millis(350) {
-                                    last_drop_idr_at = Instant::now();
-                                    force_idr_remaining = force_idr_remaining.max(1);
-                                }
+                    };
+                    match push_h264_packet(&video_tx, &pacing, h264_frame) {
+                        EmitVideoOutcome::Sent => {
+                            if is_idr {
+                                dropped_since_idr = false;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
                         }
+                        EmitVideoOutcome::DropDeltaRequestIdr => {
+                            dropped_since_idr = true;
+                            if last_drop_idr_at.elapsed() >= Duration::from_millis(250) {
+                                last_drop_idr_at = Instant::now();
+                                force_idr_remaining = force_idr_remaining.max(1);
+                            }
+                        }
+                        EmitVideoOutcome::Closed => break 'session,
                     }
                 }
                 Err(err) => {
@@ -1742,7 +2241,8 @@ fn fast_image_fingerprint(bytes: &[u8]) -> u64 {
 async fn run_jpeg_fallback_stream(
     start: ControlStreamStart,
     initial_status: Value,
-    tx: mpsc::Sender<ControlStreamPacket>,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -1820,7 +2320,7 @@ async fn run_jpeg_fallback_stream(
                             .unwrap_or_else(|| json!([])),
                         cursor_hidden: false,
                     };
-                    if tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
+                    if ctrl_tx.send(ControlStreamPacket::Meta(meta)).await.is_err() {
                         break;
                     }
                 }
@@ -1837,15 +2337,13 @@ async fn run_jpeg_fallback_stream(
                         height: shot.height.min(u32::from(u16::MAX)) as u16,
                         data: shot.bytes,
                     };
-                    match tx.try_send(ControlStreamPacket::Image(img)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    if video_tx.send_latest_image(ControlStreamPacket::Image(img)).is_err() {
+                        break;
                     }
                 }
             }
             Err(err) => {
-                if tx
+                if ctrl_tx
                     .send(ControlStreamPacket::Event(json!({
                         "type": "error",
                         "message": err,
@@ -1867,4 +2365,89 @@ async fn run_jpeg_fallback_stream(
     }
     stop.store(true, Ordering::Release);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_h264(keyframe: bool, pts_us: u64) -> ControlStreamPacket {
+        ControlStreamPacket::Video(H264VideoFrame {
+            keyframe,
+            width: 1280,
+            height: 720,
+            pts_us,
+            data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, pts_us as u8],
+        })
+    }
+
+    #[tokio::test]
+    async fn video_queue_drops_after_two_deltas_and_idr_flushes_stale_frames() {
+        let (tx, mut rx) = video_queue_channel(2);
+        assert!(tx.try_send_delta(mk_h264(false, 100)).is_ok());
+        assert!(tx.try_send_delta(mk_h264(false, 200)).is_ok());
+        assert_eq!(
+            tx.try_send_delta(mk_h264(false, 300)),
+            Err(VideoTrySendError::Full)
+        );
+
+        // Fresh IDR clears stale P-frames so viewer receives only the IDR immediately.
+        assert!(tx.send_idr(mk_h264(true, 400)).is_ok());
+        match rx.recv().await {
+            Some(ControlStreamPacket::Video(v)) => {
+                assert!(v.keyframe);
+                assert_eq!(v.pts_us, 400);
+            }
+            other => panic!("expected IDR video frame, got {other:?}"),
+        }
+
+        // JPEG fallback replaces stale image (depth 1).
+        let img1 = ControlStreamPacket::Image(ImageFallbackFrame {
+            is_png: false,
+            width: 640,
+            height: 360,
+            data: vec![1, 2, 3],
+        });
+        let img2 = ControlStreamPacket::Image(ImageFallbackFrame {
+            is_png: false,
+            width: 640,
+            height: 360,
+            data: vec![4, 5, 6],
+        });
+        assert!(tx.send_latest_image(img1).is_ok());
+        assert!(tx.send_latest_image(img2).is_ok());
+        match rx.recv().await {
+            Some(ControlStreamPacket::Image(img)) => assert_eq!(img.data, vec![4, 5, 6]),
+            other => panic!("expected latest image, got {other:?}"),
+        }
+
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn frame_pacing_tracker_adapts_budget_and_enforces_backpressure() {
+        let pacer = FramePacingTracker::new(true);
+        assert_eq!(pacer.budget(60), 3);
+
+        // Up to 3 frames in flight allowed before gating deltas.
+        pacer.on_frame_sent(10_000);
+        pacer.on_frame_sent(26_000);
+        assert!(pacer.allow_delta(60));
+        pacer.on_frame_sent(42_000);
+        assert!(!pacer.allow_delta(60));
+        // IDR still has headroom (<= budget + 1).
+        assert!(pacer.allow_idr(60));
+
+        // ACK clears all <= acked pts and unlocks deltas cleanly.
+        pacer.on_ack(42_000);
+        assert!(pacer.allow_delta(60));
+
+        // High-RTT WAN simulation: sustains full 60fps BDP instead of prematurely clamping at 8.
+        assert_eq!(budget_for_rtt(5.0, 60), 3);
+        assert_eq!(budget_for_rtt(100.0, 60), 8);
+        assert_eq!(budget_for_rtt(136.0, 60), 11);
+        assert_eq!(budget_for_rtt(500.0, 60), 24);
+        assert_eq!(budget_for_rtt(2.0, 30), 3);
+    }
 }

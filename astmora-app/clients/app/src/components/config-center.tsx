@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -442,18 +443,14 @@ export function ConfigCenter() {
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">分类</label>
-                <select
-                  value={formCategory}
-                  disabled={editingBuiltin}
-                  onChange={(e) => setFormCategory(e.target.value)}
-                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
-                >
-                  <option value="llm">LLM 默认配置</option>
-                  <option value="runtime">运行时与调度</option>
-                  <option value="server">服务与网关</option>
-                  <option value="network">网络与代理</option>
-                  <option value="custom">自定义环境变量</option>
-                </select>
+                <Select value={formCategory}
+                disabled={editingBuiltin}
+                onChange={(e) => setFormCategory(e.target.value)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"><option value="llm">LLM 默认配置</option>
+                <option value="runtime">运行时与调度</option>
+                <option value="server">服务与网关</option>
+                <option value="network">网络与代理</option>
+                <option value="custom">自定义环境变量</option></Select>
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">说明（可选）</label>

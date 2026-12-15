@@ -263,7 +263,7 @@ impl Encoder {
     }
 }
 
-fn render_node_rank(n: u32) -> (bool, bool, std::cmp::Reverse<u32>) {
+fn render_node_rank(n: u32) -> (bool, bool, bool, std::cmp::Reverse<u32>) {
     let drm_dir = format!("/sys/class/drm/renderD{n}/device/drm");
     let has_physical_output = std::fs::read_dir(&drm_dir)
         .ok()
@@ -292,14 +292,23 @@ fn render_node_rank(n: u32) -> (bool, bool, std::cmp::Reverse<u32>) {
                 })
         });
     let vendor_path = format!("/sys/class/drm/renderD{n}/device/vendor");
-    let is_discrete = std::fs::read_to_string(&vendor_path).is_ok_and(|v| {
-        let trimmed = v.trim();
-        trimmed.eq_ignore_ascii_case("0x1002") || trimmed.eq_ignore_ascii_case("0x10de")
-    });
-    (has_physical_output, is_discrete, std::cmp::Reverse(n))
+    let vendor = std::fs::read_to_string(&vendor_path)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Native VAAPI H.264 encode exists on AMD (0x1002) and Intel (0x8086); NVIDIA (0x10de) has no
+    // VAAPI H.264 encoder, so ranking NVIDIA first wastes hundreds of ms failing open on every stream.
+    let has_vaapi_encode = vendor == "0x1002" || vendor == "0x8086";
+    let is_amd_discrete = vendor == "0x1002";
+    (
+        has_vaapi_encode,
+        has_physical_output,
+        is_amd_discrete,
+        std::cmp::Reverse(n),
+    )
 }
 
-/// 多卡探测顺序：优先有物理连接的独立渲染节点，其次其他节点，最后 `None` 兜底。
+/// 多卡探测顺序：优先支持原生 VAAPI 编码的 AMD/Intel 渲染节点（有物理输出者优先），其次其他节点，最后 `None` 兜底。
 pub fn probe_devices() -> Vec<Option<String>> {
     let mut ranked = Vec::new();
     for n in 128..140u32 {
@@ -312,7 +321,8 @@ pub fn probe_devices() -> Vec<Option<String>> {
         b.0 .0
             .cmp(&a.0 .0)
             .then_with(|| b.0 .1.cmp(&a.0 .1))
-            .then_with(|| a.0 .2 .0.cmp(&b.0 .2 .0))
+            .then_with(|| b.0 .2.cmp(&a.0 .2))
+            .then_with(|| a.0 .3 .0.cmp(&b.0 .3 .0))
     });
     let mut out: Vec<Option<String>> = ranked.into_iter().map(|(_, p)| Some(p)).collect();
     out.push(None);

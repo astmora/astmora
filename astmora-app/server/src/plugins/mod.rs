@@ -6,9 +6,12 @@ pub mod protocol;
 pub mod registry;
 pub mod skill_plugins;
 pub mod supervisor;
+pub mod sync;
 
 pub use builtin_wecom::{BuiltinWeComPluginManager, PLUGIN_ID_WECOM_AIBOT};
-pub use data_store::{PluginDataError, PluginDataStore, PluginKvEntry};
+pub use data_store::{
+    KvSyncMergeStats, PluginDataError, PluginDataStore, PluginKvEntry, PluginKvSyncRecord,
+};
 pub use external::{
     ExternalPluginManager, StoredExternalPlugin, CONFIG_KEY_EXTERNAL_PLUGINS_JSON,
     EXTERNAL_PLUGINS_PROMPT_HOOK_ID,
@@ -28,9 +31,17 @@ pub use protocol::{
 };
 pub use registry::PluginRegistry;
 pub use skill_plugins::{
-    BundledPluginUi, MarketInstalledMeta, SkillPluginManager, CONFIG_KEY_DISABLED_PLUGINS_JSON,
-    CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON,
+    BundledPluginUi, MarketInstalledMeta, NativePluginModule, SkillPluginManager,
+    SyncNativeModuleRequest, CONFIG_KEY_DISABLED_PLUGINS_JSON, CONFIG_KEY_SKILL_PLUGIN_VALUES_JSON,
 };
 pub use supervisor::{
     shutdown_all_managed_runtimes, PluginEventBus, PluginRealtimeEvent, PluginRuntimeSupervisor,
+};
+pub use sync::{
+    export_plugin_data_files, export_plugin_pack, install_plugin_pack_verified,
+    merge_plugin_data_files, ConfigurePeerSyncRequest, CredentialSyncExchangeRequest,
+    CredentialSyncExchangeResponse, KvSyncExchangeRequest, KvSyncExchangeResponse,
+    PeerSyncStatusSnapshot, PluginDataFileEntry, PluginDataFilesSyncRequest,
+    PluginDataFilesSyncResponse, PluginPackBundle, PluginPackFile, PluginSyncCoordinator,
+    SyncCatalogEntry, SyncCatalogResponse,
 };

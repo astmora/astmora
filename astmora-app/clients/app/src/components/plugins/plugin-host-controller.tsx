@@ -13,7 +13,9 @@ import {
   executePluginAction,
   subscribePluginRealtimeEvents,
 } from '@/lib/plugin-runtime-host'
+import { resetPeerPluginSyncState, syncPluginPeerWithActiveHost } from '@/lib/plugin-sync'
 import { registerStatusBarItem } from '@/lib/status-bar'
+import { SPACE_SWITCHED_EVENT } from '@/server-base'
 
 type GlobalPluginToast = {
   id: number
@@ -79,6 +81,36 @@ export function GlobalPluginHostController() {
     }
   }, [navigate, plugins])
 
+  // Auto-bind local daemon bidirectional P2P plugin/data sync with the active remote Host A
+  useEffect(() => {
+    let cancelled = false
+    const runSync = () => {
+      void syncPluginPeerWithActiveHost({ syncNow: true })
+        .then((status) => {
+          if (cancelled || !status) return
+          if (status.plugins_synced > 0) {
+            void queryClient.invalidateQueries({ queryKey: ['plugins'] })
+          }
+          if (status.credentials_applied > 0) {
+            void queryClient.invalidateQueries({ queryKey: ['credentials'] })
+          }
+        })
+        .catch(() => {
+          // Host A may be reconnecting; background coordinator retries automatically.
+        })
+    }
+    runSync()
+    const onSpaceSwitched = () => {
+      resetPeerPluginSyncState()
+      runSync()
+    }
+    window.addEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    return () => {
+      cancelled = true
+      window.removeEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    }
+  }, [queryClient])
+
   // Subscribe to backend SSE stream to keep plugin state fresh in realtime
   useEffect(() => {
     return subscribePluginRealtimeEvents((ev) => {
@@ -88,6 +120,9 @@ export function GlobalPluginHostController() {
         ev.event_type === 'plugin.runtime_changed'
       ) {
         void queryClient.invalidateQueries({ queryKey: ['plugins'] })
+      }
+      if (ev.event_type === 'plugin.credentials_changed') {
+        void queryClient.invalidateQueries({ queryKey: ['credentials'] })
       }
     })
   }, [queryClient])

@@ -17,10 +17,30 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import org.json.JSONArray as OrgJsonArray
 import org.json.JSONObject as OrgJsonObject
+
+private class TcpNoDelaySocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+
+    private fun tuned(s: Socket): Socket {
+        runCatching { s.tcpNoDelay = true }
+        return s
+    }
+
+    override fun createSocket(): Socket = tuned(Socket())
+    override fun createSocket(host: String, port: Int): Socket = tuned(delegate.createSocket(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        tuned(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress, port: Int): Socket = tuned(delegate.createSocket(host, port))
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        tuned(delegate.createSocket(address, port, localAddress, localPort))
+}
 
 @Immutable
 data class ControlDeviceItem(
@@ -256,6 +276,7 @@ internal class RemoteScreenStreamClient(
     }
 
     private val wsClient = OkHttpClient.Builder()
+        .socketFactory(TcpNoDelaySocketFactory())
         .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -470,21 +491,21 @@ internal class RemoteScreenStreamClient(
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             if (closed || socket !== webSocket) return
-            val raw = bytes.toByteArray()
-            if (raw.size > H264_HEADER_BYTES && raw[0] == WS_BIN_H264_MAGIC) {
-                val flags = raw[1].toInt() and 0xFF
+            if (bytes.size > H264_HEADER_BYTES && bytes[0] == WS_BIN_H264_MAGIC) {
+                val flags = bytes[1].toInt() and 0xFF
                 val keyframe = (flags and VIDEO_FLAG_KEYFRAME) != 0
-                val width = ((raw[2].toInt() and 0xFF) shl 8) or (raw[3].toInt() and 0xFF)
-                val height = ((raw[4].toInt() and 0xFF) shl 8) or (raw[5].toInt() and 0xFF)
+                val width = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
+                val height = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
                 var ptsUs = 0L
                 for (i in 6 until 14) {
-                    ptsUs = (ptsUs shl 8) or (raw[i].toLong() and 0xFFL)
+                    ptsUs = (ptsUs shl 8) or (bytes[i].toLong() and 0xFFL)
                 }
-                val payload = raw.copyOfRange(H264_HEADER_BYTES, raw.size)
+                val payload = bytes.substring(H264_HEADER_BYTES).toByteArray()
                 onStatus(RemoteStreamStatus.Live, "")
                 onH264Packet(keyframe, width, height, ptsUs, payload)
                 return
             }
+            val raw = bytes.toByteArray()
             val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size)
             if (bmp != null) {
                 onStatus(RemoteStreamStatus.Live, "")

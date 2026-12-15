@@ -414,4 +414,23 @@ test('Web PiP orientation auto-healing, independent desktop/phone sizes, and ful
   assert.match(stageSource, /点击画面恢复实时播放/)
   // PiP allows Web pop-out to full-featured studio tab (not restricted to Tauri only)
   assert.match(pipSource, /在新标签页打开全功能远控/)
+
+  // Reusable scratch buffer in parseAnnexBAu produces byte-identical output and grows cleanly
+  const scratch = { buf: new Uint8Array(4) }
+  const bigIdr = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0x99, 0xaa,
+  ])
+  const unbuffered = parseAnnexBAu(bigIdr)
+  const buffered1 = new Uint8Array(parseAnnexBAu(bigIdr, scratch).avccSample)
+  assert.deepEqual(buffered1, unbuffered.avccSample)
+  const smallDelta = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22])
+  const buffered2 = new Uint8Array(parseAnnexBAu(smallDelta, scratch).avccSample)
+  assert.deepEqual(buffered2, parseAnnexBAu(smallDelta).avccSample)
+
+  // Low-latency player invariants: tight WebCodecs queue (<= 2), redrawLastFrame & capturePngBlob
+  assert.match(playerSource, /decodeQueueSize > 2/)
+  assert.match(playerSource, /redrawLastFrame\(/)
+  assert.match(playerSource, /capturePngBlob\(/)
 })

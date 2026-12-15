@@ -131,6 +131,10 @@ pub struct ControlStreamStart {
     /// lightweight `cursor` shape change events so the viewer renders a 0ms single local cursor.
     #[serde(default)]
     pub hide_cursor: bool,
+    /// When true, the receiver periodically sends lightweight `{"type":"ack","pts_us":...}`
+    /// acknowledgements so the host bounds in-flight video frames to prevent QUIC bufferbloat.
+    #[serde(default)]
+    pub pacing_ack: bool,
 }
 
 fn default_stream_codec() -> String {
@@ -164,6 +168,7 @@ impl Default for ControlStreamStart {
             target_scale_percent: None,
             audio: false,
             hide_cursor: false,
+            pacing_ack: false,
         }
     }
 }
@@ -200,17 +205,35 @@ pub struct H264VideoFrame {
 }
 
 impl H264VideoFrame {
-    /// Encodes into the unified binary packet shared between QUIC `FRAME_VIDEO_H264` and
-    /// WebSocket WebCodecs viewers (`[0x02][flags][width:u16][height:u16][pts_us:u64][annex_b]`).
-    pub fn encode_ws_packet(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(H264_HEADER_BYTES + self.data.len());
+    fn append_ws_packet(&self, out: &mut Vec<u8>) {
         out.push(WS_BIN_H264_MAGIC);
         out.push(if self.keyframe { VIDEO_FLAG_KEYFRAME } else { 0 });
         out.extend_from_slice(&self.width.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
         out.extend_from_slice(&self.pts_us.to_be_bytes());
         out.extend_from_slice(&self.data);
+    }
+
+    /// Encodes into the unified binary packet shared between QUIC `FRAME_VIDEO_H264` and
+    /// WebSocket WebCodecs viewers (`[0x02][flags][width:u16][height:u16][pts_us:u64][annex_b]`).
+    pub fn encode_ws_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(H264_HEADER_BYTES + self.data.len());
+        self.append_ws_packet(&mut out);
         out
+    }
+
+    /// Encodes a complete length-prefixed `/astmora/control/1` wire frame in a single allocation
+    /// (`[FRAME_VIDEO_H264][payload_len: u32 BE][0x02...ws_packet...]`), avoiding double copy.
+    pub fn encode_control_frame(&self) -> Result<Vec<u8>, ControlProtoError> {
+        let payload_len = H264_HEADER_BYTES + self.data.len();
+        if payload_len > MAX_CONTROL_FRAME_BYTES {
+            return Err(ControlProtoError::FrameTooLarge(payload_len));
+        }
+        let mut out = Vec::with_capacity(5 + payload_len);
+        out.push(FRAME_VIDEO_H264);
+        out.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        self.append_ws_packet(&mut out);
+        Ok(out)
     }
 
     pub fn decode_ws_packet(buf: &[u8]) -> Result<Self, ControlProtoError> {
@@ -243,8 +266,7 @@ pub struct AudioPcmFrame {
 }
 
 impl AudioPcmFrame {
-    pub fn encode_ws_packet(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(AUDIO_HEADER_BYTES + self.data.len());
+    fn append_ws_packet(&self, out: &mut Vec<u8>) {
         out.push(WS_BIN_AUDIO_MAGIC);
         out.push(self.codec);
         out.push(self.channels);
@@ -252,7 +274,26 @@ impl AudioPcmFrame {
         out.extend_from_slice(&self.sample_rate.to_be_bytes());
         out.extend_from_slice(&self.pts_us.to_be_bytes());
         out.extend_from_slice(&self.data);
+    }
+
+    pub fn encode_ws_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUDIO_HEADER_BYTES + self.data.len());
+        self.append_ws_packet(&mut out);
         out
+    }
+
+    /// Encodes a complete length-prefixed `/astmora/control/1` wire frame in a single allocation
+    /// (`[FRAME_AUDIO_PCM][payload_len: u32 BE][0x03...ws_packet...]`), avoiding double copy.
+    pub fn encode_control_frame(&self) -> Result<Vec<u8>, ControlProtoError> {
+        let payload_len = AUDIO_HEADER_BYTES + self.data.len();
+        if payload_len > MAX_CONTROL_FRAME_BYTES {
+            return Err(ControlProtoError::FrameTooLarge(payload_len));
+        }
+        let mut out = Vec::with_capacity(5 + payload_len);
+        out.push(FRAME_AUDIO_PCM);
+        out.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        self.append_ws_packet(&mut out);
+        Ok(out)
     }
 
     pub fn decode_ws_packet(buf: &[u8]) -> Result<Self, ControlProtoError> {
@@ -368,5 +409,33 @@ mod tests {
         assert_eq!(decoded.sample_rate, 24_000);
         assert_eq!(decoded.pts_us, 9_876_543);
         assert_eq!(decoded.data, frame.data);
+
+        let wire = frame.encode_control_frame().unwrap();
+        assert_eq!(wire[0], FRAME_AUDIO_PCM);
+        let len = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        assert_eq!(len, encoded.len());
+        assert_eq!(&wire[5..], encoded.as_slice());
+    }
+
+    #[test]
+    fn h264_control_frame_single_alloc_matches_framed_ws_packet() {
+        let frame = H264VideoFrame {
+            keyframe: false,
+            width: 1280,
+            height: 720,
+            pts_us: 42_000,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9a],
+        };
+        let ws = frame.encode_ws_packet();
+        let wire = frame.encode_control_frame().unwrap();
+        assert_eq!(wire[0], FRAME_VIDEO_H264);
+        let len = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        assert_eq!(len, ws.len());
+        assert_eq!(&wire[5..], ws.as_slice());
+
+        let old_json = br#"{"fps":60,"hide_cursor":true}"#;
+        let parsed: ControlStreamStart = serde_json::from_slice(old_json).unwrap();
+        assert!(!parsed.pacing_ack);
+        assert!(parsed.hide_cursor);
     }
 }

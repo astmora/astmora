@@ -137,4 +137,56 @@ class WorkDeviceOptionsTest {
         assertEquals("local", summary.windowAcpDevices["main"])
         assertEquals("dev-win", summary.windowAcpDevices["same"])
     }
+
+    @Test
+    fun dedupePeerWorkClientsCollapsesNativeAndMeshDuplicatesOfSameMachine() {
+        val clients = listOf(
+            WorkClient(
+                id = "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                role = "hands",
+                name = "DESKTOP-SK8HL3A 桌面端",
+                online = true,
+                os = "windows",
+                meshNodeId = "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                acpAgents = listOf(
+                    AcpAgentOption("codex", "Codex", true),
+                    AcpAgentOption("claude", "Claude", true),
+                    AcpAgentOption("antigravity", "Antigravity", true),
+                ),
+            ),
+            WorkClient(
+                id = "mesh:c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                role = "hands",
+                name = "DESKTOP-SK8HL3A",
+                online = true,
+                os = "windows",
+                meshNodeId = "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                acpAgents = listOf(
+                    AcpAgentOption("codex", "Codex", true),
+                    AcpAgentOption("claude", "Claude", true),
+                ),
+            ),
+            WorkClient(
+                id = "69ecf875-ae1a-4681-9cfb-ecce3214f2ba",
+                role = "hands",
+                name = "workstation",
+                online = true,
+                os = "linux",
+                acpAgents = listOf(AcpAgentOption("codex", "Codex", true)),
+            ),
+            WorkClient(
+                id = "mesh:a52e12ffa597b2806410baf880ae82aeaf43f3558c81c67fcc27ed068e397e62",
+                role = "hands",
+                name = "workstation",
+                online = true,
+                os = "linux",
+                meshNodeId = "a52e12ffa597b2806410baf880ae82aeaf43f3558c81c67fcc27ed068e397e62",
+                acpAgents = listOf(AcpAgentOption("codex", "Codex", true)),
+            ),
+        )
+        val deduped = dedupePeerWorkClients(clients)
+        assertEquals(2, deduped.size)
+        assertEquals("c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18", deduped[0].id)
+        assertEquals("69ecf875-ae1a-4681-9cfb-ecce3214f2ba", deduped[1].id)
+    }
 }

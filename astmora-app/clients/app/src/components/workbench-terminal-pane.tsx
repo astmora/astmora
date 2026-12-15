@@ -2,19 +2,32 @@ import '@xterm/xterm/css/xterm.css'
 
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal, type ITheme } from '@xterm/xterm'
-import { Eraser, Plus, RotateCw, X } from 'lucide-react'
+import { Check, ClipboardPaste, Copy, Eraser, Plus, RotateCw, TextSelect, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { apiUrl, websocketUrl } from '@/server-base'
-
-type TermTab = {
-  id: string
-  label: string
-}
+import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
+import {
+  MAX_TERM_TABS,
+  mergeRemoteTerminalSessions,
+  nextActiveTabAfterClose,
+  nextTermTab,
+  resolveTerminalShortcut,
+  type RemoteTerminalSession,
+  type TermTab,
+} from '@/lib/workbench-terminal'
+import {
+  apiUrl,
+  isTauriDesktop,
+  readDesktopClipboardText,
+  websocketUrl,
+  writeDesktopClipboardText,
+} from '@/server-base'
 
 type ConnectionState = 'connecting' | 'connected' | 'exited' | 'unavailable' | 'closed'
 
-const MAX_TERM_TABS = 4
+const IS_MAC =
+  typeof navigator !== 'undefined' &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
 const LIGHT_TERMINAL_ANSI = {
   black: '#1a1a1e',
@@ -70,6 +83,7 @@ function readXtermTheme(): ITheme {
     cursor: foreground,
     cursorAccent: background,
     selectionBackground: dark ? 'rgba(255, 255, 255, 0.2)' : 'rgba(0, 0, 0, 0.15)',
+    selectionInactiveBackground: dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.1)',
     selectionForeground: foreground,
     ...ansi,
   }
@@ -81,17 +95,6 @@ function shortWorkspaceLabel(raw: string) {
   const parts = cleaned.split('/').filter(Boolean)
   if (parts.length <= 2) return parts.join('/') || cleaned
   return parts.slice(-2).join('/')
-}
-
-function nextTabSpec(existing: TermTab[]): TermTab {
-  const used = new Set(existing.map((tab) => tab.id))
-  for (let index = 1; index <= MAX_TERM_TABS + 4; index += 1) {
-    const id = `term-${index}`
-    if (!used.has(id)) {
-      return { id, label: `终端 ${index}` }
-    }
-  }
-  return { id: `term-${Date.now()}`, label: '终端' }
 }
 
 function TerminalSessionSurface({
@@ -121,10 +124,86 @@ function TerminalSessionSurface({
   termIdRef.current = termId
   const onMetaRef = useRef(onMeta)
   onMetaRef.current = onMeta
+  const noticeTimerRef = useRef<number | null>(null)
   const [status, setStatus] = useState<ConnectionState>('connecting')
   const [exitCode, setExitCode] = useState<number | null>(null)
   const [reconnectTick, setReconnectTick] = useState(0)
+  const [hasSelection, setHasSelection] = useState(false)
+  const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'muted' } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{
+    x: number
+    y: number
+    hasSelection: boolean
+  } | null>(null)
   const forceRestartNextRef = useRef(false)
+
+  const flashNotice = useCallback((text: string, tone: 'ok' | 'muted' = 'ok') => {
+    setNotice({ text, tone })
+    if (noticeTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(noticeTimerRef.current)
+    }
+    if (typeof window !== 'undefined') {
+      noticeTimerRef.current = window.setTimeout(() => {
+        noticeTimerRef.current = null
+        setNotice(null)
+      }, 1800)
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(noticeTimerRef.current)
+        noticeTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!visible || !active) {
+      setContextMenu(null)
+    }
+  }, [active, visible])
+
+  const copySelection = useCallback(
+    async (clearAfter = false) => {
+      const term = termRef.current
+      const text = term?.getSelection() ?? ''
+      if (!text) return false
+      const copied = await writeDesktopClipboardText(text)
+      if (clearAfter) {
+        term?.clearSelection()
+      }
+      if (copied) {
+        flashNotice('已复制', 'ok')
+      } else {
+        flashNotice('复制失败', 'muted')
+      }
+      return copied
+    },
+    [flashNotice],
+  )
+
+  const pasteFromClipboard = useCallback(async () => {
+    const term = termRef.current
+    if (!term || statusRef.current !== 'connected') return
+    const text = await readDesktopClipboardText()
+    if (text !== null && text.length > 0) {
+      term.paste(text)
+      term.focus()
+      return
+    }
+    if (text === null) {
+      flashNotice(IS_MAC ? '请按 ⌘V 粘贴' : '请按 Ctrl+V 粘贴', 'muted')
+      return
+    }
+    term.focus()
+  }, [flashNotice])
+
+  const copySelectionRef = useRef(copySelection)
+  copySelectionRef.current = copySelection
+  const pasteFromClipboardRef = useRef(pasteFromClipboard)
+  pasteFromClipboardRef.current = pasteFromClipboard
 
   const updateStatus = useCallback(
     (next: ConnectionState, code?: number | null, extra?: { cwd?: string; shell?: string }) => {
@@ -183,6 +262,28 @@ function TerminalSessionSurface({
     termRef.current = term
     fitRef.current = fitAddon
 
+    const selectionDispose = term.onSelectionChange(() => {
+      setHasSelection(Boolean(term.hasSelection() && term.getSelection().length > 0))
+    })
+
+    term.attachCustomKeyEventHandler((event) => {
+      const action = resolveTerminalShortcut(event, {
+        hasSelection: Boolean(term.hasSelection() && term.getSelection().length > 0),
+        isMac: IS_MAC,
+        isTauri: isTauriDesktop(),
+      })
+      if (action.kind === 'pass') return true
+      if (action.preventDefault) event.preventDefault()
+      if (event.type === 'keydown' && !event.repeat) {
+        if (action.kind === 'copy') {
+          void copySelectionRef.current(action.clearSelection)
+        } else if (action.kind === 'paste' && action.mode === 'clipboard') {
+          void pasteFromClipboardRef.current()
+        }
+      }
+      return false
+    })
+
     const fitSafely = () => {
       try {
         if (container.clientWidth > 20 && container.clientHeight > 20) {
@@ -226,6 +327,7 @@ function TerminalSessionSurface({
     })
 
     return () => {
+      selectionDispose.dispose()
       dataDispose.dispose()
       resizeObserver.disconnect()
       themeObserver.disconnect()
@@ -381,26 +483,166 @@ function TerminalSessionSurface({
           </button>
         </div>
       )}
-      <div className="relative min-h-0 flex-1 px-2 py-1.5">
+      <div
+        className="relative min-h-0 flex-1 px-2 py-1.5"
+        onContextMenu={(event) => {
+          if (import.meta.env.DEV && event.shiftKey) return
+          event.preventDefault()
+          event.stopPropagation()
+          const term = termRef.current
+          setContextMenu({
+            x: event.clientX,
+            y: event.clientY,
+            hasSelection: Boolean(term?.hasSelection() && term.getSelection().length > 0),
+          })
+        }}
+      >
         <div ref={hostRef} className="workbench-xterm h-full w-full" />
       </div>
-      <div className="flex h-7 shrink-0 items-center justify-end gap-1 border-t border-border/50 px-2 text-[11px] text-muted-foreground">
-        <button
-          type="button"
-          onClick={clearScreen}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+      {contextMenu ? (
+        <ContextMenuSurface
+          point={{ x: contextMenu.x, y: contextMenu.y }}
+          ariaLabel="终端菜单"
+          onClose={() => setContextMenu(null)}
+          className="min-w-44"
         >
-          <Eraser size={11} strokeWidth={1.5} />
-          <span>清屏</span>
-        </button>
-        <button
-          type="button"
-          onClick={triggerRestart}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <RotateCw size={11} strokeWidth={1.5} />
-          <span>重连</span>
-        </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!contextMenu.hasSelection}
+            onClick={() => {
+              setContextMenu(null)
+              void copySelection(false)
+              termRef.current?.focus()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-popover-foreground transition-colors hover:bg-menu-hover disabled:pointer-events-none disabled:opacity-40"
+          >
+            <Copy size={13.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+            <span className="min-w-0 flex-1 truncate">复制</span>
+            <span className="ms-2 shrink-0 font-mono text-[10.5px] text-muted-foreground">
+              {IS_MAC ? '⌘C' : 'Ctrl+Shift+C'}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={status !== 'connected'}
+            onClick={() => {
+              setContextMenu(null)
+              void pasteFromClipboard()
+              termRef.current?.focus()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-popover-foreground transition-colors hover:bg-menu-hover disabled:pointer-events-none disabled:opacity-40"
+          >
+            <ClipboardPaste size={13.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+            <span className="min-w-0 flex-1 truncate">粘贴</span>
+            <span className="ms-2 shrink-0 font-mono text-[10.5px] text-muted-foreground">
+              {IS_MAC ? '⌘V' : 'Ctrl+Shift+V'}
+            </span>
+          </button>
+          <div role="separator" className="my-1 h-px bg-border/80" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null)
+              termRef.current?.selectAll()
+              termRef.current?.focus()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-popover-foreground transition-colors hover:bg-menu-hover"
+          >
+            <TextSelect size={13.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+            <span className="min-w-0 flex-1 truncate">全选</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null)
+              clearScreen()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-popover-foreground transition-colors hover:bg-menu-hover"
+          >
+            <Eraser size={13.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+            <span className="min-w-0 flex-1 truncate">清屏</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null)
+              triggerRestart()
+              termRef.current?.focus()
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-popover-foreground transition-colors hover:bg-menu-hover"
+          >
+            <RotateCw size={13.5} strokeWidth={1.6} className="shrink-0 opacity-80" />
+            <span className="min-w-0 flex-1 truncate">
+              {status === 'exited' ? '重启终端' : '重连'}
+            </span>
+          </button>
+        </ContextMenuSurface>
+      ) : null}
+      <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-border/50 px-2 text-[11px] text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-1.5 truncate">
+          {notice ? (
+            <span
+              className={`inline-flex items-center gap-1 ${
+                notice.tone === 'ok' ? 'text-foreground' : 'text-muted-foreground'
+              }`}
+            >
+              {notice.tone === 'ok' ? <Check size={11} strokeWidth={1.8} /> : null}
+              <span className="truncate">{notice.text}</span>
+            </span>
+          ) : hasSelection ? (
+            <span className="truncate">
+              已选中 · {IS_MAC ? '⌘C' : 'Ctrl+C'} 复制
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={!hasSelection}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              void copySelection(false)
+              termRef.current?.focus()
+            }}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+          >
+            <Copy size={11} strokeWidth={1.5} />
+            <span>复制</span>
+          </button>
+          <button
+            type="button"
+            disabled={status !== 'connected'}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              void pasteFromClipboard()
+            }}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+          >
+            <ClipboardPaste size={11} strokeWidth={1.5} />
+            <span>粘贴</span>
+          </button>
+          <button
+            type="button"
+            onClick={clearScreen}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Eraser size={11} strokeWidth={1.5} />
+            <span>清屏</span>
+          </button>
+          <button
+            type="button"
+            onClick={triggerRestart}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <RotateCw size={11} strokeWidth={1.5} />
+            <span>重连</span>
+          </button>
+        </div>
       </div>
     </div>
   )
@@ -420,12 +662,34 @@ export function WorkbenchTerminalPane({
   const [metaById, setMetaById] = useState<
     Record<string, { cwd?: string; shell?: string; status: ConnectionState; exitCode?: number | null }>
   >({})
+  const closedIdsRef = useRef<Set<string>>(new Set())
+  const tabListRef = useRef<HTMLDivElement>(null)
+  const tabButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({})
 
   useEffect(() => {
     setTabs([{ id: 'term-1', label: '终端 1' }])
     setActiveId('term-1')
     setMetaById({})
+    closedIdsRef.current.clear()
+
+    let cancelled = false
+    void fetch(apiUrl(`/api/terminal/sessions?agent=${encodeURIComponent(agentId)}`))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { sessions?: RemoteTerminalSession[] } | null) => {
+        if (cancelled || !data || !Array.isArray(data.sessions)) return
+        const sessions = data.sessions
+        setTabs((prev) => mergeRemoteTerminalSessions(prev, sessions, closedIdsRef.current))
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
   }, [agentId])
+
+  useEffect(() => {
+    tabButtonRefs.current[activeId]?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeId, tabs.length])
 
   const activeMeta = metaById[activeId]
   const cwdLabel = useMemo(
@@ -468,20 +732,20 @@ export function WorkbenchTerminalPane({
 
   const handleAddTab = () => {
     if (tabs.length >= MAX_TERM_TABS) return
-    const next = nextTabSpec(tabs)
+    const next = nextTermTab(tabs)
+    closedIdsRef.current.delete(next.id)
     setTabs((prev) => [...prev, next])
     setActiveId(next.id)
   }
 
   const handleCloseTab = (termId: string) => {
     if (tabs.length <= 1) return
-    setTabs((prev) => {
-      const remaining = prev.filter((tab) => tab.id !== termId)
-      if (activeId === termId && remaining.length > 0) {
-        setActiveId(remaining[remaining.length - 1].id)
-      }
-      return remaining
-    })
+    closedIdsRef.current.add(termId)
+    const nextActive = nextActiveTabAfterClose(tabs, termId, activeId)
+    setTabs((prev) => prev.filter((tab) => tab.id !== termId))
+    if (nextActive !== activeId) {
+      setActiveId(nextActive)
+    }
     void fetch(
       apiUrl(`/api/terminal/sessions/${encodeURIComponent(termId)}?agent=${encodeURIComponent(agentId)}`),
       { method: 'DELETE' },
@@ -498,14 +762,37 @@ export function WorkbenchTerminalPane({
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
       <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border/70 bg-panel/35 px-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div
+          ref={tabListRef}
+          onWheel={(event) => {
+            const el = tabListRef.current
+            if (!el || el.scrollWidth <= el.clientWidth) return
+            if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+              el.scrollLeft += event.deltaY
+            }
+          }}
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {tabs.map((tab) => {
             const active = tab.id === activeId
             return (
               <div key={tab.id} className="group relative flex shrink-0 items-center">
                 <button
+                  ref={(node) => {
+                    if (node) {
+                      tabButtonRefs.current[tab.id] = node
+                    } else {
+                      delete tabButtonRefs.current[tab.id]
+                    }
+                  }}
                   type="button"
                   onClick={() => setActiveId(tab.id)}
+                  onAuxClick={(event) => {
+                    if (event.button === 1 && tabs.length > 1) {
+                      event.preventDefault()
+                      handleCloseTab(tab.id)
+                    }
+                  }}
                   className={`inline-flex h-6 items-center gap-1 rounded px-2 text-[11.5px] transition-colors ${
                     tabs.length > 1 ? 'pe-5' : ''
                   } ${
@@ -531,17 +818,21 @@ export function WorkbenchTerminalPane({
               </div>
             )
           })}
-          {tabs.length < MAX_TERM_TABS && (
-            <button
-              type="button"
-              aria-label="新建终端"
-              onClick={handleAddTab}
-              className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <Plus size={12} strokeWidth={1.5} />
-            </button>
-          )}
         </div>
+        <button
+          type="button"
+          aria-label="新建终端"
+          title={
+            tabs.length >= MAX_TERM_TABS
+              ? `最多同时打开 ${MAX_TERM_TABS} 个终端`
+              : `新建终端 (${tabs.length}/${MAX_TERM_TABS})`
+          }
+          disabled={tabs.length >= MAX_TERM_TABS}
+          onClick={handleAddTab}
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+        >
+          <Plus size={12} strokeWidth={1.5} />
+        </button>
         <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
           {cwdLabel ? (
             <span

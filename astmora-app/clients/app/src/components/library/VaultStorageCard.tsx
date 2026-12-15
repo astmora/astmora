@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { Check, Cloud, Copy, Database, FolderOpen, HardDrive, RefreshCw, RotateCcw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -174,7 +175,7 @@ export function VaultStorageCard() {
 
           <label className="space-y-1">
             <span className="text-muted-foreground">网盘 / FUSE 轻量增量巡检</span>
-            <select
+            <Select
               value={pollMode}
               onChange={(e) => setPollMode(e.target.value as PollMode)}
               className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
@@ -184,7 +185,7 @@ export function VaultStorageCard() {
               <option value="60">每 60 秒巡检 mtime</option>
               <option value="300">每 5 分钟巡检 mtime</option>
               <option value="0">关闭定时巡检（仅用 inotify）</option>
-            </select>
+            </Select>
           </label>
         </div>
 

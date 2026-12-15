@@ -36,9 +36,12 @@ import {
 import { resetWorkspaceTabs } from './lib/workspace-tabs-store'
 import { installWebInteraction } from './interaction'
 import {
+  healActiveMeshTunnelIfStale,
   hydrateDesktopEnvironment,
   installAuthFetchInterceptor,
+  resolveActiveMeshTarget,
   SPACE_SWITCHED_EVENT,
+  syncHealedMeshTunnelFromDesktop,
 } from './server-base'
 import { Shell } from './shell'
 import { ThemeProvider } from './theme'
@@ -249,6 +252,89 @@ function AppRoot() {
     window.addEventListener(SPACE_SWITCHED_EVENT, onSwitch)
     return () => window.removeEventListener(SPACE_SWITCHED_EVENT, onSwitch)
   }, [])
+
+  // Auto-heal stale Mesh loopback tunnels after desktop reinstall / restart or local daemon reboot.
+  useEffect(() => {
+    let cancelled = false
+    let timer: number | null = null
+
+    const clearTimer = () => {
+      if (timer != null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    const backoffsMs = [600, 1200, 1800, 2500, 3500, 5000]
+    let attempt = 0
+
+    const runHealCheck = () => {
+      if (cancelled) return
+      if (!resolveActiveMeshTarget()) return
+      void healActiveMeshTunnelIfStale({ probeTimeoutMs: 1500, notify: true }).then((status) => {
+        if (cancelled) return
+        if (status === 'pending' && attempt < 36) {
+          const delay = backoffsMs[Math.min(attempt, backoffsMs.length - 1)]
+          attempt += 1
+          clearTimer()
+          timer = window.setTimeout(runHealCheck, delay)
+        }
+      })
+    }
+
+    runHealCheck()
+
+    const onWakeOrReconnect = () => {
+      if (cancelled) return
+      if (!resolveActiveMeshTarget()) return
+      attempt = 0
+      clearTimer()
+      runHealCheck()
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onWakeOrReconnect()
+    }
+
+    window.addEventListener('online', onWakeOrReconnect)
+    window.addEventListener('focus', onWakeOrReconnect)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    let unlistenTauri: (() => void) | null = null
+    const tauriListen = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen?: (
+              event: string,
+              handler: (ev: { payload?: { node_id?: string; server_url?: string } }) => void,
+            ) => Promise<() => void>
+          }
+        }
+      }
+    ).__TAURI__?.event?.listen
+    if (typeof tauriListen === 'function') {
+      void tauriListen('desktop://mesh-tunnel-healed', (ev) => {
+        if (!cancelled) {
+          void syncHealedMeshTunnelFromDesktop(ev.payload)
+        }
+      })
+        .then((fn) => {
+          if (cancelled) fn()
+          else unlistenTauri = fn
+        })
+        .catch(() => {})
+    }
+
+    return () => {
+      cancelled = true
+      clearTimer()
+      window.removeEventListener('online', onWakeOrReconnect)
+      window.removeEventListener('focus', onWakeOrReconnect)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (unlistenTauri) unlistenTauri()
+    }
+  }, [spaceState.epoch])
 
   return (
     <QueryClientProvider client={spaceState.queryClient}>

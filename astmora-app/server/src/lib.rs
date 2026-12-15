@@ -26,6 +26,7 @@ pub mod mesh;
 pub mod mesh_network;
 pub mod openilink;
 pub mod plugins;
+pub mod system_proxy;
 pub mod triad;
 pub mod updater;
 pub mod web_access;

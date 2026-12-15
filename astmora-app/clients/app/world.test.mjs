@@ -4,6 +4,15 @@ import test from 'node:test'
 
 import { resolveKeepAliveRouteKey } from './src/lib/route-search.ts'
 import {
+  applyWorldRunEvent,
+  buildDemoAssistantReply,
+  buildInitialDemoMessages,
+  createInitialWorldLiveTurn,
+  latestLiveToolLabel,
+  normalizeWorldSessionId,
+  worldTurnKey,
+} from './src/lib/world-chat-state.ts'
+import {
   buildDemoWorldSnapshot,
   buildLiveWorldSnapshot,
   computeWorldBounds,
@@ -333,4 +342,126 @@ test('open front promenade sightline remains unobstructed in both demo and 19-ag
       )
     }
   }
+})
+
+test('Digital World conducts direct conversations in-place without navigating away to /', () => {
+  const worldSource = readFileSync(new URL('./src/screens/world.tsx', import.meta.url), 'utf8')
+  const drawerSource = readFileSync(
+    new URL('./src/components/world/world-chat-drawer.tsx', import.meta.url),
+    'utf8',
+  )
+
+  assert.doesNotMatch(worldSource, /useNavigate/)
+  assert.doesNotMatch(worldSource, /进入完整会话/)
+  assert.doesNotMatch(worldSource, /navigate\(\{/)
+  assert.match(worldSource, /<WorldChatDrawer/)
+
+  assert.doesNotMatch(drawerSource, /useNavigate/)
+  assert.doesNotMatch(drawerSource, /进入完整会话/)
+  assert.match(drawerSource, /loadJournal/)
+  assert.match(drawerSource, /ChatMarkdownBody/)
+  assert.match(drawerSource, /SingleApprovalCard/)
+  assert.match(drawerSource, /SingleChoiceCard/)
+  assert.match(drawerSource, /steerChat/)
+  assert.match(drawerSource, /openWindow/)
+})
+
+test('world-chat-state reduces real RunEvent stream events accurately', () => {
+  assert.equal(normalizeWorldSessionId('intelligence-hub', 'user:intelligence-hub'), 'main')
+  assert.equal(normalizeWorldSessionId('intelligence-hub', ''), 'main')
+  assert.equal(normalizeWorldSessionId('intelligence-hub', 'fork-1'), 'fork-1')
+  assert.equal(worldTurnKey('proj-astmora', 'user:proj-astmora'), 'proj-astmora::main')
+
+  let turn = createInitialWorldLiveTurn({
+    agentId: 'proj-astmora',
+    sessionId: 'main',
+    workerKey: 'proj-astmora:main',
+    workerName: 'Astmora 负责人',
+    userText: '帮我看下构建状态',
+    startedAt: '2026-12-14T12:00:00.000Z',
+  })
+
+  assert.equal(turn.streaming, true)
+  assert.equal(latestLiveToolLabel(turn), 'chat · 连接中')
+
+  turn = applyWorldRunEvent(turn, { event: 'thinking', text: '先检查工作区' }).turn
+  assert.equal(turn.thinking, '先检查工作区')
+  assert.equal(turn.statusText, '正在思考…')
+
+  const startedTool = applyWorldRunEvent(turn, {
+    event: 'tools_started',
+    calls: [{ call_id: 'c1', name: 'mcp__astmora-core__bash', detail: 'pnpm build' }],
+  })
+  turn = startedTool.turn
+  assert.equal(turn.tools.length, 1)
+  assert.equal(turn.tools[0].name, 'bash')
+  assert.equal(turn.tools[0].status, 'running')
+  assert.equal(latestLiveToolLabel(turn), 'bash · pnpm build')
+  assert.equal(startedTool.feedItem?.category, 'tool')
+
+  turn = applyWorldRunEvent(turn, {
+    event: 'tool_output_delta',
+    call_id: 'c1',
+    name: 'bash',
+    delta: 'dist built in 1.2s\n',
+  }).turn
+  assert.match(turn.tools[0].output, /dist built/)
+
+  turn = applyWorldRunEvent(turn, {
+    event: 'tool_finished',
+    call_id: 'c1',
+    name: 'bash',
+    ok: true,
+  }).turn
+  assert.equal(turn.tools[0].status, 'ok')
+
+  turn = applyWorldRunEvent(turn, { event: 'answer_delta', text: '构建已通过，' }).turn
+  turn = applyWorldRunEvent(turn, { event: 'answer_delta', text: '没有报错。' }).turn
+  assert.equal(turn.answer, '构建已通过，没有报错。')
+  assert.equal(latestLiveToolLabel(turn), 'chat · 正在回复')
+
+  const done = applyWorldRunEvent(turn, {
+    event: 'finished',
+    content: '构建已通过，没有报错。',
+  })
+  turn = done.turn
+  assert.equal(turn.streaming, false)
+  assert.equal(turn.statusText, '')
+  assert.equal(latestLiveToolLabel(turn), undefined)
+  assert.equal(done.feedItem?.category, 'chat')
+  assert.match(done.feedItem?.text ?? '', /构建已通过/)
+
+  const errTurn = applyWorldRunEvent(
+    createInitialWorldLiveTurn({
+      agentId: 'proj-astmora',
+      sessionId: 'main',
+      workerKey: 'proj-astmora:main',
+      workerName: 'Astmora 负责人',
+      userText: '测试错误',
+    }),
+    { event: 'error', message: '模型超时' },
+  )
+  assert.equal(errTurn.turn.streaming, false)
+  assert.equal(errTurn.turn.error, '模型超时')
+  assert.equal(errTurn.feedItem?.tone, 'danger')
+})
+
+test('demo direct conversation helpers generate contextual seed and replies', () => {
+  const demo = buildDemoWorldSnapshot()
+  const hub = demo.workers.find((w) => w.isHubCommander)
+  const approvalWorker = demo.workers.find((w) => w.status === 'approval')
+  assert.ok(hub)
+  assert.ok(approvalWorker)
+
+  const hubSeed = buildInitialDemoMessages(hub)
+  assert.equal(hubSeed.length, 1)
+  assert.equal(hubSeed[0].role, 'assistant')
+  assert.match(hubSeed[0].text, /无需离开数字世界/)
+
+  const apprSeed = buildInitialDemoMessages(approvalWorker)
+  assert.equal(apprSeed.length, 1)
+  assert.match(apprSeed[0].text, /审批/)
+
+  const reply = buildDemoAssistantReply(hub, '帮我总结今天的推进进展')
+  assert.match(reply, /帮我总结今天的推进进展/)
 })

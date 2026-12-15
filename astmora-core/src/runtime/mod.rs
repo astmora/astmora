@@ -74,7 +74,7 @@ pub use extensions::{
     MemoryProvider, MemoryRecallRequest, MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult,
     PreTurnRecallRequest, RecalledMemoryItem, RemoteAcpExecutor, RemoteDeviceContext,
     RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
-    ToolProvider,
+    ToolProvider, TurnOriginDevice,
 };
 pub use fork::{ForkRunRecord, ForkRunStatus};
 pub use git::{

@@ -29,6 +29,7 @@ import { AssistantPanel } from '@/components/assistant-panel'
 import { fetchPlugins } from '@/components/plugins/api'
 import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
 import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
+import { PluginNativeModulePane } from '@/components/plugins/plugin-native-module-pane'
 import { WorkbenchBrowserPane } from '@/components/workbench-browser-pane'
 import { WorkbenchChangesPane, type ChangesSection } from '@/components/workbench-changes-pane'
 import { WorkbenchFilesPane, type WorkbenchFileMutation } from '@/components/workbench-files-pane'
@@ -586,7 +587,19 @@ export function RightWorkbench({
             key={panel.tabId}
             className={isActive ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}
           >
-            {panel.htmlEntry ? (
+            {panel.uiModule ? (
+              <PluginNativeModulePane
+                pluginId={panel.pluginId}
+                title={panel.title}
+                version={panel.pluginVersion}
+                uiModule={panel.uiModule}
+                compact
+                hidden={!isActive}
+                workbenchContext={workbenchCtx}
+                onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                onSendPrompt={onQuickReply}
+              />
+            ) : panel.htmlEntry ? (
               <PluginHtmlSandboxPane
                 pluginId={panel.pluginId}
                 title={panel.title}

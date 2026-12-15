@@ -107,6 +107,7 @@ type StatusBarDeviceItem = {
   online: boolean
   platform: string
   h264: boolean
+  meshIp?: string
   controlAsset?: ControlScreenAsset
   meshNode?: MeshNodeSummary
   savedHost?: SavedHostProfile
@@ -396,6 +397,34 @@ export function DesktopStatusBar() {
       meshNodes.filter((n) => n.online).map((n) => normStatusDeviceName(n.name || '')),
     )
 
+    // Hub 对 group_peer 节点不下发 mesh_ip（隐私），同一台设备可能同时出现在
+    // group_peer 与 self/mesh_group 两条记录里；这里按 node_id / 归一化名称兜底取一次。
+    const selfMeshIp = (meshQuery.data?.mesh_ip || '').trim() || undefined
+    const ipByNodeId = new Map<string, string>()
+    const ipByNormName = new Map<string, string>()
+    for (const n of meshNodes) {
+      const ip = (n.mesh_ip || '').trim()
+      if (!ip) continue
+      if (!ipByNodeId.has(n.node_id)) ipByNodeId.set(n.node_id, ip)
+      const norm = normStatusDeviceName(n.name || '')
+      if (norm && !ipByNormName.has(norm)) ipByNormName.set(norm, ip)
+    }
+    const resolveMeshIp = (
+      node: MeshNodeSummary | undefined,
+      displayName: string,
+      ids: Array<string | undefined>,
+      isLocal: boolean,
+    ): string | undefined => {
+      const direct = (node?.mesh_ip || '').trim()
+      if (direct) return direct
+      for (const id of ids) {
+        if (id && ipByNodeId.has(id)) return ipByNodeId.get(id)
+      }
+      const norm = normStatusDeviceName(displayName || node?.name || '')
+      if (norm && ipByNormName.has(norm)) return ipByNormName.get(norm)
+      return isLocal ? selfMeshIp : undefined
+    }
+
     const matchesActiveRemote = (
       nodeId?: string,
       daemonId?: string,
@@ -454,6 +483,7 @@ export function DesktopStatusBar() {
         online: Boolean(ctrl.online),
         platform: formatPlatformLabel(ctrl.host_platform || matchedNode?.os, isPhone),
         h264: Boolean(ctrl.h264_supported),
+        meshIp: resolveMeshIp(matchedNode, ctrl.name || ctrl.alias || '', [matchedNode?.node_id, ctrl.id], isLocal),
         controlAsset: ctrl,
         meshNode: matchedNode,
         savedHost: matchedSaved,
@@ -488,6 +518,7 @@ export function DesktopStatusBar() {
         online: Boolean(node.online),
         platform: formatPlatformLabel(node.os, isPhone),
         h264: !isPhone,
+        meshIp: resolveMeshIp(node, node.name || '', [node.node_id], false),
         meshNode: node,
         savedHost: matchedSaved,
       })
@@ -508,6 +539,7 @@ export function DesktopStatusBar() {
         online: true,
         platform: '主机',
         h264: true,
+        meshIp: resolveMeshIp(undefined, host.name || '', [host.nodeId, host.daemonId], false),
         savedHost: host,
       })
     }
@@ -519,7 +551,7 @@ export function DesktopStatusBar() {
       if (Boolean(a.controlAsset) !== Boolean(b.controlAsset)) return a.controlAsset ? -1 : 1
       return a.name.localeCompare(b.name)
     })
-  }, [activeSpace, controlDevices, meshNodes, meshQuery.data?.node_id, savedHosts])
+  }, [activeSpace, controlDevices, meshNodes, meshQuery.data?.mesh_ip, meshQuery.data?.node_id, savedHosts])
 
   const onlineDeviceCount = useMemo(
     () => unifiedDevices.filter((d) => d.online).length,
@@ -769,9 +801,17 @@ export function DesktopStatusBar() {
                                 </span>
                               ) : null}
                             </div>
-                            {metaParts.length > 0 ? (
-                              <p className="truncate text-[10.5px] text-muted-foreground">
-                                {metaParts.join(' · ')}
+                            {metaParts.length > 0 || item.meshIp ? (
+                              <p className="text-[10.5px] leading-[1.4] text-muted-foreground">
+                                {metaParts.length > 0 ? <span>{metaParts.join(' · ')}</span> : null}
+                                {item.meshIp ? (
+                                  <span
+                                    className="ml-1 inline-block rounded bg-muted/80 px-1 font-mono text-[10px] text-foreground/80"
+                                    title="Hub 分配的组网虚拟 IP（10.123.45.0/24）"
+                                  >
+                                    {item.meshIp}
+                                  </span>
+                                ) : null}
                               </p>
                             ) : null}
                           </div>

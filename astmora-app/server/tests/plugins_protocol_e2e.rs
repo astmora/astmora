@@ -1118,11 +1118,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/ui":
+        elif self.path == "/ui" or self.path.startswith("/ui?"):
+            prefix = self.headers.get("X-Forwarded-Prefix", "")
+            body = f"<html><head><title>UI</title></head><body><h1>Managed HTTP UI</h1><!-- path={self.path} prefix={prefix} --></body></html>".encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b"<h1>Managed HTTP UI</h1>")
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
@@ -1227,7 +1230,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         json!("检查器")
     );
 
-    // Panel-specific HTML bundle with panel-declared bridge_scopes
+    // Panel-specific HTML bundle with panel-declared bridge_scopes + ETag/304 negotiation
     let (panel_ui_code, panel_ui) = json_request(
         &app,
         "GET",
@@ -1244,6 +1247,40 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         panel_ui["bridge_scopes"],
         json!(["storage", "rpc", "chat:compose", "ui:statusbar"])
     );
+    let panel_sha = panel_ui["sha256"].as_str().expect("panel ui sha256");
+    let not_mod_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/universal-script-ext/ui?entry=ui/panel.html")
+                .header("if-none-match", format!("\"{panel_sha}\""))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod_resp.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_mod_resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{panel_sha}\"").as_str())
+    );
+    let stale_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/universal-script-ext/ui?entry=ui/panel.html")
+                .header("if-none-match", "\"stale-sha-000\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::OK);
 
     // Declarative `mcp_servers` auto-synced into `.data/hub/mcp_servers.json` with per-agent isolation
     let mcp_list = list_mcp_servers(runtime.agents().paths()).unwrap();
@@ -1293,8 +1330,9 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     assert_eq!(rpc_resp["result"]["has_secret"], json!(true));
     assert_eq!(rpc_resp["result"]["plugin_id"], json!("universal-script-ext"));
 
-    // B. Verify managed `http_service` started automatically, resolved `${runtime.base_url}`,
-    //    synced dynamic MCP, and serves proxied RPC + restart + stop on disable!
+    // B. Verify managed `http_service` started automatically, routed client-facing UI URLs
+    //    through `/api/plugins/<id>/app` reverse proxy (never exposing `127.0.0.1` to stateless
+    //    remote/P2P clients), synced dynamic MCP on loopback, and serves proxied HTML+RPC!
     let http_rec = plugins
         .iter()
         .find(|p| p["manifest"]["id"] == "managed-http-ext")
@@ -1303,7 +1341,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     let port1 = http_rec["status"]["runtime"]["port"]
         .as_u64()
         .expect("managed http_service port");
-    let expected_ui = format!("http://127.0.0.1:{port1}/ui");
+    let expected_ui = "/api/plugins/managed-http-ext/app/ui";
     assert_eq!(http_rec["status"]["nav_entry"]["url"], json!(expected_ui));
     assert_eq!(
         http_rec["manifest"]["contributes"]["workbench_panels"][0]["url"],
@@ -1316,6 +1354,44 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 && m.url.as_deref() == Some(&format!("http://127.0.0.1:{port1}/mcp"))),
         "managed http_service MCP endpoint must be auto-synced"
     );
+
+    // Verify proxied HTML injects the prefix/token shim, strips device_token before upstream,
+    // preserves upstream query params, and sets scoped astmora_device_token cookie.
+    let proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/managed-http-ext/app/ui?device_token=test-tok-123&theme=dark")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::OK);
+    let set_cookie = proxy_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        set_cookie.contains("astmora_device_token=test-tok-123")
+            && set_cookie.contains("Path=/api/plugins/managed-http-ext/app"),
+        "expected scoped device token cookie, got: {set_cookie}"
+    );
+    let proxy_body = axum::body::to_bytes(proxy_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let proxy_html = String::from_utf8(proxy_body.to_vec()).unwrap();
+    assert!(proxy_html.contains("<h1>Managed HTTP UI</h1>"));
+    assert!(proxy_html.contains("data-astmora-proxy-shim=\"1\""));
+    assert!(proxy_html.contains("\"/api/plugins/managed-http-ext/app\""));
+    assert!(
+        proxy_html.contains("path=/ui?theme=dark prefix=/api/plugins/managed-http-ext/app"),
+        "device_token must be stripped while preserving plugin query params & prefix: {proxy_html}"
+    );
+    assert!(!proxy_html.contains("test-tok-123"));
 
     let (http_rpc_code, http_rpc) = json_request(
         &app,
@@ -1768,4 +1844,657 @@ permissions:
         st_dis_resp["plugin"]["status"]["runtime"]["state"],
         json!("stopped")
     );
+}
+
+#[tokio::test]
+async fn native_esm_plugin_module_etag_and_local_p2p_sync_e2e() {
+    let tmp = tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    let data_dir = tmp.path().join("data");
+    let db_path = data_dir.join("astmora.db");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Install a zero-iframe Native ESM plugin under workspace/_ai/plugins/native-notes
+    let plugin_dir = workspace_root.join("_ai/plugins/native-notes");
+    std::fs::create_dir_all(plugin_dir.join("ui")).unwrap();
+    std::fs::write(
+        plugin_dir.join("PLUGIN.yaml"),
+        r#"schema_version: 2
+id: native-notes
+name: 原生便签
+version: 1.2.3
+category: engineering
+icon: sparkles
+description: 零 iframe 原生 ESM 插件端到端测试
+capabilities:
+  - ui
+nav_entry:
+  url: ""
+  ui_module: ui/entry.mjs
+  title: 原生便签
+  icon: sparkles
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  bridge_scopes:
+    - storage
+    - chat:compose
+contributes:
+  workbench_panels:
+    - id: side-notes
+      title: 便签面板
+      ui_module: ui/panel.mjs
+      bridge_scopes:
+        - storage
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("ui/entry.mjs"),
+        "export function mount(el, sdk) { el.textContent = sdk.plugin.id; return () => {}; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("ui/entry.css"),
+        ".nn-root { padding: 12px; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("ui/panel.mjs"),
+        "export function mount(el) { el.textContent = 'panel'; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("ui/panel.css"),
+        ".nn-panel { padding: 8px; }\n",
+    )
+    .unwrap();
+
+    let paths = DataPaths::new(data_dir.clone(), db_path);
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+    let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+    let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
+    let llm_store = LlmStore::from_shared(shared_db.clone()).unwrap();
+    let llm = LlmHub::from_env(Some(llm_store)).unwrap();
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+    let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+    let capabilities = CapabilityRegistry::discover(&workspace_root);
+
+    let runtime = Runtime::from_llm_hub(
+        &llm,
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        schedules,
+        collab,
+        capabilities,
+        CompactPolicy::default(),
+        &workspace_root,
+    )
+    .with_credentials(credentials)
+    .with_runtime_mode(RuntimeMode::ConsumerApp);
+
+    let browser_mgr = BrowserManager::new(data_dir);
+    let app = router_with_extensions(
+        AppState {
+            llm,
+            runtime,
+            workspace_root,
+            bus,
+            devices,
+            shared_db,
+            config,
+        },
+        browser_mgr,
+    );
+
+    // 1. Plugin list advertises `has_native_ui: true` and `ui_module`
+    let (list_code, list_resp) = json_request(&app, "GET", "/api/plugins", None).await;
+    assert_eq!(list_code, StatusCode::OK);
+    let rec = list_resp["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["manifest"]["id"] == "native-notes")
+        .expect("native-notes should be discovered");
+    assert_eq!(rec["manifest"]["has_native_ui"], json!(true));
+    assert_eq!(rec["status"]["nav_entry"]["ui_module"], json!("ui/entry.mjs"));
+    assert_eq!(
+        rec["manifest"]["contributes"]["workbench_panels"][0]["ui_module"],
+        json!("ui/panel.mjs")
+    );
+
+    // 2. Host A serves GET /api/plugins/native-notes/module with ETag + co-located CSS
+    let mod_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/native-notes/module")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_resp.status(), StatusCode::OK);
+    let etag = mod_resp
+        .headers()
+        .get("etag")
+        .expect("module response must include ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mod_bytes = axum::body::to_bytes(mod_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let mod_json: Value = serde_json::from_slice(&mod_bytes).unwrap();
+    assert_eq!(mod_json["ok"], json!(true));
+    assert_eq!(mod_json["entry"], json!("ui/entry.mjs"));
+    assert_eq!(mod_json["version"], json!("1.2.3"));
+    assert!(mod_json["code"].as_str().unwrap().contains("export function mount"));
+    assert_eq!(mod_json["css"], json!(".nn-root { padding: 12px; }\n"));
+    let sha = mod_json["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(etag, format!("\"{sha}\""));
+
+    // 3. Conditional request with matching If-None-Match returns 304 Not Modified (zero payload)
+    let resp_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/native-notes/module")
+                .header("if-none-match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Panel override entry serves ui/panel.mjs + ui/panel.css
+    let (panel_code, panel_json) = json_request(
+        &app,
+        "GET",
+        "/api/plugins/native-notes/module?entry=ui/panel.mjs",
+        None,
+    )
+    .await;
+    assert_eq!(panel_code, StatusCode::OK);
+    assert_eq!(panel_json["entry"], json!("ui/panel.mjs"));
+    assert_eq!(panel_json["css"], json!(".nn-panel { padding: 8px; }\n"));
+
+    // 5. Client B auto-syncs the verified module locally via POST /api/plugins/local-modules/sync
+    let (sync_code, sync_json) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/local-modules/sync",
+        Some(json!({
+            "plugin_id": "native-notes",
+            "version": mod_json["version"],
+            "entry": mod_json["entry"],
+            "code": mod_json["code"],
+            "css": mod_json["css"],
+            "sha256": sha,
+            "bridge_scopes": mod_json["bridge_scopes"],
+        })),
+    )
+    .await;
+    assert_eq!(sync_code, StatusCode::OK, "local sync failed: {sync_json}");
+    assert_eq!(sync_json["sha256"], json!(sha));
+
+    // 6. Client B reads back its locally installed stateless module via GET /api/plugins/local-modules/{id}
+    let (local_get_code, local_get_json) = json_request(
+        &app,
+        "GET",
+        "/api/plugins/local-modules/native-notes",
+        None,
+    )
+    .await;
+    assert_eq!(local_get_code, StatusCode::OK);
+    assert_eq!(local_get_json["sha256"], json!(sha));
+    assert_eq!(local_get_json["css"], json!(".nn-root { padding: 12px; }\n"));
+
+    // 7. Tampered sha256 must be rejected (400)
+    let (bad_sha_code, _) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/local-modules/sync",
+        Some(json!({
+            "plugin_id": "native-notes",
+            "version": "1.2.3",
+            "entry": "ui/entry.mjs",
+            "code": "export function mount() {}",
+            "css": null,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "bridge_scopes": ["storage"],
+        })),
+    )
+    .await;
+    assert_eq!(bad_sha_code, StatusCode::BAD_REQUEST);
+
+    // 8. Code containing hidden zero-width Unicode smuggling must fail Zero-Trust static_scan_pack (400)
+    let evil_code = "export function mount() { const s = '\u{200b}hidden'; return s; }\n";
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ui/entry.mjs\0");
+    hasher.update(evil_code.as_bytes());
+    hasher.update(b"\0");
+    let evil_sha = format!("{:x}", hasher.finalize());
+    let (evil_code_status, evil_json) = json_request(
+        &app,
+        "POST",
+        "/api/plugins/local-modules/sync",
+        Some(json!({
+            "plugin_id": "native-notes",
+            "version": "1.2.3",
+            "entry": "ui/entry.mjs",
+            "code": evil_code,
+            "css": null,
+            "sha256": evil_sha,
+            "bridge_scopes": ["storage"],
+        })),
+    )
+    .await;
+    assert_eq!(
+        evil_code_status,
+        StatusCode::BAD_REQUEST,
+        "Zero-Trust scan should block hidden unicode: {evil_json}"
+    );
+}
+
+#[tokio::test]
+async fn two_node_p2p_local_first_plugin_pack_and_bidirectional_data_sync_e2e() {
+    fn build_node(
+        tmp_dir: &std::path::Path,
+        name: &str,
+    ) -> (axum::Router, std::path::PathBuf, std::path::PathBuf, CredentialStore) {
+        let workspace_root = tmp_dir.join(format!("{name}-workspace"));
+        let data_dir = tmp_dir.join(format!("{name}-data"));
+        let db_path = data_dir.join("astmora.db");
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let paths = DataPaths::new(data_dir.clone(), db_path);
+        let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+        let config = ConfigStore::from_shared(shared_db.clone()).unwrap();
+        let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone()).unwrap();
+        let llm_store = LlmStore::from_shared(shared_db.clone()).unwrap();
+        let llm = LlmHub::from_env(Some(llm_store)).unwrap();
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let schedules = ScheduleStore::from_shared(shared_db.clone()).unwrap();
+        let collab = CollabStore::from_shared(shared_db.clone()).unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let devices = DeviceHub::from_shared(shared_db.clone()).unwrap();
+        let capabilities = CapabilityRegistry::discover(&workspace_root);
+
+        let runtime = Runtime::from_llm_hub(
+            &llm,
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            schedules,
+            collab,
+            capabilities,
+            CompactPolicy::default(),
+            &workspace_root,
+        )
+        .with_credentials(credentials.clone());
+
+        let browser_mgr = BrowserManager::new(data_dir.clone());
+        let app = router_with_extensions(
+            AppState {
+                llm,
+                runtime,
+                workspace_root: workspace_root.clone(),
+                bus,
+                devices,
+                shared_db,
+                config,
+            },
+            browser_mgr,
+        );
+        (app, workspace_root, data_dir, credentials)
+    }
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Prepare Host A with plugin `sync-ops` (UI + local script_rpc runtime), Vault secret, KV, and DATA_DIR file
+    let host_a_ws = tmp.path().join("host-a-workspace");
+    let host_a_plugin_dir = host_a_ws.join("_ai/plugins/sync-ops");
+    std::fs::create_dir_all(host_a_plugin_dir.join("ui")).unwrap();
+    std::fs::create_dir_all(host_a_plugin_dir.join("scripts")).unwrap();
+    std::fs::write(
+        host_a_plugin_dir.join("PLUGIN.yaml"),
+        r#"schema_version: 2
+id: sync-ops
+name: 双向同步测试插件
+version: 1.0.0
+category: ops
+icon: server
+description: 验证 Local-First 插件代码包与双向数据同步
+capabilities:
+  - ui
+permissions:
+  exec_scripts: true
+  credential_kinds:
+    - database
+nav_entry:
+  url: ""
+  ui_module: ui/entry.mjs
+  open_mode: embed
+  show_in_sidebar: true
+  bridge_scopes:
+    - rpc
+    - storage
+    - credentials:read
+    - credentials:write
+runtime:
+  kind: script_rpc
+  rpc_script: scripts/rpc.py
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        host_a_plugin_dir.join("ui/entry.mjs"),
+        "export function mount(el) { el.textContent = 'sync-ops-ready'; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        host_a_plugin_dir.join("scripts/rpc.py"),
+        r#"import json, os, sys
+raw = sys.stdin.read().strip() or "{}"
+req = json.loads(raw)
+print(json.dumps({
+    "ok": True,
+    "echo": req.get("method"),
+    "plugin_data_dir": os.environ.get("ASTMORA_PLUGIN_DATA_DIR", ""),
+}))
+"#,
+    )
+    .unwrap();
+
+    let (app_a, _ws_a, data_a, creds_a) = build_node(tmp.path(), "host-a");
+    let (app_b, _ws_b, data_b, creds_b) = build_node(tmp.path(), "client-b");
+
+    // Seed Host A Vault credential, KV entry, and ${DATA_DIR}/state.json
+    let (c_code, c_resp) = json_request(
+        &app_a,
+        "POST",
+        "/api/plugins/sync-ops/credentials",
+        Some(json!({
+            "id": "es-xmy-es",
+            "name": "xmy-es",
+            "kind": "database",
+            "base_url": "http://es.internal:9200",
+            "public_fields": { "username": "n-test-78s", "driver": "elasticsearch" },
+            "secrets": { "password": "host-a-secret-999" }
+        })),
+    )
+    .await;
+    assert_eq!(c_code, StatusCode::OK, "seed Host A credential failed: {c_resp}");
+
+    let (kv_code, kv_resp) = json_request(
+        &app_a,
+        "PUT",
+        "/api/plugins/sync-ops/data/connections/meta",
+        Some(json!({ "value": { "group": "镜玩", "rev": 1 } })),
+    )
+    .await;
+    assert_eq!(kv_code, StatusCode::OK, "seed Host A KV failed: {kv_resp}");
+
+    let data_dir_a = data_a.join("plugin-data/sync-ops");
+    std::fs::create_dir_all(&data_dir_a).unwrap();
+    std::fs::write(
+        data_dir_a.join("state.json"),
+        r#"{"origin":"host-a","version":1}"#,
+    )
+    .unwrap();
+
+    // Verify Host A pack ETag / 304 works
+    let pack_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/sync-ops/pack")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pack_resp.status(), StatusCode::OK);
+    let pack_etag = pack_resp
+        .headers()
+        .get("etag")
+        .expect("pack must carry ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let pack_304 = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/sync-ops/pack")
+                .header("if-none-match", &pack_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pack_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Bind Host A on an ephemeral real loopback TCP port
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let host_a_url = format!("http://{addr_a}");
+    let server_a = tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+
+    // Verify Client B starts empty (no `sync-ops`, no `es-xmy-es`)
+    let (b_pre_code, b_pre_list) = json_request(&app_b, "GET", "/api/plugins", None).await;
+    assert_eq!(b_pre_code, StatusCode::OK);
+    assert!(
+        !b_pre_list["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["manifest"]["id"] == "sync-ops"),
+        "Client B should not have sync-ops before P2P sync"
+    );
+    assert!(creds_b.get_view("es-xmy-es").unwrap().is_none());
+
+    // 2. Client B attaches to Host A via POST /api/plugins/sync/peer (Host A -> Client B)
+    let (sync_code, sync_resp) = json_request(
+        &app_b,
+        "POST",
+        "/api/plugins/sync/peer",
+        Some(json!({
+            "peer_base_url": host_a_url,
+            "peer_host_id": "host-a-node",
+            "sync_now": true
+        })),
+    )
+    .await;
+    assert_eq!(sync_code, StatusCode::OK, "peer sync failed: {sync_resp}");
+    assert_eq!(sync_resp["status"]["active"], json!(true));
+    assert_eq!(sync_resp["status"]["plugins_synced"], json!(1));
+    assert_eq!(sync_resp["status"]["credentials_applied"], json!(1));
+    assert_eq!(sync_resp["status"]["kv_applied"], json!(1));
+    assert!(sync_resp["status"]["files_synced"].as_u64().unwrap_or(0) >= 1);
+
+    // 3. Client B now executes `sync-ops` 100% LOCALLY on Client B (NOT on Host A!)
+    let (rpc_code, rpc_resp) = json_request(
+        &app_b,
+        "POST",
+        "/api/plugins/sync-ops/rpc",
+        Some(json!({ "method": "ping_local", "params": {} })),
+    )
+    .await;
+    assert_eq!(rpc_code, StatusCode::OK, "local RPC on Client B failed: {rpc_resp}");
+    let rpc_data_dir = rpc_resp["result"]["plugin_data_dir"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        rpc_data_dir.starts_with(&data_b.display().to_string()),
+        "RPC must execute on Client B local data_dir ({}), got {rpc_data_dir}",
+        data_b.display()
+    );
+
+    // 4. Client B decrypted Vault secret matches Host A (re-encrypted under Client B's own master key!)
+    let resolved_b = creds_b.resolve_unscoped("es-xmy-es").expect("es-xmy-es on Client B");
+    assert_eq!(resolved_b.field("password"), Some("host-a-secret-999"));
+    assert_eq!(
+        resolved_b.view.public_fields.get("username").map(String::as_str),
+        Some("n-test-78s")
+    );
+
+    // Verify KV & ${DATA_DIR}/state.json synced to Client B
+    let (b_kv_code, b_kv_resp) =
+        json_request(&app_b, "GET", "/api/plugins/sync-ops/data/connections/meta", None).await;
+    assert_eq!(b_kv_code, StatusCode::OK);
+    assert_eq!(b_kv_resp["entry"]["value"]["group"], json!("镜玩"));
+    let state_b = std::fs::read_to_string(data_b.join("plugin-data/sync-ops/state.json")).unwrap();
+    assert!(state_b.contains("host-a"));
+
+    // 5. Reverse direction (Client B -> Host A): edit Vault, KV, and DATA_DIR on Client B
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (b_cred_code, b_cred_resp) = json_request(
+        &app_b,
+        "POST",
+        "/api/plugins/sync-ops/credentials",
+        Some(json!({
+            "id": "mysql-from-b",
+            "name": "Local MySQL",
+            "kind": "database",
+            "base_url": "mysql://127.0.0.1:3306",
+            "public_fields": { "username": "root" },
+            "secrets": { "password": "client-b-secret-777" }
+        })),
+    )
+    .await;
+    assert_eq!(b_cred_code, StatusCode::OK, "Client B upsert cred failed: {b_cred_resp}");
+
+    let (b_kv2_code, _) = json_request(
+        &app_b,
+        "PUT",
+        "/api/plugins/sync-ops/data/connections/meta",
+        Some(json!({ "value": { "group": "镜玩", "rev": 2, "edited_on": "client-b" } })),
+    )
+    .await;
+    assert_eq!(b_kv2_code, StatusCode::OK);
+
+    // Ensure newer mtime for DATA_DIR file sync LWW
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    std::fs::write(
+        data_b.join("plugin-data/sync-ops/state.json"),
+        r#"{"origin":"client-b","version":2}"#,
+    )
+    .unwrap();
+
+    // Wait briefly for Client B's automatic write-through push (220ms debounce) -> verify Host A receives
+    // Vault credential, KV update, AND updated `${DATA_DIR}/state.json` (steps 3, 4, and 5 of sync cycle).
+    let mut pushed_to_a = false;
+    for _ in 0..30 {
+        let has_cred = creds_a.get_view("mysql-from-b").unwrap().is_some();
+        let has_state = std::fs::read_to_string(data_dir_a.join("state.json"))
+            .map(|s| s.contains("client-b"))
+            .unwrap_or(false);
+        if has_cred && has_state {
+            pushed_to_a = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        pushed_to_a,
+        "Client B local Vault/DATA_DIR writes must automatically write-through push back to Host A"
+    );
+    let resolved_a_new = creds_a
+        .resolve_unscoped("mysql-from-b")
+        .expect("Host A should decrypt mysql-from-b");
+    assert_eq!(resolved_a_new.field("password"), Some("client-b-secret-777"));
+
+    // Verify Host A also received updated `${DATA_DIR}/state.json`
+    let state_a_after = std::fs::read_to_string(data_dir_a.join("state.json")).unwrap();
+    assert!(
+        state_a_after.contains("client-b"),
+        "Host A DATA_DIR state.json should update to Client B's newer write: {state_a_after}"
+    );
+
+    // 6. Deletion tombstone propagation (Client B deletes `es-xmy-es` & KV key -> Host A deletes both!)
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (del_cred_code, _) = json_request(
+        &app_b,
+        "DELETE",
+        "/api/plugins/sync-ops/credentials/es-xmy-es",
+        None,
+    )
+    .await;
+    assert_eq!(del_cred_code, StatusCode::OK);
+
+    let (del_kv_code, _) = json_request(
+        &app_b,
+        "DELETE",
+        "/api/plugins/sync-ops/data/connections/meta",
+        None,
+    )
+    .await;
+    assert_eq!(del_kv_code, StatusCode::OK);
+
+    // Wait for automatic write-through push of tombstones to Host A
+    let mut deleted_on_a = false;
+    for _ in 0..25 {
+        if creds_a.get_view("es-xmy-es").unwrap().is_none() {
+            deleted_on_a = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(deleted_on_a, "Credential deletion tombstone must propagate from Client B to Host A");
+
+    // Confirm Host A KV key was also tombstoned via HTTP
+    let http_client = reqwest::Client::new();
+    let kv_check = http_client
+        .get(format!("{host_a_url}/api/plugins/sync-ops/data/connections/meta"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        kv_check.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "KV deletion tombstone must propagate from Client B to Host A"
+    );
+
+    // 7. Detach peer sync cleanly
+    let (detach_code, detach_resp) = json_request(
+        &app_b,
+        "POST",
+        "/api/plugins/sync/peer",
+        Some(json!({ "peer_base_url": null, "sync_now": false })),
+    )
+    .await;
+    assert_eq!(detach_code, StatusCode::OK);
+    assert_eq!(detach_resp["status"]["active"], json!(false));
+
+    server_a.abort();
 }

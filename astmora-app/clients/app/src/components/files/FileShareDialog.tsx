@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { Check, Copy, ExternalLink, Lock, Share2, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -171,16 +172,12 @@ export function FileShareDialog({
             <div className="grid grid-cols-3 gap-2">
               <label className="space-y-1">
                 <span className="text-muted-foreground">有效期</span>
-                <select
-                  value={expiresHours}
-                  onChange={(e) => setExpiresHours(e.target.value)}
-                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
-                >
-                  <option value="24">24 小时</option>
-                  <option value="168">7 天</option>
-                  <option value="720">30 天</option>
-                  <option value="0">永久有效</option>
-                </select>
+                <Select value={expiresHours}
+                onChange={(e) => setExpiresHours(e.target.value)}
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="24">24 小时</option>
+                <option value="168">7 天</option>
+                <option value="720">30 天</option>
+                <option value="0">永久有效</option></Select>
               </label>
               <label className="space-y-1">
                 <span className="text-muted-foreground">下载次数上限</span>

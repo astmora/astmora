@@ -47,6 +47,48 @@ use super::store::{
 use super::tools::HubControlToolProvider;
 
 const INCIDENT_COOLDOWN_SECS: u64 = 600;
+const MAIN_EVENT_DIGEST_PREFIX: &str = "[事件 · 执行脑回报汇总]";
+const MAIN_DIGEST_TIMEOUT_API_SECS: u64 = 180;
+const MAIN_DIGEST_TIMEOUT_ACP_SECS: u64 = 240;
+
+fn select_unanswered_main_digest_seqs(
+    rows: &[crate::domain::HistoryRow],
+    min_seq_exclusive: i64,
+) -> Vec<i64> {
+    let mut stale_seqs = Vec::new();
+    if min_seq_exclusive > 0 {
+        let tail_slice: Vec<_> = rows.iter().filter(|r| r.seq > min_seq_exclusive).collect();
+        let has_reply = tail_slice
+            .iter()
+            .any(|r| r.role == "assistant" || r.role == "tool");
+        if !has_reply {
+            for row in tail_slice {
+                if row.role == "user"
+                    && row
+                        .content
+                        .trim_start()
+                        .starts_with(MAIN_EVENT_DIGEST_PREFIX)
+                {
+                    stale_seqs.push(row.seq);
+                }
+            }
+        }
+    } else {
+        for row in rows.iter().rev() {
+            if row.role == "user"
+                && row
+                    .content
+                    .trim_start()
+                    .starts_with(MAIN_EVENT_DIGEST_PREFIX)
+            {
+                stale_seqs.push(row.seq);
+            } else {
+                break;
+            }
+        }
+    }
+    stale_seqs
+}
 
 fn is_silent_background_source(source: &str) -> bool {
     let s = source.trim();
@@ -636,11 +678,62 @@ impl HubControlService {
                 Ok(FeedbackSubmitOutcome::Accepted { record })
             }
             FeedbackSubmitOutcome::Deduplicated { record } => {
+                // Self-heal stranded open tickets whose previous brain-ops triage directive failed
+                // (e.g. `执行失败：timed_out`): on bounded milestones (2 & 5), retry triage once
+                // if no active triage directive is currently queued/running for this feedback_id.
+                let triage_previously_failed = record.status == "open"
+                    && record.resolution_summary.trim().starts_with("执行失败：");
+                let should_retry_triage =
+                    triage_previously_failed && matches!(record.hit_count, 2 | 5) && {
+                        let active = self.0.directives.list_active_directives().unwrap_or_default();
+                        !active.iter().any(|d| {
+                            d.context
+                                .get("feedback_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|fid| fid == record.id)
+                        })
+                    };
+                if should_retry_triage {
+                    let _ = self.0.feedback.update_triage(
+                        &record.id,
+                        None,
+                        Some("open"),
+                        None,
+                        None,
+                        Some(""),
+                    );
+                    let is_owner = record.reporter_agent_id == "owner";
+                    let goal = self.build_feedback_triage_goal(&record);
+                    let _ = self.dispatch_directive(CreateDirectiveInput {
+                        agent_id: Some(HUB_AGENT_ID.to_owned()),
+                        target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+                        title: format!("反馈分诊自愈重试：{}", record.title),
+                        goal,
+                        context: Some(json!({
+                            "feedback_id": record.id,
+                            "feedback_group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
+                            "group_seq": record.group_seq,
+                            "fingerprint": record.fingerprint,
+                            "category": record.category,
+                            "severity": record.severity,
+                            "project": record.project,
+                            "reporter_agent_id": record.reporter_agent_id,
+                            "triage_retry": true,
+                        })),
+                        priority: Some(severity_priority(&record.severity, is_owner)),
+                        source: Some("feedback_group".to_owned()),
+                    });
+                }
                 // Only drop a quiet aggregated note into the group at key milestones (2/5/10);
-                // NEVER re-wake the hub LLM on duplicate hits.
+                // NEVER re-wake the hub LLM on normal duplicate hits.
                 if matches!(record.hit_count, 2 | 5 | 10) {
+                    let retry_suffix = if should_retry_triage {
+                        "上次分诊超时失败，已自动重新派发中枢后台分诊。"
+                    } else {
+                        "已自动聚合去重。"
+                    };
                     let note = format!(
-                        "🔁 同类反馈 `{}`（{}）在 24h 内已累计复发 **{} 次**（当前状态：`{}`），已自动聚合去重。",
+                        "🔁 同类反馈 `{}`（{}）在 24h 内已累计复发 **{} 次**（当前状态：`{}`），{retry_suffix}",
                         record.id, record.title, record.hit_count, record.status
                     );
                     let _ = self
@@ -652,6 +745,7 @@ impl HubControlService {
                                 "feedback_id": record.id,
                                 "feedback_event": "deduplicated",
                                 "hit_count": record.hit_count,
+                                "triage_retried": should_retry_triage,
                             }),
                             true,
                         )
@@ -2144,6 +2238,66 @@ impl HubControlService {
         format!("<front_brain_context>\n{body}\n</front_brain_context>\n")
     }
 
+    async fn main_digest_turn_timeout(&self, agent_id: &str) -> Duration {
+        let default_engine = self
+            .0
+            .runtime
+            .agents()
+            .get(agent_id)
+            .map(|a| a.engine)
+            .unwrap_or_default();
+        let effective = self
+            .0
+            .runtime
+            .sessions()
+            .get(agent_id, MAIN_SESSION_ID)
+            .await
+            .map(|s| s.effective_engine(&default_engine))
+            .unwrap_or(default_engine);
+        if matches!(effective, SessionEngine::Acp { .. }) {
+            Duration::from_secs(MAIN_DIGEST_TIMEOUT_ACP_SECS)
+        } else {
+            Duration::from_secs(MAIN_DIGEST_TIMEOUT_API_SECS)
+        }
+    }
+
+    /// Remove unanswered `[事件 · 执行脑回报汇总]` user entries from both SQLite archive and hot
+    /// session storage so timed-out / preempted digest retries never spam duplicate system turns.
+    ///
+    /// - When `min_seq_exclusive == 0`, removes trailing unanswered digest rows at the tail of `main`.
+    /// - When `min_seq_exclusive > 0`, removes digest rows appended strictly after `min_seq_exclusive`
+    ///   provided no assistant/tool entry was recorded after them.
+    async fn rollback_unanswered_main_digest_entries(&self, agent_id: &str, min_seq_exclusive: i64) {
+        let Ok(rows) = self
+            .0
+            .runtime
+            .archive()
+            .list_session_history(agent_id, Some(MAIN_SESSION_ID), 12, None)
+        else {
+            return;
+        };
+        let stale_seqs = select_unanswered_main_digest_seqs(&rows, min_seq_exclusive);
+        if stale_seqs.is_empty() {
+            return;
+        }
+        let _ = self.0.runtime.archive().delete_entries_by_seq(
+            agent_id,
+            MAIN_SESSION_ID,
+            &stale_seqs,
+        );
+        let _ = self
+            .0
+            .runtime
+            .sessions()
+            .remove_entries_by_seq(agent_id, MAIN_SESSION_ID, &stale_seqs)
+            .await;
+        tracing::debug!(
+            agent_id = %agent_id,
+            removed = stale_seqs.len(),
+            "rolled back unanswered main-event digest prompt(s)"
+        );
+    }
+
     async fn run_main_digest_turn_for_agent(&self, agent_id: &str) {
         let _guard = DigestFlagGuard {
             svc: self.clone(),
@@ -2260,6 +2414,19 @@ impl HubControlService {
             lines.join("\n")
         );
 
+        // Clean up any stale trailing unanswered digest prompts before injecting a fresh batch.
+        self.rollback_unanswered_main_digest_entries(agent_id, 0)
+            .await;
+        let prev_tail_seq = self
+            .0
+            .runtime
+            .archive()
+            .list_session_history(agent_id, Some(MAIN_SESSION_ID), 1, None)
+            .ok()
+            .and_then(|rows| rows.last().map(|r| r.seq))
+            .unwrap_or(0);
+        let timeout = self.main_digest_turn_timeout(agent_id).await;
+
         let req = TurnRequest {
             agent_id: agent_id.to_owned(),
             session_id: MAIN_SESSION_ID.to_owned(),
@@ -2268,7 +2435,7 @@ impl HubControlService {
             model_override: None,
         };
         match self
-            .run_turn_with_timeout_for_agent(agent_id, MAIN_SESSION_ID, req, Duration::from_secs(120))
+            .run_turn_with_timeout_for_agent(agent_id, MAIN_SESSION_ID, req, timeout)
             .await
         {
             Ok(_) => {
@@ -2279,6 +2446,11 @@ impl HubControlService {
                 self.emit_agent_brains_updated(agent_id);
             }
             Err(err) => {
+                // Roll back the unanswered `[事件 · 执行脑回报汇总]` user entry written by this
+                // failed/timed-out/preempted turn so retries never spam duplicate notices into
+                // `chat_history` or pollute the model context window.
+                self.rollback_unanswered_main_digest_entries(agent_id, prev_tail_seq)
+                    .await;
                 if err.to_ascii_lowercase().contains("cancel") {
                     tracing::debug!(agent_id = %agent_id, count = ids.len(), "main event digest preempted by user; requeuing");
                     if let Ok(mut retry) = self.0.main_digest_retry.lock() {
@@ -3526,5 +3698,58 @@ mod tests {
             BRAIN_OPS_SESSION_ID,
             43
         ));
+    }
+
+    #[test]
+    fn select_unanswered_main_digest_seqs_rolls_back_only_orphaned_digests() {
+        use astmora_core::domain::HistoryRow;
+        use chrono::Utc;
+
+        let mk = |seq: i64, role: &str, content: &str| HistoryRow {
+            seq,
+            agent_id: "intelligence-hub".to_owned(),
+            session_id: "main".to_owned(),
+            session_kind: "main".to_owned(),
+            role: role.to_owned(),
+            content: content.to_owned(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: Utc::now(),
+        };
+
+        // Case 1: timeout after digest injected -> roll back seq 101, keep seq 100
+        let rows_timeout = vec![
+            mk(100, "assistant", "之前的回复"),
+            mk(101, "user", "[事件 · 执行脑回报汇总]\n回报内容"),
+        ];
+        assert_eq!(super::select_unanswered_main_digest_seqs(&rows_timeout, 100), vec![101]);
+
+        // Case 2: user preempted right after digest injected -> roll back seq 101, keep real user seq 102
+        let rows_preempt = vec![
+            mk(100, "assistant", "之前的回复"),
+            mk(101, "user", "[事件 · 执行脑回报汇总]\n回报内容"),
+            mk(102, "user", "老板插话"),
+        ];
+        assert_eq!(super::select_unanswered_main_digest_seqs(&rows_preempt, 100), vec![101]);
+
+        // Case 3: assistant already replied -> do NOT roll back
+        let rows_replied = vec![
+            mk(100, "assistant", "之前的回复"),
+            mk(101, "user", "[事件 · 执行脑回报汇总]\n回报内容"),
+            mk(102, "assistant", "老板~ 汇报如下"),
+        ];
+        assert!(super::select_unanswered_main_digest_seqs(&rows_replied, 100).is_empty());
+
+        // Case 4: pre-turn tail cleanup (min_seq_exclusive == 0) removes trailing stale duplicates only
+        let rows_stale = vec![
+            mk(99, "user", "[事件 · 执行脑回报汇总]\n旧的已回复"),
+            mk(100, "assistant", "已回复"),
+            mk(101, "user", "[事件 · 执行脑回报汇总]\n超时残留1"),
+            mk(102, "user", "[事件 · 执行脑回报汇总]\n超时残留2"),
+        ];
+        assert_eq!(super::select_unanswered_main_digest_seqs(&rows_stale, 0), vec![102, 101]);
     }
 }

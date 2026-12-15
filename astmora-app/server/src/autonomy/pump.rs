@@ -575,39 +575,59 @@ impl AutonomyKernel {
                     .ok()
                     .is_some_and(|g| g.is_some());
             let now_utc = Utc::now();
-            if let Ok((rolled_back, has_chat_signals, companion_moment, systemic_candidates)) =
-                tokio::task::spawn_blocking(move || {
-                    let rolled_back = k_slow
-                        .inner
-                        .fitness
-                        .settle_guide_gene_fitness(&k_slow.inner.runtime, &k_slow.inner.experiences)
-                        .unwrap_or_default();
-                    let chat_sig = check_chat_signals
-                        && evolution::has_pending_chat_signals(&k_slow.inner.db);
-                    let moment = if check_companion {
-                        let tz = companion::resolve_owner_tz_offset_for_workspace(
-                            &k_slow.inner.workspace_root,
-                        );
-                        let activity = companion::collect_owner_activity_with_tz(
-                            &k_slow.inner.db,
-                            now_utc,
-                            tz,
-                        );
-                        companion::evaluate_companion_moment_with_tz(&activity, now_utc, tz)
-                    } else {
-                        None
-                    };
-                    let fb_candidates = if check_feedback_scan {
-                        crate::hub_control::feedback::detect_systemic_feedback_candidates(
-                            &k_slow.inner.db,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    (rolled_back, chat_sig, moment, fb_candidates)
-                })
-                .await
+            if let Ok((
+                unblocked_jobs,
+                recovered_orphans,
+                rolled_back,
+                has_chat_signals,
+                companion_moment,
+                systemic_candidates,
+            )) = tokio::task::spawn_blocking(move || {
+                let unblocked = k_slow.reconcile_dirty_repo_blocked_jobs();
+                let orphans = k_slow.reconcile_orphaned_running_jobs(now_utc);
+                let rolled_back = k_slow
+                    .inner
+                    .fitness
+                    .settle_guide_gene_fitness(&k_slow.inner.runtime, &k_slow.inner.experiences)
+                    .unwrap_or_default();
+                let chat_sig =
+                    check_chat_signals && evolution::has_pending_chat_signals(&k_slow.inner.db);
+                let moment = if check_companion {
+                    let tz = companion::resolve_owner_tz_offset_for_workspace(
+                        &k_slow.inner.workspace_root,
+                    );
+                    let activity = companion::collect_owner_activity_with_tz(
+                        &k_slow.inner.db,
+                        now_utc,
+                        tz,
+                    );
+                    companion::evaluate_companion_moment_with_tz(&activity, now_utc, tz)
+                } else {
+                    None
+                };
+                let fb_candidates = if check_feedback_scan {
+                    crate::hub_control::feedback::detect_systemic_feedback_candidates(
+                        &k_slow.inner.db,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (unblocked, orphans, rolled_back, chat_sig, moment, fb_candidates)
+            })
+            .await
             {
+                if !unblocked_jobs.is_empty() {
+                    tracing::info!(
+                        jobs = ?unblocked_jobs,
+                        "autonomy self-heal unblocked dirty_repo_guard job(s) after worktree became clean"
+                    );
+                }
+                if !recovered_orphans.is_empty() {
+                    tracing::warn!(
+                        jobs = ?recovered_orphans,
+                        "autonomy self-heal recovered orphaned running/verifying job(s) to clear stuck lane"
+                    );
+                }
                 if !systemic_candidates.is_empty() {
                     if let Some(cb) = self
                         .inner
@@ -627,7 +647,6 @@ impl AutonomyKernel {
                         "autonomy v3 auto-rolled back regressed GUIDE.md gene(s)"
                     );
                 }
-
                 // 4b. Self-Evolution: when enabled & GREEN and unharvested golden_samples OR chat
                 // frictions/corrections exist, run Hub 2-Step Evolution.
                 let has_job_golden = sensor.queues.golden_unharvested > 0;
@@ -757,6 +776,92 @@ impl AutonomyKernel {
                 });
             }
         }
+    }
+
+    /// 0-Token self-healing: automatically unblocks `dirty_repo_guard` jobs once their git repo
+    /// has 0 uncommitted changes so strategy/evolution code jobs never stay stranded in `blocked`.
+    fn reconcile_dirty_repo_blocked_jobs(&self) -> Vec<String> {
+        let Ok(blocked) = self.inner.jobs.list(JobFilter {
+            status: Some(JobStatus::Blocked),
+            limit: 16,
+            ..Default::default()
+        }) else {
+            return Vec::new();
+        };
+        let mut unblocked = Vec::new();
+        for job in blocked {
+            if !job.last_error.starts_with("dirty_repo_guard:") || job.work_dir.trim().is_empty() {
+                continue;
+            }
+            let resolved = resolve_job_work_dir(&self.inner.workspace_root, &job.work_dir);
+            if count_git_dirty_files(&resolved) == Some(0)
+                && self
+                    .inner
+                    .jobs
+                    .requeue_unblocked_dirty_repo_job(&job.id)
+                    .unwrap_or(false)
+            {
+                unblocked.push(job.id);
+            }
+        }
+        unblocked
+    }
+
+    /// 0-Token live watchdog: detects DB rows left in `running`/`verifying` for > 60s when no
+    /// in-process lease (`busy_agents`) and no active runtime session owns them, requeuing them
+    /// so an unexpected panic/crash cannot permanently deadlock that agent's queue lane.
+    fn reconcile_orphaned_running_jobs(&self, now_utc: chrono::DateTime<Utc>) -> Vec<String> {
+        let mut candidates = self
+            .inner
+            .jobs
+            .list(JobFilter {
+                status: Some(JobStatus::Running),
+                limit: 16,
+                ..Default::default()
+            })
+            .unwrap_or_default();
+        if let Ok(verifying) = self.inner.jobs.list(JobFilter {
+            status: Some(JobStatus::Verifying),
+            limit: 16,
+            ..Default::default()
+        }) {
+            candidates.extend(verifying);
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let busy_snap: HashSet<String> = self
+            .inner
+            .busy_agents
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut recovered = Vec::new();
+        for job in candidates {
+            if busy_snap.contains(&job.agent_id) {
+                continue;
+            }
+            if let Some(sid) = job.session_id.as_deref() {
+                if !sid.is_empty() && self.inner.runtime.is_session_active(&job.agent_id, sid) {
+                    continue;
+                }
+            }
+            let stale = chrono::DateTime::parse_from_rfc3339(&job.updated_at)
+                .map(|dt| (now_utc - dt.with_timezone(&Utc)).num_seconds() >= 60)
+                .unwrap_or(false);
+            if !stale {
+                continue;
+            }
+            if self
+                .inner
+                .jobs
+                .recover_orphaned_running_job(&job.id)
+                .unwrap_or(false)
+            {
+                recovered.push(job.id);
+            }
+        }
+        recovered
     }
 
     /// Executes a single claimed job end-to-end:
@@ -1876,5 +1981,124 @@ mod tests {
                 .map(|(n, _)| *n),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn self_heal_reconciles_dirty_repo_blocked_and_orphaned_running_jobs() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let ws_root = dir.path().to_path_buf();
+        let repo_dir = ws_root.join("clean-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(git_ok, "git init failed");
+
+        let data_dir = ws_root.join(".data");
+        let paths = astmora_core::domain::DataPaths::from_data_dir(data_dir.clone());
+        let shared_db = astmora_core::domain::open_shared_in_memory().unwrap();
+        let agents = astmora_core::domain::AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let runtime = astmora_core::runtime::Runtime::from_llm_hub(
+            &astmora_core::llm::LlmHub::new(
+                Arc::new(
+                    astmora_core::llm::ApiLlmClient::new(
+                        Some(astmora_core::llm::LlmStore::open_in_memory().unwrap()),
+                        "mock",
+                    )
+                    .unwrap(),
+                ),
+                astmora_core::llm::AcpRuntime::default(),
+            ),
+            agents,
+            astmora_core::domain::SessionStore::new(paths.clone()),
+            astmora_core::domain::ArchiveStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::memory::MemoryStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::HubTaskStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::domain::CollabStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::capability::CapabilityRegistry::new(ws_root.join("caps")),
+            astmora_core::runtime::CompactPolicy::default(),
+            &ws_root,
+        );
+        let bus = crate::bus::AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let lib = crate::library::LibraryEngine::open_with_llm(
+            data_dir,
+            ws_root.clone(),
+            runtime.memory().clone(),
+            runtime.memory_embedder(),
+            false,
+            None,
+        )
+        .unwrap();
+        let kernel = AutonomyKernel::open(
+            shared_db.clone(),
+            runtime,
+            lib.state().experiences.clone(),
+            bus,
+            ws_root,
+        )
+        .unwrap();
+
+        // 1. Job blocked by dirty_repo_guard auto-unblocks once git repo is clean.
+        let j_blk = kernel
+            .jobs()
+            .enqueue(super::super::jobs::EnqueueJobInput {
+                agent_id: "proj-clean".to_owned(),
+                lane: Some("immediate".to_owned()),
+                title: "Dirty repo guarded job".to_owned(),
+                prompt: "work".to_owned(),
+                work_dir: Some("clean-repo".to_owned()),
+                ..Default::default()
+            })
+            .unwrap()
+            .job;
+        kernel
+            .jobs()
+            .mark_blocked(&j_blk.id, "dirty_repo_guard: 3 uncommitted changes in clean-repo")
+            .unwrap();
+        let unblocked = kernel.reconcile_dirty_repo_blocked_jobs();
+        assert_eq!(unblocked, vec![j_blk.id.clone()]);
+        let reloaded_blk = kernel.jobs().get(&j_blk.id).unwrap().unwrap();
+        assert_eq!(reloaded_blk.status, JobStatus::Queued);
+
+        // 2. Orphaned running job (>60s stale with no live lease/session) is auto-recovered.
+        let j_orp = kernel
+            .jobs()
+            .enqueue(super::super::jobs::EnqueueJobInput {
+                agent_id: "proj-orphan".to_owned(),
+                lane: Some("immediate".to_owned()),
+                title: "Orphaned job".to_owned(),
+                prompt: "work".to_owned(),
+                ..Default::default()
+            })
+            .unwrap()
+            .job;
+        let claimed = kernel
+            .jobs()
+            .claim_next_runnable(&HashSet::new(), &HashSet::new())
+            .unwrap()
+            .unwrap();
+        assert!(claimed.id == j_blk.id || claimed.id == j_orp.id);
+        let target_orphan_id = claimed.id;
+        let stale_ts = (Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        {
+            let conn = shared_db.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![stale_ts, target_orphan_id],
+            )
+            .unwrap();
+        }
+        let recovered = kernel.reconcile_orphaned_running_jobs(Utc::now());
+        assert_eq!(recovered, vec![target_orphan_id.clone()]);
+        let reloaded_orp = kernel.jobs().get(&target_orphan_id).unwrap().unwrap();
+        assert_eq!(reloaded_orp.status, JobStatus::Queued);
     }
 }

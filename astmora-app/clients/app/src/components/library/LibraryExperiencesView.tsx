@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   CheckCircle2,
   FolderOpen,
@@ -300,7 +301,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
             </button>
           </div>
 
-          <select
+          <Select
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
             className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
@@ -311,9 +312,9 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                 项目: {p}
               </option>
             ))}
-          </select>
+          </Select>
 
-          <select
+          <Select
             value={skillFilter}
             onChange={(e) => setSkillFilter(e.target.value)}
             className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
@@ -324,9 +325,9 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                 Skill: {s}
               </option>
             ))}
-          </select>
+          </Select>
 
-          <select
+          <Select
             value={kindFilter}
             onChange={(e) => setKindFilter(e.target.value)}
             className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
@@ -336,9 +337,9 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
             <option value="debug">排障 debug</option>
             <option value="playbook">套路 playbook</option>
             <option value="tuning">调优 tuning</option>
-          </select>
+          </Select>
 
-          <select
+          <Select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
@@ -347,7 +348,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
             <option value="verified">已验证 verified</option>
             <option value="draft">草稿 draft</option>
             <option value="deprecated">已过时 deprecated</option>
-          </select>
+          </Select>
         </div>
       </div>
 
@@ -562,7 +563,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                 <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="mb-1 block text-muted-foreground">性质</label>
-                    <select
+                    <Select
                       value={formKind}
                       onChange={(e) => setFormKind(e.target.value)}
                       className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
@@ -571,11 +572,11 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                       <option value="debug">排障 debug</option>
                       <option value="playbook">套路 playbook</option>
                       <option value="tuning">调优 tuning</option>
-                    </select>
+                    </Select>
                   </div>
                   <div>
                     <label className="mb-1 block text-muted-foreground">验证状态</label>
-                    <select
+                    <Select
                       value={formStatus}
                       onChange={(e) => setFormStatus(e.target.value)}
                       className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
@@ -583,11 +584,11 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                       <option value="verified">已验证 verified</option>
                       <option value="draft">待验证 draft</option>
                       <option value="deprecated">已过时 deprecated</option>
-                    </select>
+                    </Select>
                   </div>
                   <div>
                     <label className="mb-1 block text-muted-foreground">加载策略</label>
-                    <select
+                    <Select
                       value={formLoad}
                       onChange={(e) => setFormLoad(e.target.value)}
                       className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
@@ -595,7 +596,7 @@ export function LibraryExperiencesView({ refreshKey, onChanged, onNotify }: Prop
                       <option value="auto">auto 语义按需</option>
                       <option value="always">always 激活必带</option>
                       <option value="on_demand">on_demand 仅搜索</option>
-                    </select>
+                    </Select>
                   </div>
                 </div>
 

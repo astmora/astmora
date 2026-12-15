@@ -1213,6 +1213,8 @@ private fun MessagesScreen(
     val activeSpace = remember(hostSpaces) {
         hostSpaces.firstOrNull { it.active } ?: hostSpaces.firstOrNull()
     }
+    var quickHostOptions by remember { mutableStateOf<List<QuickSwitchHostOption>>(emptyList()) }
+    var quickHostsLoading by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(MessageFilter.All) }
     var transcriptHits by remember { mutableStateOf<List<TranscriptSearchHit>>(emptyList()) }
@@ -1222,8 +1224,21 @@ private fun MessagesScreen(
         if (healActiveMeshTunnelIfStale(context)) {
             onServerConfigChanged()
         }
+        quickHostsLoading = true
+        quickHostOptions = runCatching {
+            loadQuickSwitchHostOptions(context, forceRefreshDiscovery = false)
+        }.getOrDefault(emptyList())
+        quickHostsLoading = false
     }
 
+    LaunchedEffect(spaceMenuOpen) {
+        if (!spaceMenuOpen) return@LaunchedEffect
+        quickHostsLoading = true
+        quickHostOptions = runCatching {
+            loadQuickSwitchHostOptions(context, forceRefreshDiscovery = true)
+        }.getOrDefault(quickHostOptions)
+        quickHostsLoading = false
+    }
     LaunchedEffect(query) {
         val needle = query.trim()
         if (needle.length < 2) {
@@ -1515,8 +1530,26 @@ private fun MessagesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (hostSpaces.isNotEmpty()) {
-                        val activeHostLabel = activeSpace?.name?.ifBlank { "主机" } ?: "主机"
+                    if (hostSpaces.isNotEmpty() || quickHostOptions.isNotEmpty()) {
+                        val activeQuickOption = quickHostOptions.firstOrNull { it.active }
+                        val activeHostLabel = activeQuickOption?.deviceName?.ifBlank { null }
+                            ?: activeSpace?.name?.let { sanitizeHostDisplayName(it) }?.ifBlank { null }
+                            ?: "主机"
+                        val menuOptions = quickHostOptions.ifEmpty {
+                            activeSpace?.let { space ->
+                                val cleanName = sanitizeHostDisplayName(space.name).ifBlank { "主机" }
+                                listOf(
+                                    QuickSwitchHostOption(
+                                        key = "space:${space.key}",
+                                        deviceName = cleanName,
+                                        badge = if (quickHostsLoading) "检测中" else "当前",
+                                        active = true,
+                                        online = true,
+                                        targetSpace = space,
+                                    ),
+                                )
+                            }.orEmpty()
+                        }
                         Box {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1558,16 +1591,18 @@ private fun MessagesScreen(
                                 expanded = spaceMenuOpen,
                                 onDismiss = { spaceMenuOpen = false },
                             ) {
-                                hostSpaces.forEach { space ->
+                                menuOptions.forEach { option ->
                                     ThemedMenuItem(
-                                        label = "${space.name}（${space.endpoints.size} 路由）",
-                                        selected = space.active,
-                                        brand = space.active,
+                                        label = option.deviceName,
+                                        subtitle = if (option.active) "当前 · ${option.badge}" else option.badge,
+                                        statusDotColor = if (option.online) colors.statusOnline else colors.mutedForeground,
+                                        selected = option.active,
+                                        brand = option.active,
                                     ) {
                                         spaceMenuOpen = false
-                                        if (!space.active) {
+                                        if (!option.active) {
                                             scope.launch {
-                                                switchHostSpaceWithMeshHeal(context, space).fold(
+                                                switchQuickHostOption(context, option).fold(
                                                     onSuccess = { msg ->
                                                         onServerConfigChanged()
                                                         android.widget.Toast.makeText(
@@ -1588,6 +1623,21 @@ private fun MessagesScreen(
                                         }
                                     }
                                 }
+                                if (quickHostsLoading && menuOptions.size <= 1) {
+                                    Text(
+                                        text = "正在检测在线设备…",
+                                        color = colors.mutedForeground,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                        .height(1.dp)
+                                        .background(colors.border.copy(alpha = 0.6f)),
+                                )
                                 ThemedMenuItem(
                                     label = "扫码添加主机",
                                     selected = false,
@@ -4778,6 +4828,8 @@ private fun DividerReceiptPanel(
                     color = colors.mutedForeground,
                     fontSize = 11.sp,
                     lineHeight = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .background(colors.muted.copy(alpha = 0.35f))
@@ -4805,17 +4857,22 @@ private fun DividerReceiptPanel(
                         lineHeight = 14.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     Text(
                         text = "·",
                         color = colors.mutedForeground.copy(alpha = 0.5f),
                         fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Text(
                         text = if (expanded) actionExpanded else actionCollapsed,
                         color = colors.mutedForeground,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Icon(
                         painter = painterResource(R.drawable.ic_lucide_chevron_down),
@@ -7408,18 +7465,23 @@ private fun EngineModelDialog(
     val colors = LocalWorkbenchColors.current
     val localAcpTarget = if (isRemoteAcpDeviceId(agentDeviceId)) "local" else ""
     val peerAcpDevices = remember(workClients, acpDevice, agentDeviceId) {
-        workClients
-            .filter { item ->
-                if (item.isLocal) return@filter false
-                if (isRemoteAcpDeviceId(acpDevice) && item.id == acpDevice) return@filter true
-                isRemoteAcpPeer(item)
-            }
-            .sortedWith(
-                compareByDescending<WorkClient> { agentDeviceId.isNotBlank() && it.id == agentDeviceId }
-                    .thenByDescending { it.online }
-                    .thenByDescending { it.acpAgents.count { a -> a.available } }
-                    .thenBy { it.name.ifBlank { it.id } },
-            )
+        val filtered = workClients.filter { item ->
+            if (item.isLocal) return@filter false
+            if (isRemoteAcpDeviceId(acpDevice) && item.id == acpDevice) return@filter true
+            isRemoteAcpPeer(item)
+        }
+        dedupePeerWorkClients(
+            filtered,
+            pinnedIds = setOfNotNull(
+                acpDevice.takeIf { isRemoteAcpDeviceId(it) },
+                agentDeviceId.takeIf { it.isNotBlank() },
+            ),
+        ).sortedWith(
+            compareByDescending<WorkClient> { agentDeviceId.isNotBlank() && it.id == agentDeviceId }
+                .thenByDescending { it.online }
+                .thenByDescending { it.acpAgents.count { a -> a.available } }
+                .thenBy { it.name.ifBlank { it.id } },
+        )
     }
     val onlineAcpPeers = remember(peerAcpDevices) {
         peerAcpDevices.filter { it.online && it.acpAgents.any { a -> a.available } }
@@ -8555,20 +8617,46 @@ internal fun ThemedMenuItem(
     label: String,
     selected: Boolean = false,
     brand: Boolean = false,
+    subtitle: String? = null,
+    statusDotColor: Color? = null,
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val tint = if (selected && brand) colors.brandBright else colors.popoverForeground
     DropdownMenuItem(
         text = {
-            Text(
-                text = label,
-                color = tint,
-                fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (statusDotColor != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor),
+                    )
+                }
+                Column(modifier = Modifier.widthIn(max = 200.dp)) {
+                    Text(
+                        text = label,
+                        color = tint,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = colors.mutedForeground,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
         },
         trailingIcon = if (selected) {
             {
@@ -9679,7 +9767,7 @@ private val androidSystemInjectedRules: List<Pair<List<String>, String>> = listO
     listOf("[Background Fork Completed]", "[后台子任务回调]") to "后台子任务回调",
     listOf("[Escalation from ") to "专家上报协商",
     listOf("[Collab message from ") to "协作消息",
-    listOf("[Scheduled Task]", "[Scheduled Reminder]", "[定时任务]", "[Schedule Triggered]") to "定时任务触发",
+    listOf("[Scheduled Wake", "[Scheduled Task]", "[Scheduled Reminder]", "[定时任务]", "[Schedule Triggered]") to "定时任务触发",
     listOf("[Soul Takeover ") to "重启接管恢复",
     listOf("[系统唤醒]") to "系统唤醒",
     listOf("[内部通知]") to "内部通知",

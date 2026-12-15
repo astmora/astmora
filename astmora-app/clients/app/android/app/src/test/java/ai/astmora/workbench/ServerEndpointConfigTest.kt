@@ -246,6 +246,22 @@ class ServerEndpointConfigTest {
     }
 
     @Test
+    fun `groupEndpointsByHostSpace sanitizes repeated Mesh suffixes from legacy saved endpoints`() {
+        val ep = ServerEndpoint(
+            id = "mesh-1",
+            label = "workstation (Mesh) (Mesh) (Mesh)",
+            baseUrl = "http://127.0.0.1:38085",
+            kind = ServerNetworkKind.Lan,
+            enabled = true,
+            daemonId = "mesh:node-ws",
+            daemonName = "workstation (Mesh) (Mesh) (Mesh)",
+        )
+        val spaces = groupEndpointsByHostSpace(listOf(ep), ep.baseUrl)
+        assertEquals(1, spaces.size)
+        assertEquals("workstation", spaces[0].name)
+    }
+
+    @Test
     fun `websocketUrlWithToken and httpBaseFromWebSocketUrl round trip with query token`() {
         val base = "http://192.168.1.110:8000"
         val authedWs = websocketUrlWithToken(base, "dev_tok_123")

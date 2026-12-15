@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Bot,
   CheckCircle2,
@@ -406,25 +407,17 @@ export function LibraryDocsView({
 
           {searchMode === 'keyword' && (
             <>
-              <select
-                value={authority}
-                onChange={(e) => setAuthority(e.target.value as typeof authority)}
-                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
-              >
-                <option value="all">全部来源</option>
-                <option value="imported">导入文档</option>
-                <option value="distilled">AI 沉淀</option>
-              </select>
+              <Select value={authority}
+              onChange={(e) => setAuthority(e.target.value as typeof authority)}
+              className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"><option value="all">全部来源</option>
+              <option value="imported">导入文档</option>
+              <option value="distilled">AI 沉淀</option></Select>
 
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
-                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
-              >
-                <option value="all">全部状态</option>
-                <option value="active">已确认</option>
-                <option value="needs_review">待复核</option>
-              </select>
+              <Select value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+              className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"><option value="all">全部状态</option>
+              <option value="active">已确认</option>
+              <option value="needs_review">待复核</option></Select>
 
               <button
                 type="button"
@@ -439,15 +432,11 @@ export function LibraryDocsView({
                 <span>仅收藏</span>
               </button>
 
-              <select
-                value={sort}
-                onChange={(e) => setSort(e.target.value as typeof sort)}
-                className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"
-              >
-                <option value="updated">最近更新</option>
-                <option value="created">创建时间</option>
-                <option value="title">标题 A-Z</option>
-              </select>
+              <Select value={sort}
+              onChange={(e) => setSort(e.target.value as typeof sort)}
+              className="h-8.5 rounded-xl border border-border/80 bg-background px-2.5 text-xs text-foreground outline-none transition hover:border-border-accent"><option value="updated">最近更新</option>
+              <option value="created">创建时间</option>
+              <option value="title">标题 A-Z</option></Select>
             </>
           )}
 

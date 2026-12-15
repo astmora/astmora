@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
@@ -160,7 +161,7 @@ export function PluginDetailPane({
   const detailQuery = useQuery({
     queryKey: ['plugin-detail', manifest.id],
     queryFn: () => fetchPluginDetail(manifest.id),
-    enabled: Boolean(manifest.has_skill_doc || manifest.has_bundled_ui),
+    enabled: Boolean(manifest.has_skill_doc || manifest.has_bundled_ui || manifest.has_native_ui),
     staleTime: 30_000,
   })
 
@@ -594,7 +595,11 @@ export function PluginDetailPane({
                   <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                     <PanelLeft size={13} className="shrink-0 text-muted-foreground" />
                     <span>导航应用入口</span>
-                    {navEntry.html_entry ? (
+                    {navEntry.ui_module ? (
+                      <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                        原生模块（零 iframe · P2P 自动同步）
+                      </span>
+                    ) : navEntry.html_entry ? (
                       <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
                         HTML 沙箱应用
                       </span>
@@ -614,9 +619,9 @@ export function PluginDetailPane({
                     )}
                   </div>
                   <p className="truncate font-mono text-[11px] text-muted-foreground">
-                    {navEntry.html_entry || navEntry.url}
+                    {navEntry.ui_module || navEntry.html_entry || navEntry.url}
                   </p>
-                  {navEntry.html_entry && (navEntry.bridge_scopes?.length ?? 0) > 0 && (
+                  {(navEntry.ui_module || navEntry.html_entry) && (navEntry.bridge_scopes?.length ?? 0) > 0 && (
                     <div className="flex flex-wrap items-center gap-1 pt-0.5">
                       <span className="text-[10.5px] text-muted-foreground">已授权桥接权限：</span>
                       {(navEntry.bridge_scopes ?? []).map((scope) => (
@@ -904,19 +909,15 @@ export function PluginDetailPane({
                         />
                       </div>
                     ) : field.field_type === 'select' && field.options?.length ? (
-                      <select
-                        value={String(formState[field.key] ?? '')}
-                        onChange={(e) =>
-                          setFormState((prev) => ({ ...prev, [field.key]: e.target.value }))
-                        }
-                        className="h-8 w-full rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none"
-                      >
-                        {field.options.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
+                      <Select value={String(formState[field.key] ?? '')}
+                      onChange={(e) =>
+                        setFormState((prev) => ({ ...prev, [field.key]: e.target.value }))
+                      }
+                      className="h-8 w-full rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none">{field.options.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}</Select>
                     ) : (
                       <input
                         type={field.secret ? 'password' : 'text'}

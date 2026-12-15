@@ -234,6 +234,9 @@ impl GdiFallbackCapture {
         self.capture_cursor = enabled;
         self.last_emit_at = None;
     }
+    pub fn is_cursor_hidden(&self) -> bool {
+        !self.capture_cursor
+    }
 
     pub fn capture_display(&self) -> Option<&crate::CaptureDisplay> {
         self.display.as_ref()

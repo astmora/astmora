@@ -515,17 +515,26 @@ pub(crate) fn select_best_mode(
 ) -> Option<usize> {
     let tw = i32::from((target_w & !1).max(64));
     let th = i32::from((target_h & !1).max(64));
+    let target_aspect = f64::from(tw) / f64::from(th);
     modes
         .iter()
         .enumerate()
         .filter(|(_, (w, h, _))| *w >= 64 && *h >= 64 && w % 2 == 0 && h % 2 == 0)
         .min_by_key(|(_, (w, h, mhz))| {
+            let aspect_diff = ((f64::from(*w) / f64::from(*h)) - target_aspect).abs();
+            // Bucket aspect similarity (<= 3% = same aspect, e.g. 16:9 vs 16:9) before pixel distance
+            // so physical monitors never pick a mismatched 4:3 mode for a 16:10 or 16:9 window.
+            let aspect_bucket = if aspect_diff <= 0.03 {
+                0i32
+            } else {
+                (aspect_diff * 100.0).round() as i32
+            };
             let dist = (*w - tw).abs() + (*h - th).abs();
             let refresh_penalty = match preferred_mhz {
                 Some(pref) if (*mhz - pref).abs() <= 150 => 0,
                 _ => 1,
             };
-            (dist, refresh_penalty, std::cmp::Reverse(*mhz))
+            (aspect_bucket, dist, refresh_penalty, std::cmp::Reverse(*mhz))
         })
         .map(|(idx, _)| idx)
 }
@@ -574,14 +583,17 @@ pub fn set_display_resolution_and_scale(
     scale_percent: Option<u16>,
 ) -> Result<(CaptureDisplay, OriginalOutputMode)> {
     let req_scale = scale_percent.map(|p| f64::from(p.clamp(100, 350)) / 100.0);
+    let tw = i32::from((target_w & !1).max(320));
+    let th = i32::from((target_h & !1).max(240));
     let mut orig_saved: Option<OriginalOutputMode> = None;
+    let mut allow_custom_mode = true;
 
-    for attempt in 0..4 {
+    for attempt in 0..5 {
         let (_conn, mut queue, qh, mut state) = connect_outputs()?;
         let Some(manager) = state.manager.clone() else {
             anyhow::bail!("当前 Wayland 合成器不支持 zwlr_output_manager_v1，无法动态调整分辨率");
         };
-        let (target_id, target_name, orig, chosen_idx, target_scale) = {
+        let (target_id, target_name, orig, exact_preset_idx, best_preset_idx, target_scale) = {
             let head = select_target_head(&state.heads, output_name)?;
             let current = head
                 .current_mode
@@ -600,33 +612,62 @@ pub fn set_display_resolution_and_scale(
                 .iter()
                 .map(|m| (m.width, m.height, m.refresh_mhz))
                 .collect();
-            let chosen_idx = select_best_mode(
+            let best_idx = select_best_mode(
                 &raw_modes,
                 target_w,
                 target_h,
                 (current.refresh_mhz > 0).then_some(current.refresh_mhz),
-            )
-            .ok_or_else(|| anyhow!("输出 {} 没有可用显示模式", head.name))?;
+            );
+            let exact_idx = best_idx.filter(|&idx| {
+                let (mw, mh, _) = raw_modes[idx];
+                (mw - tw).abs() <= 4 && (mh - th).abs() <= 4
+            });
             let target_scale = if state.manager_version >= 2 {
                 req_scale.unwrap_or(head.scale)
             } else {
                 head.scale
             };
-            (head.proxy.id(), head.name.clone(), orig, chosen_idx, target_scale)
+            (
+                head.proxy.id(),
+                head.name.clone(),
+                orig,
+                exact_idx,
+                best_idx,
+                target_scale,
+            )
         };
         if orig_saved.is_none() {
             orig_saved = Some(orig.clone());
         }
-        let chosen_mode = state
-            .heads
-            .iter()
-            .find(|h| h.proxy.id() == target_id)
-            .unwrap()
-            .modes[chosen_idx]
-            .clone();
-        let mode_same = chosen_mode.width == orig.width
-            && chosen_mode.height == orig.height
-            && chosen_mode.refresh_mhz == orig.refresh_mhz;
+        let use_custom = exact_preset_idx.is_none() && allow_custom_mode;
+        let custom_mhz = if orig.refresh_mhz > 0 {
+            orig.refresh_mhz
+        } else {
+            60_000
+        };
+        let chosen_preset = if !use_custom {
+            let idx = exact_preset_idx
+                .or(best_preset_idx)
+                .ok_or_else(|| anyhow!("输出 {target_name} 没有可用显示模式"))?;
+            Some(
+                state
+                    .heads
+                    .iter()
+                    .find(|h| h.proxy.id() == target_id)
+                    .unwrap()
+                    .modes[idx]
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let (applied_w, applied_h, applied_mhz) = match &chosen_preset {
+            Some(m) => (m.width, m.height, m.refresh_mhz),
+            None => (tw, th, custom_mhz),
+        };
+        let mode_same = applied_w == orig.width
+            && applied_h == orig.height
+            && (use_custom || applied_mhz == orig.refresh_mhz);
         let scale_same = (target_scale - orig.scale).abs() < 0.01;
         if mode_same && scale_same {
             let mut display = CaptureDisplay {
@@ -634,10 +675,9 @@ pub fn set_display_resolution_and_scale(
                 description: String::new(),
                 x: 0,
                 y: 0,
-                width: chosen_mode.width as u32,
-                height: chosen_mode.height as u32,
-                hz: (chosen_mode.refresh_mhz > 0)
-                    .then_some((chosen_mode.refresh_mhz as u32 + 500) / 1000),
+                width: applied_w as u32,
+                height: applied_h as u32,
+                hz: (applied_mhz > 0).then_some((applied_mhz as u32 + 500) / 1000),
                 primary: true,
             };
             if let Some(h) = state.heads.iter().find(|h| h.proxy.id() == target_id) {
@@ -660,7 +700,11 @@ pub fn set_display_resolution_and_scale(
             }
             let chead = cfg.enable_head(&head.proxy, &qh, ());
             if head.proxy.id() == target_id {
-                chead.set_mode(&chosen_mode.proxy);
+                if let Some(preset) = &chosen_preset {
+                    chead.set_mode(&preset.proxy);
+                } else {
+                    chead.set_custom_mode(tw, th, custom_mhz);
+                }
                 if state.manager_version >= 2 {
                     chead.set_scale(target_scale);
                 }
@@ -695,15 +739,20 @@ pub fn set_display_resolution_and_scale(
                         description: String::new(),
                         x: 0,
                         y: 0,
-                        width: chosen_mode.width as u32,
-                        height: chosen_mode.height as u32,
-                        hz: (chosen_mode.refresh_mhz > 0)
-                            .then_some((chosen_mode.refresh_mhz as u32 + 500) / 1000),
+                        width: applied_w as u32,
+                        height: applied_h as u32,
+                        hz: (applied_mhz > 0).then_some((applied_mhz as u32 + 500) / 1000),
                         primary: true,
                     });
                 return Ok((display, saved));
             }
-            Some(Err(_)) if state.config_cancelled && attempt < 3 => {
+            Some(Err(_)) if use_custom && attempt < 4 => {
+                // Strict physical monitors reject arbitrary custom modes; immediately fall back
+                // to the closest aspect-matched EDID preset mode.
+                allow_custom_mode = false;
+                continue;
+            }
+            Some(Err(_)) if state.config_cancelled && attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(60));
                 continue;
             }
@@ -715,7 +764,8 @@ pub fn set_display_resolution_and_scale(
 }
 
 pub fn restore_display_resolution(orig: &OriginalOutputMode) -> Result<()> {
-    for attempt in 0..4 {
+    let mut allow_custom_restore = true;
+    for attempt in 0..5 {
         let (_conn, mut queue, qh, mut state) = connect_outputs()?;
         let Some(manager) = state.manager.clone() else {
             return Ok(());
@@ -734,20 +784,24 @@ pub fn restore_display_resolution(orig: &OriginalOutputMode) -> Result<()> {
             .iter()
             .map(|m| (m.width, m.height, m.refresh_mhz))
             .collect();
-        let Some(idx) = select_best_mode(
+        let best_idx = select_best_mode(
             &raw_modes,
             orig.width.max(64) as u16,
             orig.height.max(64) as u16,
             (orig.refresh_mhz > 0).then_some(orig.refresh_mhz),
-        ) else {
-            manager.stop();
-            return Ok(());
-        };
-        let chosen_mode = target.modes[idx].clone();
-        let mode_same = target
+        );
+        let exact_preset = best_idx.and_then(|idx| {
+            let m = &target.modes[idx];
+            (m.width == orig.width && m.height == orig.height).then(|| m.clone())
+        });
+        let use_custom = exact_preset.is_none() && allow_custom_restore;
+        let chosen_mode = exact_preset.or_else(|| best_idx.map(|idx| target.modes[idx].clone()));
+        let current_dims = target
             .current_mode
             .as_ref()
-            .is_some_and(|cur| *cur == chosen_mode.proxy.id());
+            .and_then(|cur| target.modes.iter().find(|m| m.proxy.id() == *cur))
+            .map(|m| (m.width, m.height));
+        let mode_same = current_dims == Some((orig.width, orig.height));
         let scale_same = state.manager_version < 2 || (target.scale - orig.scale).abs() < 0.01;
         if mode_same && scale_same {
             manager.stop();
@@ -764,7 +818,11 @@ pub fn restore_display_resolution(orig: &OriginalOutputMode) -> Result<()> {
             }
             let chead = cfg.enable_head(&head.proxy, &qh, ());
             if head.proxy.id() == target_id {
-                chead.set_mode(&chosen_mode.proxy);
+                if use_custom {
+                    chead.set_custom_mode(orig.width, orig.height, orig.refresh_mhz.max(0));
+                } else if let Some(preset) = &chosen_mode {
+                    chead.set_mode(&preset.proxy);
+                }
                 if state.manager_version >= 2 {
                     chead.set_scale(orig.scale.max(0.25));
                 }
@@ -790,7 +848,11 @@ pub fn restore_display_resolution(orig: &OriginalOutputMode) -> Result<()> {
         manager.stop();
         match state.config_result.take() {
             Some(Ok(())) => return Ok(()),
-            Some(Err(_)) if state.config_cancelled && attempt < 3 => {
+            Some(Err(_)) if use_custom && attempt < 4 => {
+                allow_custom_restore = false;
+                continue;
+            }
+            Some(Err(_)) if state.config_cancelled && attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(60));
                 continue;
             }
@@ -2080,6 +2142,17 @@ mod tests {
         assert_eq!(select_best_mode(&modes, 1920, 1080, Some(60_000)), Some(2));
         assert_eq!(select_best_mode(&modes, 1920, 1080, None), Some(2));
         assert_eq!(select_best_mode(&modes, 1600, 900, Some(60_000)), Some(2));
+    }
+
+    #[test]
+    fn select_best_mode_prefers_matching_aspect_ratio_over_closer_mismatched_mode() {
+        let modes = vec![
+            (1600, 1200, 60_000), // 4:3
+            (1920, 1200, 60_000), // 16:10
+            (1920, 1080, 60_000), // 16:9
+        ];
+        // 16:10 viewport (1680x1050) should pick 1920x1200 (16:10) over 1600x1200 (4:3).
+        assert_eq!(select_best_mode(&modes, 1680, 1050, Some(60_000)), Some(1));
     }
 
     #[test]

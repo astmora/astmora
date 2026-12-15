@@ -48,12 +48,14 @@ pub struct WlrScreencopy {
     clock: Arc<Clock>,
     fps: u32,
     frame_id: u64,
-    nv12: Arc<Vec<u8>>,
+    nv12_ring: [Arc<Vec<u8>>; 2],
+    nv12_active: usize,
     width: usize,
     height: usize,
     stride: usize,
     display_name: String,
     overlay_cursor: i32,
+    last_emit_at: Option<std::time::Instant>,
 }
 
 struct OutputEntry {
@@ -355,12 +357,14 @@ impl WlrScreencopy {
             clock,
             fps,
             frame_id: 0,
-            nv12: Arc::new(Vec::new()),
+            nv12_ring: [Arc::new(Vec::new()), Arc::new(Vec::new())],
+            nv12_active: 0,
             width: 0,
             height: 0,
             stride: 0,
             display_name: chosen_name,
             overlay_cursor: i32::from(capture_cursor),
+            last_emit_at: None,
         };
         cap.capture_once()?;
         Ok(cap)
@@ -458,14 +462,37 @@ impl WlrScreencopy {
 
 impl FrameSource for WlrScreencopy {
     fn next_frame(&mut self, deadline: std::time::Instant) -> Option<(GpuFrame, FrameMeta)> {
-        media::synthetic::wait_until(deadline);
+        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1)));
+        let now = std::time::Instant::now();
+        let mut wait_target = if deadline > now {
+            deadline.min(now + period)
+        } else {
+            now
+        };
+        if let Some(prev) = self.last_emit_at {
+            let min_next = prev + period.mul_f64(0.5);
+            if min_next > wait_target {
+                wait_target = min_next;
+            }
+        }
+        if wait_target > now {
+            media::synthetic::wait_until(wait_target);
+        }
         if let Err(e) = self.capture_once() {
             eprintln!("采集失败: {e:#}");
             return None;
         }
+        self.last_emit_at = Some(std::time::Instant::now());
         let pool = self.state.pool.as_ref()?;
         let (_, bgr_order) = shm_format_info(pool.format)?;
         let pixels: &[u8] = &pool.map[..pool.size];
+        // Pick an unshared ring slot so holding the previous frame's Arc for exact change
+        // detection never forces a 3MB Vec clone inside Arc::make_mut.
+        let next_slot = if Arc::strong_count(&self.nv12_ring[self.nv12_active]) == 1 {
+            self.nv12_active
+        } else {
+            1 - self.nv12_active
+        };
         packed32_to_nv12_bt709(
             pixels,
             self.stride,
@@ -473,13 +500,14 @@ impl FrameSource for WlrScreencopy {
             self.height,
             bgr_order,
             self.state.y_invert,
-            Arc::make_mut(&mut self.nv12),
+            Arc::make_mut(&mut self.nv12_ring[next_slot]),
         );
+        self.nv12_active = next_slot;
         let id = self.frame_id;
         self.frame_id += 1;
         Some((
             GpuFrame::CpuNv12(CpuNv12 {
-                data: Arc::clone(&self.nv12),
+                data: Arc::clone(&self.nv12_ring[next_slot]),
                 width: self.width as u16,
                 height: self.height as u16,
             }),
@@ -572,6 +600,13 @@ impl LinuxCapture {
             Self::Wlr(c) => c.set_cursor_capture(enabled),
             Self::DrmKms(c) => c.set_cursor_capture(enabled),
             Self::PortalPipeWire(c) => c.set_cursor_capture(enabled),
+        }
+    }
+    pub fn is_cursor_hidden(&self) -> bool {
+        match self {
+            Self::Wlr(c) => c.overlay_cursor == 0,
+            Self::DrmKms(c) => c.is_cursor_hidden(),
+            Self::PortalPipeWire(_) => false,
         }
     }
 

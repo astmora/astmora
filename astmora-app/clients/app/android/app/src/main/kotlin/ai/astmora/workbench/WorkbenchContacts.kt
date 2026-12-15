@@ -1928,8 +1928,11 @@ private fun CreateAgentDialog(
         WorkbenchApi.modelCatalog().onSuccess { localAcpAgents = it.acpAgents }
     }
 
-    val selectableHandsClients = remember(workClients) {
-        workClients.filter { isSelectableWorkClient(it) && it.online }
+    val selectableHandsClients = remember(workClients, selectedDeviceId) {
+        dedupePeerWorkClients(
+            workClients.filter { isSelectableWorkClient(it) && it.online },
+            pinnedIds = setOfNotNull(selectedDeviceId.takeIf { it.isNotBlank() }),
+        )
     }
     val creatorContext = androidx.compose.ui.platform.LocalContext.current
     val discoveredHosts by HostDiscoveryCache.hosts.collectAsState()
@@ -1937,9 +1940,14 @@ private fun CreateAgentDialog(
     val peerHostMatches = remember(workClients, discoveredHosts) {
         workClients.associate { it.id to matchDiscoveredHost(it, discoveredHosts) }
     }
-    val remoteAcpPeers = remember(workClients, peerHostMatches) {
-        workClients.filter { isRemoteAcpPeer(it) }
-            .sortedBy { discoveredRouteRank(peerHostMatches[it.id]) }
+    val remoteAcpPeers = remember(workClients, peerHostMatches, selectedAcpDevice, selectedDeviceId) {
+        dedupePeerWorkClients(
+            workClients.filter { isRemoteAcpPeer(it) },
+            pinnedIds = setOfNotNull(
+                selectedAcpDevice.takeIf { isRemoteAcpDeviceId(it) },
+                selectedDeviceId.takeIf { it.isNotBlank() },
+            ),
+        ).sortedBy { discoveredRouteRank(peerHostMatches[it.id]) }
     }
     val effectiveComputeDevice = resolveEffectiveAcpDevice(selectedAcpDevice, selectedDeviceId)
     val computeAcpOptions = remember(effectiveComputeDevice, localAcpAgents, workClients) {

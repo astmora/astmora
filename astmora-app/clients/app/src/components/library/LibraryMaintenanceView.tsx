@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Activity,
   AlertTriangle,
@@ -631,17 +632,13 @@ export function LibraryMaintenanceView({
                 指定一个本机目录，将其中 Markdown 与文本文件增量摄入到资料集合并触发逆向冲突校验。
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
-                <select
-                  value={syncColId}
-                  onChange={(e) => setSyncColId(e.target.value)}
-                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none"
-                >
-                  {collections.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                <Select value={syncColId}
+                onChange={(e) => setSyncColId(e.target.value)}
+                className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none">{collections.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}</Select>
                 <input
                   value={syncDir}
                   onChange={(e) => setSyncDir(e.target.value)}

@@ -1,0 +1,34 @@
+{
+  "name": "@astmora/plugin-sdk",
+  "version": "2.0.0",
+  "description": "Official zero-dependency Frontend (zero-iframe ESM) and Backend (Node.js & Python) SDK for Astmora plugins.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./ui": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./server/node": {
+      "types": "./server/node.d.ts",
+      "import": "./server/node.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "server/node.mjs",
+    "server/node.d.ts",
+    "server/python_sdk.py",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

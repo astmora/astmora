@@ -10,7 +10,10 @@ use crate::{
     domain::{AgentConfig, SessionKind},
     llm::{ImageAttachment, ToolDefinition},
     mesh::MeshManager,
-    runtime::{HubToolScope, ToolContext, ToolExecutionOutput, ToolProvider, ToolSafetyClass},
+    runtime::{
+        HubToolScope, RuntimeHook, ToolContext, ToolExecutionOutput, ToolProvider,
+        ToolSafetyClass, TurnOriginDevice,
+    },
 };
 
 use super::{
@@ -20,6 +23,65 @@ use super::{
 
 pub const DEVICE_CONTROL_TOOL_PROVIDER_ID: &str = "astmora-device-control";
 pub const DEVICE_CONTROL_TOOL_NAME: &str = "device_control";
+pub const ORIGIN_DEVICE_PROMPT_HOOK_ID: &str = "astmora-origin-device-prompt";
+
+/// Injects the originating client device (`TurnOriginDevice`) into the session's system prompt
+/// so the Agent knows which computer/phone sent the current message and routes interactive
+/// browser/desktop actions there by default.
+pub struct OriginDevicePromptHook {
+    store: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), TurnOriginDevice>>>,
+}
+
+impl OriginDevicePromptHook {
+    pub fn new(
+        store: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), TurnOriginDevice>>>,
+    ) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl RuntimeHook for OriginDevicePromptHook {
+    fn id(&self) -> &str {
+        ORIGIN_DEVICE_PROMPT_HOOK_ID
+    }
+
+    fn extra_system_prompt_for_session(
+        &self,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        session_id: &str,
+    ) -> Option<String> {
+        if !matches!(kind, SessionKind::Main | SessionKind::Fork) {
+            return None;
+        }
+        let origin = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(agent.id.clone(), session_id.to_owned())).cloned())?;
+        let label = origin
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&origin.device_id);
+        let plat_part = origin
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(", platform={p}"))
+            .unwrap_or_default();
+        Some(format!(
+            "## 当前发信客户端设备（就近执行路由）\n\
+用户本轮消息来自设备「{label}」（id=`{}`{plat_part}）。\n\
+- 涉及「打开浏览器 / 打开网址 / 操作桌面 / 截屏 / 键鼠 / 剪贴板」等面对用户的设备交互，默认在发信设备「{label}」上执行（调用 `device_control` 且省略 `device_id` 时会自动路由到该设备；打开网页直接用 `device_control(action=\"open_url\", url=\"https://...\")`）。\n\
+- 仅当用户明确点名其他设备（如“在家庭服务器上打开”“在手机上操作”）时，才显式传入目标 `device_id`；而知识库、记忆、文件与任务数据仍保存在当前主机。",
+            origin.device_id
+        ))
+    }
+}
 
 const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 25_000;
 const APPROVAL_CONTROL_TIMEOUT_MS: u64 = 70_000;
@@ -232,10 +294,48 @@ impl DeviceControlToolProvider {
         devices
     }
 
+    fn match_origin_device(
+        devices: &[ControlDeviceEntry],
+        origin: &TurnOriginDevice,
+        target_kind: Option<&str>,
+    ) -> Option<ControlDeviceEntry> {
+        let oid = origin.device_id.trim();
+        let kind_ok = |d: &ControlDeviceEntry| match target_kind {
+            Some("phone") => d.is_phone(),
+            Some("desktop") => !d.is_phone(),
+            _ => true,
+        };
+        if !oid.is_empty() {
+            if let Some(exact) = devices
+                .iter()
+                .find(|d| d.online && kind_ok(d) && (d.id == oid || d.node_id == oid))
+            {
+                return Some(exact.clone());
+            }
+        }
+        if let Some(name) = origin
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = name.to_ascii_lowercase();
+            let by_name: Vec<&ControlDeviceEntry> = devices
+                .iter()
+                .filter(|d| d.online && kind_ok(d) && d.name.to_ascii_lowercase() == lower)
+                .collect();
+            if by_name.len() == 1 {
+                return Some(by_name[0].clone());
+            }
+        }
+        None
+    }
+
     async fn resolve_target_device(
         &self,
         args: &Value,
         preferred_kind: Option<&str>,
+        origin_device: Option<&TurnOriginDevice>,
     ) -> Result<ControlDeviceEntry, String> {
         let devices = self.collect_devices(false).await;
         let requested_id = args
@@ -299,6 +399,11 @@ impl DeviceControlToolProvider {
         let target_kind = explicit_kind.as_deref().or(preferred_kind);
 
         if target_kind == Some("phone") {
+            if let Some(origin) = origin_device {
+                if let Some(matched) = Self::match_origin_device(&devices, origin, Some("phone")) {
+                    return Ok(matched);
+                }
+            }
             let phones: Vec<&ControlDeviceEntry> = devices
                 .iter()
                 .filter(|d| d.online && d.is_phone())
@@ -320,6 +425,14 @@ impl DeviceControlToolProvider {
                     ))
                 }
             };
+        }
+
+        // Default to the originating client device (computer/phone where the user sent the message)
+        // when online and compatible with the requested action kind.
+        if let Some(origin) = origin_device {
+            if let Some(matched) = Self::match_origin_device(&devices, origin, target_kind) {
+                return Ok(matched);
+            }
         }
 
         if let Some(local) = devices.iter().find(|d| d.is_local && d.online) {
@@ -581,7 +694,11 @@ impl DeviceControlToolProvider {
         Ok(resp.result)
     }
 
-    async fn exec_device_control(&self, args: &Value) -> ToolExecutionOutput {
+    async fn exec_device_control(
+        &self,
+        ctx: &ToolContext,
+        args: &Value,
+    ) -> ToolExecutionOutput {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -589,7 +706,7 @@ impl DeviceControlToolProvider {
             .unwrap_or("");
         if action.is_empty() {
             return ToolExecutionOutput::err(
-                "`device_control` 缺少必填参数 `action`（可选：list / status / screen / ui_snapshot / action / steps / virtual / desktop_control / clipboard / system / invoke）",
+                "`device_control` 缺少必填参数 `action`（可选：list / status / screen / ui_snapshot / action / open_url / steps / virtual / desktop_control / clipboard / system / invoke）",
             );
         }
 
@@ -605,15 +722,31 @@ impl DeviceControlToolProvider {
             return ToolExecutionOutput::ok_json(json!({
                 "ok": true,
                 "count": items.len(),
+                "origin_device": ctx.origin_device,
                 "devices": items,
             }));
         }
 
         let inferred_kind = infer_preferred_kind(action, args);
-        let target = match self.resolve_target_device(args, inferred_kind).await {
+        let target = match self
+            .resolve_target_device(args, inferred_kind, ctx.origin_device.as_ref())
+            .await
+        {
             Ok(dev) => dev,
             Err(err) => return ToolExecutionOutput::err(err),
         };
+
+        // 前置守卫：`steps` / `system` 仅 Android 手机可用。显式 `device_id`（如 `local`）会直接
+        // 命中 `resolve_target_device` 的早返回、绕过上面的 `preferred_kind` 推断，若不在此拦截会
+        // 一路走到 `build_rpc_invocation` 才抛错，且原错误文案不含可执行指引，导致 agent 反复重试。
+        if matches!(action, "steps" | "system") && !target.is_phone() {
+            return ToolExecutionOutput::err(format!(
+                "device_control `{action}` 仅适用于 Android 手机设备；当前 device_id='{}' 的 kind='{}'（name='{}'）。\
+请改用 Android 手机设备的 device_id（可先 `device_control(action=\"list\")` 查看可用手机），\
+或省略 device_id 让工具自动匹配在线 Android 手机，或改用非 `{action}` 动作。",
+                target.id, target.kind, target.name
+            ));
+        }
 
         let (rpc_action, rpc_params, omit_image) = match build_rpc_invocation(&target, action, args)
         {
@@ -1032,6 +1165,20 @@ fn build_rpc_invocation(
             let map = merge_extra_params(args, &["mode", "display", "reason"]);
             Ok(("desktop.control".to_owned(), Value::Object(map), true))
         }
+        "open_url" => {
+            let url = args
+                .get("url")
+                .or_else(|| args.get("params").and_then(|p| p.get("url")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`open_url` 缺少必填参数 `url`（如 `https://example.com`）".to_owned())?;
+            if target.is_phone() {
+                Ok(("url.open".to_owned(), json!({ "url": url }), true))
+            } else {
+                Ok(("desktop.open_url".to_owned(), json!({ "url": url }), true))
+            }
+        }
         "clipboard" => {
             let text = args
                 .get("text")
@@ -1200,14 +1347,14 @@ impl ToolProvider for DeviceControlToolProvider {
 
     async fn execute(
         &self,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
         name: &str,
         arguments: &Value,
     ) -> Option<ToolExecutionOutput> {
         if name != DEVICE_CONTROL_TOOL_NAME {
             return None;
         }
-        Some(self.exec_device_control(arguments).await)
+        Some(self.exec_device_control(ctx, arguments).await)
     }
 }
 
@@ -1230,6 +1377,7 @@ pub fn device_control_tool_def() -> ToolDefinition {
                         "screen",
                         "ui_snapshot",
                         "action",
+                        "open_url",
                         "steps",
                         "virtual",
                         "desktop_control",
@@ -1237,11 +1385,11 @@ pub fn device_control_tool_def() -> ToolDefinition {
                         "system",
                         "invoke"
                     ],
-                    "description": "Operation to run: PREFERRED FAST PATH: `observe` (parallel screenshot + UI tree + Set-of-Mark `#1..#N` overlay / coordinate grid / zoom-in `crop`), `act` (click by `mark` or op + auto-settle + frame-diff `changed` verification in one turn), `batch` (atomic multi-step execution in ONE round trip with per-step human-takeover guard and single final capture), `macro` (save/list/run reusable parameterized workflows). Also supports `list`, `status`, `screen`, `ui_snapshot`, `action`, `steps`, `virtual`, `desktop_control`, `clipboard`, `system`, `invoke`."
+                    "description": "Operation to run: PREFERRED FAST PATH: `observe` (parallel screenshot + UI tree + Set-of-Mark `#1..#N` overlay / coordinate grid / zoom-in `crop`), `act` (click by `mark` or op + auto-settle + frame-diff `changed` verification in one turn), `batch` (atomic multi-step execution in ONE round trip with per-step human-takeover guard and single final capture), `macro` (save/list/run reusable parameterized workflows), `open_url` (open an http/https URL in the user's real OS browser on the originating desktop/phone). Also supports `list`, `status`, `screen`, `ui_snapshot`, `action`, `steps`, `virtual`, `desktop_control`, `clipboard`, `system`, `invoke`."
                 },
                 "device_id": {
                     "type": "string",
-                    "description": "Target device ID, device name, or `local`. Optional: auto-selects the sole online Android phone for phone actions or local desktop for desktop actions."
+                    "description": "Target device ID, device name, or `local`. Optional: defaults to the originating client device where the user sent the message (falling back to sole online phone for phone actions or local host desktop)."
                 },
                 "kind": {
                     "type": "string",
@@ -1296,7 +1444,7 @@ pub fn device_control_tool_def() -> ToolDefinition {
                 "quality": { "type": "integer", "description": "JPEG quality (30..95)." },
                 "limit": { "type": "integer", "description": "Max UI nodes for `ui_snapshot`." },
                 "app": { "type": "string", "description": "Android app name or package name (for `virtual` open/show/close or `system` app_open)." },
-                "url": { "type": "string", "description": "URL to open on Android (`system` op=`url_open`)." },
+                "url": { "type": "string", "description": "URL to open in the target device's browser (`open_url` on desktop/phone, or `system` op=`url_open` on Android)." },
                 "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs) or desktop `virtual` apply (off|extend|exclusive)." },
                 "steps": {
                     "type": "array",
@@ -1332,6 +1480,7 @@ mod tests {
             session_kind: SessionKind::Main,
             base_cwd: std::path::PathBuf::from("."),
             workspace_root: std::path::PathBuf::from("."),
+            origin_device: None,
         }
     }
 
@@ -1460,5 +1609,100 @@ mod tests {
         assert_eq!(parsed["result"]["image_attached"], true);
         assert!(parsed["result"].get("image_b64").is_none());
         assert_eq!(parsed["result"]["targets"][0]["shortId"], "n1");
+    }
+
+    #[test]
+    fn origin_device_routing_prefers_sender_and_maps_open_url() {
+        let local = ControlDeviceEntry {
+            id: "host-b-node".into(),
+            node_id: "host-b-node".into(),
+            kind: "desktop",
+            name: "Host-B".into(),
+            host_platform: "linux".into(),
+            is_local: true,
+            online: true,
+            h264_supported: true,
+            relation: "self",
+            requires_approval: false,
+            transport: "local",
+        };
+        let peer_a = ControlDeviceEntry {
+            id: "peer-a-node".into(),
+            node_id: "peer-a-node".into(),
+            kind: "desktop",
+            name: "Laptop-A".into(),
+            host_platform: "windows".into(),
+            is_local: false,
+            online: true,
+            h264_supported: true,
+            relation: "self",
+            requires_approval: false,
+            transport: "mesh",
+        };
+        let phone = ControlDeviceEntry {
+            id: "phone-1".into(),
+            node_id: "phone-1".into(),
+            kind: "phone",
+            name: "Pixel".into(),
+            host_platform: "android".into(),
+            is_local: false,
+            online: true,
+            h264_supported: true,
+            relation: "self",
+            requires_approval: false,
+            transport: "ws_bridge",
+        };
+        let devices = vec![local, peer_a.clone(), phone.clone()];
+
+        let origin = TurnOriginDevice {
+            device_id: "peer-a-node".into(),
+            device_name: Some("Laptop-A".into()),
+            platform: Some("windows".into()),
+        };
+        let matched =
+            DeviceControlToolProvider::match_origin_device(&devices, &origin, None).unwrap();
+        assert_eq!(matched.id, "peer-a-node");
+
+        // Desktop action matches desktop origin; phone-only kind skips desktop origin
+        assert_eq!(
+            DeviceControlToolProvider::match_origin_device(&devices, &origin, Some("desktop"))
+                .map(|d| d.id),
+            Some("peer-a-node".to_owned())
+        );
+        assert!(
+            DeviceControlToolProvider::match_origin_device(&devices, &origin, Some("phone"))
+                .is_none()
+        );
+
+        // open_url maps to desktop.open_url on desktop and url.open on phone
+        let (rpc_desk, params_desk, _) =
+            build_rpc_invocation(&peer_a, "open_url", &json!({"url": "https://example.com"}))
+                .unwrap();
+        assert_eq!(rpc_desk, "desktop.open_url");
+        assert_eq!(params_desk["url"], "https://example.com");
+
+        let (rpc_phone, params_phone, _) =
+            build_rpc_invocation(&phone, "open_url", &json!({"url": "https://example.com"}))
+                .unwrap();
+        assert_eq!(rpc_phone, "url.open");
+        assert_eq!(params_phone["url"], "https://example.com");
+
+        // OriginDevicePromptHook injects session-scoped prompt cleanly
+        let store = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        store
+            .lock()
+            .unwrap()
+            .insert(("intelligence-hub".to_owned(), "main".to_owned()), origin);
+        let hook = OriginDevicePromptHook::new(store);
+        let hub = AgentConfig::default_hub();
+        let prompt = hook
+            .extra_system_prompt_for_session(&hub, SessionKind::Main, "main")
+            .expect("origin prompt");
+        assert!(prompt.contains("Laptop-A"));
+        assert!(prompt.contains("peer-a-node"));
+        assert!(prompt.contains("open_url"));
+        assert!(hook
+            .extra_system_prompt_for_session(&hub, SessionKind::Main, "other-session")
+            .is_none());
     }
 }

@@ -92,6 +92,8 @@ data class ExitNetworkConfigData(
     val exitProxyPort: Int = 10890,
     val exitNodeId: String? = null,
     val autoSelectExit: Boolean = true,
+    val exitHealthFailover: Boolean = true,
+    val exitRttThresholdMs: Long = 1500L,
     val bypassLan: Boolean = true,
     val bypassChinaIps: Boolean = true,
     val excludeRoutes: List<String> = emptyList(),
@@ -101,6 +103,7 @@ data class ExitNetworkConfigData(
 data class ExitNodeCandidateData(
     val nodeId: String,
     val name: String,
+    val meshIp: String = "",
     val os: String = "",
     val arch: String = "",
     val online: Boolean = false,
@@ -108,6 +111,37 @@ data class ExitNodeCandidateData(
     val allowJumpLan: Boolean = false,
     val advertiseRoutes: List<String> = emptyList(),
     val active: Boolean = false,
+)
+
+@Immutable
+data class ExitNodeHealthData(
+    val nodeId: String,
+    val name: String = "",
+    val ok: Boolean = true,
+    val rttMs: Long = 0L,
+    val hasRtt: Boolean = false,
+    val path: String = "",
+    val error: String = "",
+    val lastProbeAt: String = "",
+    val consecutiveBad: Int = 0,
+    val unhealthySecs: Long = 0L,
+)
+
+@Immutable
+data class ExitHealthData(
+    val failoverEnabled: Boolean = false,
+    val rttThresholdMs: Long = 1500L,
+    val probeIntervalSecs: Long = 0L,
+    val minBadProbes: Int = 0,
+    val sustainSecs: Long = 0L,
+    val recoverGoodProbes: Int = 0,
+    val cooldownSecs: Long = 0L,
+    val degraded: Boolean = false,
+    val degradedNodeId: String = "",
+    val degradedReason: String = "",
+    val degradedAt: String = "",
+    val cooldownUntil: String = "",
+    val nodes: List<ExitNodeHealthData> = emptyList(),
 )
 
 @Immutable
@@ -155,6 +189,7 @@ data class MeshNetworkStatusData(
     val inboundTraffic: MeshTrafficData = MeshTrafficData(),
     val localPhysicalSubnets: List<String> = emptyList(),
     val availableExitNodes: List<ExitNodeCandidateData> = emptyList(),
+    val exitHealth: ExitHealthData = ExitHealthData(),
     val activeSubnetRoutes: List<ActiveSubnetRouteData> = emptyList(),
     val jumpRules: List<MeshJumpRuleData> = emptyList(),
     val lastError: String = "",
@@ -316,6 +351,8 @@ internal object MeshNetworkClient {
             exitProxyPort = cfgObj.long("exit_proxy_port", 10890L).toInt(),
             exitNodeId = cfgObj.str("exit_node_id").ifBlank { null },
             autoSelectExit = cfgObj.bool("auto_select_exit", true),
+            exitHealthFailover = cfgObj.bool("exit_health_failover", true),
+            exitRttThresholdMs = cfgObj.long("exit_rtt_threshold_ms", 1500L),
             bypassLan = cfgObj.bool("bypass_lan", true),
             bypassChinaIps = cfgObj.bool("bypass_china_ips", true),
             excludeRoutes = cfgObj.strList("exclude_routes"),
@@ -327,6 +364,7 @@ internal object MeshNetworkClient {
             ExitNodeCandidateData(
                 nodeId = nid,
                 name = m.str("name").ifBlank { nid.take(12) },
+                meshIp = m.str("mesh_ip"),
                 os = m.str("os"),
                 arch = m.str("arch"),
                 online = m.bool("online", false),
@@ -386,9 +424,47 @@ internal object MeshNetworkClient {
             inboundTraffic = parseTraffic(obj["inbound_traffic"] as? JsonObject),
             localPhysicalSubnets = obj.strList("local_physical_subnets"),
             availableExitNodes = candidates,
+            exitHealth = parseExitHealth(obj["exit_health"] as? JsonObject),
             activeSubnetRoutes = routes,
             jumpRules = jumps,
             lastError = obj.str("last_error"),
+        )
+    }
+
+    private fun parseExitHealth(obj: JsonObject?): ExitHealthData {
+        if (obj == null) return ExitHealthData()
+        val nodes = ((obj["nodes"] as? JsonArray).orEmpty()).mapNotNull { el ->
+            val m = el as? JsonObject ?: return@mapNotNull null
+            val nid = m.str("node_id")
+            if (nid.isEmpty()) return@mapNotNull null
+            val rtt = (m["rtt_ms"] as? JsonPrimitive)?.longOrNull
+            ExitNodeHealthData(
+                nodeId = nid,
+                name = m.str("name"),
+                ok = m.bool("ok", false),
+                rttMs = rtt ?: 0L,
+                hasRtt = rtt != null,
+                path = m.str("path"),
+                error = m.str("error"),
+                lastProbeAt = m.str("last_probe_at"),
+                consecutiveBad = m.long("consecutive_bad", 0L).toInt(),
+                unhealthySecs = (m["unhealthy_secs"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            )
+        }
+        return ExitHealthData(
+            failoverEnabled = obj.bool("failover_enabled", false),
+            rttThresholdMs = obj.long("rtt_threshold_ms", 1500L),
+            probeIntervalSecs = obj.long("probe_interval_secs", 0L),
+            minBadProbes = obj.long("min_bad_probes", 0L).toInt(),
+            sustainSecs = obj.long("sustain_secs", 0L),
+            recoverGoodProbes = obj.long("recover_good_probes", 0L).toInt(),
+            cooldownSecs = obj.long("cooldown_secs", 0L),
+            degraded = obj.bool("degraded", false),
+            degradedNodeId = obj.str("degraded_node_id"),
+            degradedReason = obj.str("degraded_reason"),
+            degradedAt = obj.str("degraded_at"),
+            cooldownUntil = obj.str("cooldown_until"),
+            nodes = nodes,
         )
     }
 
@@ -877,6 +953,13 @@ internal fun NetworkManagementPanel(
     val activeRemoteSubnets = remember(networkStatus) {
         networkStatus?.activeSubnetRoutes.orEmpty().filter { it.active }
     }
+    val exitHealth = networkStatus?.exitHealth ?: ExitHealthData()
+    val exitHealthByNode = remember(networkStatus) {
+        networkStatus?.exitHealth?.nodes.orEmpty().associateBy { it.nodeId }
+    }
+    val pinnedExitMismatch = cfg?.exitNodeId?.isNotBlank() == true &&
+        networkStatus?.effectiveExitNodeId?.isNotBlank() == true &&
+        cfg?.exitNodeId != networkStatus?.effectiveExitNodeId
     val proxyHostPort = remember(networkStatus?.proxyAddr) {
         networkStatus?.proxyAddr?.takeIf { it.isNotBlank() }?.let(::displayNetworkProxyHost).orEmpty()
     }
@@ -1063,8 +1146,22 @@ internal fun NetworkManagementPanel(
                             )
                         }
                         Text(
-                            text = if (tunRunning && tun != null) {
-                                "已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
+                            text = if (tun != null && tun.running) {
+                                if (targetIsEmbeddedVpn) {
+                                    val exitTraffic = networkStatus?.tunExitTraffic
+                                    val exitLabel = networkStatus?.effectiveExitNodeName?.ifBlank { null }
+                                    buildString {
+                                        append("已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组 ${tun.peerCount} 台")
+                                        if (exitLabel != null) {
+                                            append(" · 出口 $exitLabel")
+                                        }
+                                        if (exitTraffic != null) {
+                                            append(" · 活跃 ${exitTraffic.activeConnections} · ↑${formatNetworkBytes(exitTraffic.bytesTx)} / ↓${formatNetworkBytes(exitTraffic.bytesRx)}")
+                                        }
+                                    }
+                                } else {
+                                    "已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
+                                }
                             } else if (targetIsEmbeddedVpn) {
                                 "Android 系统 VPN 模式：同时接管 10.123.45.x 组网互通 + 智能分流出口（外网自动走出口节点，国内与局域网直连）。"
                             } else {
@@ -1442,6 +1539,21 @@ internal fun NetworkManagementPanel(
                         )
                     },
                 )
+
+                NetworkThinDivider(colors)
+
+                NetworkToggleRow(
+                    title = "健康度故障转移",
+                    subtitle = "周期探测首选出口，连续失败或 RTT 持续超 ${cfg?.exitRttThresholdMs ?: 1500L}ms 才降级到其他在线出口",
+                    checked = cfg?.exitHealthFailover == true,
+                    enabled = cfg != null && busyAction.isEmpty() && cfg?.autoSelectExit == true,
+                    onCheckedChange = { enabled ->
+                        applyExitPatch(
+                            buildJsonObject { put("exit_health_failover", enabled) },
+                            if (enabled) "已开启健康度故障转移" else "已关闭健康度故障转移",
+                        )
+                    },
+                )
             }
         }
 
@@ -1454,6 +1566,36 @@ internal fun NetworkManagementPanel(
                     .fillMaxWidth()
                     .padding(14.dp),
             ) {
+                if (exitHealth.degraded) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "首选出口节点已降级 · 当前出口：${networkStatus?.effectiveExitNodeName?.ifBlank { "无" } ?: "无"}",
+                            color = colors.destructive,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (exitHealth.degradedReason.isNotBlank()) {
+                            Text(
+                                text = exitHealth.degradedReason,
+                                color = colors.mutedForeground,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Text(
+                            text = "冷却 ${exitHealth.cooldownSecs}s 且连续 ${exitHealth.recoverGoodProbes} 次探测正常后自动恢复首选节点",
+                            color = colors.mutedForeground,
+                            fontSize = 10.5.sp,
+                        )
+                    }
+                    NetworkThinDivider(colors)
+                } else if (pinnedExitMismatch) {
+                    Text(
+                        text = "固定首选出口与当前生效出口不一致（当前：${networkStatus?.effectiveExitNodeName?.ifBlank { "无" } ?: "无"}）",
+                        color = colors.destructive,
+                        fontSize = 12.sp,
+                    )
+                    NetworkThinDivider(colors)
+                }
                 if (onlineCandidates.isEmpty()) {
                     Text(
                         text = "当前暂无在线组网节点",
@@ -1492,6 +1634,22 @@ internal fun NetworkManagementPanel(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (node.meshIp.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(colors.brandBright.copy(alpha = 0.14f))
+                                                .clickable { copyText("组网 IP", node.meshIp) }
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = node.meshIp,
+                                                color = colors.brandBright,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                        }
+                                    }
                                     if (node.advertiseExit) {
                                         NetworkStatusPill(text = "可作出口", active = true)
                                     }
@@ -1503,6 +1661,16 @@ internal fun NetworkManagementPanel(
                                     text = buildString {
                                         append(listOf(node.os, node.arch).filter { it.isNotBlank() }.joinToString("/").ifBlank { "节点" })
                                         if (ping != null) append(" · ${ping.pathLabel} ${ping.rttMs}ms")
+                                        val health = exitHealthByNode[node.nodeId]
+                                        if (health != null) {
+                                            append(
+                                                if (health.ok) {
+                                                    if (health.hasRtt) " · 探测 ${health.rttMs}ms" else " · 探测正常"
+                                                } else {
+                                                    " · 探测失败"
+                                                },
+                                            )
+                                        }
                                         if (node.advertiseRoutes.isNotEmpty()) {
                                             append(" · 子网 ${node.advertiseRoutes.joinToString(",")}")
                                         }

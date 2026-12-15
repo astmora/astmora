@@ -500,6 +500,8 @@ pub fn run() {
             app.manage(single_guard);
             tray::setup(app.handle());
             app.state::<node_bridge::DesktopNodeBridge>()
+                .attach_app_handle(app.handle().clone());
+            app.state::<node_bridge::DesktopNodeBridge>()
                 .apply_runtime_services();
             let app_for_web = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -590,8 +592,8 @@ pub fn run() {
             desktop_window_control,
             remote_window::open_remote_control_window,
             remote_window::resize_remote_control_window,
+            remote_window::set_remote_keyboard_grab,
             remote_window::launch_native_rdp,
-            screen_share::list_group_screen_displays,
             screen_share::start_group_screen_share,
             screen_share::stop_group_screen_share,
             screen_share::request_group_screen_keyframe,

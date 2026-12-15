@@ -1,13 +1,17 @@
 use std::{
     collections::{BTreeMap, HashSet},
     net::IpAddr,
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use base64::Engine as _;
+use chrono::Utc;
 use futures::{future::join_all, StreamExt as _};
 use serde_json::{json, Value};
+
+use astmora_core::capability::compute_tree_sha256;
 
 use crate::{
     capability::blueprint::AgentBlueprint,
@@ -22,6 +26,7 @@ use crate::{
 
 use super::{
     builtin_wecom::BuiltinWeComPluginManager,
+    data_store::PluginDataStore,
     external::ExternalPluginManager,
     market::PluginMarketManager,
     protocol::{
@@ -30,8 +35,14 @@ use super::{
         PluginSummaryStats, PluginTone, PluginUpsertCredentialRequest, UpdatePluginConfigRequest,
         UpsertSkillPluginRequest,
     },
-    skill_plugins::{BundledPluginUi, SkillPluginManager},
+    skill_plugins::{
+        BundledPluginUi, NativePluginModule, SkillPluginManager, SyncNativeModuleRequest,
+    },
     supervisor::{PluginEventBus, PluginRuntimeSupervisor},
+    sync::{
+        export_plugin_pack, install_plugin_pack_verified, PluginPackBundle, PluginSyncCoordinator,
+        SyncCatalogEntry, SyncCatalogResponse,
+    },
 };
 
 const MAX_NET_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -47,6 +58,7 @@ pub struct PluginRegistry {
     events: PluginEventBus,
     credentials: CredentialStore,
     net_http: reqwest::Client,
+    sync: PluginSyncCoordinator,
 }
 
 impl PluginRegistry {
@@ -70,6 +82,7 @@ impl PluginRegistry {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let sync = PluginSyncCoordinator::new();
         runtime.register_hook(Arc::new(external.prompt_hook()));
         skill.sync_declared_mcp_servers(&BTreeMap::new());
         Self {
@@ -81,11 +94,102 @@ impl PluginRegistry {
             events,
             credentials,
             net_http,
+            sync,
         }
     }
 
     pub fn event_bus(&self) -> PluginEventBus {
         self.events.clone()
+    }
+
+    pub fn credentials(&self) -> &CredentialStore {
+        &self.credentials
+    }
+
+    pub fn plugin_data_dir(&self, plugin_id: &str) -> PathBuf {
+        self.supervisor.plugin_data_dir(plugin_id)
+    }
+
+    pub fn sync_coordinator(&self) -> PluginSyncCoordinator {
+        self.sync.clone()
+    }
+
+    pub fn notify_local_data_changed(&self) {
+        self.sync.notify_local_change();
+    }
+
+    pub fn build_sync_catalog(&self, data_store: &PluginDataStore) -> SyncCatalogResponse {
+        let mut plugins = Vec::new();
+        for (id, name, version, dir, enabled, has_runtime, has_ui, config_values) in
+            self.skill.list_sync_catalog_items()
+        {
+            let Ok(tree_sha256) = compute_tree_sha256(&dir) else {
+                continue;
+            };
+            plugins.push(SyncCatalogEntry {
+                id,
+                name,
+                version,
+                enabled,
+                tree_sha256,
+                has_runtime,
+                has_ui,
+                config_values,
+            });
+        }
+        let kv_count = data_store
+            .export_sync_entries(None)
+            .map(|items| items.into_iter().filter(|e| e.deleted_at.is_none()).count())
+            .unwrap_or(0);
+        let credential_count = self
+            .credentials
+            .export_sync_records(None)
+            .map(|items| items.into_iter().filter(|c| c.deleted_at.is_none()).count())
+            .unwrap_or(0);
+        SyncCatalogResponse {
+            ok: true,
+            server_time: Utc::now().to_rfc3339(),
+            plugins,
+            kv_count,
+            credential_count,
+        }
+    }
+
+    pub fn export_plugin_pack(&self, id: &str) -> Result<PluginPackBundle, String> {
+        let (dir, version, enabled, config_values) = self.skill.plugin_pack_source(id)?;
+        export_plugin_pack(&dir, id, &version, enabled, config_values)
+    }
+
+    pub async fn install_synced_plugin_pack(&self, pack: PluginPackBundle) -> Result<(), String> {
+        let id = pack.id.clone();
+        validate_id(&id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        // Stop any running local instance before swapping plugin files on disk
+        self.supervisor.stop(&id).await;
+        let dest_root = self.skill.plugins_install_root();
+        install_plugin_pack_verified(&pack, &dest_root)?;
+        self.skill
+            .apply_synced_state(&id, pack.enabled, &pack.config_values)?;
+        let _ = self.reconcile_single_runtime(&id).await;
+        self.events.publish(
+            "plugin.updated",
+            &id,
+            json!({
+                "action": "peer_sync_install",
+                "tree_sha256": pack.tree_sha256,
+            }),
+        );
+        Ok(())
+    }
+
+    pub async fn apply_synced_plugin_state(
+        &self,
+        id: &str,
+        enabled: bool,
+        config_values: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        self.skill.apply_synced_state(id, enabled, config_values)?;
+        let _ = self.reconcile_single_runtime(id).await;
+        Ok(())
     }
 
     /// Reconcile managed plugin runtimes and synchronize declarative `mcp_servers`.
@@ -368,6 +472,29 @@ impl PluginRegistry {
         self.skill.bundle_ui_html_for_entry(id, entry)
     }
 
+    pub fn bundle_ui_module_for_entry(
+        &self,
+        id: &str,
+        entry: Option<&str>,
+    ) -> Result<NativePluginModule, String> {
+        self.skill.bundle_ui_module_for_entry(id, entry)
+    }
+
+    pub fn sync_local_native_module(
+        &self,
+        req: SyncNativeModuleRequest,
+    ) -> Result<NativePluginModule, String> {
+        self.skill.sync_local_native_module(req)
+    }
+
+    pub fn get_local_native_module(
+        &self,
+        id: &str,
+        entry: Option<&str>,
+    ) -> Result<Option<NativePluginModule>, String> {
+        self.skill.get_local_native_module(id, entry)
+    }
+
     pub fn read_ui_asset(
         &self,
         id: &str,
@@ -583,6 +710,7 @@ impl PluginRegistry {
             plugin_id,
             json!({ "credential_id": view.id, "action": "upsert" }),
         );
+        self.notify_local_data_changed();
         Ok(view)
     }
 
@@ -618,6 +746,7 @@ impl PluginRegistry {
                 plugin_id,
                 json!({ "credential_id": cred_id, "action": "delete" }),
             );
+            self.notify_local_data_changed();
         }
         Ok(deleted)
     }

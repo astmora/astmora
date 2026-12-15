@@ -1,22 +1,23 @@
 schema_version: 2
 id: hello-workbench
-name: 灵感便签（HTML 沙箱示例）
-version: 1.0.0
+name: 灵感便签（原生零 iframe 示例）
+version: 1.1.0
 category: engineering
 tags:
   - example
-  - sandbox
+  - native-esm
   - ui
   - notes
 license: Apache-2.0
 authors:
   - astmora-examples
 icon: sparkles
-description: 开发者入门示例 #1（纯前端零后端）：演示 HTML 隔离沙箱、双入口视图（侧栏主页面 + 右侧工作台面板）、window.astmora v2 持久化存储/实时事件同步/对话上下文注入/动态状态栏徽标，以及 5 类声明式工作台贡献点。
+description: 开发者入门示例 #1（原生 ESM 零 iframe）：演示插件代码通过 P2P 自动同步并安装到本地无状态客户端、直接挂载宿主 DOM（同时保留 html_entry 兼容兜底）、主控主机 KV 持久化存储与 SSE 实时同步、对话上下文注入、动态状态栏徽标，以及 5 类声明式工作台贡献点。
 capabilities:
   - ui
 nav_entry:
   url: ""
+  ui_module: ui/entry.mjs
   html_entry: ui/index.html
   title: 灵感便签
   icon: sparkles
@@ -58,6 +59,7 @@ contributes:
     - id: quick-notes
       title: 便签
       icon: sparkles
+      ui_module: ui/panel.mjs
       html_entry: ui/panel.html
       default_width: 380
       bridge_scopes:

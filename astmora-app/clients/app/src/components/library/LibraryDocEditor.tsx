@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   ArrowLeft,
   Bold,
@@ -768,24 +769,20 @@ export function LibraryDocEditor({
             {/* Collection Pill */}
             <label className="inline-flex h-6.5 items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-[11px] text-foreground/85 transition hover:border-border-accent focus-within:border-brand/60 focus-within:ring-[3px] focus-within:ring-brand/15">
               <Folder className="size-3 shrink-0 text-[var(--brand-bright)]" />
-              <select
-                data-select-variant="bare"
-                value={colId}
-                onChange={(e) => {
-                  const nextCol = e.target.value
-                  setColId(nextCol)
-                  if (docMeta?.id) void handlePatchMeta({ collection_id: nextCol })
-                  else setDirty(true)
-                }}
-                className="cursor-pointer bg-transparent text-[11px] font-medium text-foreground outline-none"
-                title="所属文档集合"
-              >
-                {collections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              <Select data-select-variant="bare"
+              value={colId}
+              onChange={(e) => {
+                const nextCol = e.target.value
+                setColId(nextCol)
+                if (docMeta?.id) void handlePatchMeta({ collection_id: nextCol })
+                else setDirty(true)
+              }}
+              className="cursor-pointer bg-transparent text-[11px] font-medium text-foreground outline-none"
+              title="所属文档集合">{collections.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}</Select>
             </label>
 
             {/* Starred Pill */}
@@ -1170,18 +1167,14 @@ export function LibraryDocEditor({
                     placeholder="scope (user / workspace:...)"
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-foreground outline-none"
                   />
-                  <select
-                    value={distillKind}
-                    onChange={(e) =>
-                      setDistillKind(e.target.value as 'fact' | 'rule' | 'decision' | 'preference')
-                    }
-                    className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none"
-                  >
-                    <option value="fact">事实 fact</option>
-                    <option value="rule">规范 rule</option>
-                    <option value="decision">决策 decision</option>
-                    <option value="preference">偏好 preference</option>
-                  </select>
+                  <Select value={distillKind}
+                  onChange={(e) =>
+                    setDistillKind(e.target.value as 'fact' | 'rule' | 'decision' | 'preference')
+                  }
+                  className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none"><option value="fact">事实 fact</option>
+                  <option value="rule">规范 rule</option>
+                  <option value="decision">决策 decision</option>
+                  <option value="preference">偏好 preference</option></Select>
                   <textarea
                     rows={5}
                     value={distillText}

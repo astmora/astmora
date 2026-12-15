@@ -285,7 +285,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       }
       return
     }
-    if (item.uiKind === 'html') {
+    if (item.uiKind === 'html' || item.uiKind === 'native') {
       if (opts.newTab) {
         createWorkspaceTab('/ext')
       }
@@ -316,8 +316,16 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
 
   const handleReloadEmbedItem = (item: SidebarPluginNavItem) => {
     setContextMenu(null)
+    if (item.uiKind === 'native') {
+      void queryClient.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'plugin-ui-module' && q.queryKey[2] === item.sourceId,
+      })
+      return
+    }
     if (item.uiKind === 'html') {
-      void queryClient.invalidateQueries({ queryKey: ['plugin-ui-bundle', item.sourceId] })
+      void queryClient.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'plugin-ui-bundle' && q.queryKey[2] === item.sourceId,
+      })
       return
     }
     dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
@@ -1045,7 +1053,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                 <span>在新标签页打开</span>
               </button>
             )}
-            {item.uiKind !== 'html' && item.url && (
+            {item.uiKind !== 'html' && item.uiKind !== 'native' && item.url && (
               <button
                 type="button"
                 onClick={() => {

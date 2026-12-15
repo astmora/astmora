@@ -52,6 +52,8 @@ function SheetContent({
   children,
   side = 'right',
   onOpenChange,
+  onPointerDownOutside,
+  onInteractOutside,
   ...props
 }: React.ComponentProps<typeof SheetPrimitive.Content> & {
   side?: 'top' | 'right' | 'bottom' | 'left'
@@ -176,6 +178,20 @@ function SheetContent({
       />
       <SheetPrimitive.Content
         data-slot='sheet-content'
+        onPointerDownOutside={(e) => {
+          if (e.target instanceof Element && e.target.closest('[data-custom-select-menu="true"]')) {
+            e.preventDefault()
+            return
+          }
+          onPointerDownOutside?.(e)
+        }}
+        onInteractOutside={(e) => {
+          if (e.target instanceof Element && e.target.closest('[data-custom-select-menu="true"]')) {
+            e.preventDefault()
+            return
+          }
+          onInteractOutside?.(e)
+        }}
         style={
           side === 'bottom' && dragY > 0
             ? {

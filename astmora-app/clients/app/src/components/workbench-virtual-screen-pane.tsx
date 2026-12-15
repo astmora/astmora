@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { Select } from '@/components/ui/select'
 
 import {
   VirtualScreenStage,
@@ -451,28 +452,40 @@ export function WorkbenchVirtualScreenPane({
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
       {/* Row 1: Device selector & Stream Controls */}
-      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border/70 bg-panel/30 px-2">
+      <div className="flex h-9 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/70 bg-panel/30 px-2">
         <span className={`size-2 shrink-0 rounded-full ${statusDotClass(streamStatus)}`} title={`状态: ${streamStatus}`} />
-        <div className="flex min-w-0 flex-1 items-center gap-1">
+        <div className="flex min-w-[132px] flex-1 items-center gap-1">
           {isPhone ? (
             <Smartphone size={13.5} className="shrink-0 text-muted-foreground" />
           ) : (
             <Laptop size={13.5} className="shrink-0 text-muted-foreground" />
           )}
-          <select
+          <Select
             aria-label="选择虚拟屏设备"
-            data-select-variant="compact"
+            variant="compact"
             value={activeAsset.id}
             onChange={(e) => handleSelectAsset(e.target.value)}
-            className="h-6.5 min-w-0 flex-1 truncate rounded-md border border-border/80 bg-card px-2 text-xs font-medium text-foreground outline-none"
+            className="h-6.5 min-w-0 flex-1 rounded-md border-border/80 bg-card px-2 text-xs font-medium text-foreground"
           >
             {screenAssets.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.name} ({formatPlatformLabel(item)}
-                {item.is_local ? ' · 本机' : item.source === 'control' ? ' · Mesh' : ''})
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className={`size-1.5 shrink-0 rounded-full ${
+                      item.is_local
+                        ? 'bg-sky-400/80'
+                        : 'bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.2)]'
+                    }`}
+                  />
+                  <span className="min-w-0 shrink truncate">{item.name}</span>
+                  <span className="min-w-0 shrink-[99] truncate text-[10.5px] font-normal text-muted-foreground">
+                    {formatPlatformLabel(item)}
+                    {item.is_local ? ' · 本机' : item.source === 'control' ? ' · Mesh' : ''}
+                  </span>
+                </span>
               </option>
             ))}
-          </select>
+          </Select>
         </div>
 
         <button

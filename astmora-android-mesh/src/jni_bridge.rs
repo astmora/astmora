@@ -175,6 +175,24 @@ pub extern "system" fn Java_ai_astmora_workbench_EmbeddedMeshNative_nativeDetach
 }
 
 #[no_mangle]
+pub extern "system" fn Java_ai_astmora_workbench_EmbeddedMeshNative_nativeNotifyNetworkChange(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let g = global();
+    let engine = g
+        .handle
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|h| h.engine.clone()));
+    if let Some(e) = engine {
+        g.rt.spawn(async move {
+            e.notify_network_change().await;
+        });
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_ai_astmora_workbench_EmbeddedMeshNative_nativeGetLastError(
     mut env: JNIEnv,
     _class: JClass,

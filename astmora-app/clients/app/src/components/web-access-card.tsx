@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Check,
   ChevronDown,
@@ -584,17 +585,13 @@ export function WebAccessCard() {
                         <Clock size={12} strokeWidth={1.6} />
                         <span>口令会话有效期</span>
                       </span>
-                      <select
-                        value={sessionTtlSecs}
-                        onChange={(e) => setSessionTtlSecs(Number(e.target.value) || 0)}
-                        className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-brand"
-                      >
-                        {SESSION_TTL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
+                      <Select value={sessionTtlSecs}
+                      onChange={(e) => setSessionTtlSecs(Number(e.target.value) || 0)}
+                      className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-brand">{SESSION_TTL_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}</Select>
                     </label>
                   </div>
                 )}

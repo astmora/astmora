@@ -1,18 +1,19 @@
 use std::{
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-
 use crate::config::ConfigStore;
 
 /// Hard ceiling for a downloaded release artifact (defends against OOM / disk exhaustion).
@@ -96,6 +97,20 @@ fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn read_current_slot_release_meta(slots_dir: &Path) -> Option<(i64, Option<String>)> {
+    let meta_path = slots_dir.join("current").join("release_meta.json");
+    let raw = fs::read_to_string(meta_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let code = val.get("version_code").and_then(Value::as_i64).unwrap_or(0);
+    let name = val
+        .get("version_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((code, name))
+}
+
 impl SelfUpdateConfig {
     pub fn resolve(config: &ConfigStore) -> Self {
         let releases_url = non_empty_config_or_env(config, "ASTMORA_RELEASES_URL")
@@ -108,9 +123,6 @@ impl SelfUpdateConfig {
             .unwrap_or_else(|| "stable".to_owned());
         let platform = non_empty_config_or_env(config, "ASTMORA_RELEASES_PLATFORM")
             .unwrap_or_else(detect_platform);
-        let current_version_code = non_empty_config_or_env(config, "ASTMORA_APP_VERSION_CODE")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
         let download_token = non_empty_config_or_env(config, "ASTMORA_RELEASES_DOWNLOAD_TOKEN");
         let slots_dir = non_empty_config_or_env(config, "ASTMORA_APP_SLOTS_DIR")
             .map(PathBuf::from)
@@ -121,6 +133,15 @@ impl SelfUpdateConfig {
                     .join("astmora")
                     .join("app")
             });
+        let slot_meta = read_current_slot_release_meta(&slots_dir);
+        let current_version_code = non_empty_config_or_env(config, "ASTMORA_APP_VERSION_CODE")
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .or_else(|| slot_meta.as_ref().map(|(c, _)| *c).filter(|&c| c > 0))
+            .unwrap_or(0);
+        let current_version_name = non_empty_config_or_env(config, "ASTMORA_APP_VERSION_NAME")
+            .or_else(|| slot_meta.and_then(|(_, n)| n))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         let bin_name = non_empty_config_or_env(config, "ASTMORA_APP_BIN_NAME")
             .unwrap_or_else(|| "astmora".to_owned());
         let restart_cmd = non_empty_config_or_env(config, "ASTMORA_APP_RESTART_CMD");
@@ -131,7 +152,7 @@ impl SelfUpdateConfig {
             channel,
             platform,
             current_version_code,
-            current_version_name: env!("CARGO_PKG_VERSION").to_owned(),
+            current_version_name,
             download_token,
             slots_dir,
             bin_name,
@@ -270,6 +291,361 @@ impl Drop for TempFileGuard {
         }
     }
 }
+
+/// Removes an in-progress staging directory unless extraction & install succeeded.
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn is_gzip_tar_artifact(filename: &str, download_url: &str, file_path: &Path) -> bool {
+    let lower_name = filename.trim().to_ascii_lowercase();
+    let lower_url = download_url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if lower_name.ends_with(".tar.gz")
+        || lower_name.ends_with(".tgz")
+        || lower_url.ends_with(".tar.gz")
+        || lower_url.ends_with(".tgz")
+    {
+        return true;
+    }
+    let mut magic = [0u8; 2];
+    fs::File::open(file_path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == [0x1f, 0x8b]
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    if field.first().copied().unwrap_or(0) & 0x80 != 0 {
+        // GNU base-256 numeric encoding
+        let mut val: u64 = (field[0] & 0x7f) as u64;
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .ok_or_else(|| "tar header size overflow".to_owned())?
+                | (b as u64);
+        }
+        return Ok(val);
+    }
+    let trimmed: Vec<u8> = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect();
+    let s = std::str::from_utf8(&trimmed)
+        .map_err(|_| "invalid utf-8 in tar numeric header".to_owned())?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|e| format!("invalid octal tar header `{s}`: {e}"))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let sp = rest.find(' ')?;
+        let len: usize = rest[..sp].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let record = &rest[sp + 1..len];
+        let record = record.strip_suffix('\n').unwrap_or(record);
+        if let Some(path) = record.strip_prefix("path=") {
+            return Some(path.to_owned());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn sanitize_tar_components(raw_path: &str) -> Result<Vec<String>, String> {
+    if raw_path.contains('\0') {
+        return Err("tar archive contains NUL byte in entry path".to_owned());
+    }
+    let normalized = raw_path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!("tar archive contains absolute path: {raw_path}"));
+    }
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return Err(format!("tar archive contains unsafe path traversal: {raw_path}"));
+        }
+        parts.push(seg.to_owned());
+    }
+    Ok(parts)
+}
+
+fn extract_tar_gz_into_release_dir(
+    archive_path: &Path,
+    release_dir: &Path,
+    bin_name: &str,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
+    let file = fs::File::open(archive_path)
+        .map_err(|e| format!("open release archive {}: {e}", archive_path.display()))?;
+    let mut decoder = GzDecoder::new(file);
+
+    let mut entries: Vec<(Vec<String>, u32, Vec<u8>)> = Vec::new();
+    let mut total_uncompressed: u64 = 0;
+    let mut pending_pax_path: Option<String> = None;
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut header = [0u8; 512];
+
+    loop {
+        let mut read_so_far = 0usize;
+        while read_so_far < 512 {
+            let n = decoder
+                .read(&mut header[read_so_far..])
+                .map_err(|e| format!("read tar.gz header: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        if read_so_far == 0 {
+            break;
+        }
+        if read_so_far < 512 {
+            return Err("truncated tar.gz archive header".to_owned());
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let mode = parse_tar_octal(&header[100..108]).unwrap_or(0o644) as u32;
+        let size = parse_tar_octal(&header[124..136])?;
+        let typeflag = header[156];
+        let raw_name = parse_tar_cstr(&header[0..100]);
+        let prefix = parse_tar_cstr(&header[345..500]);
+        let default_path = if prefix.is_empty() {
+            raw_name
+        } else {
+            format!("{prefix}/{raw_name}")
+        };
+
+        let pad = (512 - (size % 512)) % 512;
+
+        if typeflag == b'x' || typeflag == b'g' || typeflag == b'L' {
+            if size > 1024 * 1024 {
+                return Err("tar extended header exceeds 1 MiB limit".to_owned());
+            }
+            let mut meta = vec![0u8; size as usize];
+            decoder
+                .read_exact(&mut meta)
+                .map_err(|e| format!("read tar extended header payload: {e}"))?;
+            if pad > 0 {
+                let mut skip = [0u8; 512];
+                decoder
+                    .read_exact(&mut skip[..pad as usize])
+                    .map_err(|e| format!("skip tar extended header padding: {e}"))?;
+            }
+            if typeflag == b'x' {
+                pending_pax_path = parse_pax_path(&meta);
+            } else if typeflag == b'L' {
+                let end = meta.iter().position(|&b| b == 0).unwrap_or(meta.len());
+                pending_gnu_longname = Some(String::from_utf8_lossy(&meta[..end]).into_owned());
+            }
+            continue;
+        }
+
+        let entry_path = pending_pax_path
+            .take()
+            .or_else(|| pending_gnu_longname.take())
+            .unwrap_or(default_path);
+
+        let is_regular = typeflag == 0 || typeflag == b'0';
+        if is_regular {
+            let parts = sanitize_tar_components(&entry_path)?;
+            if parts.is_empty() {
+                return Err(format!("tar archive has empty entry path: {entry_path}"));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(size);
+            if total_uncompressed > max_uncompressed_bytes {
+                return Err("extracted release archive exceeded uncompressed size limit".to_owned());
+            }
+            let mut data = vec![0u8; size as usize];
+            decoder
+                .read_exact(&mut data)
+                .map_err(|e| format!("read tar entry `{entry_path}`: {e}"))?;
+            entries.push((parts, mode, data));
+        } else if typeflag == b'5' {
+            let _ = sanitize_tar_components(&entry_path)?;
+            if size > 0 {
+                std::io::copy(&mut (&mut decoder).take(size), &mut std::io::sink())
+                    .map_err(|e| format!("skip tar dir payload `{entry_path}`: {e}"))?;
+            }
+        } else if typeflag == b'1' || typeflag == b'2' {
+            return Err(format!(
+                "refusing unsafe link entry in release archive: {entry_path}"
+            ));
+        } else if size > 0 {
+            std::io::copy(&mut (&mut decoder).take(size), &mut std::io::sink())
+                .map_err(|e| format!("skip tar entry `{entry_path}`: {e}"))?;
+        }
+
+        if pad > 0 {
+            let mut skip = [0u8; 512];
+            decoder
+                .read_exact(&mut skip[..pad as usize])
+                .map_err(|e| format!("skip tar entry padding: {e}"))?;
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("release archive contains no regular files".to_owned());
+    }
+
+    // Strip a single shared top-level directory prefix (e.g. `astmora-1.0.20261211.2-linux-x86_64/`).
+    let strip_top = entries.iter().all(|(parts, _, _)| parts.len() >= 2)
+        && entries
+            .first()
+            .map(|(p0, _, _)| entries.iter().all(|(p, _, _)| p[0] == p0[0]))
+            .unwrap_or(false);
+
+    let stage_dir = release_dir.join(format!(
+        ".stage-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("create archive stage dir {}: {e}", stage_dir.display()))?;
+    let mut stage_guard = TempDirGuard::new(stage_dir.clone());
+
+    let mut staged_rel_paths: Vec<(PathBuf, bool)> = Vec::new();
+    for (parts, mode, data) in entries {
+        let rel_parts = if strip_top { &parts[1..] } else { &parts[..] };
+        if rel_parts.is_empty() {
+            continue;
+        }
+        let mut rel_path = PathBuf::new();
+        for seg in rel_parts {
+            rel_path.push(seg);
+        }
+        let dst = stage_dir.join(&rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create staged parent {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, &data)
+            .map_err(|e| format!("write extracted file {}: {e}", dst.display()))?;
+        let is_target_bin = rel_path == Path::new(bin_name);
+        let is_exec = is_target_bin || (mode & 0o111 != 0);
+        if is_exec {
+            set_executable_mode(&dst)?;
+        }
+        staged_rel_paths.push((rel_path, is_target_bin));
+    }
+
+    let staged_bin = stage_dir.join(bin_name);
+    let bin_meta = fs::metadata(&staged_bin).map_err(|_| {
+        format!(
+            "release archive missing expected executable `{bin_name}` after extraction"
+        )
+    })?;
+    if !bin_meta.is_file() || bin_meta.len() == 0 {
+        return Err(format!(
+            "extracted executable `{bin_name}` is empty or not a regular file"
+        ));
+    }
+
+    // Atomically move extracted files into `release_dir` (rename avoids ETXTBSY on live binaries).
+    for (rel_path, _) in &staged_rel_paths {
+        let src = stage_dir.join(rel_path);
+        let dst = release_dir.join(rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create release subdir {}: {e}", parent.display()))?;
+        }
+        fs::rename(&src, &dst).map_err(|e| {
+            format!(
+                "install extracted file {} -> {}: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    stage_guard.disarm();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_preserve_linux_net_admin_cap(old_slot: Option<&Path>, new_bin: &Path, bin_name: &str) {
+    let Some(old_dir) = old_slot else {
+        return;
+    };
+    let old_bin = old_dir.join(bin_name);
+    if !old_bin.is_file() {
+        return;
+    }
+    let Ok(out) = Command::new("getcap").arg(&old_bin).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let caps_out = String::from_utf8_lossy(&out.stdout);
+    if !caps_out.contains("cap_net_admin") {
+        return;
+    }
+    let direct_ok = Command::new("setcap")
+        .args(["cap_net_admin=ep"])
+        .arg(new_bin)
+        .status()
+        .is_ok_and(|s| s.success());
+    if direct_ok {
+        tracing::info!(bin = %new_bin.display(), "preserved cap_net_admin=ep on upgraded binary");
+        return;
+    }
+    let sudo_ok = Command::new("sudo")
+        .args(["-n", "setcap", "cap_net_admin=ep"])
+        .arg(new_bin)
+        .status()
+        .is_ok_and(|s| s.success());
+    if sudo_ok {
+        tracing::info!(bin = %new_bin.display(), "preserved cap_net_admin=ep via sudo -n setcap");
+    } else {
+        tracing::warn!(
+            bin = %new_bin.display(),
+            "previous slot binary had cap_net_admin, but setcap could not be re-applied automatically; run scripts/deploy_astmora_slot.sh or `sudo setcap cap_net_admin=ep` if transparent TUN exit is needed"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_preserve_linux_net_admin_cap(_old_slot: Option<&Path>, _new_bin: &Path, _bin_name: &str) {}
 
 fn sanitize_version_slug(raw: &str) -> String {
     let mapped: String = raw
@@ -495,23 +871,31 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
     let val: Value =
         serde_json::from_str(&text).map_err(|e| format!("parse release manifest: {e}"))?;
     let version_code = val.get("version_code").and_then(Value::as_i64).unwrap_or(0);
-    let has_update = val
+    let remote_has_update = val
         .get("has_update")
         .and_then(Value::as_bool)
         .unwrap_or(version_code > cfg.current_version_code);
+    let has_update = if cfg.current_version_code > 0 && version_code > 0 {
+        version_code > cfg.current_version_code
+    } else {
+        remote_has_update
+    };
+    let min_required_code = val
+        .get("min_required_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let force_update = val
         .get("force_update")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || (min_required_code > 0
+            && cfg.current_version_code > 0
+            && cfg.current_version_code < min_required_code);
     let version_name = val
         .get("version_name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let min_required_code = val
-        .get("min_required_code")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
     let notes = val
         .get("notes")
         .and_then(Value::as_str)
@@ -692,6 +1076,12 @@ async fn apply_update_with_limit(
         .map_err(|e| format!("sync temp artifact {}: {e}", tmp_bin.display()))?;
     drop(tmp_file);
 
+    if manifest.size_bytes > 0 && total_bytes != manifest.size_bytes as u64 {
+        return Err(format!(
+            "artifact size mismatch: expected {} bytes, downloaded {} bytes",
+            manifest.size_bytes, total_bytes
+        ));
+    }
     let computed_sha = hex_digest(hasher);
     if computed_sha != manifest.sha256 {
         return Err(format!(
@@ -709,15 +1099,41 @@ async fn apply_update_with_limit(
             .map_err(|e| format!("backup task join error: {e}"))??;
     let backup_db_path = backup_opt.map(|p| p.display().to_string());
 
-    set_executable_mode(&tmp_bin)?;
-    fs::rename(&tmp_bin, &release_bin).map_err(|e| {
-        format!(
-            "atomic rename {} -> {}: {e}",
-            tmp_bin.display(),
-            release_bin.display()
-        )
-    })?;
-    tmp_guard.disarm();
+    let current_link = cfg.slots_dir.join("current");
+    let previous_link = cfg.slots_dir.join("previous");
+    let old_current = fs::read_link(&current_link).ok();
+    let old_previous = fs::read_link(&previous_link).ok();
+
+    if is_gzip_tar_artifact(&manifest.filename, &manifest.download_url, &tmp_bin) {
+        let archive_src = tmp_bin.clone();
+        let target_release_dir = release_dir.clone();
+        let target_bin_name = bin_name.clone();
+        let max_uncompressed = max_artifact_bytes.saturating_mul(4).max(512 * 1024 * 1024);
+        tokio::task::spawn_blocking(move || {
+            extract_tar_gz_into_release_dir(
+                &archive_src,
+                &target_release_dir,
+                &target_bin_name,
+                max_uncompressed,
+            )
+        })
+        .await
+        .map_err(|e| format!("archive extraction task join error: {e}"))??;
+        // Let tmp_guard remove the temporary downloaded tarball now that extraction succeeded.
+        drop(tmp_guard);
+    } else {
+        set_executable_mode(&tmp_bin)?;
+        fs::rename(&tmp_bin, &release_bin).map_err(|e| {
+            format!(
+                "atomic rename {} -> {}: {e}",
+                tmp_bin.display(),
+                release_bin.display()
+            )
+        })?;
+        tmp_guard.disarm();
+    }
+
+    try_preserve_linux_net_admin_cap(old_current.as_deref(), &release_bin, &bin_name);
 
     let _ = fs::write(
         release_dir.join("release_meta.json"),
@@ -734,32 +1150,27 @@ async fn apply_update_with_limit(
         .unwrap_or_default(),
     );
 
-    let current_link = cfg.slots_dir.join("current");
-    let previous_link = cfg.slots_dir.join("previous");
-    let old_current = fs::read_link(&current_link).ok();
-    let old_previous = fs::read_link(&previous_link).ok();
-    if let Some(ref prev) = old_current {
+    if let Some(prev) = &old_current {
         if prev != &release_dir {
             atomic_swap_symlink(&previous_link, prev)?;
         }
     }
     atomic_swap_symlink(&current_link, &release_dir)?;
-
     if restart {
-        if let Some(ref cmd) = cfg.restart_cmd {
+        if let Some(cmd) = &cfg.restart_cmd {
             let cmd = cmd.clone();
             let res = tokio::task::spawn_blocking(move || run_restart_cmd(&cmd))
                 .await
                 .map_err(|e| format!("restart join error: {e}"))?;
             if let Err(err) = res {
                 let mut rolled_back = false;
-                if let Some(ref prev) = old_current {
+                if let Some(prev) = &old_current {
                     if atomic_swap_symlink(&current_link, prev).is_ok() {
                         rolled_back = true;
                     }
                 }
-                match old_previous {
-                    Some(ref prev) => {
+                match &old_previous {
+                    Some(prev) => {
                         if atomic_swap_symlink(&previous_link, prev).is_err() {
                             rolled_back = false;
                         }
@@ -805,8 +1216,11 @@ async fn apply_update_with_limit(
                 error: None,
             });
         }
+        tracing::warn!(
+            release_dir = %release_dir.display(),
+            "self-update slot switched with restart=true, but ASTMORA_APP_RESTART_CMD is not configured"
+        );
     }
-
     Ok(UpdateApplyReport {
         ok: true,
         updated: true,
@@ -1346,6 +1760,170 @@ mod tests {
         assert!(rb_err.contains("restart_cmd"), "unexpected: {rb_err}");
         assert_eq!(fs::read_link(slots_dir.join("current")).unwrap(), v1);
         assert_eq!(fs::read_link(slots_dir.join("previous")).unwrap(), v0);
+        assert!(find_temp_files(&slots_dir).is_empty());
+    }
+
+    fn build_test_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write as _;
+
+        let mut tar_buf = Vec::new();
+        for (name, mode, data) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            let mode_str = format!("{mode:07o}\0");
+            header[100..108].copy_from_slice(mode_str.as_bytes());
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_str = format!("{:011o}\0", data.len());
+            header[124..136].copy_from_slice(size_str.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].fill(b' ');
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+            let cksum_str = format!("{checksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+            tar_buf.extend_from_slice(&header);
+            tar_buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            if pad > 0 {
+                tar_buf.extend(std::iter::repeat(0u8).take(pad));
+            }
+        }
+        tar_buf.extend(std::iter::repeat(0u8).take(1024));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar_buf).expect("gzip tar");
+        enc.finish().expect("finish gzip")
+    }
+
+    #[tokio::test]
+    async fn apply_update_extracts_tar_gz_and_resolves_installed_version_from_release_meta() {
+        let bin_payload = b"#!/bin/sh\necho extracted-astmora-v2026121102\n";
+        let srv_payload = b"#!/bin/sh\necho extracted-server\n";
+        let archive = build_test_tar_gz(&[
+            ("astmora-1.0.20261211.2-linux-x86_64/astmora", 0o755, bin_payload),
+            (
+                "astmora-1.0.20261211.2-linux-x86_64/astmora-server",
+                0o755,
+                srv_payload,
+            ),
+        ]);
+        let sha = sha_of(&archive);
+        let manifest = serde_json::to_vec(&json!({
+            "has_update": true,
+            "force_update": false,
+            "version_code": 2026121102,
+            "version_name": "1.0.20261211.2",
+            "min_required_code": 0,
+            "notes": "tar.gz release",
+            "filename": "astmora-1.0.20261211.2-linux-x86_64.tar.gz",
+            "size_bytes": archive.len(),
+            "sha256": sha,
+            "download_url": "/dl/astmora-1.0.20261211.2-linux-x86_64.tar.gz",
+        }))
+        .expect("manifest");
+        let server = MockHttp::start(vec![
+            ("/api/v1/apps/astmora/latest", MockResp::json(manifest)),
+            (
+                "/dl/astmora-1.0.20261211.2-linux-x86_64.tar.gz",
+                MockResp::bytes(archive),
+            ),
+        ])
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slots_dir = tmp.path().join("slots");
+        let cfg = SelfUpdateConfig {
+            releases_url: server.base_url.clone(),
+            app_slug: "astmora".to_owned(),
+            channel: "stable".to_owned(),
+            platform: "linux-x64".to_owned(),
+            current_version_code: 0,
+            current_version_name: "0.1.0".to_owned(),
+            download_token: None,
+            slots_dir: slots_dir.clone(),
+            bin_name: "astmora".to_owned(),
+            restart_cmd: None,
+        };
+
+        let report = apply_update(&cfg, &tmp.path().join("missing.db"), false, false)
+            .await
+            .expect("tar.gz apply_update");
+        assert!(report.ok && report.updated);
+        let installed_bin = slots_dir.join("current").join("astmora");
+        assert_eq!(fs::read(&installed_bin).expect("read extracted bin"), bin_payload);
+        assert_eq!(
+            fs::read(slots_dir.join("current").join("astmora-server")).expect("read server bin"),
+            srv_payload
+        );
+        assert!(find_temp_files(&slots_dir).is_empty());
+
+        // Resolve without ASTMORA_APP_VERSION_CODE must read current/release_meta.json,
+        // preventing an infinite auto-update re-install loop!
+        let config = ConfigStore::in_memory().expect("config");
+        for (k, v) in [
+            ("ASTMORA_RELEASES_URL", server.base_url.as_str()),
+            ("ASTMORA_APP_SLOTS_DIR", &slots_dir.to_string_lossy()),
+        ] {
+            config
+                .upsert_item(UpsertConfigItem {
+                    key: k.to_owned(),
+                    value: v.to_owned(),
+                    category: None,
+                    description: None,
+                    is_secret: Some(false),
+                    inject_env: Some(false),
+                    enabled: Some(true),
+                    preserve_secret_if_empty: false,
+                })
+                .expect("upsert");
+        }
+        let resolved = SelfUpdateConfig::resolve(&config);
+        assert_eq!(resolved.current_version_code, 2026121102);
+        assert_eq!(resolved.current_version_name, "1.0.20261211.2");
+        let next_tick = auto_update_tick(&resolved, &tmp.path().join("missing.db"), true, false)
+            .await
+            .expect("next tick");
+        assert!(
+            matches!(next_tick, AutoUpdateTickOutcome::UpToDate { .. }),
+            "must report UpToDate after installing from release_meta.json, got {next_tick:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_update_rejects_tar_gz_path_traversal() {
+        let archive = build_test_tar_gz(&[("../evil", 0o755, b"pwned")]);
+        let sha = sha_of(&archive);
+        let manifest = serde_json::to_vec(&json!({
+            "has_update": true,
+            "force_update": false,
+            "version_code": 2026121103,
+            "version_name": "1.0.20261211.3",
+            "min_required_code": 0,
+            "notes": "evil tar",
+            "filename": "astmora-evil.tar.gz",
+            "size_bytes": archive.len(),
+            "sha256": sha,
+            "download_url": "/dl/evil.tar.gz",
+        }))
+        .expect("manifest");
+        let server = MockHttp::start(vec![
+            ("/api/v1/apps/astmora/latest", MockResp::json(manifest)),
+            ("/dl/evil.tar.gz", MockResp::bytes(archive)),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slots_dir = tmp.path().join("slots");
+        let cfg = test_cfg(&server.base_url, &slots_dir, None, "astmora", None);
+        let err = apply_update(&cfg, &tmp.path().join("missing.db"), false, true)
+            .await
+            .expect_err("path traversal tar must fail");
+        assert!(err.contains("unsafe path traversal"), "unexpected: {err}");
+        assert!(!slots_dir.join("current").exists());
         assert!(find_temp_files(&slots_dir).is_empty());
     }
 }

@@ -217,6 +217,8 @@ pub struct PluginWorkbenchPanelContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,

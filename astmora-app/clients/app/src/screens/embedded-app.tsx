@@ -21,6 +21,7 @@ import { fetchPlugins } from '@/components/plugins/api'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
 import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
+import { PluginNativeModulePane } from '@/components/plugins/plugin-native-module-pane'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import {
   activateSidebarEmbedInstance,
@@ -130,7 +131,15 @@ export function EmbeddedAppScreen() {
   }, [activeItem, networkMode])
 
   useEffect(() => {
-    if (!isRouteActive || !activeItem || activeItem.uiKind === 'html' || activeItem.openMode !== 'external') return
+    if (
+      !isRouteActive ||
+      !activeItem ||
+      activeItem.uiKind === 'html' ||
+      activeItem.uiKind === 'native' ||
+      activeItem.openMode !== 'external'
+    ) {
+      return
+    }
     return registerPageContextOverride(`embedded-ext:${activeItem.entryKey}`, {
       title: activeItem.title,
       subtitle: '外部浏览器导航应用',
@@ -143,6 +152,7 @@ export function EmbeddedAppScreen() {
       !isRouteActive ||
       !activeItem ||
       activeItem.uiKind === 'html' ||
+      activeItem.uiKind === 'native' ||
       (activeItem.source === 'plugin' && activeItem.url.startsWith('/api/plugins/')) ||
       !resolvedTarget ||
       activeItem.openMode !== 'embed'
@@ -324,6 +334,37 @@ export function EmbeddedAppScreen() {
     )
   }
 
+  if (activeItem.source === 'plugin' && activeItem.uiKind === 'native') {
+    return (
+      <PluginNativeModulePane
+        pluginId={activeItem.sourceId}
+        title={activeItem.title}
+        version={activePluginRecord?.manifest.version ?? '1.0.0'}
+        uiModule={activeItem.uiModule}
+        appChrome={activeItem.appChrome}
+        hidden={!isRouteActive}
+        leadingChrome={
+          <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
+        }
+        appIcon={
+          <AppTileIcon
+            size="sm"
+            item={{
+              title: activeItem.title,
+              kind: 'web',
+              target: '',
+              lan_url: '',
+              icon_kind: activeItem.iconKind,
+              icon_value: activeItem.iconValue,
+              accent_color: activeItem.accentColor,
+            }}
+          />
+        }
+        onOpenSettings={() => handleOpenSettings(activeItem)}
+      />
+    )
+  }
+
   if (activeItem.source === 'plugin' && activeItem.uiKind === 'html') {
     return (
       <>
@@ -364,7 +405,12 @@ export function EmbeddedAppScreen() {
     )
   }
 
-  if (activeItem.source === 'plugin' && activeItem.uiKind !== 'html' && activeItem.url.startsWith('/api/plugins/') && activeItem.openMode === 'embed') {
+  if (
+    activeItem.source === 'plugin' &&
+    activeItem.uiKind === 'url' &&
+    activeItem.url.startsWith('/api/plugins/') &&
+    activeItem.openMode === 'embed'
+  ) {
     return (
       <PluginAppFramePane
         pluginId={activeItem.sourceId}

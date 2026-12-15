@@ -87,15 +87,12 @@ private data class UnifiedDeviceEntry(
 }
 
 private fun normDeviceKey(raw: String): String =
-    raw.trim()
+    sanitizeHostDisplayName(raw)
         .lowercase()
-        .removeSuffix("(mesh)")
-        .trim()
         .removeSuffix("桌面端")
         .trim()
         .removeSuffix("-dev")
         .replace(Regex("[\\s._-]+"), "")
-
 private fun platformLabel(rawOs: String, isPhone: Boolean, isWeb: Boolean): String = when {
     isWeb -> "网页终端"
     rawOs.contains("windows", ignoreCase = true) -> "Windows"
@@ -135,35 +132,36 @@ internal suspend fun switchHostSpaceWithMeshHeal(
     space: ServerHostSpace,
     preferredMeshBase: String = "",
 ): Result<String> {
+    val cleanName = sanitizeHostDisplayName(space.name).ifBlank { space.name.trim() }
     val meshNodeId = extractMeshNodeIdFromSpace(space)
     if (meshNodeId != null) {
         val localBase = preferredMeshBase.trim().ifBlank {
             runCatching { LocalMeshClient.resolveLocalBaseUrl() }.getOrDefault("")
         }
         if (localBase.isBlank()) {
-            return Result.failure(IllegalStateException("本机内核 Mesh 未就绪，无法重建 ${space.name} 隧道"))
+            return Result.failure(IllegalStateException("本机内核 Mesh 未就绪，无法重建 $cleanName 隧道"))
         }
         return LocalMeshClient.openTunnel(localBase, meshNodeId).fold(
             onSuccess = { tunnel ->
                 ServerEndpointStore.upsertMeshTunnelEndpoint(
                     context = context,
                     nodeId = tunnel.nodeId,
-                    nodeName = space.name,
+                    nodeName = cleanName,
                     localUrl = tunnel.localUrl,
                     activate = true,
                 ).map {
-                    "已通过 Mesh 切换到：${space.name}"
+                    "已通过 Mesh 切换到：$cleanName"
                 }
             },
             onFailure = { err ->
                 Result.failure(
-                    IllegalStateException("开启 ${space.name} Mesh 隧道失败：${err.message ?: "请检查跨端授权或网络"}"),
+                    IllegalStateException("开启 $cleanName Mesh 隧道失败：${err.message ?: "请检查跨端授权或网络"}"),
                 )
             },
         )
     }
     ServerEndpointStore.selectHostSpace(context, space.key)
-    return Result.success("已切换到主机：${space.name}")
+    return Result.success("已切换到主机：$cleanName")
 }
 
 internal suspend fun healActiveMeshTunnelIfStale(
@@ -172,6 +170,7 @@ internal suspend fun healActiveMeshTunnelIfStale(
 ): Boolean {
     val active = ServerEndpointStore.activeHostSpace(context) ?: return false
     val meshNodeId = extractMeshNodeIdFromSpace(active) ?: return false
+    val cleanName = sanitizeHostDisplayName(active.name).ifBlank { active.name.trim() }
     val activeUrl = ServerEndpointStore.activeBaseUrl(context).trim()
     if (activeUrl.isNotBlank()) {
         val probe = WorkbenchApi.probeEndpoint(activeUrl)
@@ -185,13 +184,366 @@ internal suspend fun healActiveMeshTunnelIfStale(
     val saved = ServerEndpointStore.upsertMeshTunnelEndpoint(
         context = context,
         nodeId = reopened.nodeId,
-        nodeName = active.name,
+        nodeName = cleanName,
         localUrl = reopened.localUrl,
         activate = true,
     ).isSuccess
     return saved
 }
 
+@Immutable
+internal data class QuickSwitchHostOption(
+    val key: String,
+    val deviceName: String,
+    val badge: String,
+    val active: Boolean,
+    val online: Boolean,
+    val isLocalRoot: Boolean = false,
+    val isLan: Boolean = false,
+    val targetSpace: ServerHostSpace? = null,
+    val targetDiscovered: DiscoveredHost? = null,
+    val targetMeshPeer: MeshNodeItem? = null,
+    val meshBaseUrl: String = "",
+)
+
+private val GENERIC_SPACE_NAMES = setOf("局域网", "公网", "默认服务器", "自定义服务器")
+
+private fun isGenericSpaceName(raw: String): Boolean {
+    val cleaned = sanitizeHostDisplayName(raw)
+    return cleaned.isEmpty() || cleaned in GENERIC_SPACE_NAMES
+}
+
+internal fun isSwitchableMeshHostPeer(peer: MeshNodeItem, selfNodeId: String): Boolean {
+    if (!peer.online) return false
+    val id = peer.nodeId.trim()
+    if (id.isEmpty() || (selfNodeId.isNotBlank() && id == selfNodeId)) return false
+    if (peer.relation != "self" && !peer.scopes.contains("workbench")) return false
+    val osLower = peer.os.trim().lowercase()
+    if (osLower == "android" || osLower == "ios") return false
+    return true
+}
+
+internal fun buildQuickSwitchHostOptions(
+    spaces: List<ServerHostSpace>,
+    probes: Map<String, ServerEndpointProbe>,
+    discovered: List<DiscoveredHost>,
+    meshPeers: List<MeshNodeItem>,
+    meshSelfNodeId: String,
+    localMeshReady: Boolean,
+    localMeshBase: String,
+    hasTokenForUrl: (String) -> Boolean = { false },
+): List<QuickSwitchHostOption> {
+    class MergedDevice(
+        var option: QuickSwitchHostOption,
+        val meshNodeIds: MutableSet<String> = LinkedHashSet(),
+        val daemonIds: MutableSet<String> = LinkedHashSet(),
+        val hosts: MutableSet<String> = LinkedHashSet(),
+        val normNames: MutableSet<String> = LinkedHashSet(),
+    )
+
+    val merged = ArrayList<MergedDevice>()
+    val canUseMesh = localMeshReady && localMeshBase.isNotBlank()
+    val lanDiscovered = discovered.filter { it.source == HostDiscoverySource.Lan && it.baseUrl.isNotBlank() }
+
+    fun nonLoopbackHost(url: String): String {
+        if (url.isBlank() || isLoopbackEndpointUrl(url)) return ""
+        return hostPartOf(url)
+    }
+
+    fun findMatch(
+        meshIds: Collection<String>,
+        daemonIds: Collection<String>,
+        hosts: Collection<String>,
+        normName: String,
+    ): MergedDevice? = merged.firstOrNull { entry ->
+        meshIds.any { it.isNotBlank() && it in entry.meshNodeIds } ||
+            daemonIds.any { it.isNotBlank() && it != MANUAL_SPACE_KEY && it in entry.daemonIds } ||
+            hosts.any { it.isNotBlank() && it in entry.hosts } ||
+            (normName.isNotBlank() && normName in entry.normNames)
+    }
+
+    fun registerIdentity(
+        target: MergedDevice,
+        meshIds: Collection<String>,
+        daemonIds: Collection<String>,
+        hosts: Collection<String>,
+        normName: String,
+    ) {
+        meshIds.filter { it.isNotBlank() }.forEach { target.meshNodeIds.add(it) }
+        daemonIds.filter { it.isNotBlank() && it != MANUAL_SPACE_KEY }.forEach { target.daemonIds.add(it) }
+        hosts.filter { it.isNotBlank() }.forEach { target.hosts.add(it) }
+        if (normName.isNotBlank()) target.normNames.add(normName)
+    }
+
+    // Process active space first, then named spaces, then generic manual spaces so named hosts own the device slot.
+    val orderedSpaces = spaces.sortedWith(
+        compareByDescending<ServerHostSpace> { it.active }
+            .thenBy { isGenericSpaceName(it.name) },
+    )
+
+    for (space in orderedSpaces) {
+        val probe = probes[space.key]
+        val cleanSpaceName = sanitizeHostDisplayName(space.name).ifBlank { space.name.trim() }
+        val spaceNorm = if (isGenericSpaceName(cleanSpaceName)) "" else normDeviceKey(cleanSpaceName)
+        val isLocalRoot = space.daemonId == LOCAL_ROOT_DAEMON_ID
+        val spaceMeshId = extractMeshNodeIdFromSpace(space).orEmpty()
+        val spaceHosts = space.endpoints.mapNotNull { ep -> nonLoopbackHost(ep.baseUrl).ifBlank { null } }.toSet()
+
+        val matchedLan = if (isLocalRoot) {
+            null
+        } else {
+            lanDiscovered.firstOrNull { d ->
+                (space.daemonId.isNotBlank() && d.daemonId == space.daemonId) ||
+                    (spaceMeshId.isNotBlank() && d.meshNodeId == spaceMeshId) ||
+                    (d.lanIp().isNotBlank() && d.lanIp() in spaceHosts) ||
+                    (spaceNorm.isNotBlank() && normDeviceKey(d.name) == spaceNorm)
+            }
+        }
+        val matchedPeer = if (isLocalRoot) {
+            null
+        } else {
+            meshPeers.firstOrNull { p ->
+                (spaceMeshId.isNotBlank() && p.nodeId == spaceMeshId) ||
+                    (matchedLan != null && matchedLan.meshNodeId.isNotBlank() && p.nodeId == matchedLan.meshNodeId) ||
+                    (spaceNorm.isNotBlank() && normDeviceKey(p.name) == spaceNorm && p.online)
+            }
+        }
+
+        val probeOnline = probe?.reachable == true
+        val peerSwitchable = matchedPeer != null && canUseMesh && isSwitchableMeshHostPeer(matchedPeer, meshSelfNodeId)
+        val lanReachable = matchedLan != null && (!matchedLan.requireAuth || hasTokenForUrl(matchedLan.baseUrl) || space.endpoints.any { it.deviceToken.isNotBlank() })
+
+        val isOnlineAndSwitchable = when {
+            isLocalRoot -> probeOnline
+            spaceMeshId.isNotBlank() -> (matchedPeer?.online == true && canUseMesh) || probeOnline
+            else -> probeOnline || lanReachable || peerSwitchable
+        }
+
+        if (!space.active && !isOnlineAndSwitchable) continue
+
+        val bestName = when {
+            isLocalRoot -> "本机内核"
+            !isGenericSpaceName(cleanSpaceName) -> cleanSpaceName
+            matchedLan != null && matchedLan.name.isNotBlank() -> sanitizeHostDisplayName(matchedLan.name)
+            matchedPeer != null && matchedPeer.name.isNotBlank() -> sanitizeHostDisplayName(matchedPeer.name)
+            else -> cleanSpaceName.ifBlank { spaceHosts.firstOrNull() ?: "主机" }
+        }
+        val bestNorm = if (isGenericSpaceName(bestName)) "" else normDeviceKey(bestName)
+        val meshIds = listOfNotNull(
+            spaceMeshId.ifBlank { null },
+            matchedLan?.meshNodeId?.ifBlank { null },
+            matchedPeer?.nodeId?.ifBlank { null },
+        )
+        val daemonIds = listOfNotNull(
+            space.daemonId.takeIf { it.isNotBlank() && !it.startsWith("mesh:", ignoreCase = true) },
+            matchedLan?.daemonId?.takeIf { it.isNotBlank() },
+        )
+        val allHosts = buildSet {
+            addAll(spaceHosts)
+            matchedLan?.lanIp()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+
+        val existing = findMatch(meshIds, daemonIds, allHosts, bestNorm)
+        if (existing != null) {
+            registerIdentity(existing, meshIds, daemonIds, allHosts, bestNorm)
+            if (isGenericSpaceName(existing.option.deviceName) && !isGenericSpaceName(bestName)) {
+                existing.option = existing.option.copy(deviceName = bestName)
+            }
+            continue
+        }
+
+        val badge = when {
+            isLocalRoot -> "本机内核"
+            matchedLan != null -> if (matchedLan.latencyMs > 0) "局域网 · ${matchedLan.latencyMs}ms" else "局域网"
+            spaceMeshId.isNotBlank() || peerSwitchable -> "Mesh"
+            space.endpoints.any { it.enabled && it.kind == ServerNetworkKind.Lan && !isLoopbackEndpointUrl(it.baseUrl) } -> "局域网"
+            else -> "公网"
+        }
+        val useMeshPeerSwitch = !space.active && spaceMeshId.isBlank() && !probeOnline && !lanReachable && peerSwitchable
+        val option = QuickSwitchHostOption(
+            key = "space:${space.key}",
+            deviceName = bestName,
+            badge = badge,
+            active = space.active,
+            online = isOnlineAndSwitchable || space.active,
+            isLocalRoot = isLocalRoot,
+            isLan = matchedLan != null || badge.startsWith("局域网"),
+            targetSpace = if (useMeshPeerSwitch) null else space,
+            targetDiscovered = if (!space.active && !probeOnline && lanReachable) matchedLan else null,
+            targetMeshPeer = if (useMeshPeerSwitch) matchedPeer else null,
+            meshBaseUrl = if (canUseMesh) localMeshBase else "",
+        )
+        val item = MergedDevice(option)
+        registerIdentity(item, meshIds, daemonIds, allHosts, bestNorm)
+        merged.add(item)
+    }
+
+    // Add online switchable LAN hosts not already represented
+    for (host in lanDiscovered) {
+        if (host.requireAuth && !hasTokenForUrl(host.baseUrl)) continue
+        val cleanName = sanitizeHostDisplayName(host.name).ifBlank { host.daemonId.take(12) }
+        val norm = if (isGenericSpaceName(cleanName)) "" else normDeviceKey(cleanName)
+        val meshIds = listOfNotNull(host.meshNodeId.ifBlank { null })
+        val daemonIds = listOfNotNull(host.daemonId.ifBlank { null })
+        val hosts = listOfNotNull(host.lanIp().ifBlank { null })
+        val existing = findMatch(meshIds, daemonIds, hosts, norm)
+        if (existing != null) {
+            registerIdentity(existing, meshIds, daemonIds, hosts, norm)
+            continue
+        }
+        val badge = if (host.latencyMs > 0) "局域网 · ${host.latencyMs}ms" else "局域网"
+        val item = MergedDevice(
+            QuickSwitchHostOption(
+                key = "lan:${host.daemonId}",
+                deviceName = cleanName,
+                badge = badge,
+                active = false,
+                online = true,
+                isLan = true,
+                targetDiscovered = host,
+                meshBaseUrl = if (canUseMesh) localMeshBase else "",
+            ),
+        )
+        registerIdentity(item, meshIds, daemonIds, hosts, norm)
+        merged.add(item)
+    }
+
+    // Add online switchable Mesh host peers not already represented
+    if (canUseMesh) {
+        for (peer in meshPeers) {
+            if (!isSwitchableMeshHostPeer(peer, meshSelfNodeId)) continue
+            val cleanName = sanitizeHostDisplayName(peer.name).ifBlank { peer.nodeId.take(12) }
+            val norm = if (isGenericSpaceName(cleanName)) "" else normDeviceKey(cleanName)
+            val existing = findMatch(listOf(peer.nodeId), emptyList(), emptyList(), norm)
+            if (existing != null) {
+                registerIdentity(existing, listOf(peer.nodeId), emptyList(), emptyList(), norm)
+                continue
+            }
+            val item = MergedDevice(
+                QuickSwitchHostOption(
+                    key = "mesh:${peer.nodeId}",
+                    deviceName = cleanName,
+                    badge = "Mesh",
+                    active = false,
+                    online = true,
+                    targetMeshPeer = peer,
+                    meshBaseUrl = localMeshBase,
+                ),
+            )
+            registerIdentity(item, listOf(peer.nodeId), emptyList(), emptyList(), norm)
+            merged.add(item)
+        }
+    }
+
+    return merged.map { it.option }.sortedWith(
+        compareByDescending<QuickSwitchHostOption> { it.active }
+            .thenByDescending { it.isLocalRoot }
+            .thenByDescending { it.isLan }
+            .thenBy { it.deviceName.lowercase() },
+    )
+}
+
+internal suspend fun loadQuickSwitchHostOptions(
+    context: Context,
+    forceRefreshDiscovery: Boolean = false,
+): List<QuickSwitchHostOption> = coroutineScope {
+    val spaces = ServerEndpointStore.hostSpaces(context)
+    val probesJob = async {
+        spaces.map { space ->
+            async {
+                val candidates = space.endpoints.filter { it.enabled }.ifEmpty { space.endpoints }
+                var best: ServerEndpointProbe? = null
+                for (ep in candidates) {
+                    val probe = WorkbenchApi.probeEndpoint(ep.baseUrl)
+                    if (probe.reachable) {
+                        best = probe
+                        break
+                    }
+                    if (best == null) best = probe
+                }
+                space.key to (best ?: ServerEndpointProbe(false, message = "无可用路由"))
+            }
+        }.awaitAll().toMap()
+    }
+    val discJob = async {
+        runCatching {
+            if (forceRefreshDiscovery) HostDiscoveryCache.refresh(context) else HostDiscoveryCache.refreshIfStale(context)
+        }.getOrDefault(HostDiscoveryCache.hosts.value)
+    }
+    val meshJob = async {
+        val localBase = runCatching { LocalMeshClient.resolveLocalBaseUrl() }.getOrDefault("")
+        if (localBase.isBlank()) {
+            Triple("", false, Pair("", emptyList<MeshNodeItem>()))
+        } else {
+            val status = LocalMeshClient.fetchStatus(localBase).getOrNull()
+            if (status != null && status.status == "ready") {
+                val peers = LocalMeshClient.listNodes(localBase).getOrDefault(emptyList())
+                Triple(localBase, true, Pair(status.nodeId, peers))
+            } else {
+                Triple(localBase, false, Pair("", emptyList()))
+            }
+        }
+    }
+    val probes = probesJob.await()
+    val discovered = discJob.await()
+    val (localBase, localReady, selfAndPeers) = meshJob.await()
+    buildQuickSwitchHostOptions(
+        spaces = spaces,
+        probes = probes,
+        discovered = discovered,
+        meshPeers = selfAndPeers.second,
+        meshSelfNodeId = selfAndPeers.first,
+        localMeshReady = localReady,
+        localMeshBase = localBase,
+        hasTokenForUrl = { url -> ServerEndpointStore.tokenForUrl(url).isNotBlank() },
+    )
+}
+
+internal suspend fun switchQuickHostOption(
+    context: Context,
+    option: QuickSwitchHostOption,
+): Result<String> {
+    if (option.active) return Result.success("当前已连接：${option.deviceName}")
+    option.targetDiscovered?.let { host ->
+        if (host.baseUrl.isNotBlank()) {
+            return ServerEndpointStore.upsertDiscoveredHost(
+                context = context,
+                daemonId = host.daemonId,
+                name = sanitizeHostDisplayName(host.name).ifBlank { option.deviceName },
+                baseUrl = host.baseUrl,
+                activate = true,
+            ).map { "已切换到：${option.deviceName}" }
+        }
+    }
+    option.targetSpace?.let { space ->
+        return switchHostSpaceWithMeshHeal(context, space, option.meshBaseUrl)
+    }
+    option.targetMeshPeer?.let { peer ->
+        val meshBase = option.meshBaseUrl.trim().ifBlank {
+            runCatching { LocalMeshClient.resolveLocalBaseUrl() }.getOrDefault("")
+        }
+        if (meshBase.isBlank()) {
+            return Result.failure(IllegalStateException("本机内核 Mesh 未就绪，无法连接到 ${option.deviceName}"))
+        }
+        return LocalMeshClient.openTunnel(meshBase, peer.nodeId).fold(
+            onSuccess = { tunnel ->
+                ServerEndpointStore.upsertMeshTunnelEndpoint(
+                    context = context,
+                    nodeId = tunnel.nodeId,
+                    nodeName = option.deviceName,
+                    localUrl = tunnel.localUrl,
+                    activate = true,
+                ).map { "已通过 Mesh 切换到：${option.deviceName}" }
+            },
+            onFailure = { err ->
+                Result.failure(
+                    IllegalStateException("连接 ${option.deviceName} 失败：${err.message ?: "请检查网络或跨端授权"}"),
+                )
+            },
+        )
+    }
+    return Result.failure(IllegalStateException("该设备暂不可切换"))
+}
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HostSwitcherCard(

@@ -20,6 +20,7 @@ export type WorkClient = {
   fsHands?: boolean
   shellHands?: boolean
   source?: string
+  meshNodeId?: string
   acpAgents: WorkClientAcpAgent[]
   lastSeen: string
   createdAt: string
@@ -63,6 +64,7 @@ function asClient(value: unknown): WorkClient | null {
     fsHands: row.fs_hands === true,
     shellHands: row.shell_hands === true,
     source: typeof row.source === 'string' ? row.source : undefined,
+    meshNodeId: typeof row.mesh_node_id === 'string' ? row.mesh_node_id : undefined,
     acpAgents,
     lastSeen: typeof row.last_seen === 'string' ? row.last_seen : '',
     createdAt: typeof row.created_at === 'string' ? row.created_at : '',
@@ -149,4 +151,78 @@ export function isRemotePeerClient(item: WorkClient, localDeviceId?: string): bo
 
 export function peerClientHasAcp(item: WorkClient): boolean {
   return item.acpAgents.some((agent) => agent.available)
+}
+
+function normalizePeerDeviceName(raw: string): string {
+  let s = raw.trim()
+  while (s.length > 0) {
+    const next = s
+      .replace(/(?:\s*[(（]\s*mesh\s*[)）])+$/i, '')
+      .replace(/\s*桌面端$/, '')
+      .trim()
+    if (next === s) break
+    s = next
+  }
+  return s.toLowerCase()
+}
+
+export function dedupePeerClients(items: WorkClient[], pinnedIds: string[] = []): WorkClient[] {
+  const pinned = new Set(pinnedIds.filter(Boolean))
+  type Bucket = {
+    winner: WorkClient
+    meshIds: Set<string>
+    normNames: Set<string>
+    os: string
+  }
+  const buckets: Bucket[] = []
+
+  const score = (c: WorkClient) => {
+    const isPinned = pinned.has(c.id) ? 1 : 0
+    const isOnline = c.online ? 1 : 0
+    const acpCount = c.acpAgents.filter((a) => a.available).length
+    const isNative = !c.id.startsWith('mesh:') ? 1 : 0
+    return [isPinned, isOnline, acpCount, isNative]
+  }
+
+  const isBetter = (candidate: WorkClient, current: WorkClient) => {
+    const a = score(candidate)
+    const b = score(current)
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i]
+    }
+    return false
+  }
+
+  for (const item of items) {
+    const strippedId = item.id.startsWith('mesh:') ? item.id.slice(5) : ''
+    const meshId = (item.meshNodeId || strippedId || (!item.id.includes('-') && item.id.length >= 32 ? item.id : '')).trim()
+    const normName = normalizePeerDeviceName(item.name)
+    const os = (item.os || '').trim().toLowerCase()
+
+    const existing = buckets.find((b) => {
+      if (meshId && b.meshIds.has(meshId)) return true
+      if (normName && b.normNames.has(normName)) {
+        if (!os || !b.os || os === b.os) return true
+      }
+      return false
+    })
+
+    if (existing) {
+      if (meshId) existing.meshIds.add(meshId)
+      if (normName) existing.normNames.add(normName)
+      if (!existing.os && os) existing.os = os
+      if (isBetter(item, existing.winner)) {
+        existing.winner = item
+      }
+    } else {
+      buckets.push({
+        winner: item,
+        meshIds: new Set(meshId ? [meshId] : []),
+        normNames: new Set(normName ? [normName] : []),
+        os,
+      })
+    }
+  }
+
+  return buckets.map((b) => b.winner)
 }

@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bell,
@@ -344,14 +345,10 @@ export function AssistantPanel({
                   onChange={(e) => setSchedAmount(e.target.value)}
                   className="h-7 w-16 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-foreground/30"
                 />
-                <select
-                  value={schedUnit}
-                  onChange={(e) => setSchedUnit(e.target.value as 'minute' | 'hour')}
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground"
-                >
-                  <option value="minute">分钟后</option>
-                  <option value="hour">小时后</option>
-                </select>
+                <Select value={schedUnit}
+                onChange={(e) => setSchedUnit(e.target.value as 'minute' | 'hour')}
+                className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground"><option value="minute">分钟后</option>
+                <option value="hour">小时后</option></Select>
               </div>
               <input
                 type="text"

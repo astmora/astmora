@@ -814,6 +814,7 @@ mod tests {
             session_kind: SessionKind::Background,
             base_cwd: ws_root.clone(),
             workspace_root: ws_root.clone(),
+            origin_device: None,
         };
         let bg_out = provider
             .execute(
@@ -837,6 +838,7 @@ mod tests {
             session_kind: SessionKind::Main,
             base_cwd: ws_root.clone(),
             workspace_root: ws_root,
+            origin_device: None,
         };
         let main_out = provider
             .execute(
@@ -912,6 +914,7 @@ mod tests {
             session_kind: SessionKind::Fork,
             base_cwd: main_ctx.base_cwd.clone(),
             workspace_root: main_ctx.workspace_root.clone(),
+            origin_device: None,
         };
         let fork_auth = provider
             .execute(

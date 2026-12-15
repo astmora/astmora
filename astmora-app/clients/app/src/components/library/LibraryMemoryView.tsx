@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Code2,
   FileText,
@@ -353,23 +354,15 @@ export function LibraryMemoryView({
               placeholder="scope (user / domain:astmora)"
               className="w-44 rounded-lg border border-border bg-background px-2.5 py-1 text-foreground outline-none"
             />
-            <select
-              value={newKind}
-              onChange={(e) => setNewKind(e.target.value)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="rule">规范 rule</option>
-              <option value="fact">事实 fact</option>
-              <option value="todo">待办 todo</option>
-            </select>
-            <select
-              value={newTier}
-              onChange={(e) => setNewTier(e.target.value)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="hot">Hot 常驻</option>
-              <option value="archive">Archive 归档召回</option>
-            </select>
+            <Select value={newKind}
+            onChange={(e) => setNewKind(e.target.value)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="rule">规范 rule</option>
+            <option value="fact">事实 fact</option>
+            <option value="todo">待办 todo</option></Select>
+            <Select value={newTier}
+            onChange={(e) => setNewTier(e.target.value)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="hot">Hot 常驻</option>
+            <option value="archive">Archive 归档召回</option></Select>
             <input
               value={newTags}
               onChange={(e) => setNewTags(e.target.value)}
@@ -420,18 +413,14 @@ export function LibraryMemoryView({
       {tab === 'records' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-5 py-2 text-xs">
-            <select
-              value={scopeFilter}
-              onChange={(e) => setScopeFilter(e.target.value)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="ALL">全部 Scope</option>
-              {availableScopes.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
+            <Select value={scopeFilter}
+            onChange={(e) => setScopeFilter(e.target.value)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="ALL">全部 Scope</option>
+            {availableScopes.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}</Select>
 
             <div className="flex items-center gap-1">
               {(['ALL', 'rule', 'fact', 'todo'] as const).map((k) => (
@@ -450,15 +439,11 @@ export function LibraryMemoryView({
               ))}
             </div>
 
-            <select
-              value={tierFilter}
-              onChange={(e) => setTierFilter(e.target.value)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="ALL">全部 Tier</option>
-              <option value="hot">Hot 常驻</option>
-              <option value="archive">Archive 归档</option>
-            </select>
+            <Select value={tierFilter}
+            onChange={(e) => setTierFilter(e.target.value)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="ALL">全部 Tier</option>
+            <option value="hot">Hot 常驻</option>
+            <option value="archive">Archive 归档</option></Select>
 
             <button
               type="button"

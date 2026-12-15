@@ -214,6 +214,11 @@ test('hub fixed back brain window stays pinned and hides close X button', () => 
     classifySystemInjectedMessage('[事件 · 执行脑回报汇总]\n以下 1 项待汇报')?.badge,
     '执行脑汇报',
   )
+  const wakeMeta = classifySystemInjectedMessage(
+    '[Scheduled Wake · 一次性定时唤醒 · 2026-12-15 22:22:19 +08:00 · id=sched_729fd7fb78]\n兜底检查任务状态。',
+  )
+  assert.equal(wakeMeta?.badge, '定时任务触发')
+  assert.equal(wakeMeta?.preview, '兜底检查任务状态。')
 
   assert.match(messagesSource, /!isHubMindWindow\(item\) && closing !== item\.id/)
 })

@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -25,7 +26,7 @@ import {
   type CapabilityBlueprint,
 } from '@/api'
 import { AgentPluginSelector } from '@/components/plugins/agent-plugin-selector'
-import { isRemotePeerClient, listClients } from '@/client'
+import { dedupePeerClients, isRemotePeerClient, listClients } from '@/client'
 import {
   Dialog,
   DialogContent,
@@ -500,8 +501,12 @@ export function DeviceEngineSelector({
     enabled: open,
   })
   const peerDevices = useMemo(
-    () => (clientsQuery.data ?? []).filter((item) => isRemotePeerClient(item)),
-    [clientsQuery.data],
+    () =>
+      dedupePeerClients(
+        (clientsQuery.data ?? []).filter((item) => isRemotePeerClient(item)),
+        [deviceId, acpDevice === 'local' ? '' : acpDevice],
+      ),
+    [clientsQuery.data, deviceId, acpDevice],
   )
   const modelsQuery = useQuery({
     queryKey: ['models'],
@@ -556,29 +561,25 @@ export function DeviceEngineSelector({
     <div className="space-y-3">
       <label className="block space-y-1">
         <span className="text-xs font-medium text-foreground">绑定设备（手 · 工作区与命令执行）</span>
-        <select
-          value={deviceId}
-          onChange={(event) => onDeviceIdChange(event.target.value)}
-          className={selectClassName}
-        >
-          <option value="">本机</option>
-          {peerDevices.map((peer) => {
-            const acpCount = peer.acpAgents.filter((a) => a.available).length
-            const suffix = [
-              peer.online ? '在线' : '离线',
-              peer.os ? peer.os : '',
-              acpCount > 0 ? `${acpCount} ACP` : '',
-            ]
-              .filter(Boolean)
-              .join(' · ')
-            return (
-              <option key={peer.id} value={peer.id}>
-                {peer.name || peer.id}
-                {suffix ? ` (${suffix})` : ''}
-              </option>
-            )
-          })}
-        </select>
+        <Select value={deviceId}
+        onChange={(event) => onDeviceIdChange(event.target.value)}
+        className={selectClassName}><option value="">本机</option>
+        {peerDevices.map((peer) => {
+          const acpCount = peer.acpAgents.filter((a) => a.available).length
+          const suffix = [
+            peer.online ? '在线' : '离线',
+            peer.os ? peer.os : '',
+            acpCount > 0 ? `${acpCount} ACP` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+          return (
+            <option key={peer.id} value={peer.id}>
+              {peer.name || peer.id}
+              {suffix ? ` (${suffix})` : ''}
+            </option>
+          )
+        })}</Select>
         {peerDevices.length === 0 && (
           <p className="text-[11px] text-muted-foreground">
             暂无已接入的远程设备；在电脑 B 运行 <span className="font-mono">astmora join</span>{' '}
@@ -648,18 +649,14 @@ export function DeviceEngineSelector({
 
         {engineKind === 'api' ? (
           <div className="space-y-1">
-            <select
-              value={selectedModel}
-              onChange={(event) => onSelectedModelChange(event.target.value)}
-              className={selectClassName}
-            >
-              <option value="">中心默认 API 模型</option>
-              {(modelsQuery.data ?? []).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+            <Select value={selectedModel}
+            onChange={(event) => onSelectedModelChange(event.target.value)}
+            className={selectClassName}><option value="">中心默认 API 模型</option>
+            {(modelsQuery.data ?? []).map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}</Select>
             {deviceId && (
               <p className="text-[11px] text-muted-foreground">
                 对话由主机中心 API 驱动，文件与终端工具自动路由到所选设备全盘执行。
@@ -673,49 +670,41 @@ export function DeviceEngineSelector({
                 <span className="text-[11px] font-medium text-muted-foreground">
                   ACP 算力节点（脑 · 可独立选择）
                 </span>
-                <select
-                  value={acpDevice}
-                  onChange={(event) => onAcpDeviceChange(event.target.value)}
-                  className={selectClassName}
-                >
-                  <option value="">跟随绑定设备（默认）</option>
-                  <option value="local">本机（主机算力）</option>
-                  {peerDevices.map((peer) => {
-                    const acpCount = peer.acpAgents.filter((a) => a.available).length
-                    const suffix = [
-                      peer.online ? '在线' : '离线',
-                      peer.os ? peer.os : '',
-                      acpCount > 0 ? `${acpCount} ACP` : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')
-                    return (
-                      <option key={peer.id} value={peer.id}>
-                        {peer.name || peer.id}
-                        {suffix ? ` (${suffix})` : ''}
-                      </option>
-                    )
-                  })}
-                </select>
+                <Select value={acpDevice}
+                onChange={(event) => onAcpDeviceChange(event.target.value)}
+                className={selectClassName}><option value="">跟随绑定设备（默认）</option>
+                <option value="local">本机（主机算力）</option>
+                {peerDevices.map((peer) => {
+                  const acpCount = peer.acpAgents.filter((a) => a.available).length
+                  const suffix = [
+                    peer.online ? '在线' : '离线',
+                    peer.os ? peer.os : '',
+                    acpCount > 0 ? `${acpCount} ACP` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                  return (
+                    <option key={peer.id} value={peer.id}>
+                      {peer.name || peer.id}
+                      {suffix ? ` (${suffix})` : ''}
+                    </option>
+                  )
+                })}</Select>
               </label>
             )}
             <div className="flex items-center gap-1.5">
-              <select
-                value={selectedAcpAgent}
-                disabled={availableAcps.length === 0}
-                onChange={(event) => onSelectedAcpAgentChange(event.target.value)}
-                className={selectClassName}
-              >
-                {availableAcps.length === 0 ? (
-                  <option value="">该算力节点当前无在线 ACP</option>
-                ) : (
-                  availableAcps.map((acp) => (
-                    <option key={acp.id} value={acp.id}>
-                      {acp.name || acp.id} ({acp.id})
-                    </option>
-                  ))
-                )}
-              </select>
+              <Select value={selectedAcpAgent}
+              disabled={availableAcps.length === 0}
+              onChange={(event) => onSelectedAcpAgentChange(event.target.value)}
+              className={selectClassName}>{availableAcps.length === 0 ? (
+                <option value="">该算力节点当前无在线 ACP</option>
+              ) : (
+                availableAcps.map((acp) => (
+                  <option key={acp.id} value={acp.id}>
+                    {acp.name || acp.id} ({acp.id})
+                  </option>
+                ))
+              )}</Select>
               <button
                 type="button"
                 title="重新探测该算力节点 ACP"
@@ -1155,75 +1144,59 @@ export function AgentCreatorDialog({
               <div className="grid gap-3 border-t border-border px-3 py-3 sm:grid-cols-2">
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-foreground">沟通风格</span>
-                  <select
-                    value={persona}
-                    onChange={(event) => setPersona(event.target.value)}
-                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                  >
-                    {!personaOptions.some((o) => o.id === persona) && (
-                      <option value={persona}>{persona}</option>
-                    )}
-                    {personaOptions.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
+                  <Select value={persona}
+                  onChange={(event) => setPersona(event.target.value)}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{!personaOptions.some((o) => o.id === persona) && (
+                    <option value={persona}>{persona}</option>
+                  )}
+                  {personaOptions.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}</Select>
                 </label>
 
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-foreground">工作方式</span>
-                  <select
-                    value={workflow}
-                    onChange={(event) => setWorkflow(event.target.value)}
-                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                  >
-                    {!workflowOptions.some((o) => o.id === workflow) && (
-                      <option value={workflow}>{workflow}</option>
-                    )}
-                    {workflowOptions.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
+                  <Select value={workflow}
+                  onChange={(event) => setWorkflow(event.target.value)}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{!workflowOptions.some((o) => o.id === workflow) && (
+                    <option value={workflow}>{workflow}</option>
+                  )}
+                  {workflowOptions.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}</Select>
                 </label>
 
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-foreground">唤醒方式</span>
-                  <select
-                    value={trigger}
-                    onChange={(event) => setTrigger(event.target.value)}
-                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                  >
-                    {!triggerOptions.some((o) => o.id === trigger) && (
-                      <option value={trigger}>{trigger}</option>
-                    )}
-                    {triggerOptions.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
+                  <Select value={trigger}
+                  onChange={(event) => setTrigger(event.target.value)}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{!triggerOptions.some((o) => o.id === trigger) && (
+                    <option value={trigger}>{trigger}</option>
+                  )}
+                  {triggerOptions.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}</Select>
                 </label>
 
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-foreground">负责项目目录</span>
-                  <select
-                    value={project}
-                    onChange={(event) => setProject(event.target.value)}
-                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                  >
-                    <option value="__none__">不绑定具体目录</option>
-                    <option value="__auto__">
-                      {id.trim() ? `自动新建：projects/${id.trim()}` : '按标识 ID 自动新建目录'}
+                  <Select value={project}
+                  onChange={(event) => setProject(event.target.value)}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"><option value="__none__">不绑定具体目录</option>
+                  <option value="__auto__">
+                    {id.trim() ? `自动新建：projects/${id.trim()}` : '按标识 ID 自动新建目录'}
+                  </option>
+                  {(projectsQuery.data ?? []).map((item) => (
+                    <option key={item.path} value={item.path}>
+                      {item.name}
                     </option>
-                    {(projectsQuery.data ?? []).map((item) => (
-                      <option key={item.path} value={item.path}>
-                        {item.name}
-                      </option>
-                    ))}
-                  </select>
+                  ))}</Select>
                 </label>
               </div>
             )}

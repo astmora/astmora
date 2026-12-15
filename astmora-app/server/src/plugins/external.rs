@@ -785,6 +785,7 @@ impl ExternalPluginManager {
             scripts: Vec::new(),
             has_skill_doc: false,
             has_remote_service: true,
+            has_native_ui: false,
             has_bundled_ui: false,
             has_managed_runtime: false,
             has_rpc,
@@ -873,6 +874,7 @@ impl ExternalPluginManager {
 
         Some(PluginNavEntry {
             url,
+            ui_module: None,
             html_entry: None,
             bridge_scopes: Vec::new(),
             lan_url,

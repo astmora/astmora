@@ -42,7 +42,10 @@ class WebGlFramePresenter {
   private tex: WebGLTexture
   private uTexelSize: WebGLUniformLocation | null
   private uSharp: WebGLUniformLocation | null
-  private sharpenAmount = 0.28
+  private sharpenAmount = 0.55
+  private lastWidth = 0
+  private lastHeight = 0
+  private hasTexture = false
 
   private constructor(
     gl: WebGL2RenderingContext,
@@ -57,20 +60,23 @@ class WebGlFramePresenter {
     this.tex = tex
     this.uTexelSize = uTexelSize
     this.uSharp = uSharp
-    this.sharpenAmount = sharpen ? 0.28 : 0.0
+    this.sharpenAmount = sharpen ? 0.55 : 0.0
   }
 
   static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean): WebGlFramePresenter | null {
     try {
-      const gl = canvas.getContext('webgl2', {
+      const baseAttrs: WebGLContextAttributes = {
         alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
-        desynchronized: false,
+        desynchronized: true,
         powerPreference: 'high-performance',
-        preserveDrawingBuffer: true,
-      })
+        preserveDrawingBuffer: false,
+      }
+      const gl =
+        canvas.getContext('webgl2', baseAttrs) ||
+        canvas.getContext('webgl2', { ...baseAttrs, desynchronized: false })
       if (!gl) return null
 
       const vsSrc = `#version 300 es
@@ -95,10 +101,13 @@ class WebGlFramePresenter {
             vec3 s = texture(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb;
             vec3 w = texture(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
             vec3 e = texture(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb;
-            vec3 avg = (n + s + w + e) * 0.25;
-            vec3 hi = c - avg;
-            // Clamp overshoot so fine text gets crisp without ringing halos
-            c = clamp(c + clamp(hi, vec3(-0.18), vec3(0.18)) * uSharp * 2.2, 0.0, 1.0);
+            // True 5-tap Contrast-Adaptive Sharpening (CAS): sharpens chroma-softened text edges
+            // while automatically attenuating on already high-contrast borders to prevent ringing.
+            vec3 mn = min(c, min(min(n, s), min(w, e)));
+            vec3 mx = max(c, max(max(n, s), max(w, e)));
+            vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+            vec3 wt = -sqrt(amp) * (uSharp * 0.28);
+            c = clamp((c + (n + s + w + e) * wt) / max(1.0 + 4.0 * wt, vec3(1e-4)), 0.0, 1.0);
           }
           fragColor = vec4(c, 1.0);
         }`
@@ -158,21 +167,51 @@ class WebGlFramePresenter {
   }
 
   setSharpen(enabled: boolean): void {
-    this.sharpenAmount = enabled ? 0.28 : 0.0
+    this.sharpenAmount = enabled ? 0.55 : 0.0
+  }
+
+  private renderBoundTexture(fw: number, fh: number): void {
+    const gl = this.gl
+    gl.viewport(0, 0, fw, fh)
+    gl.useProgram(this.program)
+    if (this.uTexelSize) gl.uniform2f(this.uTexelSize, 1 / Math.max(1, fw), 1 / Math.max(1, fh))
+    if (this.uSharp) gl.uniform1f(this.uSharp, this.sharpenAmount)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
   draw(source: TexImageSource, fw: number, fh: number): boolean {
     const gl = this.gl
     if (gl.isContextLost()) return false
     try {
-      gl.viewport(0, 0, fw, fh)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, this.tex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
-      gl.useProgram(this.program)
-      if (this.uTexelSize) gl.uniform2f(this.uTexelSize, 1 / Math.max(1, fw), 1 / Math.max(1, fh))
-      if (this.uSharp) gl.uniform1f(this.uSharp, this.sharpenAmount)
-      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      if (this.hasTexture && fw === this.lastWidth && fh === this.lastHeight) {
+        try {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source)
+        } catch {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
+        }
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
+      }
+      this.renderBoundTexture(fw, fh)
+      this.lastWidth = fw
+      this.lastHeight = fh
+      this.hasTexture = true
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  redrawLastFrame(): boolean {
+    if (!this.hasTexture || this.lastWidth <= 0 || this.lastHeight <= 0) return false
+    const gl = this.gl
+    if (gl.isContextLost()) return false
+    try {
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, this.tex)
+      this.renderBoundTexture(this.lastWidth, this.lastHeight)
       return true
     } catch {
       return false
@@ -253,10 +292,12 @@ export class WebH264Player {
   private wcWaitingKey = true
   private wcPendingFrame: VideoFrame | null = null
   private wcRafId = 0
+  private wcLastPresentAt = 0
+  private wcLastFps = 60
   private lastIdrReqMs = 0
   private wcAccelMode: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
+  private wcNormalizedCodecTried = false
   private wcDecodedAnyFrame = false
-
   // MSE state
   private mediaSource: MediaSource | null = null
   private mediaSourceUrl: string | null = null
@@ -278,6 +319,7 @@ export class WebH264Player {
   private mseLastFps = 30
   private mseRvfcId = 0
   private mseUsingRvfc = false
+  private avccScratch = { buf: new Uint8Array(65536) }
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -327,6 +369,29 @@ export class WebH264Player {
     return this.backend
   }
 
+  capturePngBlob(): Promise<Blob | null> {
+    if (this.destroyed) return Promise.resolve(null)
+    if (this.backend === 'mse' && this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+      const snapCanvas = document.createElement('canvas')
+      snapCanvas.width = this.video.videoWidth
+      snapCanvas.height = this.video.videoHeight
+      const ctx = snapCanvas.getContext('2d')
+      if (!ctx) return Promise.resolve(null)
+      ctx.drawImage(this.video, 0, 0, snapCanvas.width, snapCanvas.height)
+      return new Promise((resolve) => {
+        snapCanvas.toBlob((blob) => resolve(blob), 'image/png')
+      })
+    }
+    if (this.canvas.width <= 0 || this.canvas.height <= 0) {
+      return Promise.resolve(null)
+    }
+    // Redraw last GPU texture synchronously right before capture since preserveDrawingBuffer=false.
+    this.glPresenter?.redrawLastFrame()
+    return new Promise((resolve) => {
+      this.canvas.toBlob((blob) => resolve(blob), 'image/png')
+    })
+  }
+
   private selectBackend(): void {
     this.teardownWebCodecs()
     this.teardownMse()
@@ -359,7 +424,7 @@ export class WebH264Player {
   ): void {
     if (this.destroyed || this.backend === 'none') return
 
-    const parsed = parseAnnexBAu(annexB)
+    const parsed = parseAnnexBAu(annexB, this.avccScratch)
     const isIdr = isIdrFlag || parsed.hasIdr
 
     let configChanged = false
@@ -398,7 +463,7 @@ export class WebH264Player {
     }
 
     if (this.backend === 'webcodecs') {
-      this.feedWebCodecs(parsed.avccSample, ptsUs, isIdr, configChanged)
+      this.feedWebCodecs(parsed.avccSample, ptsUs, isIdr, configChanged, fps)
     } else if (this.backend === 'mse') {
       this.feedMse(parsed.avccSample, ptsUs, isIdr, configChanged, fps)
     }
@@ -424,6 +489,7 @@ export class WebH264Player {
       if (!this.glPresenter || !this.glPresenter.draw(frame, fw, fh)) {
         this.ctx?.drawImage(frame, 0, 0)
       }
+      this.wcLastPresentAt = performance.now()
       this.wcDecodedAnyFrame = true
       this.callbacks.onFrameDecoded?.(fw, fh, 1)
     } finally {
@@ -445,8 +511,11 @@ export class WebH264Player {
   private effectiveWebCodecsCodec(): string {
     // Some hardware VAAPI encoders emit non-zero High-profile constraint bits (e.g. `avc1.640c2a`)
     // that strict Windows MediaFoundation hardware decoders reject; normalize to `avc1.6400XX`
-    // when retrying in `no-preference` mode.
-    if (this.wcAccelMode === 'no-preference' && /^avc1\.64[0-9a-f]{4}$/i.test(this.codecStr)) {
+    // while retrying hardware decode BEFORE falling back to `no-preference`.
+    if (
+      (this.wcNormalizedCodecTried || this.wcAccelMode === 'no-preference') &&
+      /^avc1\.64[0-9a-f]{4}$/i.test(this.codecStr)
+    ) {
       return `avc1.6400${this.codecStr.slice(-2)}`
     }
     return this.codecStr
@@ -457,8 +526,10 @@ export class WebH264Player {
     ptsUs: number,
     isIdr: boolean,
     configChanged: boolean,
+    fps = 60,
   ): void {
     if (!this.sps || !this.pps) return
+    this.wcLastFps = Math.max(15, Math.min(240, fps || 60))
     const codec = this.effectiveWebCodecsCodec()
     const configKey = `${codec}:${this.wcAccelMode}:${this.width}x${this.height}:${this.sps.length}:${this.pps.length}`
 
@@ -477,8 +548,9 @@ export class WebH264Player {
               frame.close()
               return
             }
-            // Present immediately when no rAF paint is queued (cuts up to 16ms frame latency).
-            if (!this.wcRafId && !this.wcPendingFrame) {
+            // Immediate present after idle gap (>=10ms) for 0ms click/keystroke response;
+            // coalesce rapid intra-VSync decode bursts into single-slot rAF mailbox.
+            if (!this.wcRafId && !this.wcPendingFrame && performance.now() - this.wcLastPresentAt >= 10) {
               this.presentWebCodecsFrame(frame)
               return
             }
@@ -490,7 +562,11 @@ export class WebH264Player {
           },
           error: (err: DOMException) => {
             if (!this.destroyed && !this.wcDecodedAnyFrame && this.wcAccelMode === 'prefer-hardware') {
-              this.wcAccelMode = 'no-preference'
+              if (!this.wcNormalizedCodecTried && /^avc1\.64(?!00)[0-9a-f]{4}$/i.test(this.codecStr)) {
+                this.wcNormalizedCodecTried = true
+              } else {
+                this.wcAccelMode = 'no-preference'
+              }
               this.teardownWebCodecs()
               if (this.lastIdrAu) {
                 const snap = this.lastIdrAu
@@ -542,8 +618,10 @@ export class WebH264Player {
 
     if (!this.wcDecoder || this.wcDecoder.state !== 'configured') return
 
-    // Keep decoder queue tight (<=8 frames, ~133ms at 60fps) so live interaction stays snappy.
-    if (this.wcDecoder.decodeQueueSize > 8 || (isIdr && this.wcDecoder.decodeQueueSize > 5)) {
+    // Tolerate normal GPU-IPC bursts (up to ~100ms) on P-frames so brief browser GC/render hiccups
+    // don't nuke the decoder and trigger a 200ms WAN IDR freeze; flush immediately when an IDR arrives.
+    const maxDeltaQueue = Math.max(6, Math.ceil(this.wcLastFps / 10))
+    if (this.wcDecoder.decodeQueueSize > maxDeltaQueue || (isIdr && this.wcDecoder.decodeQueueSize > 2)) {
       try {
         const avcC = buildAvcCRecord(this.sps, this.pps)
         this.wcDecoder.reset()
@@ -766,7 +844,7 @@ export class WebH264Player {
       }
     }
 
-    if (this.mseQueue.length > 12) {
+    if (this.mseQueue.length > 4) {
       this.mseQueue = []
       this.mseQueuedFrames = 0
       this.mseWaitingKey = true
@@ -910,17 +988,15 @@ export class WebH264Player {
           }
         })
     }
-    // Never seek on non-IDR frames unless badly behind (>0.8s), because Chrome resets the
-    // decoder back to the prior keyframe. Smooth playbackRate keeps glass-to-glass latency tight.
-    const seekMargin = Math.max(0.008, 0.5 / this.mseLastFps)
-    if (lag < -0.05 || (justAppendedIdr && lag > 0.035)) {
+    const seekMargin = Math.max(0.006, 0.45 / this.mseLastFps)
+    if (lag < -0.05 || (justAppendedIdr && lag > 0.025)) {
       try {
         v.currentTime = Math.max(0, end - seekMargin)
         v.playbackRate = 1.0
       } catch {
         // Ignore seek errors.
       }
-    } else if (lag > 0.8) {
+    } else if (lag > 0.30) {
       this.requestIdrThrottled()
       try {
         v.currentTime = Math.max(0, end - seekMargin)
@@ -928,18 +1004,12 @@ export class WebH264Player {
       } catch {
         // Ignore seek errors.
       }
-    } else if (lag > 0.25) {
-      // Do NOT spam IDR requests on moderate jitter (large 20Mbps IDRs worsen Relay/WAN lag);
-      // smooth playbackRate catches up cleanly without freezing the decoder.
-      v.playbackRate = 2.0
-    } else if (lag > 0.14) {
-      v.playbackRate = 1.8
-    } else if (lag > 0.08) {
-      v.playbackRate = 1.35
-    } else if (lag > 0.04) {
-      v.playbackRate = 1.15
-    } else if (lag > 0.02) {
-      v.playbackRate = 1.05
+    } else if (lag > 0.16) {
+      v.playbackRate = 1.5
+    } else if (lag > 0.09) {
+      v.playbackRate = 1.18
+    } else if (lag > 0.045) {
+      v.playbackRate = 1.06
     } else if (v.playbackRate !== 1.0) {
       v.playbackRate = 1.0
     }
@@ -950,7 +1020,7 @@ export class WebH264Player {
     this.mseSyncTimer = window.setInterval(() => {
       if (this.destroyed || this.backend !== 'mse' || document.hidden) return
       this.syncMseLiveEdge(false)
-    }, 35)
+    }, 16)
   }
 
   ensurePlaying(): void {

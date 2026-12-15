@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bot, Loader2, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -368,18 +369,14 @@ export function GroupAgentConfigDialog({
 
               {members.length > 0 && (
                 <div className="flex gap-1.5">
-                  <select
-                    value={selectedMemberNodeId}
-                    onChange={(e) => setSelectedMemberNodeId(e.target.value)}
-                    className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"
-                  >
-                    <option value="">选择指定人类成员/设备…</option>
-                    {members.map((m) => (
-                      <option key={m.node_id} value={m.node_id}>
-                        {m.device_name || m.node_id.slice(0, 12)}
-                      </option>
-                    ))}
-                  </select>
+                  <Select value={selectedMemberNodeId}
+                  onChange={(e) => setSelectedMemberNodeId(e.target.value)}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"><option value="">选择指定人类成员/设备…</option>
+                  {members.map((m) => (
+                    <option key={m.node_id} value={m.node_id}>
+                      {m.device_name || m.node_id.slice(0, 12)}
+                    </option>
+                  ))}</Select>
                   <button
                     type="button"
                     disabled={!selectedMemberNodeId}
@@ -402,21 +399,17 @@ export function GroupAgentConfigDialog({
 
               {otherAgents.length > 0 && (
                 <div className="flex gap-1.5">
-                  <select
-                    value={selectedAgentKey}
-                    onChange={(e) => setSelectedAgentKey(e.target.value)}
-                    className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"
-                  >
-                    <option value="">选择订阅其他智能体…</option>
-                    {otherAgents.map((a) => {
-                      const k = `${a.node_id}:::${a.agent_id}`
-                      return (
-                        <option key={k} value={k}>
-                          {a.nickname?.trim() || a.agent_name || a.agent_id} ({a.device_name})
-                        </option>
-                      )
-                    })}
-                  </select>
+                  <Select value={selectedAgentKey}
+                  onChange={(e) => setSelectedAgentKey(e.target.value)}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none"><option value="">选择订阅其他智能体…</option>
+                  {otherAgents.map((a) => {
+                    const k = `${a.node_id}:::${a.agent_id}`
+                    return (
+                      <option key={k} value={k}>
+                        {a.nickname?.trim() || a.agent_name || a.agent_id} ({a.device_name})
+                      </option>
+                    )
+                  })}</Select>
                   <button
                     type="button"
                     disabled={!selectedAgentKey}

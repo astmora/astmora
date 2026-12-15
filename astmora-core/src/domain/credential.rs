@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS credential_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_cred_audit_cred ON credential_audit_logs (credential_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cred_audit_created ON credential_audit_logs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS credential_tombstones (
+    id          TEXT PRIMARY KEY,
+    deleted_at  TEXT NOT NULL
+);
 "#;
 
 const VAULT_AAD_PREFIX: &str = "astmora-cred-v1:";
@@ -744,6 +749,67 @@ impl VaultKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CredentialSyncRecord {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub public_fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auth_spec: CredentialAuthSpec,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default = "default_enabled_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSyncMergeStats {
+    pub applied: usize,
+    pub skipped: usize,
+    pub deleted: usize,
+}
+
+fn cmp_sync_ts(a: &str, b: &str) -> std::cmp::Ordering {
+    match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
+        (Ok(da), Ok(db)) => da.cmp(&db),
+        _ => a.cmp(b),
+    }
+}
+
 /// Encrypted SQLite-backed Credential Vault shared across `Runtime`, HTTP API, MCP, and CLI.
 #[derive(Clone)]
 pub struct CredentialStore {
@@ -1017,6 +1083,11 @@ impl CredentialStore {
                 ],
             )
             .map_err(|e| DomainError::Storage(format!("upsert credential '{id}': {e}")))?;
+            conn.execute(
+                "DELETE FROM credential_tombstones WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| DomainError::Storage(format!("clear credential tombstone '{id}': {e}")))?;
         }
 
         self.get_view(&id)?
@@ -1271,11 +1342,289 @@ impl CredentialStore {
 
     pub fn delete(&self, id: &str) -> Result<bool, DomainError> {
         validate_id(id)?;
+        let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let affected = conn
             .execute("DELETE FROM credentials WHERE id = ?1", params![id])
             .map_err(|e| DomainError::Storage(format!("delete credential '{id}': {e}")))?;
+        if affected > 0 {
+            let _ = conn.execute(
+                "INSERT INTO credential_tombstones (id, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![id, now],
+            );
+        }
         Ok(affected > 0)
+    }
+
+    /// Exports encrypted-at-rest credentials (decrypted only across an authenticated E2E P2P sync boundary)
+    /// plus deletion tombstones updated at or after `since` (RFC3339).
+    pub fn export_sync_records(
+        &self,
+        since: Option<&str>,
+    ) -> Result<Vec<CredentialSyncRecord>, DomainError> {
+        let clean_since = since.map(str::trim).filter(|s| !s.is_empty());
+        let ids: Vec<String> = {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = clean_since {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM credentials WHERE updated_at >= ?1 ORDER BY updated_at ASC")
+                    .map_err(|e| DomainError::Storage(format!("query credential sync ids: {e}")))?;
+                let rows = stmt
+                    .query_map(params![ts], |r| r.get::<_, String>(0))
+                    .map_err(|e| DomainError::Storage(format!("map credential sync ids: {e}")))?;
+                rows.filter_map(Result::ok).collect()
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM credentials ORDER BY updated_at ASC")
+                    .map_err(|e| DomainError::Storage(format!("query all credential sync ids: {e}")))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| DomainError::Storage(format!("map all credential sync ids: {e}")))?;
+                rows.filter_map(Result::ok).collect()
+            }
+        };
+
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(resolved) = self.resolve_raw(&id)? {
+                let v = resolved.view;
+                out.push(CredentialSyncRecord {
+                    id: v.id,
+                    name: v.name,
+                    kind: v.kind.as_str().to_owned(),
+                    system: v.system,
+                    base_url: v.base_url,
+                    allowed_hosts: v.allowed_hosts,
+                    tags: v.tags,
+                    description: v.description,
+                    scope: v.scope.as_key(),
+                    public_fields: v.public_fields,
+                    env_mapping: v.env_mapping,
+                    auth_spec: v.auth_spec,
+                    secrets: resolved.secrets,
+                    require_approval: v.require_approval,
+                    enabled: v.enabled,
+                    expires_at: v.expires_at.map(|dt| dt.to_rfc3339()),
+                    created_by: v.created_by,
+                    created_at: v.created_at.to_rfc3339(),
+                    updated_at: v.updated_at.to_rfc3339(),
+                    deleted_at: None,
+                });
+            }
+        }
+
+        let tombstones: Vec<(String, String)> = {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = clean_since {
+                let mut stmt = conn
+                    .prepare("SELECT id, deleted_at FROM credential_tombstones WHERE deleted_at >= ?1")
+                    .map_err(|e| DomainError::Storage(format!("query credential tombstones: {e}")))?;
+                let rows = stmt
+                    .query_map(params![ts], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| DomainError::Storage(format!("map credential tombstones: {e}")))?;
+                rows.filter_map(Result::ok).collect()
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT id, deleted_at FROM credential_tombstones")
+                    .map_err(|e| DomainError::Storage(format!("query all credential tombstones: {e}")))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| DomainError::Storage(format!("map all credential tombstones: {e}")))?;
+                rows.filter_map(Result::ok).collect()
+            }
+        };
+
+        for (id, deleted_at) in tombstones {
+            out.push(CredentialSyncRecord {
+                id,
+                name: String::new(),
+                kind: "custom".to_owned(),
+                system: String::new(),
+                base_url: String::new(),
+                allowed_hosts: Vec::new(),
+                tags: Vec::new(),
+                description: String::new(),
+                scope: "global".to_owned(),
+                public_fields: BTreeMap::new(),
+                env_mapping: BTreeMap::new(),
+                auth_spec: CredentialAuthSpec::default(),
+                secrets: BTreeMap::new(),
+                require_approval: false,
+                enabled: false,
+                expires_at: None,
+                created_by: "sync".to_owned(),
+                created_at: deleted_at.clone(),
+                updated_at: deleted_at.clone(),
+                deleted_at: Some(deleted_at),
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// Merges remote credentials & tombstones using LWW (`updated_at` / `deleted_at`),
+    /// re-encrypting every secret under this node's local AES-256-GCM Vault master key.
+    pub fn merge_sync_records(
+        &self,
+        incoming: &[CredentialSyncRecord],
+    ) -> Result<CredentialSyncMergeStats, DomainError> {
+        let mut stats = CredentialSyncMergeStats::default();
+        if incoming.is_empty() {
+            return Ok(stats);
+        }
+
+        let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in incoming {
+            if validate_id(&rec.id).is_err() {
+                stats.skipped += 1;
+                continue;
+            }
+            let incoming_ts = rec.deleted_at.as_deref().unwrap_or(&rec.updated_at);
+            if incoming_ts.trim().is_empty() {
+                stats.skipped += 1;
+                continue;
+            }
+
+            let live_ts: Option<String> = conn
+                .query_row(
+                    "SELECT updated_at FROM credentials WHERE id = ?1",
+                    params![rec.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| DomainError::Storage(format!("check credential ts '{}': {e}", rec.id)))?;
+            let tomb_ts: Option<String> = conn
+                .query_row(
+                    "SELECT deleted_at FROM credential_tombstones WHERE id = ?1",
+                    params![rec.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| DomainError::Storage(format!("check tombstone ts '{}': {e}", rec.id)))?;
+
+            let (local_ts, local_is_deleted) = match (live_ts, tomb_ts) {
+                (Some(l), Some(t)) => {
+                    if cmp_sync_ts(&t, &l) != std::cmp::Ordering::Less {
+                        (Some(t), true)
+                    } else {
+                        (Some(l), false)
+                    }
+                }
+                (Some(l), None) => (Some(l), false),
+                (None, Some(t)) => (Some(t), true),
+                (None, None) => (None, false),
+            };
+
+            let should_apply = match local_ts {
+                None => true,
+                Some(ref lts) => match cmp_sync_ts(incoming_ts, lts) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => rec.deleted_at.is_some() && !local_is_deleted,
+                },
+            };
+
+            if !should_apply {
+                stats.skipped += 1;
+                continue;
+            }
+
+            if let Some(ref del_ts) = rec.deleted_at {
+                conn.execute("DELETE FROM credentials WHERE id = ?1", params![rec.id])
+                    .map_err(|e| DomainError::Storage(format!("sync delete credential '{}': {e}", rec.id)))?;
+                conn.execute(
+                    "INSERT INTO credential_tombstones (id, deleted_at) VALUES (?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                    params![rec.id, del_ts],
+                )
+                .map_err(|e| DomainError::Storage(format!("sync upsert tombstone '{}': {e}", rec.id)))?;
+                stats.deleted += 1;
+                continue;
+            }
+
+            let kind = CredentialKind::parse(&rec.kind).unwrap_or(CredentialKind::Custom);
+            let scope = CredentialScope::parse(&rec.scope).unwrap_or(CredentialScope::Global);
+            let field_keys: Vec<String> = rec.secrets.keys().cloned().collect();
+            let (ciphertext, nonce) = self.key.encrypt(&rec.id, &rec.secrets)?;
+            let allowed_hosts_json = serde_json::to_string(&normalize_host_list(rec.allowed_hosts.clone()))?;
+            let tags_json = serde_json::to_string(&normalize_string_list(rec.tags.clone()))?;
+            let public_fields_json = serde_json::to_string(&rec.public_fields)?;
+            let field_keys_json = serde_json::to_string(&field_keys)?;
+            let env_mapping_json = serde_json::to_string(&rec.env_mapping)?;
+            let auth_spec_json = serde_json::to_string(&rec.auth_spec)?;
+            let name = if rec.name.trim().is_empty() {
+                rec.id.clone()
+            } else {
+                rec.name.trim().to_owned()
+            };
+            let created_at = if rec.created_at.trim().is_empty() {
+                rec.updated_at.clone()
+            } else {
+                rec.created_at.clone()
+            };
+
+            conn.execute(
+                "INSERT INTO credentials (
+                    id, name, kind, system, base_url, allowed_hosts_json, tags_json, description,
+                    scope, public_fields_json, field_keys_json, env_mapping_json, auth_spec_json,
+                    secrets_ciphertext, secrets_nonce, key_version, require_approval, enabled,
+                    expires_at, created_by, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, 1, ?16, ?17,
+                    ?18, ?19, ?20, ?21
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    kind = excluded.kind,
+                    system = excluded.system,
+                    base_url = excluded.base_url,
+                    allowed_hosts_json = excluded.allowed_hosts_json,
+                    tags_json = excluded.tags_json,
+                    description = excluded.description,
+                    scope = excluded.scope,
+                    public_fields_json = excluded.public_fields_json,
+                    field_keys_json = excluded.field_keys_json,
+                    env_mapping_json = excluded.env_mapping_json,
+                    auth_spec_json = excluded.auth_spec_json,
+                    secrets_ciphertext = excluded.secrets_ciphertext,
+                    secrets_nonce = excluded.secrets_nonce,
+                    key_version = excluded.key_version,
+                    require_approval = excluded.require_approval,
+                    enabled = excluded.enabled,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at",
+                params![
+                    rec.id,
+                    name,
+                    kind.as_str(),
+                    rec.system.trim().to_ascii_lowercase(),
+                    rec.base_url.trim(),
+                    allowed_hosts_json,
+                    tags_json,
+                    rec.description.trim(),
+                    scope.as_key(),
+                    public_fields_json,
+                    field_keys_json,
+                    env_mapping_json,
+                    auth_spec_json,
+                    ciphertext,
+                    nonce,
+                    if rec.require_approval { 1 } else { 0 },
+                    if rec.enabled { 1 } else { 0 },
+                    rec.expires_at,
+                    if rec.created_by.trim().is_empty() { "sync" } else { rec.created_by.trim() },
+                    created_at,
+                    rec.updated_at,
+                ],
+            )
+            .map_err(|e| DomainError::Storage(format!("sync upsert credential '{}': {e}", rec.id)))?;
+            let _ = conn.execute("DELETE FROM credential_tombstones WHERE id = ?1", params![rec.id]);
+            stats.applied += 1;
+        }
+        Ok(stats)
     }
 
     /// Increment usage counter + `last_used_at` and record an audit log entry.
@@ -1976,5 +2325,54 @@ mod tests {
             .resolve_for_agent("plugin-demo", &mounted, true)
             .unwrap();
         assert_eq!(resolved.field("access_token"), Some("tok_plugin_demo_999"));
+    }
+
+    #[test]
+    fn bidirectional_vault_sync_reencrypts_and_propagates_tombstones() {
+        let host_a = CredentialStore::open_in_memory().unwrap();
+        let client_b = CredentialStore::open_in_memory().unwrap();
+
+        host_a
+            .upsert(UpsertCredentialRequest {
+                id: "es-xmy-es".into(),
+                name: Some("xmy-es".into()),
+                kind: Some(CredentialKind::BasicAuth),
+                system: Some("elasticsearch".into()),
+                base_url: Some("http://es.example.com:9200".into()),
+                public_fields: Some(BTreeMap::from([("username".into(), "n-test-78s".into())])),
+                secrets: Some(BTreeMap::from([("password".into(), "es-secret-1".into())])),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Sync A -> B (different local Vault master keys!)
+        let exported_a = host_a.export_sync_records(None).unwrap();
+        let merged_on_b = client_b.merge_sync_records(&exported_a).unwrap();
+        assert_eq!(merged_on_b.applied, 1);
+        let b_resolved = client_b.resolve_raw("es-xmy-es").unwrap().unwrap();
+        assert_eq!(b_resolved.secrets.get("password").map(String::as_str), Some("es-secret-1"));
+
+        // Edit on B, sync B -> A
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        client_b
+            .upsert(UpsertCredentialRequest {
+                id: "es-xmy-es".into(),
+                secrets: Some(BTreeMap::from([("password".into(), "es-secret-2".into())])),
+                ..Default::default()
+            })
+            .unwrap();
+        let exported_b = client_b.export_sync_records(None).unwrap();
+        let merged_on_a = host_a.merge_sync_records(&exported_b).unwrap();
+        assert_eq!(merged_on_a.applied, 1);
+        let a_resolved = host_a.resolve_raw("es-xmy-es").unwrap().unwrap();
+        assert_eq!(a_resolved.secrets.get("password").map(String::as_str), Some("es-secret-2"));
+
+        // Delete on A -> tombstone propagates to B
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(host_a.delete("es-xmy-es").unwrap());
+        let exported_a_del = host_a.export_sync_records(None).unwrap();
+        let merged_del_b = client_b.merge_sync_records(&exported_a_del).unwrap();
+        assert_eq!(merged_del_b.deleted, 1);
+        assert!(client_b.get_view("es-xmy-es").unwrap().is_none());
     }
 }

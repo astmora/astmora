@@ -1,12 +1,15 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::domain::{CredentialFilter, CredentialKind, UpsertCredentialRequest};
+use crate::{
+    domain::{CredentialFilter, CredentialKind, UpsertCredentialRequest},
+    plugins::PluginRegistry,
+};
 
 use super::{ApiError, AppState};
 
@@ -103,6 +106,7 @@ pub async fn get_credential(
 
 pub async fn create_credential(
     State(state): State<AppState>,
+    registry: Option<Extension<PluginRegistry>>,
     Json(mut body): Json<UpsertCredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if body
@@ -125,6 +129,9 @@ pub async fn create_credential(
         &format!("saved via Web UI ({} secret fields)", view.field_keys.len()),
         false,
     );
+    if let Some(Extension(reg)) = registry {
+        reg.notify_local_data_changed();
+    }
     Ok(Json(json!({
         "ok": true,
         "credential": view,
@@ -133,6 +140,7 @@ pub async fn create_credential(
 
 pub async fn update_credential(
     State(state): State<AppState>,
+    registry: Option<Extension<PluginRegistry>>,
     Path(id): Path<String>,
     Json(mut body): Json<UpsertCredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
@@ -160,6 +168,9 @@ pub async fn update_credential(
         ),
         false,
     );
+    if let Some(Extension(reg)) = registry {
+        reg.notify_local_data_changed();
+    }
     Ok(Json(json!({
         "ok": true,
         "credential": view,
@@ -168,6 +179,7 @@ pub async fn update_credential(
 
 pub async fn delete_credential(
     State(state): State<AppState>,
+    registry: Option<Extension<PluginRegistry>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let deleted = state.runtime.credentials().delete(&id)?;
@@ -187,6 +199,9 @@ pub async fn delete_credential(
         "deleted via Web UI",
         false,
     );
+    if let Some(Extension(reg)) = registry {
+        reg.notify_local_data_changed();
+    }
     Ok(Json(json!({
         "ok": true,
         "deleted": id,

@@ -473,6 +473,14 @@ export function RemoteControlScreen() {
                   <span className="rounded-full border border-brand/25 bg-brand/10 px-2 py-0.5 font-mono text-[10px] text-brand dark:text-brand-bright">
                     {streamMeta?.screenWidth ?? 0}×{streamMeta?.screenHeight ?? 0} ·{' '}
                     {streamStats.fps > 0 ? `${streamStats.fps} FPS` : '静止省流'}
+                    {streamStats.path === 'direct'
+                      ? ' · 直连'
+                      : streamStats.path === 'relay'
+                        ? ' · 中继'
+                        : streamStats.path === 'local'
+                          ? ' · 本机'
+                          : ''}
+                    {typeof streamStats.rttMs === 'number' ? ` ${streamStats.rttMs}ms` : ''}
                   </span>
                 )}
               </div>
@@ -531,7 +539,7 @@ export function RemoteControlScreen() {
                 displayId={0}
                 fps={60}
                 quality={78}
-                bitrateMbps={16}
+                bitrateMbps={8}
                 interactive
                 active
                 compact={false}

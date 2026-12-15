@@ -7,7 +7,8 @@ use std::{
 };
 
 use astmora_mesh::{
-    start_exit_stack_with_raw_fd, EndpointId, ExitProxyRouter, ExitStackOptions, MeshNode, TunError,
+    start_exit_stack_with_raw_fd, EndpointId, ExitProxyRouter, ExitStackOptions, MeshNode,
+    TrafficCounters, TunError,
 };
 
 pub use astmora_mesh::exit_stack::{
@@ -23,6 +24,7 @@ pub unsafe fn start_vpn_stack_with_raw_fd(
     interface_name: String,
     mtu: u16,
     initial_peers: &[(EndpointId, Ipv4Addr)],
+    traffic_counters: Option<Arc<TrafficCounters>>,
 ) -> Result<VpnStackHandle, TunError> {
     start_exit_stack_with_raw_fd(
         node,
@@ -32,6 +34,9 @@ pub unsafe fn start_vpn_stack_with_raw_fd(
         interface_name,
         mtu,
         initial_peers,
-        ExitStackOptions::default(),
+        ExitStackOptions {
+            bypass_socket_mark: None,
+            traffic_counters,
+        },
     )
 }

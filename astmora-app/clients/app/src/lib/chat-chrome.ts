@@ -209,7 +209,13 @@ const SYSTEM_INJECTED_RULES: ReadonlyArray<{ prefixes: readonly string[]; badge:
   { prefixes: ['[Escalation from '], badge: '专家上报协商' },
   { prefixes: ['[Collab message from '], badge: '协作消息' },
   {
-    prefixes: ['[Scheduled Task]', '[Scheduled Reminder]', '[定时任务]', '[Schedule Triggered]'],
+    prefixes: [
+      '[Scheduled Wake',
+      '[Scheduled Task]',
+      '[Scheduled Reminder]',
+      '[定时任务]',
+      '[Schedule Triggered]',
+    ],
     badge: '定时任务触发',
   },
   { prefixes: ['[Soul Takeover '], badge: '重启接管恢复' },

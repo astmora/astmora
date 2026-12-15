@@ -1464,6 +1464,41 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Remove specific entries by `seq` from a hot session (and `acp_pending_sync_seqs`)
+    /// without resetting the live ACP session state. Used when rolling back an unanswered
+    /// system-injected prompt (e.g. a timed-out main-event digest) prior to retry.
+    pub async fn remove_entries_by_seq(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        seqs: &[i64],
+    ) -> Result<usize, DomainError> {
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        let before = session.entries.len();
+        session.entries.retain(|e| !seqs.contains(&e.seq));
+        let removed = before.saturating_sub(session.entries.len());
+        let pending_before = session.acp_pending_sync_seqs.len();
+        session
+            .acp_pending_sync_seqs
+            .retain(|seq| !seqs.contains(seq));
+        if removed > 0 || session.acp_pending_sync_seqs.len() != pending_before {
+            session.updated_at = Utc::now();
+            atomic_write_json(&path, &session)?;
+        }
+        Ok(removed)
+    }
+
     /// Atomically apply an asynchronous hub compact patch strictly to `seq <= watermark_seq`,
     /// preserving every newer entry appended while compaction was running in parallel.
     pub async fn apply_compact_patch(

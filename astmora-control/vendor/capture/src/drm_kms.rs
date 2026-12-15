@@ -188,7 +188,8 @@ pub struct DrmKmsCapture {
     clock: Arc<Clock>,
     fps: u32,
     frame_id: u64,
-    nv12: Vec<u8>,
+    nv12_ring: [Arc<Vec<u8>>; 2],
+    nv12_active: usize,
     width: usize,
     height: usize,
     display_name: String,
@@ -274,12 +275,17 @@ impl DrmKmsCapture {
             std::thread::sleep(Duration::from_millis(150));
         };
 
+        let init_len = width * height * 3 / 2;
         let mut cap = Self {
             ctx,
             clock,
             fps: fps.max(1),
             frame_id: 0,
-            nv12: vec![0u8; width * height * 3 / 2],
+            nv12_ring: [
+                Arc::new(vec![0u8; init_len]),
+                Arc::new(vec![0u8; init_len]),
+            ],
+            nv12_active: 0,
             width,
             height,
             display_name: if chosen_name.is_empty() {
@@ -303,6 +309,9 @@ impl DrmKmsCapture {
     pub fn set_cursor_capture(&mut self, enabled: bool) {
         self.capture_cursor = enabled;
     }
+    pub fn is_cursor_hidden(&self) -> bool {
+        !self.capture_cursor
+    }
 
     pub fn set_fps(&mut self, fps: u32) {
         self.fps = fps.max(1);
@@ -313,9 +322,11 @@ impl DrmKmsCapture {
     }
 
     fn capture_once_with_errno(&mut self) -> std::result::Result<(), (i32, anyhow::Error)> {
+        self.nv12_active ^= 1;
+        let nv12 = Arc::make_mut(&mut self.nv12_ring[self.nv12_active]);
         let need = self.width * self.height * 3 / 2;
-        if self.nv12.len() < need {
-            self.nv12.resize(need, 0);
+        if nv12.len() < need {
+            nv12.resize(need, 0);
         }
         let mut out_w: c_int = 0;
         let mut out_h: c_int = 0;
@@ -323,8 +334,8 @@ impl DrmKmsCapture {
         let rc = unsafe {
             mlc_drm_capture_nv12(
                 self.ctx,
-                self.nv12.as_mut_ptr(),
-                self.nv12.len(),
+                nv12.as_mut_ptr(),
+                nv12.len(),
                 &mut out_w,
                 &mut out_h,
                 c_int::from(self.capture_cursor),
@@ -335,12 +346,12 @@ impl DrmKmsCapture {
             if err == libc::ENOBUFS && out_w >= 2 && out_h >= 2 {
                 let next_w = out_w as usize;
                 let next_h = out_h as usize;
-                self.nv12.resize(next_w * next_h * 3 / 2, 0);
+                nv12.resize(next_w * next_h * 3 / 2, 0);
                 let rc2 = unsafe {
                     mlc_drm_capture_nv12(
                         self.ctx,
-                        self.nv12.as_mut_ptr(),
-                        self.nv12.len(),
+                        nv12.as_mut_ptr(),
+                        nv12.len(),
                         &mut out_w,
                         &mut out_h,
                         c_int::from(self.capture_cursor),
@@ -350,7 +361,7 @@ impl DrmKmsCapture {
                 if rc2 == 0 {
                     self.width = out_w as usize;
                     self.height = out_h as usize;
-                    self.nv12.truncate(self.width * self.height * 3 / 2);
+                    nv12.truncate(self.width * self.height * 3 / 2);
                     self.has_frame = true;
                     self.dpms_recover_since = None;
                     return Ok(());
@@ -363,8 +374,8 @@ impl DrmKmsCapture {
             self.width = out_w as usize;
             self.height = out_h as usize;
             let exact = self.width * self.height * 3 / 2;
-            if self.nv12.len() != exact {
-                self.nv12.truncate(exact);
+            if nv12.len() != exact {
+                nv12.truncate(exact);
             }
         }
         self.has_frame = true;
@@ -402,7 +413,7 @@ impl FrameSource for DrmKmsCapture {
         self.frame_id += 1;
         Some((
             GpuFrame::CpuNv12(CpuNv12 {
-                data: Arc::new(self.nv12.clone()),
+                data: Arc::clone(&self.nv12_ring[self.nv12_active]),
                 width: self.width as u16,
                 height: self.height as u16,
             }),

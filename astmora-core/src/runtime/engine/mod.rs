@@ -46,7 +46,7 @@ use crate::runtime::{
         ExtensionRegistry, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionRequest,
         MemoryProvider, MemoryScopeContext, PreTurnRecallRequest, RemoteAcpExecutor,
         RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
-        ToolProvider,
+        ToolProvider, TurnOriginDevice,
     },
     fork::ForkRegistry,
     hooks::{ProjectHookRunner, PROJECT_HOOKS_EXTENSION_ID},
@@ -196,6 +196,7 @@ pub struct Runtime {
     session_board_digests: Arc<Mutex<HashMap<SessionKey, SessionBoardDigestState>>>,
     session_hot_memory_snapshots: Arc<Mutex<HashMap<SessionKey, SessionHotMemorySnapshot>>>,
     last_turn_recalled_memories: SessionRecalledMemoryMap,
+    session_origin_devices: Arc<Mutex<HashMap<SessionKey, TurnOriginDevice>>>,
     steering_queues: Arc<Mutex<HashMap<SessionKey, VecDeque<SteeringMessage>>>>,
     board_context_mode_override: Arc<RwLock<Option<crate::runtime::board_ops::BoardContextMode>>>,
     runtime_mode: Arc<RwLock<RuntimeMode>>,
@@ -341,6 +342,7 @@ impl Runtime {
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
             last_turn_recalled_memories: Arc::new(Mutex::new(HashMap::new())),
+            session_origin_devices: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
             runtime_mode,
@@ -455,6 +457,7 @@ impl Runtime {
             session_board_digests: Arc::new(Mutex::new(HashMap::new())),
             session_hot_memory_snapshots: Arc::new(Mutex::new(HashMap::new())),
             last_turn_recalled_memories: Arc::new(Mutex::new(HashMap::new())),
+            session_origin_devices: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
             runtime_mode,
@@ -477,6 +480,49 @@ impl Runtime {
             .read()
             .map(|g| *g)
             .unwrap_or(RuntimeMode::Standalone)
+    }
+
+    /// Record (or clear) the originating client device for an interactive session so tools
+    /// default to acting on the computer/phone where the user sent the latest message.
+    pub fn set_session_origin_device(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        origin: Option<TurnOriginDevice>,
+    ) {
+        let key = (agent_id.to_owned(), session_id.to_owned());
+        let mut guard = self
+            .session_origin_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match origin {
+            Some(dev) if !dev.device_id.trim().is_empty() => {
+                guard.insert(key, dev);
+            }
+            _ => {
+                guard.remove(&key);
+            }
+        }
+    }
+
+    pub fn get_session_origin_device(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Option<TurnOriginDevice> {
+        let key = (agent_id.to_owned(), session_id.to_owned());
+        let guard = self
+            .session_origin_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).cloned()
+    }
+
+    /// Shared handle to per-session origin device store (safe for hooks without Arc cycles).
+    pub fn session_origin_device_store(
+        &self,
+    ) -> Arc<Mutex<HashMap<(String, String), TurnOriginDevice>>> {
+        Arc::clone(&self.session_origin_devices)
     }
 
     pub fn set_runtime_mode(&self, mode: RuntimeMode) {

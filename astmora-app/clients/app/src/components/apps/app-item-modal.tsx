@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery } from '@tanstack/react-query'
 import {
   AppWindow,
@@ -324,17 +325,13 @@ export function AppItemModal({
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-medium text-foreground/90">所属分组</label>
-              <select
-                value={groupId}
-                onChange={(e) => setGroupId(e.target.value)}
-                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70"
-              >
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}
-                  </option>
-                ))}
-              </select>
+              <Select value={groupId}
+              onChange={(e) => setGroupId(e.target.value)}
+              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70">{groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}</Select>
             </div>
           </div>
 
@@ -485,23 +482,19 @@ export function AppItemModal({
           {kind === 'agent' && (
             <div className="space-y-2 rounded-lg border border-border/75 bg-muted/20 p-3">
               <label className="text-[12px] font-medium text-foreground/90">选择目标智能体 *</label>
-              <select
-                value={target}
-                onChange={(e) => {
-                  const id = e.target.value
-                  setTarget(id)
-                  const matched = agents.find((a) => a.id === id)
-                  if (matched && !title) setTitle(displayName(matched))
-                }}
-                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70"
-              >
-                <option value="">请选择一个智能体…</option>
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {displayName(a)} ({a.id})
-                  </option>
-                ))}
-              </select>
+              <Select value={target}
+              onChange={(e) => {
+                const id = e.target.value
+                setTarget(id)
+                const matched = agents.find((a) => a.id === id)
+                if (matched && !title) setTitle(displayName(matched))
+              }}
+              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-[13px] text-foreground outline-none dark:bg-input/70"><option value="">请选择一个智能体…</option>
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {displayName(a)} ({a.id})
+                </option>
+              ))}</Select>
             </div>
           )}
 

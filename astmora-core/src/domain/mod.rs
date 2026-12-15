@@ -37,8 +37,8 @@ pub use collab::{CollabStore, DirectLink, DirectLinkStatus};
 pub use credential::{
     host_matches_allowlist, mask_secret_value, redact_secrets_in_text, CredentialAuditEntry,
     CredentialAuthPlacement, CredentialAuthSpec, CredentialFilter, CredentialKind, CredentialScope,
-    CredentialStore, CredentialSummary, CredentialView, ResolvedCredential, TempSecretFile,
-    UpsertCredentialRequest,
+    CredentialStore, CredentialSummary, CredentialSyncMergeStats, CredentialSyncRecord,
+    CredentialView, ResolvedCredential, TempSecretFile, UpsertCredentialRequest,
 };
 pub use db::{open_shared_in_memory, open_shared_sqlite, SharedSqlite};
 pub use error::DomainError;

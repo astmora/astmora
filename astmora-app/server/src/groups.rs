@@ -2623,13 +2623,13 @@ impl GroupManager {
 
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
-                    _ = turn_stop_rx.changed() => {
-                        if *turn_stop_rx.borrow() {
+                    changed = turn_stop_rx.changed() => {
+                        if changed.is_err() || *turn_stop_rx.borrow() {
                             break;
                         }
                     }
@@ -3547,8 +3547,8 @@ impl GroupManager {
                     }
                     let delay = POST_EVENT_RETRY_BACKOFF_SECS[attempt - 1];
                     tokio::select! {
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() || self.is_shutting_down() {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() || self.is_shutting_down() {
                                 break;
                             }
                         }
@@ -4362,8 +4362,8 @@ impl GroupManager {
                     "group agent turn failed; scheduling automatic retry"
                 );
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() || self.is_shutting_down() {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() || self.is_shutting_down() {
                             return;
                         }
                     }
@@ -7484,7 +7484,7 @@ impl GroupManager {
                 }
                 let Ok(hub) = mgr.hub().await else {
                     tokio::select! {
-                        _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                        changed = stop_rx.changed() => if changed.is_err() || *stop_rx.borrow() { break; },
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
                     continue;
@@ -7525,7 +7525,7 @@ impl GroupManager {
 
                 let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(req).await else {
                     tokio::select! {
-                        _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                        changed = stop_rx.changed() => if changed.is_err() || *stop_rx.borrow() { break; },
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
                     continue;
@@ -7534,8 +7534,8 @@ impl GroupManager {
                 let (_, mut ws_rx) = ws_stream.split();
                 loop {
                     tokio::select! {
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
                                 return;
                             }
                         }
@@ -7653,7 +7653,7 @@ impl GroupManager {
                 }
 
                 tokio::select! {
-                    _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                    changed = stop_rx.changed() => if changed.is_err() || *stop_rx.borrow() { break; },
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
             }

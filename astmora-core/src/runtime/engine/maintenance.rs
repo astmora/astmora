@@ -213,6 +213,7 @@ impl Runtime {
         let hot_memory_snapshots_removed =
             prune_session_map(&self.session_hot_memory_snapshots, &is_live);
         let _ = prune_session_map(&self.last_turn_recalled_memories, &is_live);
+        let _ = prune_session_map(&self.session_origin_devices, &is_live);
         let steering_queues_removed = prune_session_map(&self.steering_queues, &is_live);
 
         let turn_locks_removed = {

@@ -20,12 +20,32 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::config::ConfigStore;
+use crate::system_proxy::{HostNetworkCapabilities, SystemProxyController, SystemProxyTarget};
 
 const INTERNAL_MESH_NETWORK_KEY: &str = "__astmora.mesh_network";
 const MAX_JUMP_RULES: usize = 64;
 
+/// How often the background prober pings the pinned / effective Exit Node.
+pub const EXIT_PROBE_INTERVAL_SECS: u64 = 20;
+/// Hard timeout for a single Exit Node health probe (Mesh ping may wait for hole-punching).
+pub const EXIT_PROBE_TIMEOUT_SECS: u64 = 8;
+/// Consecutive bad probes (failed or over the RTT threshold) required before degrading.
+const EXIT_MIN_BAD_PROBES: u32 = 3;
+/// A bad streak must also last at least this long before the pinned node is degraded.
+const EXIT_SUSTAIN_SECS: i64 = 45;
+/// Consecutive good probes required before a degraded pinned node is restored.
+const EXIT_RECOVER_GOOD_PROBES: u32 = 3;
+/// Minimum time a degraded pinned node stays degraded (anti-flap hysteresis).
+const EXIT_COOLDOWN_SECS: i64 = 180;
+const EXIT_RTT_THRESHOLD_MIN_MS: u64 = 100;
+const EXIT_RTT_THRESHOLD_MAX_MS: u64 = 60_000;
+
 fn default_true() -> bool {
     true
+}
+
+fn default_exit_rtt_threshold_ms() -> u64 {
+    1500
 }
 
 fn default_local_bind() -> String {
@@ -53,6 +73,9 @@ pub struct ExitNetworkConfig {
     /// Enable this host's local TUN-less mixed SOCKS5 + HTTP Exit/Subnet proxy.
     #[serde(default)]
     pub exit_proxy_enabled: bool,
+    /// Enable one-click Desktop OS System Proxy takeover pointing at the local mixed proxy.
+    #[serde(default)]
+    pub system_proxy_enabled: bool,
     /// Enable Root L3 TUN transparent smart-exit takeover (occupies zero Android VPN slots;
     /// uses `smoltcp` + anti-pollution Split DNS + Linux Netlink policy routing on `astmora0`).
     #[serde(default)]
@@ -69,6 +92,13 @@ pub struct ExitNetworkConfig {
     /// Automatically fail over to another online advertised Exit Node if the preferred one drops.
     #[serde(default = "default_true")]
     pub auto_select_exit: bool,
+    /// Also fail over when the preferred Exit Node stays unhealthy (probe failures / RTT over
+    /// `exit_rtt_threshold_ms` for a sustained window). Requires `auto_select_exit`.
+    #[serde(default = "default_true")]
+    pub exit_health_failover: bool,
+    /// Probe RTT above this threshold (ms) counts as "slow" for health-based failover.
+    #[serde(default = "default_exit_rtt_threshold_ms")]
+    pub exit_rtt_threshold_ms: u64,
     /// Bypass local private/LAN ranges directly (remote advertised subnets still route over Mesh).
     #[serde(default = "default_true")]
     pub bypass_lan: bool,
@@ -88,11 +118,14 @@ impl Default for ExitNetworkConfig {
             accept_routes: true,
             allow_jump_lan: true,
             exit_proxy_enabled: false,
+            system_proxy_enabled: false,
             tun_exit_enabled: false,
             exit_proxy_bind: default_local_bind(),
             exit_proxy_port: default_exit_proxy_port(),
             exit_node_id: None,
             auto_select_exit: true,
+            exit_health_failover: true,
+            exit_rtt_threshold_ms: default_exit_rtt_threshold_ms(),
             bypass_lan: true,
             bypass_china_ips: true,
             exclude_routes: Vec::new(),
@@ -122,6 +155,8 @@ pub struct ExitNetworkPatch {
     #[serde(default)]
     pub exit_proxy_enabled: Option<bool>,
     #[serde(default)]
+    pub system_proxy_enabled: Option<bool>,
+    #[serde(default)]
     pub tun_exit_enabled: Option<bool>,
     #[serde(default)]
     pub exit_proxy_bind: Option<String>,
@@ -131,6 +166,10 @@ pub struct ExitNetworkPatch {
     pub exit_node_id: Option<Option<String>>,
     #[serde(default)]
     pub auto_select_exit: Option<bool>,
+    #[serde(default)]
+    pub exit_health_failover: Option<bool>,
+    #[serde(default)]
+    pub exit_rtt_threshold_ms: Option<u64>,
     #[serde(default)]
     pub bypass_lan: Option<bool>,
     #[serde(default)]
@@ -220,6 +259,9 @@ struct MeshNetworkPersisted {
 pub struct ExitNodeCandidateView {
     pub node_id: String,
     pub name: String,
+    /// Virtual Mesh IPv4 assigned by Hub (`10.123.45.x`), when the node has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_ip: Option<String>,
     pub os: String,
     pub arch: String,
     pub online: bool,
@@ -236,6 +278,95 @@ pub struct ActiveSubnetRouteView {
     pub node_name: String,
     pub active: bool,
     pub skipped_local_conflict: bool,
+}
+
+/// Latest health-probe result for one Exit Node candidate.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExitNodeHealthView {
+    pub node_id: String,
+    pub name: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub last_probe_at: String,
+    pub consecutive_bad: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unhealthy_secs: Option<i64>,
+}
+
+/// Health-based Exit Node failover state exposed to the UI.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExitHealthView {
+    /// `auto_select_exit && exit_health_failover`.
+    pub failover_enabled: bool,
+    pub rtt_threshold_ms: u64,
+    pub probe_interval_secs: u64,
+    pub min_bad_probes: u32,
+    pub sustain_secs: i64,
+    pub recover_good_probes: u32,
+    pub cooldown_secs: i64,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    pub nodes: Vec<ExitNodeHealthView>,
+}
+
+/// Outcome of a single Exit Node health probe.
+#[derive(Clone, Debug)]
+pub struct ExitProbeOutcome {
+    pub ok: bool,
+    pub rtt_ms: Option<u64>,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Transition flags returned by [`MeshNetworkManager::record_exit_probe`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitHealthDecision {
+    pub degraded_now: bool,
+    pub recovered_now: bool,
+    /// The effective Exit Node may have changed; callers should reconcile.
+    pub reconcile_needed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExitNodeProbeState {
+    name: String,
+    ok: bool,
+    rtt_ms: Option<u64>,
+    path: Option<String>,
+    error: Option<String>,
+    last_probe_at: chrono::DateTime<Utc>,
+    consecutive_bad: u32,
+    consecutive_good: u32,
+    unhealthy_since: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+struct ExitDegradedState {
+    node_id: String,
+    node_name: String,
+    reason: String,
+    at: chrono::DateTime<Utc>,
+    cooldown_until: chrono::DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExitHealthState {
+    nodes: HashMap<String, ExitNodeProbeState>,
+    degraded: Option<ExitDegradedState>,
+    /// Dedupe key so repeated reconciles do not spam identical selection logs.
+    last_selection_log: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -256,6 +387,18 @@ pub struct MeshNetworkStatusView {
     pub ok: bool,
     pub mesh_ready: bool,
     pub self_node_id: String,
+    pub host_os: String,
+    pub is_desktop_host: bool,
+    pub is_root: bool,
+    pub system_proxy_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_proxy_backend: Option<String>,
+    pub system_proxy_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_proxy_error: Option<String>,
+    pub tun_exit_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_exit_unavailable_reason: Option<String>,
     pub config: ExitNetworkConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_exit_node_id: Option<String>,
@@ -272,6 +415,7 @@ pub struct MeshNetworkStatusView {
     pub inbound_traffic: TrafficSnapshot,
     pub local_physical_subnets: Vec<String>,
     pub available_exit_nodes: Vec<ExitNodeCandidateView>,
+    pub exit_health: ExitHealthView,
     pub active_subnet_routes: Vec<ActiveSubnetRouteView>,
     pub jump_rules: Vec<MeshJumpRuleView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -333,11 +477,13 @@ pub struct MeshNetworkManager {
     exit_router: Arc<RwLock<ExitProxyRouter>>,
     exit_proxy: Mutex<Option<ActiveExitProxy>>,
     exit_last_error: RwLock<Option<String>>,
+    system_proxy: Arc<SystemProxyController>,
     jump_entries: Mutex<HashMap<String, ActiveJumpEntry>>,
     jump_start_errors: RwLock<HashMap<String, String>>,
     effective_exit: RwLock<Option<(String, String)>>,
     active_subnets: RwLock<Vec<ActiveSubnetRouteView>>,
     candidates: RwLock<Vec<ExitNodeCandidateView>>,
+    exit_health: RwLock<ExitHealthState>,
 }
 
 fn normalize_bind_host(raw: &str) -> Result<String, String> {
@@ -480,11 +626,13 @@ impl MeshNetworkManager {
             exit_router,
             exit_proxy: Mutex::new(None),
             exit_last_error: RwLock::new(None),
+            system_proxy: Arc::new(SystemProxyController::detect()),
             jump_entries: Mutex::new(HashMap::new()),
             jump_start_errors: RwLock::new(HashMap::new()),
             effective_exit: RwLock::new(None),
             active_subnets: RwLock::new(Vec::new()),
             candidates: RwLock::new(Vec::new()),
+            exit_health: RwLock::new(ExitHealthState::default()),
         }
     }
 
@@ -498,6 +646,270 @@ impl MeshNetworkManager {
         }
     }
 
+    fn health_failover_active(cfg: &ExitNetworkConfig) -> bool {
+        cfg.auto_select_exit && cfg.exit_health_failover
+    }
+
+    /// Nodes the background prober should ping: the pinned preferred node plus whatever node is
+    /// currently carrying exit traffic (they differ while a health failover is in effect).
+    pub fn exit_probe_targets(&self) -> Vec<String> {
+        let pinned = self
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .exit_node_id
+            .clone();
+        let effective = self
+            .effective_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out: Vec<String> = Vec::new();
+        if let Some(pin) = pinned.filter(|id| !id.trim().is_empty()) {
+            out.push(pin);
+        }
+        if let Some((id, _)) = effective {
+            if !out.iter().any(|existing| existing == &id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Best-known display name for a node from the last reconcile.
+    pub fn candidate_name(&self, node_id: &str) -> String {
+        self.candidates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|c| c.node_id == node_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| node_id.chars().take(12).collect())
+    }
+
+    /// Clears probe history and any active degradation (used when the pinned node changes).
+    pub fn reset_exit_health(&self, why: &str) {
+        let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
+        if guard.degraded.is_some() || !guard.nodes.is_empty() {
+            tracing::info!(reason = why, "resetting exit node health state");
+        }
+        guard.nodes.clear();
+        guard.degraded = None;
+        guard.last_selection_log = None;
+    }
+
+    /// Records one Exit Node probe result and evaluates degrade / recover transitions.
+    pub fn record_exit_probe(
+        &self,
+        node_id: &str,
+        name: &str,
+        outcome: ExitProbeOutcome,
+    ) -> ExitHealthDecision {
+        self.record_exit_probe_at(node_id, name, outcome, Utc::now())
+    }
+
+    /// Same as [`Self::record_exit_probe`] with an injectable clock (used by unit tests).
+    pub fn record_exit_probe_at(
+        &self,
+        node_id: &str,
+        name: &str,
+        outcome: ExitProbeOutcome,
+        now: chrono::DateTime<Utc>,
+    ) -> ExitHealthDecision {
+        let cfg = self
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .clone();
+        let threshold = cfg.exit_rtt_threshold_ms;
+        let failover_active = Self::health_failover_active(&cfg);
+        let preferred = cfg.exit_node_id.clone();
+
+        let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
+        // Drop stale degradation when the pinned node changed underneath us.
+        if guard
+            .degraded
+            .as_ref()
+            .is_some_and(|deg| preferred.as_deref() != Some(deg.node_id.as_str()))
+        {
+            guard.degraded = None;
+        }
+
+        let slow = outcome.ok && outcome.rtt_ms.is_some_and(|rtt| rtt > threshold);
+        let bad = !outcome.ok || slow;
+        let (consecutive_bad, consecutive_good, unhealthy_secs, node_name, last_error, last_rtt) = {
+            let entry = guard
+                .nodes
+                .entry(node_id.to_owned())
+                .or_insert_with(|| ExitNodeProbeState {
+                    name: name.to_owned(),
+                    ok: true,
+                    rtt_ms: None,
+                    path: None,
+                    error: None,
+                    last_probe_at: now,
+                    consecutive_bad: 0,
+                    consecutive_good: 0,
+                    unhealthy_since: None,
+                });
+            if !name.trim().is_empty() {
+                entry.name = name.to_owned();
+            }
+            entry.ok = outcome.ok;
+            entry.rtt_ms = outcome.rtt_ms;
+            entry.path = outcome.path.clone();
+            entry.error = outcome.error.clone();
+            entry.last_probe_at = now;
+            if bad {
+                entry.consecutive_bad = entry.consecutive_bad.saturating_add(1);
+                entry.consecutive_good = 0;
+                if entry.unhealthy_since.is_none() {
+                    entry.unhealthy_since = Some(now);
+                }
+            } else {
+                entry.consecutive_good = entry.consecutive_good.saturating_add(1);
+                entry.consecutive_bad = 0;
+                entry.unhealthy_since = None;
+            }
+            (
+                entry.consecutive_bad,
+                entry.consecutive_good,
+                entry
+                    .unhealthy_since
+                    .map(|since| (now - since).num_seconds().max(0)),
+                entry.name.clone(),
+                entry.error.clone(),
+                entry.rtt_ms,
+            )
+        };
+
+        let is_preferred = preferred.as_deref() == Some(node_id);
+        if bad {
+            tracing::warn!(
+                node_id,
+                node = %node_name,
+                preferred = is_preferred,
+                rtt_ms = last_rtt,
+                threshold_ms = threshold,
+                consecutive_bad,
+                unhealthy_secs,
+                error = last_error.as_deref().unwrap_or(""),
+                "exit node health probe degraded"
+            );
+        } else if is_preferred {
+            tracing::info!(
+                node_id,
+                node = %node_name,
+                rtt_ms = last_rtt,
+                threshold_ms = threshold,
+                consecutive_good,
+                "preferred exit node health probe ok"
+            );
+        } else {
+            tracing::debug!(
+                node_id,
+                node = %node_name,
+                rtt_ms = last_rtt,
+                "exit node health probe ok"
+            );
+        }
+
+        let mut decision = ExitHealthDecision::default();
+        if !failover_active || !is_preferred {
+            return decision;
+        }
+        match guard.degraded.clone() {
+            None => {
+                if consecutive_bad >= EXIT_MIN_BAD_PROBES
+                    && unhealthy_secs.is_some_and(|secs| secs >= EXIT_SUSTAIN_SECS)
+                {
+                    let reason = if last_error.is_some() {
+                        format!(
+                            "首选出口节点「{node_name}」连续 {consecutive_bad} 次健康探测失败（最近一次：{}）",
+                            last_error.clone().unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "首选出口节点「{node_name}」RTT 持续 {}s 超过阈值 {threshold}ms（最近 {}ms）",
+                            unhealthy_secs.unwrap_or_default(),
+                            last_rtt.unwrap_or_default()
+                        )
+                    };
+                    tracing::warn!(
+                        node_id,
+                        node = %node_name,
+                        reason = %reason,
+                        cooldown_secs = EXIT_COOLDOWN_SECS,
+                        "preferred exit node marked unhealthy; failing over to another online exit node"
+                    );
+                    guard.degraded = Some(ExitDegradedState {
+                        node_id: node_id.to_owned(),
+                        node_name,
+                        reason,
+                        at: now,
+                        cooldown_until: now + chrono::Duration::seconds(EXIT_COOLDOWN_SECS),
+                    });
+                    decision.degraded_now = true;
+                    decision.reconcile_needed = true;
+                }
+            }
+            Some(deg) => {
+                if consecutive_good >= EXIT_RECOVER_GOOD_PROBES && now >= deg.cooldown_until {
+                    tracing::info!(
+                        node_id,
+                        node = %deg.node_name,
+                        degraded_secs = (now - deg.at).num_seconds().max(0),
+                        "preferred exit node recovered; restoring pinned exit node"
+                    );
+                    guard.degraded = None;
+                    decision.recovered_now = true;
+                    decision.reconcile_needed = true;
+                }
+            }
+        }
+        decision
+    }
+
+    fn exit_health_view(&self, cfg: &ExitNetworkConfig) -> ExitHealthView {
+        let now = Utc::now();
+        let guard = self.exit_health.read().unwrap_or_else(|e| e.into_inner());
+        let mut nodes: Vec<ExitNodeHealthView> = guard
+            .nodes
+            .iter()
+            .map(|(node_id, state)| ExitNodeHealthView {
+                node_id: node_id.clone(),
+                name: state.name.clone(),
+                ok: state.ok,
+                rtt_ms: state.rtt_ms,
+                path: state.path.clone(),
+                error: state.error.clone(),
+                last_probe_at: state.last_probe_at.to_rfc3339(),
+                consecutive_bad: state.consecutive_bad,
+                unhealthy_secs: state
+                    .unhealthy_since
+                    .map(|since| (now - since).num_seconds().max(0)),
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node_id.cmp(&b.node_id)));
+        ExitHealthView {
+            failover_enabled: Self::health_failover_active(cfg),
+            rtt_threshold_ms: cfg.exit_rtt_threshold_ms,
+            probe_interval_secs: EXIT_PROBE_INTERVAL_SECS,
+            min_bad_probes: EXIT_MIN_BAD_PROBES,
+            sustain_secs: EXIT_SUSTAIN_SECS,
+            recover_good_probes: EXIT_RECOVER_GOOD_PROBES,
+            cooldown_secs: EXIT_COOLDOWN_SECS,
+            degraded: guard.degraded.is_some(),
+            degraded_node_id: guard.degraded.as_ref().map(|d| d.node_id.clone()),
+            degraded_reason: guard.degraded.as_ref().map(|d| d.reason.clone()),
+            degraded_at: guard.degraded.as_ref().map(|d| d.at.to_rfc3339()),
+            cooldown_until: guard.degraded.as_ref().map(|d| d.cooldown_until.to_rfc3339()),
+            nodes,
+        }
+    }
+
     /// Returns the `/astmora/fwd/1` handler backed by this manager's live server policy & counters.
     pub fn forward_handler(&self) -> ForwardStreamHandler {
         mesh_forward_handler(
@@ -508,6 +920,30 @@ impl MeshNetworkManager {
 
     pub fn exit_router(&self) -> Arc<RwLock<ExitProxyRouter>> {
         Arc::clone(&self.exit_router)
+    }
+
+    pub fn host_capabilities(&self) -> &HostNetworkCapabilities {
+        self.system_proxy.capabilities()
+    }
+
+    pub fn system_proxy_enabled(&self) -> bool {
+        self.persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .system_proxy_enabled
+    }
+
+    pub fn set_system_proxy_enabled_persisted(&self, enabled: bool) {
+        let mut guard = self.persisted.write().unwrap_or_else(|e| e.into_inner());
+        if guard.exit.system_proxy_enabled != enabled {
+            guard.exit.system_proxy_enabled = enabled;
+            self.save_persisted(&guard);
+        }
+    }
+
+    pub fn mark_system_proxy_force_clear(&self) {
+        self.system_proxy.mark_force_clear();
     }
 
     pub fn tun_exit_enabled(&self) -> bool {
@@ -532,6 +968,19 @@ impl MeshNetworkManager {
 
     pub fn local_physical_cidrs(&self) -> Vec<Ipv4Cidr> {
         detect_local_physical_subnets()
+    }
+
+    /// Active (accepted, non-conflicting) remote advertised LAN subnets currently routed via Mesh
+    /// peers. Used by Linux transparent exit to install `/32`-style remote subnet rules BEFORE the
+    /// LAN bypass rules so remote SD-WAN subnets are never swallowed by local LAN bypass.
+    pub fn active_remote_subnets(&self) -> Vec<Ipv4Cidr> {
+        self.active_subnets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|view| view.active)
+            .filter_map(|view| view.cidr.parse::<Ipv4Cidr>().ok())
+            .collect()
     }
 
     /// Populates `DeviceCapabilitiesDto.extra` with live exit-node and subnet-router flags.
@@ -561,6 +1010,9 @@ impl MeshNetworkManager {
 
     /// Updates Exit Node / Subnet Router / Bypass config, returns whether Mesh capabilities changed.
     pub fn update_exit_config(&self, patch: ExitNetworkPatch, self_node_id: &str) -> Result<bool, String> {
+        if patch.system_proxy_enabled == Some(true) && patch.exit_proxy_enabled == Some(false) {
+            return Err("开启桌面系统代理需要先启用本地混合代理".to_owned());
+        }
         let mut guard = self.persisted.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.exit.clone();
         let mut caps_changed = false;
@@ -590,9 +1042,21 @@ impl MeshNetworkManager {
         }
         if let Some(v) = patch.exit_proxy_enabled {
             next.exit_proxy_enabled = v;
+            if !v {
+                next.system_proxy_enabled = false;
+            }
+        }
+        if let Some(v) = patch.system_proxy_enabled {
+            next.system_proxy_enabled = v;
+            if v {
+                next.exit_proxy_enabled = true;
+            }
         }
         if let Some(v) = patch.tun_exit_enabled {
             next.tun_exit_enabled = v;
+            if v {
+                next.system_proxy_enabled = false;
+            }
         }
         if let Some(bind) = patch.exit_proxy_bind {
             next.exit_proxy_bind = normalize_bind_host(&bind)?;
@@ -621,6 +1085,17 @@ impl MeshNetworkManager {
         if let Some(v) = patch.auto_select_exit {
             next.auto_select_exit = v;
         }
+        if let Some(v) = patch.exit_health_failover {
+            next.exit_health_failover = v;
+        }
+        if let Some(v) = patch.exit_rtt_threshold_ms {
+            if !(EXIT_RTT_THRESHOLD_MIN_MS..=EXIT_RTT_THRESHOLD_MAX_MS).contains(&v) {
+                return Err(format!(
+                    "出口健康探测 RTT 阈值需在 {EXIT_RTT_THRESHOLD_MIN_MS}~{EXIT_RTT_THRESHOLD_MAX_MS} ms 之间：{v}"
+                ));
+            }
+            next.exit_rtt_threshold_ms = v;
+        }
         if let Some(v) = patch.bypass_lan {
             next.bypass_lan = v;
         }
@@ -647,8 +1122,13 @@ impl MeshNetworkManager {
             pol.advertise_routes = adv_cidrs;
         }
 
+        let pin_changed = guard.exit.exit_node_id != next.exit_node_id;
         guard.exit = next;
         self.save_persisted(&guard);
+        drop(guard);
+        if pin_changed {
+            self.reset_exit_health("pinned exit node changed");
+        }
         Ok(caps_changed)
     }
 
@@ -844,13 +1324,15 @@ impl MeshNetworkManager {
     }
 
     /// Reconciles live routing table, Exit/Subnet mixed proxy listener, and all Jump Rule listeners.
+    /// Returns `(exit_changed, effective_exit_ep)` so callers can flush L3 Split-DNS caches and
+    /// pre-warm pooled `/astmora/fwd/1` QUIC connections whenever the effective Exit Node changes.
     pub async fn reconcile(
         &self,
         mesh_ready: bool,
         dial: Option<ForwardDialFn>,
         self_node_id: &str,
         nodes: &[NodeSummary],
-    ) {
+    ) -> (bool, Option<EndpointId>) {
         let persisted = self
             .persisted
             .read()
@@ -907,33 +1389,87 @@ impl MeshNetworkManager {
             raw_candidates.push((node.clone(), ep, adv_exit, allow_jump, adv_routes));
         }
 
-        // 2. Select effective Exit Node (pinned preferred -> auto-failover to any online Exit Node).
+        // 2. Select effective Exit Node (pinned preferred -> health / offline failover -> auto).
+        let failover_active = Self::health_failover_active(cfg);
+        let (degraded, health_snapshot) = {
+            let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
+            if !failover_active && guard.degraded.is_some() {
+                tracing::info!("exit health failover disabled; clearing pinned exit node degradation");
+                guard.degraded = None;
+            }
+            let snapshot: HashMap<String, (bool, Option<u64>)> = guard
+                .nodes
+                .iter()
+                .map(|(id, state)| (id.clone(), (state.ok, state.rtt_ms)))
+                .collect();
+            (guard.degraded.clone(), snapshot)
+        };
+        let degraded_preferred = degraded
+            .as_ref()
+            .filter(|_| failover_active)
+            .map(|deg| deg.node_id.clone());
+
         let mut chosen_exit: Option<(String, String, EndpointId)> = None;
         let mut exit_err: Option<String> = None;
+        let mut selection_reason = "no_exit_node".to_owned();
+        let mut preferred_blocked: Option<String> = None;
 
         if let Some(ref preferred) = cfg.exit_node_id {
-            if let Some((n, ep, adv_exit, _, _)) =
-                raw_candidates.iter().find(|(n, _, _, _, _)| &n.node_id == preferred)
+            match raw_candidates
+                .iter()
+                .find(|(n, _, _, _, _)| &n.node_id == preferred)
             {
-                if n.online && *adv_exit {
-                    chosen_exit = Some((n.node_id.clone(), n.name.clone(), *ep));
-                } else if !cfg.auto_select_exit {
-                    exit_err = Some(if !n.online {
-                        format!("所选出口节点「{}」当前离线", n.name)
+                Some((n, ep, adv_exit, _, _)) => {
+                    if !n.online {
+                        preferred_blocked = Some(format!("所选出口节点「{}」当前离线", n.name));
+                    } else if !*adv_exit {
+                        preferred_blocked =
+                            Some(format!("所选节点「{}」尚未开启「本机作为出口节点」", n.name));
+                    } else if degraded_preferred.as_deref() == Some(preferred.as_str()) {
+                        preferred_blocked = degraded.as_ref().map(|deg| deg.reason.clone());
                     } else {
-                        format!("所选节点「{}」尚未开启「本机作为出口节点」", n.name)
-                    });
+                        chosen_exit = Some((n.node_id.clone(), n.name.clone(), *ep));
+                        selection_reason = "preferred".to_owned();
+                    }
                 }
-            } else if !cfg.auto_select_exit {
-                exit_err = Some("所选出口节点不在当前 Mesh 节点列表中".to_owned());
+                None => {
+                    preferred_blocked = Some("所选出口节点不在当前 Mesh 节点列表中".to_owned());
+                }
             }
         }
+        if chosen_exit.is_none() && !cfg.auto_select_exit {
+            exit_err = preferred_blocked.clone();
+        }
         if chosen_exit.is_none() && cfg.auto_select_exit {
-            if let Some((n, ep, _, _, _)) = raw_candidates
+            // Prefer a fallback that recently probed healthy with the lowest RTT; unknown nodes
+            // beat nodes whose last probe failed or exceeded the threshold.
+            let mut ranked: Vec<(u8, u64, usize)> = raw_candidates
                 .iter()
-                .find(|(n, _, adv_exit, _, _)| n.online && *adv_exit)
-            {
+                .enumerate()
+                .filter(|(_, (n, _, adv_exit, _, _))| n.online && *adv_exit)
+                .filter(|(_, (n, _, _, _, _))| {
+                    degraded_preferred.as_deref() != Some(n.node_id.as_str())
+                })
+                .map(|(idx, (n, _, _, _, _))| {
+                    let (rank, rtt) = match health_snapshot.get(&n.node_id) {
+                        Some((true, Some(rtt))) if *rtt <= cfg.exit_rtt_threshold_ms => (0u8, *rtt),
+                        Some(_) => (2u8, 0),
+                        None => (1u8, 0),
+                    };
+                    (rank, rtt, idx)
+                })
+                .collect();
+            ranked.sort_by_key(|(rank, rtt, _)| (*rank, *rtt));
+            if let Some((_, _, idx)) = ranked.first() {
+                let (n, ep, _, _, _) = &raw_candidates[*idx];
                 chosen_exit = Some((n.node_id.clone(), n.name.clone(), *ep));
+                selection_reason = if degraded_preferred.is_some() {
+                    "health_failover".to_owned()
+                } else {
+                    "auto_select".to_owned()
+                };
+            } else if let Some(reason) = degraded.as_ref().map(|deg| deg.reason.clone()) {
+                exit_err = Some(format!("{reason}；且暂无其他在线出口节点可切换"));
             } else if cfg.exit_proxy_enabled {
                 exit_err = Some(
                     "暂无其他设备开启「本机作为出口节点」（请先在目标机器的「网络管理」中开启）"
@@ -943,6 +1479,65 @@ impl MeshNetworkManager {
         }
 
         let effective_id = chosen_exit.as_ref().map(|(id, _, _)| id.clone());
+        let effective_name = chosen_exit.as_ref().map(|(_, name, _)| name.clone());
+        let pinned_id = cfg.exit_node_id.clone();
+        let pinned_mismatch = match (&pinned_id, &effective_id) {
+            (Some(pinned), Some(effective)) => pinned != effective,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let log_key = format!(
+            "{}|{}|{}|{}",
+            pinned_id.as_deref().unwrap_or("-"),
+            effective_id.as_deref().unwrap_or("-"),
+            selection_reason,
+            pinned_mismatch
+        );
+        let prev_effective_id = self
+            .effective_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(id, _)| id.clone());
+        let should_log = {
+            let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.last_selection_log.as_deref() != Some(log_key.as_str());
+            if changed {
+                guard.last_selection_log = Some(log_key.clone());
+            }
+            changed
+        };
+        if should_log {
+            if prev_effective_id != effective_id {
+                tracing::info!(
+                    previous = prev_effective_id.as_deref().unwrap_or("-"),
+                    effective = effective_id.as_deref().unwrap_or("-"),
+                    effective_name = effective_name.as_deref().unwrap_or("-"),
+                    pinned = pinned_id.as_deref().unwrap_or("-"),
+                    reason = %selection_reason,
+                    "effective exit node changed"
+                );
+            } else if pinned_mismatch {
+                tracing::warn!(
+                    pinned = pinned_id.as_deref().unwrap_or("-"),
+                    effective = effective_id.as_deref().unwrap_or("-"),
+                    effective_name = effective_name.as_deref().unwrap_or("-"),
+                    reason = %selection_reason,
+                    "pinned exit node is not the effective exit node"
+                );
+            } else {
+                tracing::info!(
+                    effective = effective_id.as_deref().unwrap_or("-"),
+                    pinned = pinned_id.as_deref().unwrap_or("-"),
+                    reason = %selection_reason,
+                    "exit node selection state updated"
+                );
+            }
+            if let Some(ref err) = exit_err {
+                tracing::warn!(error = %err, "exit node selection has no usable node");
+            }
+        }
+
         let candidates_view: Vec<ExitNodeCandidateView> = raw_candidates
             .into_iter()
             .map(|(n, _, adv_exit, allow_jump, adv_routes)| {
@@ -950,6 +1545,7 @@ impl MeshNetworkManager {
                 ExitNodeCandidateView {
                     node_id: n.node_id,
                     name: n.name,
+                    mesh_ip: n.mesh_ip,
                     os: n.os,
                     arch: n.arch,
                     online: n.online,
@@ -960,6 +1556,14 @@ impl MeshNetworkManager {
                 }
             })
             .collect();
+        {
+            let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
+            for cand in &candidates_view {
+                if let Some(state) = guard.nodes.get_mut(&cand.node_id) {
+                    state.name = cand.name.clone();
+                }
+            }
+        }
 
         // 3. Hot-update ExitProxyRouter without dropping active connections.
         let bypass = ExitBypassPolicy::from_lines(
@@ -968,9 +1572,11 @@ impl MeshNetworkManager {
             &cfg.exclude_routes,
         )
         .unwrap_or_default();
+        let effective_ep = chosen_exit.as_ref().map(|(_, _, ep)| *ep);
+        let exit_changed = prev_effective_id != effective_id;
         {
             let mut r = self.exit_router.write().unwrap_or_else(|e| e.into_inner());
-            r.exit_peer = chosen_exit.as_ref().map(|(_, _, ep)| *ep);
+            r.exit_peer = effective_ep;
             r.peer_names = peer_names;
             r.set_subnet_routes(active_subnet_pairs);
             r.bypass = bypass;
@@ -982,7 +1588,7 @@ impl MeshNetworkManager {
 
         // 4. Reconcile local mixed Exit/Subnet Proxy listener.
         let want_proxy = mesh_ready && dial.is_some() && cfg.exit_proxy_enabled;
-        {
+        let live_proxy_port = {
             let mut proxy_guard = self.exit_proxy.lock().await;
             let need_restart = match proxy_guard.as_ref() {
                 Some(active) => {
@@ -1023,11 +1629,26 @@ impl MeshNetworkManager {
                     }
                 }
             }
-        }
+            proxy_guard
+                .as_ref()
+                .filter(|active| active.proxy.is_alive())
+                .map(|active| active.proxy.local_addr().port())
+        };
         *self
             .exit_last_error
             .write()
             .unwrap_or_else(|e| e.into_inner()) = exit_err;
+
+        // 4b. Reconcile Desktop OS System Proxy takeover.
+        let sys_proxy_target = if cfg.system_proxy_enabled {
+            live_proxy_port.map(SystemProxyTarget::local)
+        } else {
+            None
+        };
+        if self.system_proxy.needs_sync(sys_proxy_target.as_ref()) {
+            let ctrl = Arc::clone(&self.system_proxy);
+            let _ = tokio::task::spawn_blocking(move || ctrl.sync(sys_proxy_target)).await;
+        }
 
         // 5. Reconcile persistent Jump Rules (TCP port forwards & dedicated node jump proxies).
         let mut entries = self.jump_entries.lock().await;
@@ -1110,9 +1731,14 @@ impl MeshNetworkManager {
             .jump_start_errors
             .write()
             .unwrap_or_else(|e| e.into_inner()) = next_errors;
+        (exit_changed, effective_ep)
     }
 
     pub async fn shutdown_all(&self) {
+        if self.system_proxy.needs_sync(None) {
+            let ctrl = Arc::clone(&self.system_proxy);
+            let _ = tokio::task::spawn_blocking(move || ctrl.sync(None)).await;
+        }
         if let Some(old) = self.exit_proxy.lock().await.take() {
             old.proxy.shutdown().await;
         }
@@ -1209,6 +1835,13 @@ impl MeshNetworkManager {
             })
             .collect();
 
+        let caps = self.system_proxy.capabilities();
+        let system_proxy_active = self.system_proxy.is_active();
+        let system_proxy_error = if system_proxy_active {
+            None
+        } else {
+            self.system_proxy.last_error()
+        };
         let tun_exit_traffic = self.tun_exit_counters.snapshot();
         let last_error = self
             .exit_last_error
@@ -1216,11 +1849,21 @@ impl MeshNetworkManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(|| proxy_traffic.last_error.clone());
+        let exit_health = self.exit_health_view(&persisted.exit);
 
         MeshNetworkStatusView {
             ok: true,
             mesh_ready,
             self_node_id: self_node_id.to_owned(),
+            host_os: caps.host_os.clone(),
+            is_desktop_host: caps.is_desktop_host,
+            is_root: caps.is_root,
+            system_proxy_supported: caps.system_proxy_supported,
+            system_proxy_backend: caps.system_proxy_backend.clone(),
+            system_proxy_active,
+            system_proxy_error,
+            tun_exit_supported: caps.tun_exit_supported,
+            tun_exit_unavailable_reason: caps.tun_exit_unavailable_reason.clone(),
             config: persisted.exit,
             effective_exit_node_id: effective.as_ref().map(|(id, _)| id.clone()),
             effective_exit_node_name: effective.map(|(_, name)| name),
@@ -1233,6 +1876,7 @@ impl MeshNetworkManager {
             inbound_traffic,
             local_physical_subnets,
             available_exit_nodes,
+            exit_health,
             active_subnet_routes,
             jump_rules,
             last_error,
@@ -1313,5 +1957,524 @@ mod tests {
 
         mgr.set_tun_exit_enabled_persisted(false);
         assert!(!mgr.tun_exit_enabled());
+
+        // Reject enabling system proxy while explicitly disabling local mixed proxy
+        let conflict_err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_proxy_enabled: Some(false),
+                    system_proxy_enabled: Some(true),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(conflict_err.contains("本地混合代理"));
+
+        // Enabling system proxy auto-enables local mixed proxy
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                system_proxy_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(mgr.system_proxy_enabled());
+        assert!(mgr.persisted.read().unwrap().exit.exit_proxy_enabled);
+
+        // Enabling tun_exit clears system_proxy_enabled to prevent double-proxying
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                tun_exit_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(!mgr.system_proxy_enabled());
+        mgr.set_tun_exit_enabled_persisted(false);
+
+        // Re-enable system proxy then disable exit_proxy -> auto-disables system proxy
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                system_proxy_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_proxy_enabled: Some(false),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(!mgr.system_proxy_enabled());
+    }
+
+    #[tokio::test]
+    async fn status_view_and_reconcile_apply_and_restore_system_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join(".data");
+        let paths = DataPaths::new(data_dir.clone(), data_dir.join("test.db"));
+        let shared = open_shared_sqlite(paths.db_path()).unwrap();
+        let store = ConfigStore::from_shared(shared).unwrap();
+        let mgr = MeshNetworkManager::new(store);
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+
+        let initial_view = mgr.status_view(false, &self_id, &[], false, None).await;
+        assert_eq!(initial_view.host_os, astmora_control::host_platform());
+        assert!(!initial_view.system_proxy_active);
+        if initial_view.is_desktop_host {
+            assert!(initial_view.system_proxy_supported);
+            assert_eq!(initial_view.system_proxy_backend.as_deref(), Some("mock"));
+        }
+
+        // Enable system proxy + reconcile with a dummy dial fn and ephemeral port (0)
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                system_proxy_enabled: Some(true),
+                exit_proxy_port: Some(0),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        let dummy_dial: ForwardDialFn = Arc::new(|_peer| {
+            Box::pin(async { Err("unused in unit test".to_owned()) })
+        });
+        mgr.reconcile(true, Some(dummy_dial), &self_id, &[]).await;
+
+        let active_view = mgr.status_view(true, &self_id, &[], false, None).await;
+        assert!(active_view.proxy_active);
+        assert!(active_view.system_proxy_active);
+        assert_eq!(active_view.system_proxy_error, None);
+
+        // Shutdown cleanly restores system proxy before stopping the mixed proxy
+        mgr.shutdown_all().await;
+        let stopped_view = mgr.status_view(false, &self_id, &[], false, None).await;
+        assert!(!stopped_view.proxy_active);
+        assert!(!stopped_view.system_proxy_active);
+    }
+
+    fn new_test_manager() -> (tempfile::TempDir, MeshNetworkManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join(".data");
+        let paths = DataPaths::new(data_dir.clone(), data_dir.join("test.db"));
+        let shared = open_shared_sqlite(paths.db_path()).unwrap();
+        let store = ConfigStore::from_shared(shared).unwrap();
+        (dir, MeshNetworkManager::new(store))
+    }
+
+    fn test_node(name: &str, online: bool, advertise_exit: bool) -> NodeSummary {
+        let mut caps = DeviceCapabilitiesDto::default();
+        caps.extra
+            .insert("advertise_exit".to_owned(), Value::Bool(advertise_exit));
+        NodeSummary {
+            node_id: astmora_mesh::DeviceKeypair::generate(name).node_id_str(),
+            account_id: "acct".to_owned(),
+            name: name.to_owned(),
+            mesh_ip: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            online,
+            last_seen_at: Utc::now().to_rfc3339(),
+            capabilities: caps,
+            relation: PeerRelation::SelfAccount,
+            scopes: Vec::new(),
+            mesh_group_ids: Vec::new(),
+        }
+    }
+
+    fn probe_ok(rtt_ms: u64) -> ExitProbeOutcome {
+        ExitProbeOutcome {
+            ok: true,
+            rtt_ms: Some(rtt_ms),
+            path: Some("direct:203.0.113.9:16993".to_owned()),
+            error: None,
+        }
+    }
+
+    fn probe_failed() -> ExitProbeOutcome {
+        ExitProbeOutcome {
+            ok: false,
+            rtt_ms: None,
+            path: None,
+            error: Some("Mesh Ping 超时（8s）".to_owned()),
+        }
+    }
+
+    fn health_view(mgr: &MeshNetworkManager) -> ExitHealthView {
+        let cfg = mgr
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .clone();
+        mgr.exit_health_view(&cfg)
+    }
+
+    #[test]
+    fn exit_health_degrades_after_sustained_failures_and_recovers_after_cooldown() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = astmora_mesh::DeviceKeypair::generate("pinned").node_id_str();
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        let t0 = Utc::now();
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+
+        // A healthy probe never degrades.
+        let decision = mgr.record_exit_probe_at(&pinned, "relay-130", probe_ok(120), at(0));
+        assert!(!decision.degraded_now && !decision.reconcile_needed);
+
+        // Two failures are not enough (min bad probes + sustain window).
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_failed(), at(20))
+            .degraded_now);
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_failed(), at(40))
+            .degraded_now);
+        // Third failure, but the bad streak only started at t+20s (40s < 45s sustain window).
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_failed(), at(60))
+            .degraded_now);
+
+        // Fourth failure past the sustain window degrades the pinned node.
+        let decision = mgr.record_exit_probe_at(&pinned, "relay-130", probe_failed(), at(80));
+        assert!(decision.degraded_now && decision.reconcile_needed);
+        let view = health_view(&mgr);
+        assert!(view.degraded);
+        assert_eq!(view.degraded_node_id.as_deref(), Some(pinned.as_str()));
+        assert!(view
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("连续 4 次健康探测失败"));
+        assert!(view.nodes.iter().any(|n| n.node_id == pinned && !n.ok));
+
+        // Healthy probes inside the cooldown window must not restore the pinned node.
+        for secs in [100, 120, 140] {
+            let decision = mgr.record_exit_probe_at(&pinned, "relay-130", probe_ok(120), at(secs));
+            assert!(!decision.recovered_now, "must not recover inside cooldown");
+        }
+        assert!(health_view(&mgr).degraded);
+
+        // A single bad probe resets the recovery streak.
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_failed(), at(160))
+            .recovered_now);
+        for secs in [180, 200, 220, 240] {
+            assert!(!mgr
+                .record_exit_probe_at(&pinned, "relay-130", probe_ok(120), at(secs))
+                .recovered_now);
+        }
+
+        // After the cooldown, a healthy streak restores the pinned node.
+        let decision = mgr.record_exit_probe_at(&pinned, "relay-130", probe_ok(120), at(270));
+        assert!(decision.recovered_now && decision.reconcile_needed);
+        let view = health_view(&mgr);
+        assert!(!view.degraded);
+        assert!(view.degraded_reason.is_none());
+    }
+
+    #[test]
+    fn exit_health_degrades_on_sustained_slow_rtt() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = astmora_mesh::DeviceKeypair::generate("pinned").node_id_str();
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.clone())),
+                exit_rtt_threshold_ms: Some(1000),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        let t0 = Utc::now();
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+
+        // Under the threshold is healthy.
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_ok(900), at(0))
+            .degraded_now);
+        // A single spike does not degrade (streak restarts on the next healthy probe).
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_ok(6705), at(20))
+            .degraded_now);
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_ok(200), at(40))
+            .degraded_now);
+
+        // Sustained slow probes degrade with an RTT reason.
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_ok(2500), at(60))
+            .degraded_now);
+        assert!(!mgr
+            .record_exit_probe_at(&pinned, "relay-130", probe_ok(2500), at(80))
+            .degraded_now);
+        let decision = mgr.record_exit_probe_at(&pinned, "relay-130", probe_ok(2500), at(110));
+        assert!(decision.degraded_now);
+        let view = health_view(&mgr);
+        assert!(view.degraded);
+        assert!(view
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("超过阈值 1000ms"));
+        assert_eq!(view.rtt_threshold_ms, 1000);
+    }
+
+    #[test]
+    fn exit_health_failover_respects_switches_and_threshold_validation() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = astmora_mesh::DeviceKeypair::generate("pinned").node_id_str();
+
+        // Out-of-range RTT thresholds are rejected.
+        let err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_rtt_threshold_ms: Some(10),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(err.contains("RTT 阈值"));
+
+        // `auto_select_exit = false` disables health failover entirely.
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.clone())),
+                auto_select_exit: Some(false),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        let t0 = Utc::now();
+        let mut degraded = false;
+        for secs in [0, 30, 60, 90, 120] {
+            degraded |= mgr
+                .record_exit_probe_at(
+                    &pinned,
+                    "relay-130",
+                    probe_failed(),
+                    t0 + chrono::Duration::seconds(secs),
+                )
+                .degraded_now;
+        }
+        assert!(!degraded);
+        assert!(!health_view(&mgr).failover_enabled);
+
+        // `exit_health_failover = false` keeps auto-select but never degrades on health.
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                auto_select_exit: Some(true),
+                exit_health_failover: Some(false),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        let mut degraded = false;
+        for secs in [150, 180, 210, 240, 270] {
+            degraded |= mgr
+                .record_exit_probe_at(
+                    &pinned,
+                    "relay-130",
+                    probe_failed(),
+                    t0 + chrono::Duration::seconds(secs),
+                )
+                .degraded_now;
+        }
+        assert!(!degraded);
+        assert!(!health_view(&mgr).degraded);
+    }
+
+    #[test]
+    fn changing_pinned_exit_node_resets_health_state() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let first = astmora_mesh::DeviceKeypair::generate("first").node_id_str();
+        let second = astmora_mesh::DeviceKeypair::generate("second").node_id_str();
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(first.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        let t0 = Utc::now();
+        for secs in [0, 30, 60] {
+            mgr.record_exit_probe_at(
+                &first,
+                "relay-130",
+                probe_failed(),
+                t0 + chrono::Duration::seconds(secs),
+            );
+        }
+        assert!(health_view(&mgr).degraded);
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(second.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        let view = health_view(&mgr);
+        assert!(!view.degraded);
+        assert!(view.nodes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_over_to_healthy_exit_and_restores_pinned() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = test_node("relay-130", true, true);
+        let fallback = test_node("server-184", true, true);
+        let nodes = vec![pinned.clone(), fallback.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.node_id.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(pinned.node_id.as_str())
+        );
+        assert!(!view.exit_health.degraded);
+
+        // Degrade the pinned node.
+        let t0 = Utc::now();
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+        mgr.record_exit_probe_at(&pinned.node_id, &pinned.name, probe_failed(), at(0));
+        mgr.record_exit_probe_at(&pinned.node_id, &pinned.name, probe_failed(), at(20));
+        assert!(
+            mgr.record_exit_probe_at(&pinned.node_id, &pinned.name, probe_failed(), at(60))
+                .degraded_now
+        );
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(fallback.node_id.as_str())
+        );
+        assert_eq!(
+            view.effective_exit_node_name.as_deref(),
+            Some("server-184")
+        );
+        // The pin itself is untouched; only the effective node moved.
+        assert_eq!(
+            view.config.exit_node_id.as_deref(),
+            Some(pinned.node_id.as_str())
+        );
+        assert!(view.exit_health.degraded);
+        assert!(view
+            .exit_health
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("relay-130"));
+        assert!(view
+            .available_exit_nodes
+            .iter()
+            .any(|c| c.node_id == fallback.node_id && c.active));
+        assert!(view
+            .available_exit_nodes
+            .iter()
+            .any(|c| c.node_id == pinned.node_id && !c.active));
+
+        // Recovery after the cooldown restores the pinned node.
+        let mut recovered = false;
+        for secs in [80, 100, 120, 250] {
+            recovered |= mgr
+                .record_exit_probe_at(&pinned.node_id, &pinned.name, probe_ok(150), at(secs))
+                .recovered_now;
+        }
+        assert!(recovered);
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(pinned.node_id.as_str())
+        );
+        assert!(!view.exit_health.degraded);
+    }
+
+    #[tokio::test]
+    async fn reconcile_prefers_healthy_fallback_and_reports_missing_fallback() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = test_node("relay-130", true, true);
+        let slow = test_node("slow-exit", true, true);
+        let healthy = test_node("fast-exit", true, true);
+        let nodes = vec![pinned.clone(), slow.clone(), healthy.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.node_id.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        // Prime fallback health: `slow` is over the threshold, `healthy` is fast.
+        let t0 = Utc::now();
+        mgr.record_exit_probe_at(&slow.node_id, &slow.name, probe_ok(4000), t0);
+        mgr.record_exit_probe_at(&healthy.node_id, &healthy.name, probe_ok(160), t0);
+
+        for secs in [0, 20, 60] {
+            mgr.record_exit_probe_at(
+                &pinned.node_id,
+                &pinned.name,
+                probe_failed(),
+                t0 + chrono::Duration::seconds(secs),
+            );
+        }
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(healthy.node_id.as_str())
+        );
+
+        // With no other exit node available the degrade reason surfaces as an error.
+        let solo = vec![pinned.clone()];
+        mgr.reconcile(false, None, &self_id, &solo).await;
+        let view = mgr.status_view(false, &self_id, &solo, false, None).await;
+        assert!(view.effective_exit_node_id.is_none());
+        assert!(view
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("暂无其他在线出口节点可切换"));
     }
 }

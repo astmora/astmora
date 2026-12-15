@@ -659,10 +659,36 @@ fn push_config_options(target: &mut Vec<AcpOptionItem>, choices: &[Value]) {
     }
 }
 
+pub(crate) fn append_answer_chunk(
+    content: &mut String,
+    text: &str,
+    needs_paragraph_break: &mut bool,
+    events: &Option<mpsc::UnboundedSender<AcpEvent>>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if *needs_paragraph_break {
+        *needs_paragraph_break = false;
+        if !content.is_empty() && !text.starts_with('\n') {
+            if !content.ends_with('\n') {
+                content.push_str("\n\n");
+                emit(events, AcpEvent::AnswerDelta("\n\n".to_owned()));
+            } else if !content.ends_with("\n\n") {
+                content.push('\n');
+                emit(events, AcpEvent::AnswerDelta("\n".to_owned()));
+            }
+        }
+    }
+    content.push_str(text);
+    emit(events, AcpEvent::AnswerDelta(text.to_owned()));
+}
+
 pub(crate) fn handle_session_update(
     update: &Value,
     content: &mut String,
     thinking: &mut String,
+    needs_paragraph_break: &mut bool,
     tools: &mut HashMap<String, ToolState>,
     usage: &mut Option<AcpUsage>,
     events: &Option<mpsc::UnboundedSender<AcpEvent>>,
@@ -678,13 +704,15 @@ pub(crate) fn handle_session_update(
                 if is_codex_metadata_warning(&text) {
                     tracing::debug!(warning = %text, "ignoring codex-acp metadata warning");
                 } else {
-                    content.push_str(&text);
-                    emit(events, AcpEvent::AnswerDelta(text));
+                    append_answer_chunk(content, &text, needs_paragraph_break, events);
                 }
             }
         }
         "agent_thought_chunk" => {
             if let Some(text) = extract_chunk_text(update) {
+                if !content.is_empty() {
+                    *needs_paragraph_break = true;
+                }
                 thinking.push_str(&text);
                 emit(events, AcpEvent::ThinkingDelta(text));
             }
@@ -700,6 +728,9 @@ pub(crate) fn handle_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
+            if !content.is_empty() {
+                *needs_paragraph_break = true;
+            }
             let Some(call_id) = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -885,5 +916,77 @@ mod tests {
             );
             assert_eq!(wro_ro["optionId"], "reject", "workspace_read_only+read_only must reject {spoofed}");
         }
+    }
+
+    #[test]
+    fn handle_session_update_inserts_paragraph_break_across_tool_calls() {
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut needs_paragraph_break = false;
+        let mut tools = HashMap::new();
+        let mut usage = None;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = Some(tx);
+
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "我去查一下" }
+            }),
+            &mut content,
+            &mut thinking,
+            &mut needs_paragraph_break,
+            &mut tools,
+            &mut usage,
+            &events,
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "，不凭猜。" }
+            }),
+            &mut content,
+            &mut thinking,
+            &mut needs_paragraph_break,
+            &mut tools,
+            &mut usage,
+            &events,
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "use_tool",
+                "status": "completed"
+            }),
+            &mut content,
+            &mut thinking,
+            &mut needs_paragraph_break,
+            &mut tools,
+            &mut usage,
+            &events,
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "老板~ 查到了。" }
+            }),
+            &mut content,
+            &mut thinking,
+            &mut needs_paragraph_break,
+            &mut tools,
+            &mut usage,
+            &events,
+        );
+
+        assert_eq!(content, "我去查一下，不凭猜。\n\n老板~ 查到了。");
+
+        let mut streamed = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AcpEvent::AnswerDelta(delta) = ev {
+                streamed.push_str(&delta);
+            }
+        }
+        assert_eq!(streamed, "我去查一下，不凭猜。\n\n老板~ 查到了。");
     }
 }

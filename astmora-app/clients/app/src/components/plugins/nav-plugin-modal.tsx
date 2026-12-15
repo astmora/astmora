@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   AppWindow,
@@ -433,17 +434,13 @@ export function NavPluginModal({
             ) : (
               <label className="block text-xs text-muted-foreground">
                 所属领域
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="mt-1 h-8.5 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                >
-                  {CANONICAL_CATEGORIES.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
+                <Select value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="mt-1 h-8.5 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent">{CANONICAL_CATEGORIES.map((c) => (
+                  <option key={c.slug} value={c.slug}>
+                    {c.label}
+                  </option>
+                ))}</Select>
               </label>
             )}
           </div>
@@ -462,17 +459,13 @@ export function NavPluginModal({
               </label>
               <label className="block text-xs text-muted-foreground">
                 所属领域
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="mt-1 h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                >
-                  {CANONICAL_CATEGORIES.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
+                <Select value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="mt-1 h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent">{CANONICAL_CATEGORIES.map((c) => (
+                  <option key={c.slug} value={c.slug}>
+                    {c.label}
+                  </option>
+                ))}</Select>
               </label>
             </div>
           )}

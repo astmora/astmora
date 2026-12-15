@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import {
   Check,
   CheckSquare,
@@ -515,39 +516,27 @@ export function LibraryMediaGallery({
         {/* Faceted Filters Row */}
         {searchMode === 'keyword' && (
           <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-            <select
-              value={triageStatus}
-              onChange={(e) => setTriageStatus(e.target.value as typeof triageStatus)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="active">全部有效素材</option>
-              <option value="inbox">待整理 (Inbox)</option>
-              <option value="organized">已整理</option>
-              <option value="trashed">回收站</option>
-            </select>
+            <Select value={triageStatus}
+            onChange={(e) => setTriageStatus(e.target.value as typeof triageStatus)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="active">全部有效素材</option>
+            <option value="inbox">待整理 (Inbox)</option>
+            <option value="organized">已整理</option>
+            <option value="trashed">回收站</option></Select>
 
-            <select
-              value={mediaKind}
-              onChange={(e) => setMediaKind(e.target.value as typeof mediaKind)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="all">全部格式</option>
-              <option value="image">图片</option>
-              <option value="video">视频</option>
-              <option value="audio">音频</option>
-              <option value="document">文档 PDF</option>
-            </select>
+            <Select value={mediaKind}
+            onChange={(e) => setMediaKind(e.target.value as typeof mediaKind)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="all">全部格式</option>
+            <option value="image">图片</option>
+            <option value="video">视频</option>
+            <option value="audio">音频</option>
+            <option value="document">文档 PDF</option></Select>
 
-            <select
-              value={sort}
-              onChange={(e) => setSort(e.target.value as typeof sort)}
-              className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-            >
-              <option value="newest">最新拍摄/上传</option>
-              <option value="oldest">最早优先</option>
-              <option value="size_desc">文件大小降序</option>
-              <option value="name_asc">名称 A-Z</option>
-            </select>
+            <Select value={sort}
+            onChange={(e) => setSort(e.target.value as typeof sort)}
+            className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="newest">最新拍摄/上传</option>
+            <option value="oldest">最早优先</option>
+            <option value="size_desc">文件大小降序</option>
+            <option value="name_asc">名称 A-Z</option></Select>
 
             <button
               type="button"
@@ -694,18 +683,14 @@ export function LibraryMediaGallery({
 
             {vault && vault.albums.length > 0 && (
               <div className="flex items-center gap-1">
-                <select
-                  value={batchAlbumId}
-                  onChange={(e) => setBatchAlbumId(e.target.value)}
-                  className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
-                >
-                  <option value="">选择相册...</option>
-                  {vault.albums.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
+                <Select value={batchAlbumId}
+                onChange={(e) => setBatchAlbumId(e.target.value)}
+                className="h-7 rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="">选择相册...</option>
+                {vault.albums.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}</Select>
                 <button
                   type="button"
                   disabled={!batchAlbumId}

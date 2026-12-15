@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
@@ -1154,22 +1155,18 @@ export function Home() {
                       onSubmit={(e) => void handleSendCommand(e)}
                       className="flex flex-wrap items-center gap-2 rounded-2xl border border-border-accent/90 bg-card/90 p-2 shadow-[var(--shadow-card)] transition-all focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:bg-input/65 dark:focus-within:border-brand-bright/45 sm:flex-nowrap"
                     >
-                      <select
-                        aria-label="选择接收指令的智能体"
-                        value={activeCommandAgentId}
-                        onChange={(e) => setSelectedAgentId(e.target.value)}
-                        className="h-8 max-w-[160px] shrink-0 rounded-xl border border-border bg-popover px-2.5 text-xs font-medium text-popover-foreground focus:outline-none"
-                      >
-                        {sortedAgents.length === 0 ? (
-                          <option value="">无可用智能体</option>
-                        ) : (
-                          sortedAgents.map((agent) => (
-                            <option key={agent.id} value={agent.id}>
-                              {cleanAgentName(agent)}
-                            </option>
-                          ))
-                        )}
-                      </select>
+                      <Select aria-label="选择接收指令的智能体"
+                      value={activeCommandAgentId}
+                      onChange={(e) => setSelectedAgentId(e.target.value)}
+                      className="h-8 max-w-[160px] shrink-0 rounded-xl border border-border bg-popover px-2.5 text-xs font-medium text-popover-foreground focus:outline-none">{sortedAgents.length === 0 ? (
+                        <option value="">无可用智能体</option>
+                      ) : (
+                        sortedAgents.map((agent) => (
+                          <option key={agent.id} value={agent.id}>
+                            {cleanAgentName(agent)}
+                          </option>
+                        ))
+                      )}</Select>
 
                       <input
                         type="text"
@@ -1460,20 +1457,16 @@ export function Home() {
                       className="w-full rounded-lg border border-border bg-background/75 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-link/60 focus:outline-none"
                     />
                   ) : (
-                    <select
-                      value={shortcutTarget}
-                      onChange={(e) => setShortcutTarget(e.target.value)}
-                      className="w-full rounded-lg border border-border bg-popover px-2.5 py-1.5 text-xs text-popover-foreground focus:border-link/60 focus:outline-none"
-                    >
-                      <option value="">选择站内页面...</option>
-                      <option value="/library">资料库 (/library)</option>
-                      <option value="/files">文件管理 (/files)</option>
-                      <option value="/kanban">全局看板 (/kanban)</option>
-                      <option value="/projects">项目管理 (/projects)</option>
-                      <option value="/plugins">插件与能力 (/plugins)</option>
-                      <option value="/settings?tab=devices">设备管理 (设置)</option>
-                      <option value="/settings">系统设置 (/settings)</option>
-                    </select>
+                    <Select value={shortcutTarget}
+                    onChange={(e) => setShortcutTarget(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-popover px-2.5 py-1.5 text-xs text-popover-foreground focus:border-link/60 focus:outline-none"><option value="">选择站内页面...</option>
+                    <option value="/library">资料库 (/library)</option>
+                    <option value="/files">文件管理 (/files)</option>
+                    <option value="/kanban">全局看板 (/kanban)</option>
+                    <option value="/projects">项目管理 (/projects)</option>
+                    <option value="/plugins">插件与能力 (/plugins)</option>
+                    <option value="/settings?tab=devices">设备管理 (设置)</option>
+                    <option value="/settings">系统设置 (/settings)</option></Select>
                   )}
                   <button
                     type="submit"

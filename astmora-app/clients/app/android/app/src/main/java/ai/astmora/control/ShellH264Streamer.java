@@ -49,9 +49,9 @@ final class ShellH264Streamer {
     private static final byte VIDEO_FLAG_KEYFRAME = 0x01;
     private static final int H264_HEADER_BYTES = 14;
     private static final int AUDIO_HEADER_BYTES = 16;
-
+    private static final long KEYFRAME_COOLDOWN_MS = 350L;
     private static final ConcurrentHashMap<Integer, AtomicBoolean> ACTIVE_SESSIONS = new ConcurrentHashMap<>();
-
+    private static final ConcurrentHashMap<Integer, Object> SESSION_LOCKS = new ConcurrentHashMap<>();
     interface InputCallback {
         void onInputJson(int displayId, JSONObject payload, int physW, int physH);
     }
@@ -123,7 +123,41 @@ final class ShellH264Streamer {
         if (prev != null) {
             prev.set(true);
         }
+        final Object sessionLock = SESSION_LOCKS.computeIfAbsent(targetDisplayId, k -> new Object());
+        synchronized (sessionLock) {
+            runSessionLocked(
+                    ctx,
+                    targetDisplayId,
+                    isVirtual,
+                    reqFps,
+                    reqBitrate,
+                    reqMaxEdge,
+                    initAudioEnabled,
+                    stop,
+                    cmdReader,
+                    rawOut,
+                    inputCallback,
+                    vdHost);
+        }
+    }
 
+    private static void runSessionLocked(
+            Context ctx,
+            int targetDisplayId,
+            boolean isVirtual,
+            int reqFps,
+            int reqBitrate,
+            int reqMaxEdge,
+            boolean initAudioEnabled,
+            AtomicBoolean stop,
+            BufferedReader cmdReader,
+            OutputStream rawOut,
+            InputCallback inputCallback,
+            VirtualDisplayHost vdHost) {
+        if (stop.get()) {
+            ACTIVE_SESSIONS.remove(targetDisplayId, stop);
+            return;
+        }
         final DataOutputStream out = new DataOutputStream(new BufferedOutputStream(rawOut, 65536));
         final Object outLock = new Object();
         final AtomicBoolean audioEnabled = new AtomicBoolean(false);
@@ -171,7 +205,10 @@ final class ShellH264Streamer {
 
         final AtomicBoolean displayChanged = new AtomicBoolean(false);
         final AtomicBoolean keyframeRequested = new AtomicBoolean(false);
+        final long[] lastKeyframeAtMs = new long[] { 0L };
         final AtomicReference<Integer> pendingBitrate = new AtomicReference<>(null);
+        final Object codecLock = new Object();
+        final AtomicReference<MediaCodec> activeCodecRef = new AtomicReference<>(null);
         final int[] curPhysDims = new int[] { 1080, 2400 };
 
         HandlerThread dispThread = new HandlerThread("astmora-h264-disp-d" + targetDisplayId);
@@ -179,6 +216,42 @@ final class ShellH264Streamer {
         Handler dispHandler = new Handler(dispThread.getLooper());
         Object displayListener = ShellDisplayControl.registerDisplayListenerForId(
                 targetDisplayId, dispHandler, () -> displayChanged.set(true));
+        final java.util.concurrent.LinkedBlockingQueue<JSONObject> discreteInputQueue =
+                new java.util.concurrent.LinkedBlockingQueue<>(64);
+        final AtomicReference<JSONObject> latestTouchMove = new AtomicReference<>(null);
+        final Object inputWake = new Object();
+        Thread inputThread = new Thread(() -> {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            } catch (Throwable ignored) {
+            }
+            while (!stop.get()) {
+                JSONObject next = discreteInputQueue.poll();
+                if (next == null) {
+                    next = latestTouchMove.getAndSet(null);
+                }
+                if (next == null) {
+                    synchronized (inputWake) {
+                        if (!stop.get() && discreteInputQueue.isEmpty() && latestTouchMove.get() == null) {
+                            try {
+                                inputWake.wait(50L);
+                            } catch (InterruptedException ignored) {
+                            }
+                        }
+                    }
+                    continue;
+                }
+                try {
+                    if (inputCallback != null) {
+                        inputCallback.onInputJson(targetDisplayId, next, curPhysDims[0], curPhysDims[1]);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "stream input error (d" + targetDisplayId + "): " + t.getMessage());
+                }
+            }
+        }, "astmora-h264-in-d" + targetDisplayId);
+        inputThread.setDaemon(true);
+        inputThread.start();
 
         Thread cmdThread = new Thread(() -> {
             try {
@@ -190,25 +263,67 @@ final class ShellH264Streamer {
                         stop.set(true);
                         break;
                     } else if ("KEYFRAME".equalsIgnoreCase(trimmed)) {
-                        keyframeRequested.set(true);
+                        long nowKf = System.currentTimeMillis();
+                        boolean applied = false;
+                        synchronized (codecLock) {
+                            if (nowKf - lastKeyframeAtMs[0] < KEYFRAME_COOLDOWN_MS) {
+                                applied = true;
+                            } else {
+                                MediaCodec live = activeCodecRef.get();
+                                if (live != null) {
+                                    try {
+                                        Bundle kp = new Bundle();
+                                        kp.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                        live.setParameters(kp);
+                                        lastKeyframeAtMs[0] = nowKf;
+                                        applied = true;
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        }
+                        if (!applied) {
+                            keyframeRequested.set(true);
+                        }
                     } else if ("AUDIO ON".equalsIgnoreCase(trimmed)) {
                         enableAudio.run();
                     } else if ("AUDIO OFF".equalsIgnoreCase(trimmed)) {
                         disableAudio.run();
                     } else if (trimmed.startsWith("BITRATE ")) {
                         try {
-                            int bps = Integer.parseInt(trimmed.substring(8).trim());
-                            pendingBitrate.set(clamp(bps, 500_000, 32_000_000));
+                            int bps = clamp(Integer.parseInt(trimmed.substring(8).trim()), 500_000, 32_000_000);
+                            pendingBitrate.set(bps);
+                            synchronized (codecLock) {
+                                MediaCodec live = activeCodecRef.get();
+                                if (live != null) {
+                                    try {
+                                        Bundle bp = new Bundle();
+                                        bp.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps);
+                                        live.setParameters(bp);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
                         } catch (Throwable ignored) {
                         }
                     } else if (trimmed.startsWith("INPUT ")) {
                         try {
                             JSONObject payload = new JSONObject(trimmed.substring(6).trim());
-                            if (inputCallback != null) {
-                                inputCallback.onInputJson(targetDisplayId, payload, curPhysDims[0], curPhysDims[1]);
+                            String op = payload.optString("operation", payload.optString("action", "")).trim();
+                            if ("touch_move".equalsIgnoreCase(op)) {
+                                latestTouchMove.set(payload);
+                            } else {
+                                latestTouchMove.set(null);
+                                if (!discreteInputQueue.offer(payload)) {
+                                    discreteInputQueue.poll();
+                                    discreteInputQueue.offer(payload);
+                                }
+                            }
+                            synchronized (inputWake) {
+                                inputWake.notify();
                             }
                         } catch (Throwable t) {
-                            Log.w(TAG, "stream input error (d" + targetDisplayId + "): " + t.getMessage());
+                            Log.w(TAG, "stream input parse error (d" + targetDisplayId + "): " + t.getMessage());
                         }
                     }
                 }
@@ -266,7 +381,10 @@ final class ShellH264Streamer {
                     int encW = dimsOut[0];
                     int encH = dimsOut[1];
                     encSurface = enc.createInputSurface();
-                    enc.start();
+                    synchronized (codecLock) {
+                        enc.start();
+                        activeCodecRef.set(enc);
+                    }
                     if (isVirtual) {
                         if (!vdHost.attachVirtualDisplaySurface(targetDisplayId, encSurface, encW, encH)) {
                             throw new IllegalStateException("virtual_display_attach_failed:" + targetDisplayId);
@@ -352,7 +470,7 @@ final class ShellH264Streamer {
                             }
                         }
 
-                        int outIdx = enc.dequeueOutputBuffer(info, 15_000L);
+                        int outIdx = enc.dequeueOutputBuffer(info, 4_000L);
                         if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                             long elapsed = System.currentTimeMillis() - startedMs;
                             if (!sentAnyFrame && !pokedInitial && elapsed >= 100L) {
@@ -406,6 +524,9 @@ final class ShellH264Streamer {
                         }
                     }
                 } finally {
+                    synchronized (codecLock) {
+                        activeCodecRef.set(null);
+                    }
                     if (attachedVirtualSurface && vdHost != null && encSurface != null) {
                         try {
                             vdHost.detachVirtualDisplaySurface(targetDisplayId, encSurface);
@@ -447,6 +568,9 @@ final class ShellH264Streamer {
             }
         } finally {
             stop.set(true);
+            synchronized (inputWake) {
+                inputWake.notifyAll();
+            }
             disableAudio.run();
             ACTIVE_SESSIONS.remove(targetDisplayId, stop);
             ShellDisplayControl.unregisterDisplayListener(displayListener);
@@ -610,10 +734,19 @@ final class ShellH264Streamer {
             fmt.setInteger(MediaFormat.KEY_LEVEL, level);
         }
         if (withOptionalTuning) {
+            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L);
+            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(fps * 2, 120));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Cap SurfaceFlinger push rate on 120Hz/144Hz LTPO displays to requested stream fps
+                // so encoder bit budget and downstream queues stay smooth instead of flooding at 90-120fps.
+                fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
@@ -675,8 +808,9 @@ final class ShellH264Streamer {
         int safeW = Math.max(320, srcW);
         int safeH = Math.max(320, srcH);
         float scale = Math.min(1.0f, maxEdge / (float) Math.max(safeW, safeH));
-        int w = Math.max(320, ((int) Math.round(safeW * scale) / 16) * 16);
-        int h = Math.max(320, ((int) Math.round(safeH * scale) / 16) * 16);
+        // Round to nearest 16px (instead of flooring) to halve aspect-ratio error on phone displays.
+        int w = Math.max(320, ((Math.round(safeW * scale) + 8) / 16) * 16);
+        int h = Math.max(320, ((Math.round(safeH * scale) + 8) / 16) * 16);
         return new int[] { w, h };
     }
 

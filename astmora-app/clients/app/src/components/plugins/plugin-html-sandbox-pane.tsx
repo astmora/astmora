@@ -38,7 +38,7 @@ import {
   unregisterStatusBarItem,
   type StatusBarTone,
 } from '@/lib/status-bar'
-import { apiUrl } from '@/server-base'
+import { activeRuntimeBaseUrl, apiUrl, pluginApiUrl, SPACE_SWITCHED_EVENT } from '@/server-base'
 import { useTheme } from '@/theme'
 
 type ToastNotice = {
@@ -148,8 +148,20 @@ export function PluginHtmlSandboxPane({
   const resolvedContextRef = useRef(resolvedContext)
   resolvedContextRef.current = resolvedContext
 
+  const [activeHostBase, setActiveHostBase] = useState(() => activeRuntimeBaseUrl())
+
+  useEffect(() => {
+    const onSpaceSwitched = () => {
+      setActiveHostBase(activeRuntimeBaseUrl())
+    }
+    window.addEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    return () => {
+      window.removeEventListener(SPACE_SWITCHED_EVENT, onSpaceSwitched)
+    }
+  }, [])
+
   const bundleQuery = useQuery({
-    queryKey: ['plugin-ui-bundle', pluginId, htmlEntry ?? ''],
+    queryKey: ['plugin-ui-bundle', activeHostBase, pluginId, htmlEntry ?? ''],
     queryFn: () => fetchPluginUiBundle(pluginId, htmlEntry),
     staleTime: 15_000,
     retry: false,
@@ -217,10 +229,15 @@ export function PluginHtmlSandboxPane({
     )
   }, [channelToken, resolvedContext])
 
-  // Forward plugin-scoped realtime SSE events (data changes, custom events, runtime changes)
+  // Forward plugin-scoped & synced Vault realtime SSE events (data changes, credentials, runtime changes)
   useEffect(() => {
     return subscribePluginRealtimeEvents((ev) => {
-      if (ev.plugin_id !== pluginId) return
+      if (ev.plugin_id !== pluginId && ev.plugin_id !== 'system') return
+      if (ev.plugin_id === pluginId && ev.event_type === 'plugin.updated') {
+        void queryClient.invalidateQueries({
+          queryKey: ['plugin-ui-bundle', activeHostBase, pluginId],
+        })
+      }
       const win = iframeRef.current?.contentWindow
       if (!win) return
       win.postMessage(
@@ -232,7 +249,7 @@ export function PluginHtmlSandboxPane({
         '*',
       )
     })
-  }, [channelToken, pluginId])
+  }, [activeHostBase, channelToken, pluginId, queryClient])
 
   // Auto-dismiss transient toast banner
   useEffect(() => {
@@ -472,7 +489,7 @@ export function PluginHtmlSandboxPane({
         case 'net.fetch': {
           const url = typeof params.url === 'string' ? params.url.trim() : ''
           if (!url) throw new BridgeHttpError('net.fetch requires url', 400)
-          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/net/fetch`), {
+          const data = await fetchJsonChecked(pluginApiUrl(`/api/plugins/${encId}/net/fetch`), {
             method: 'POST',
             body: JSON.stringify({
               url,
@@ -495,11 +512,11 @@ export function PluginHtmlSandboxPane({
           if (typeof params.tag === 'string' && params.tag.trim()) qs.set('tag', params.tag.trim())
           if (typeof params.q === 'string' && params.q.trim()) qs.set('q', params.q.trim())
           const suffix = qs.toString() ? `?${qs.toString()}` : ''
-          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/credentials${suffix}`))
+          const data = await fetchJsonChecked(pluginApiUrl(`/api/plugins/${encId}/credentials${suffix}`))
           return data.credentials ?? []
         }
         case 'credentials.upsert': {
-          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/credentials`), {
+          const data = await fetchJsonChecked(pluginApiUrl(`/api/plugins/${encId}/credentials`), {
             method: 'POST',
             body: JSON.stringify(params),
           })
@@ -509,26 +526,26 @@ export function PluginHtmlSandboxPane({
           const credId = typeof params.id === 'string' ? params.id.trim() : ''
           if (!credId) throw new BridgeHttpError('credentials.delete requires id', 400)
           const data = await fetchJsonChecked(
-            apiUrl(`/api/plugins/${encId}/credentials/${encodeURIComponent(credId)}`),
+            pluginApiUrl(`/api/plugins/${encId}/credentials/${encodeURIComponent(credId)}`),
             { method: 'DELETE' },
           )
           return Boolean(data.deleted)
         }
         case 'mesh.listNodes': {
-          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/mesh/nodes`))
+          const data = await fetchJsonChecked(pluginApiUrl(`/api/plugins/${encId}/mesh/nodes`))
           return Array.isArray(data.nodes) ? data.nodes : []
         }
         case 'storage.list': {
           const prefix = typeof params.prefix === 'string' ? params.prefix.trim() : ''
           const q = prefix ? `?prefix=${encodeURIComponent(prefix)}` : ''
-          const data = await fetchJsonChecked(apiUrl(`/api/plugins/${encId}/data${q}`))
+          const data = await fetchJsonChecked(pluginApiUrl(`/api/plugins/${encId}/data${q}`))
           return data.entries ?? []
         }
         case 'storage.get': {
           const key = typeof params.key === 'string' ? params.key.trim() : ''
           if (!key) throw new BridgeHttpError('storage.get requires key', 400)
           const res = await fetch(
-            apiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
+            pluginApiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
             { headers: { accept: 'application/json' }, cache: 'no-store' },
           )
           if (res.status === 404) return null
@@ -551,7 +568,7 @@ export function PluginHtmlSandboxPane({
                 ? params.expected_version
                 : undefined
           const data = await fetchJsonChecked(
-            apiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
+            pluginApiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
             {
               method: 'PUT',
               body: JSON.stringify({
@@ -566,7 +583,7 @@ export function PluginHtmlSandboxPane({
           const key = typeof params.key === 'string' ? params.key.trim() : ''
           if (!key) throw new BridgeHttpError('storage.delete requires key', 400)
           const data = await fetchJsonChecked(
-            apiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
+            pluginApiUrl(`/api/plugins/${encId}/data/${encodeKvKeyPath(key)}`),
             { method: 'DELETE' },
           )
           return Boolean(data.deleted)

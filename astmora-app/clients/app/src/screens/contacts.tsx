@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
@@ -45,7 +46,7 @@ import {
   type JournalEntry,
   type RetireSummary,
 } from '../api'
-import { isRemotePeerClient, listClients } from '../client'
+import { dedupePeerClients, isRemotePeerClient, listClients } from '../client'
 import { getTriadOverview, updateTriadConfig } from '@/components/triad-panel'
 import { Face } from '../face'
 import { hapticLight } from '../interaction'
@@ -1669,48 +1670,36 @@ function EmpowerAxisEditor({
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-foreground">沟通风格</span>
-                <select
-                  value={persona}
-                  onChange={(event) => onPersona(event.target.value)}
-                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                >
-                  {catalog.axes.persona.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
+                <Select value={persona}
+                onChange={(event) => onPersona(event.target.value)}
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{catalog.axes.persona.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}</Select>
               </label>
 
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-foreground">工作方式</span>
-                <select
-                  value={workflow}
-                  onChange={(event) => onWorkflow(event.target.value)}
-                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                >
-                  {catalog.axes.workflow.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
+                <Select value={workflow}
+                onChange={(event) => onWorkflow(event.target.value)}
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{catalog.axes.workflow.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}</Select>
               </label>
             </div>
 
             <label className="block space-y-1">
               <span className="text-xs font-medium text-foreground">唤醒方式</span>
-              <select
-                value={trigger}
-                onChange={(event) => onTrigger(event.target.value)}
-                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-              >
-                {catalog.axes.trigger.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
+              <Select value={trigger}
+              onChange={(event) => onTrigger(event.target.value)}
+              className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent">{catalog.axes.trigger.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}</Select>
             </label>
           </div>
         )}
@@ -1856,21 +1845,17 @@ function CreateOwnerModal({
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
               <span className="text-xs font-medium text-foreground">负责项目（不选则按标识 ID 新建目录）</span>
-              <select
-                value={project}
-                onChange={(event) => selectProject(event.target.value)}
-                className="h-8 w-full rounded-md border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent"
-              >
-                <option value="__auto__">
-                  {id.trim() ? `自动新建目录：projects/${id.trim()}` : '按标识 ID 自动新建目录'}
+              <Select value={project}
+              onChange={(event) => selectProject(event.target.value)}
+              className="h-8 w-full rounded-md border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent"><option value="__auto__">
+                {id.trim() ? `自动新建目录：projects/${id.trim()}` : '按标识 ID 自动新建目录'}
+              </option>
+              <option value="__none__">不绑定项目目录</option>
+              {(projectsQuery.data ?? []).map((item) => (
+                <option key={item.path} value={item.path}>
+                  {item.name}
                 </option>
-                <option value="__none__">不绑定项目目录</option>
-                {(projectsQuery.data ?? []).map((item) => (
-                  <option key={item.path} value={item.path}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
+              ))}</Select>
             </label>
             <label className="block space-y-1">
               <span className="text-xs font-medium text-foreground">名称 *</span>
@@ -2007,15 +1992,19 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
     },
   })
-  const peerDevices = useMemo(
-    () => (clientsQuery.data ?? []).filter((item) => isRemotePeerClient(item)),
-    [clientsQuery.data],
-  )
   const [nickname, setNickname] = useState('')
   const [project, setProject] = useState('')
   const [newProjectId, setNewProjectId] = useState('')
   const [deviceId, setDeviceId] = useState('')
   const [workspace, setWorkspace] = useState('')
+  const peerDevices = useMemo(
+    () =>
+      dedupePeerClients(
+        (clientsQuery.data ?? []).filter((item) => isRemotePeerClient(item)),
+        [deviceId],
+      ),
+    [clientsQuery.data, deviceId],
+  )
   const [preset, setPreset] = useState('')
   const [persona, setPersona] = useState('pragmatic-owner')
   const [workflow, setWorkflow] = useState('lead-engineering')
@@ -2130,51 +2119,43 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
               (peerDevices.length > 0 || Boolean(deviceId)) && (
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-foreground">绑定设备</span>
-                  <select
-                    value={deviceId}
-                    onChange={(event) => {
-                      setDeviceId(event.target.value)
-                    }}
-                    className="h-8 w-60 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-                  >
-                    <option value="">本机</option>
-                    {peerDevices.map((peer) => {
-                      const acpCount = peer.acpAgents.filter((a) => a.available).length
-                      const suffix = [
-                        peer.online ? '在线' : '离线',
-                        peer.os ? peer.os : '',
-                        acpCount > 0 ? `${acpCount} ACP` : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')
-                      return (
-                        <option key={peer.id} value={peer.id}>
-                          {peer.name || peer.id}
-                          {suffix ? ` (${suffix})` : ''}
-                        </option>
-                      )
-                    })}
-                    {deviceId && !peerDevices.some((p) => p.id === deviceId) && (
-                      <option value={deviceId}>{deviceId}（离线）</option>
-                    )}
-                  </select>
+                  <Select value={deviceId}
+                  onChange={(event) => {
+                    setDeviceId(event.target.value)
+                  }}
+                  className="h-8 w-60 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"><option value="">本机</option>
+                  {peerDevices.map((peer) => {
+                    const acpCount = peer.acpAgents.filter((a) => a.available).length
+                    const suffix = [
+                      peer.online ? '在线' : '离线',
+                      peer.os ? peer.os : '',
+                      acpCount > 0 ? `${acpCount} ACP` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                    return (
+                      <option key={peer.id} value={peer.id}>
+                        {peer.name || peer.id}
+                        {suffix ? ` (${suffix})` : ''}
+                      </option>
+                    )
+                  })}
+                  {deviceId && !peerDevices.some((p) => p.id === deviceId) && (
+                    <option value={deviceId}>{deviceId}（离线）</option>
+                  )}</Select>
                 </label>
               )}
             <label className="block space-y-1">
               <span className="text-xs font-medium text-foreground">负责项目</span>
-              <select
-                value={project}
-                onChange={(event) => setProject(event.target.value)}
-                className="h-8 w-56 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"
-              >
-                <option value="">不绑定具体项目</option>
-                <option value="__new__">＋ 新建项目目录…</option>
-                {(projectsQuery.data ?? []).map((item) => (
-                  <option key={item.path} value={item.path}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
+              <Select value={project}
+              onChange={(event) => setProject(event.target.value)}
+              className="h-8 w-56 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-border-accent"><option value="">不绑定具体项目</option>
+              <option value="__new__">＋ 新建项目目录…</option>
+              {(projectsQuery.data ?? []).map((item) => (
+                <option key={item.path} value={item.path}>
+                  {item.name}
+                </option>
+              ))}</Select>
             </label>
             {project === '__new__' && (
               <label className="block space-y-1">

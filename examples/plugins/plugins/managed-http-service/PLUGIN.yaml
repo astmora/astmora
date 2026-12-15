@@ -13,7 +13,7 @@ license: Apache-2.0
 authors:
   - astmora-examples
 icon: bookmark
-description: 开发者全栈示例 #3（托管常驻 HTTP/MCP/RPC/SQLite 服务）：纯 Python 标准库实现，Astmora 自动分配空闲端口拉起、健康探测、持久化 SQLite 到 ${DATA_DIR}、自动同步 Streamable HTTP MCP 工具给智能体，并将 ${runtime.base_url}/ui 挂到侧栏与右侧工作台面板。
+description: 开发者全栈示例 #3（托管常驻 HTTP/MCP/RPC/SQLite 服务）：纯 Python 标准库实现，Astmora 自动分配空闲端口拉起、健康探测、持久化 SQLite 到 ${DATA_DIR}、自动同步 Streamable HTTP MCP 工具给智能体，并将 ${runtime.proxy_url}/ui 通过宿主反向代理挂到侧栏与右侧工作台面板（跨主机 P2P 客户端零安装无状态访问）。
 capabilities:
   - ui
   - tools
@@ -65,7 +65,7 @@ contributes:
     - id: bookmarks
       title: 书签库
       icon: bookmark
-      url: "${runtime.base_url}/ui"
+      url: "${runtime.proxy_url}/ui"
       default_width: 460
   status_bar:
     - id: bm-pill

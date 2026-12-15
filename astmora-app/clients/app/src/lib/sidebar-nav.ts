@@ -9,7 +9,8 @@ export type SidebarPluginNavItem = {
   entryKey: string
   source: SidebarNavSource
   sourceId: string
-  uiKind: 'url' | 'html'
+  uiKind: 'url' | 'html' | 'native'
+  uiModule?: string
   htmlEntry?: string
   bridgeScopes?: string[]
   title: string
@@ -38,6 +39,7 @@ export type PluginRecordLike = {
     description: string
     origin?: string
     has_bundled_ui?: boolean
+    has_native_ui?: boolean
   }
   status: {
     enabled: boolean
@@ -45,6 +47,7 @@ export type PluginRecordLike = {
     attention_count: number
     nav_entry?: {
       url: string
+      ui_module?: string
       html_entry?: string
       bridge_scopes?: string[]
       lan_url?: string
@@ -152,6 +155,27 @@ export function isSafeHtmlEntryPath(raw: unknown): raw is string {
   return /\.(?:html|htm)$/i.test(stripped)
 }
 
+export function isSafeUiModulePath(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512) return false
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    trimmed.includes('\\') ||
+    /[\u0000-\u001f\u007f\s]/.test(trimmed)
+  ) {
+    return false
+  }
+  const stripped = trimmed.startsWith('ui/') ? trimmed.slice(3) : trimmed
+  if (!stripped) return false
+  const segments = stripped.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || !/^[A-Za-z0-9_.-]+$/.test(seg))) {
+    return false
+  }
+  return /\.(?:mjs|js)$/i.test(stripped)
+}
+
 export function makeSidebarEntryKey(source: SidebarNavSource, sourceId: string): string {
   return `${source}:${sourceId.trim()}`
 }
@@ -255,26 +279,32 @@ export function buildSidebarNavItems(
     const nav = rec.status.nav_entry
     if (!nav) continue
     if (!options.includeHiddenPlugins && !nav.show_in_sidebar) continue
+    const hasNative = isSafeUiModulePath(nav.ui_module)
     const hasHtml = isSafeHtmlEntryPath(nav.html_entry)
     const hasUrl = isSafeHttpUrl(nav.url)
-    if (!hasHtml && !hasUrl) continue
+    if (!hasNative && !hasHtml && !hasUrl) continue
 
     const entryKey = makeSidebarEntryKey('plugin', rec.manifest.id)
     if (seen.has(entryKey)) continue
     seen.add(entryKey)
 
     const { iconKind, iconValue } = inferPluginIconSpec(nav.icon)
+    const isBundledUi = hasNative || hasHtml
     out.push({
       entryKey,
       source: 'plugin',
       sourceId: rec.manifest.id,
-      uiKind: hasHtml ? 'html' : 'url',
-      ...(hasHtml ? { htmlEntry: nav.html_entry!.trim(), bridgeScopes: nav.bridge_scopes ?? [] } : {}),
+      uiKind: hasNative ? 'native' : hasHtml ? 'html' : 'url',
+      ...(hasNative
+        ? { uiModule: nav.ui_module!.trim(), bridgeScopes: nav.bridge_scopes ?? [] }
+        : hasHtml
+          ? { htmlEntry: nav.html_entry!.trim(), bridgeScopes: nav.bridge_scopes ?? [] }
+          : {}),
       title: nav.title?.trim() || rec.manifest.name || rec.manifest.id,
       subtitle: rec.manifest.description || undefined,
-      url: hasHtml ? '' : nav.url.trim(),
-      lanUrl: hasHtml ? '' : isSafeHttpUrl(nav.lan_url) ? nav.lan_url.trim() : '',
-      openMode: hasHtml ? 'embed' : nav.open_mode === 'external' ? 'external' : 'embed',
+      url: isBundledUi ? '' : nav.url.trim(),
+      lanUrl: isBundledUi ? '' : isSafeHttpUrl(nav.lan_url) ? nav.lan_url.trim() : '',
+      openMode: isBundledUi ? 'embed' : nav.open_mode === 'external' ? 'external' : 'embed',
       appChrome: nav.app_chrome !== false,
       iconKind,
       iconValue,

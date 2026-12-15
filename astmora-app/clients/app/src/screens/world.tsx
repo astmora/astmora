@@ -1,9 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
 import {
-  AlertTriangle,
-  ArrowUpRight,
-  Check,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -13,10 +9,11 @@ import {
   EyeOff,
   Globe,
   HelpCircle,
+  MessageSquare,
   Minus,
+  Monitor,
   Plus,
   Send,
-  Shield,
   Sparkles,
   Terminal,
   X,
@@ -28,11 +25,13 @@ import {
   listAgents,
   listPendingApprovals,
   sendChat,
+  steerChat,
+  stopChat,
+  type Agent,
   type RunEvent,
   type SecurityApprovalDecision,
-  type SecurityApprovalRequest,
 } from '@/api'
-import { SingleApprovalCard } from '@/components/approval-card'
+import { WorldChatDrawer } from '@/components/world/world-chat-drawer'
 import {
   AstmoraWorldEngine,
   type ProjectedRoomOverlay,
@@ -41,6 +40,17 @@ import {
 import { listDevices } from '@/device'
 import { classifyCommandRisks } from '@/lib/process-step'
 import { useIsTabActive } from '@/lib/tab-route-context'
+import {
+  applyWorldRunEvent,
+  buildDemoAssistantReply,
+  buildInitialDemoMessages,
+  createInitialWorldLiveTurn,
+  latestLiveToolLabel,
+  normalizeWorldSessionId,
+  worldTurnKey,
+  type WorldDemoMessage,
+  type WorldLiveTurn,
+} from '@/lib/world-chat-state'
 import {
   buildDemoWorldSnapshot,
   buildLiveWorldSnapshot,
@@ -83,197 +93,8 @@ function statusDotClass(status: WorldWorker['status']): string {
   }
 }
 
-function statusText(status: WorldWorker['status']): string {
-  switch (status) {
-    case 'working':
-      return '工作中'
-    case 'approval':
-      return '待审批'
-    case 'error':
-      return '异常'
-    default:
-      return '待命中'
-  }
-}
-
-function toFullApprovalRequest(raw: WorldApprovalLike): SecurityApprovalRequest {
-  const risk =
-    raw.risk === 'critical' || raw.risk === 'high' || raw.risk === 'medium' || raw.risk === 'low'
-      ? raw.risk
-      : 'medium'
-  return {
-    id: raw.id,
-    agent_id: raw.agent_id,
-    session_id: raw.session_id,
-    tool_name: raw.tool_name,
-    risk,
-    reason: raw.reason,
-    summary: raw.summary,
-    approval_key: raw.approval_key ?? `world:${raw.id}`,
-    created_at: raw.created_at ?? new Date().toISOString(),
-    source: raw.source,
-    category: raw.category,
-    title: raw.title,
-    flow: raw.flow,
-    stage_index: raw.stage_index,
-    stage_total: raw.stage_total,
-    stage_label: raw.stage_label,
-    details: raw.details,
-    allowed_decisions: raw.allowed_decisions,
-    downgrade_label: raw.downgrade_label,
-    hub_summary: raw.hub_summary,
-    hub_recommendation: raw.hub_recommendation,
-    resolved_by: raw.resolved_by,
-  }
-}
-
-function DemoApprovalBox({
-  approval,
-  isLight,
-  onResolve,
-}: {
-  approval: WorldApprovalLike
-  isLight: boolean
-  onResolve: (decision: SecurityApprovalDecision) => void
-}) {
-  const risks = useMemo(() => {
-    const parts = [approval.summary]
-    const cmd = approval.details?.command
-    if (typeof cmd === 'string' && cmd.trim()) parts.push(cmd)
-    return classifyCommandRisks(parts.join('\n'))
-  }, [approval.details, approval.summary])
-
-  const highRisk = approval.risk === 'critical' || approval.risk === 'high'
-  const [armed, setArmed] = useState<SecurityApprovalDecision | null>(null)
-
-  useEffect(() => {
-    setArmed(null)
-  }, [approval.id])
-
-  useEffect(() => {
-    if (!armed) return
-    const timer = window.setTimeout(() => setArmed(null), 5000)
-    return () => window.clearTimeout(timer)
-  }, [armed])
-
-  function handleAllow(decision: SecurityApprovalDecision) {
-    if (highRisk && risks.some((r) => r.severity === 'danger') && armed !== decision) {
-      setArmed(decision)
-      return
-    }
-    setArmed(null)
-    onResolve(decision)
-  }
-
-  return (
-    <div
-      className={`space-y-2.5 rounded-xl border p-3 text-xs ${
-        isLight
-          ? 'border-amber-300 bg-amber-50/90 text-slate-800'
-          : 'border-amber-500/30 bg-amber-500/8 text-slate-100'
-      }`}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <span
-          className={`inline-flex items-center gap-1.5 font-medium ${
-            isLight ? 'text-amber-800' : 'text-amber-200'
-          }`}
-        >
-          <AlertTriangle size={13} className={isLight ? 'text-amber-600' : 'text-amber-400'} />
-          {approval.title || `待审批 · ${approval.tool_name}`}
-        </span>
-        <span
-          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-            isLight
-              ? 'border-amber-400/50 bg-amber-100 text-amber-900'
-              : 'border-amber-400/30 bg-amber-500/15 text-amber-200'
-          }`}
-        >
-          {approval.risk}
-        </span>
-      </div>
-
-      {risks.length > 0 && (
-        <div className="flex flex-wrap gap-1">
-          {risks.map((flag) => (
-            <span
-              key={flag.kind}
-              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                flag.severity === 'danger'
-                  ? isLight
-                    ? 'border-rose-300 bg-rose-100 text-rose-800'
-                    : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
-                  : isLight
-                    ? 'border-amber-300 bg-amber-100 text-amber-800'
-                    : 'border-amber-500/35 bg-amber-500/15 text-amber-200'
-              }`}
-            >
-              {flag.label}
-            </span>
-          ))}
-        </div>
-      )}
-
-      <div
-        className={`rounded-lg border px-2.5 py-1.5 font-mono text-[11px] break-all ${
-          isLight
-            ? 'border-stone-300 bg-white/85 text-slate-900'
-            : 'border-slate-700/80 bg-slate-950/70 text-slate-100'
-        }`}
-      >
-        {approval.summary}
-      </div>
-      <p className={`text-[11px] leading-4 ${isLight ? 'text-slate-600' : 'text-slate-300'}`}>
-        {approval.reason}
-      </p>
-
-      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        <button
-          type="button"
-          onClick={() => handleAllow('allow_once')}
-          className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
-            armed === 'allow_once'
-              ? 'bg-rose-600 text-white hover:bg-rose-500'
-              : 'bg-emerald-600 text-white hover:bg-emerald-500'
-          }`}
-        >
-          <Check size={12} />
-          <span>{armed === 'allow_once' ? '再次点击确认放行' : '允许本次'}</span>
-        </button>
-        {approval.downgrade_label && (
-          <button
-            type="button"
-            onClick={() => onResolve('downgrade')}
-            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] ${
-              isLight
-                ? 'border-stone-300 bg-white text-slate-800 hover:bg-stone-100'
-                : 'border-slate-600/80 bg-slate-800/80 text-slate-100 hover:bg-slate-700'
-            }`}
-          >
-            <Shield size={12} />
-            <span>{approval.downgrade_label}</span>
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => onResolve('deny')}
-          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] ${
-            isLight
-              ? 'border-stone-300 bg-white/80 text-slate-600 hover:border-rose-400 hover:text-rose-700'
-              : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:border-rose-500/40 hover:text-rose-200'
-          }`}
-        >
-          <X size={12} />
-          <span>拒绝</span>
-        </button>
-      </div>
-    </div>
-  )
-}
-
 export function WorldScreen() {
   const isTabActive = useIsTabActive()
-  const navigate = useNavigate()
   const queryClient = useQueryClient()
 
   const [themeId, setThemeId] = useState<WorldThemeId>(() => {
@@ -293,14 +114,30 @@ export function WorldScreen() {
   const [autoCruise, setAutoCruise] = useState(false)
   const [cinemaMode, setCinemaMode] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
-  const [chatDraft, setChatDraft] = useState('')
-  const [sending, setSending] = useState(false)
+  const [quickDraft, setQuickDraft] = useState('')
 
-  // Local interactive states for demo sandbox & live quick-chat telemetry
+  // Live direct conversations (keyed by `${agentId}::${sessionId}` so parallel chats survive switching workers)
+  const [liveTurns, setLiveTurns] = useState<Record<string, WorldLiveTurn>>({})
+  const liveTurnsRef = useRef<Record<string, WorldLiveTurn>>({})
+  const liveAbortRefs = useRef<Map<string, AbortController>>(new Map())
+
+  const updateLiveTurns = useCallback(
+    (updater: (prev: Record<string, WorldLiveTurn>) => Record<string, WorldLiveTurn>) => {
+      const next = updater(liveTurnsRef.current)
+      liveTurnsRef.current = next
+      setLiveTurns(next)
+    },
+    [],
+  )
+
+  // Local interactive states for demo sandbox & campus feed telemetry
   const [demoResolvedMap, setDemoResolvedMap] = useState<
     Record<string, 'allowed' | 'downgraded' | 'denied'>
   >({})
   const [demoWorkingKeys, setDemoWorkingKeys] = useState<Record<string, string>>({})
+  const [demoChats, setDemoChats] = useState<Record<string, WorldDemoMessage[]>>({})
+  const [demoTypingMap, setDemoTypingMap] = useState<Record<string, boolean>>({})
+  const demoTimersRef = useRef<number[]>([])
   const [demoFeedExtras, setDemoFeedExtras] = useState<WorldFeedItem[]>([])
   const [liveFeedExtras, setLiveFeedExtras] = useState<WorldFeedItem[]>([])
 
@@ -308,6 +145,22 @@ export function WorldScreen() {
   const engineRef = useRef<AstmoraWorldEngine | null>(null)
   const overlayRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const roomOverlayRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+
+  // Abort active streams and clear demo timers on unmount
+  useEffect(() => {
+    const aborts = liveAbortRefs.current
+    const timers = demoTimersRef.current
+    return () => {
+      for (const controller of aborts.values()) {
+        controller.abort()
+      }
+      aborts.clear()
+      for (const id of timers) {
+        window.clearTimeout(id)
+      }
+      timers.length = 0
+    }
+  }, [])
 
   const overviewQuery = useQuery({
     queryKey: ['world-runtime-overview'],
@@ -338,13 +191,13 @@ export function WorldScreen() {
     refetchInterval: isTabActive && mode === 'live' ? 15_000 : false,
   })
 
-  const approvalsById = useMemo(() => {
-    const map = new Map<string, SecurityApprovalRequest>()
-    for (const item of approvalsQuery.data?.items ?? []) {
-      map.set(item.id, item)
+  const agentsById = useMemo(() => {
+    const map = new Map<string, Agent>()
+    for (const agent of agentsQuery.data ?? []) {
+      map.set(agent.id, agent)
     }
     return map
-  }, [approvalsQuery.data?.items])
+  }, [agentsQuery.data])
 
   const snapshot: WorldSnapshot = useMemo(() => {
     if (mode === 'demo') {
@@ -402,9 +255,62 @@ export function WorldScreen() {
       approvals: approvalsQuery.data?.items,
       devices: devicesQuery.data,
     })
+
+    // Reflect active in-world direct chat streams immediately on the 3D avatars & telemetry
+    const activeByAgent = new Map<string, WorldLiveTurn>()
+    const activeByKey = new Map<string, WorldLiveTurn>()
+    for (const turn of Object.values(liveTurns)) {
+      if (!turn.streaming) continue
+      activeByKey.set(turn.turnKey, turn)
+      if (!activeByAgent.has(turn.agentId)) {
+        activeByAgent.set(turn.agentId, turn)
+      }
+    }
+
+    const workers: WorldWorker[] =
+      activeByKey.size === 0
+        ? live.workers
+        : live.workers.map((w): WorldWorker => {
+            const directTurn =
+              activeByKey.get(worldTurnKey(w.agentId, w.sessionId)) ??
+              (w.sessionId === 'main' ? activeByAgent.get(w.agentId) : undefined)
+            if (!directTurn) return w
+            const toolLabel = latestLiveToolLabel(directTurn)
+            return {
+              ...w,
+              status: w.status === 'approval' ? 'approval' : 'working',
+              taskTitle:
+                w.taskTitle.startsWith('待命中') || !w.taskTitle
+                  ? directTurn.userText.slice(0, 48)
+                  : w.taskTitle,
+              liveTool: toolLabel || w.liveTool,
+            }
+          })
+
+    const rooms =
+      activeByKey.size === 0
+        ? live.rooms
+        : live.rooms.map((room) => {
+            const roomWorkers = workers.filter((w) => w.roomId === room.id)
+            return {
+              ...room,
+              workerCount: roomWorkers.length,
+              workingCount: roomWorkers.filter((w) => w.status === 'working').length,
+              approvalCount: roomWorkers.filter((w) => w.status === 'approval').length,
+            }
+          })
+
     return {
       ...live,
+      rooms,
+      workers,
       feed: [...liveFeedExtras, ...live.feed].slice(0, 40),
+      telemetry: {
+        ...live.telemetry,
+        workingCount: workers.filter((w) => w.status === 'working').length,
+        approvalCount: workers.filter((w) => w.status === 'approval').length,
+        errorCount: workers.filter((w) => w.status === 'error').length,
+      },
     }
   }, [
     agentsQuery.data,
@@ -414,6 +320,7 @@ export function WorldScreen() {
     demoWorkingKeys,
     devicesQuery.data,
     liveFeedExtras,
+    liveTurns,
     mode,
     overviewQuery.data,
   ])
@@ -426,24 +333,73 @@ export function WorldScreen() {
     () =>
       snapshot.workers.find((w) => w.isHubCommander) ??
       snapshot.workers.find((w) => w.agentId === 'intelligence-hub') ??
+      snapshot.workers[0] ??
       null,
     [snapshot.workers],
   )
   const commandTarget = selectedWorker ?? hubCommander
 
+  const labelPriorityRef = useRef<Map<string, number>>(new Map())
+  useEffect(() => {
+    const map = new Map<string, number>()
+    for (const w of snapshot.workers) {
+      let score = 0
+      if (w.key === selectedKey) score += 100
+      if (w.key === hoveredKey) score += 80
+      if (w.status === 'approval') score += 50
+      if (w.isHubCommander) score += 40
+      if (w.status === 'error') score += 35
+      if (w.status === 'working') score += 20
+      map.set(w.key, score)
+    }
+    labelPriorityRef.current = map
+  }, [hoveredKey, selectedKey, snapshot.workers])
+
   const handleProject = useCallback((items: ProjectedWorkerOverlay[]) => {
-    for (const item of items) {
+    const placed: Array<{ left: number; top: number; right: number; bottom: number }> = []
+    const prioritized = [...items].sort((a, b) => {
+      const pa = labelPriorityRef.current.get(a.key) ?? 0
+      const pb = labelPriorityRef.current.get(b.key) ?? 0
+      if (pa !== pb) return pb - pa
+      return a.distance - b.distance
+    })
+
+    for (const item of prioritized) {
       const el = overlayRefs.current.get(item.key)
       if (!el) continue
-      if (!item.visible) {
+      if (!item.visible || el.childElementCount === 0) {
         el.style.opacity = '0'
         el.style.pointerEvents = 'none'
         continue
       }
-      el.style.transform = `translate3d(${Math.round(item.x)}px, ${Math.round(item.y)}px, 0) translate(-50%, -100%)`
+
+      const w = el.offsetWidth || 124
+      const h = el.offsetHeight || 28
+      let x = Math.round(item.x)
+      let y = Math.round(item.y)
+
+      // Resolve 2D label collisions cleanly by lifting lower-priority neighbors
+      const padX = 6
+      const padY = 5
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const left = x - w / 2 - padX
+        const right = x + w / 2 + padX
+        const top = y - h - padY
+        const bottom = y + padY
+        const hit = placed.find(
+          (box) => left < box.right && right > box.left && top < box.bottom && bottom > box.top,
+        )
+        if (!hit) break
+        y = Math.round(hit.top - padY)
+      }
+
+      placed.push({ left: x - w / 2, top: y - h, right: x + w / 2, bottom: y })
+      el.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -100%)`
       el.style.opacity = '1'
       el.style.pointerEvents = 'auto'
-      el.style.zIndex = String(Math.max(10, Math.round(500 - item.distance * 10)))
+      el.style.zIndex = String(
+        Math.max(10, Math.round(500 - item.distance * 10 + (labelPriorityRef.current.get(item.key) ?? 0))),
+      )
     }
   }, [])
 
@@ -525,175 +481,334 @@ export function WorldScreen() {
     selectAndFocusWorker(next.key)
   }
 
-  function handleResolveDemoApproval(
-    worker: WorldWorker,
-    approval: WorldApprovalLike,
-    decision: SecurityApprovalDecision,
-  ) {
-    const outcome =
-      decision === 'deny' ? 'denied' : decision === 'downgrade' ? 'downgraded' : 'allowed'
-    setDemoResolvedMap((prev) => ({ ...prev, [approval.id]: outcome }))
-    const verb =
-      decision === 'deny' ? '已拒绝' : decision === 'downgrade' ? '已降级安全执行' : '已放行'
+  const handleResolveDemoApproval = useCallback(
+    (
+      worker: WorldWorker,
+      approval: WorldApprovalLike,
+      decision: SecurityApprovalDecision,
+    ) => {
+      const outcome =
+        decision === 'deny' ? 'denied' : decision === 'downgrade' ? 'downgraded' : 'allowed'
+      setDemoResolvedMap((prev) => ({ ...prev, [approval.id]: outcome }))
+      const verb =
+        decision === 'deny' ? '已拒绝' : decision === 'downgrade' ? '已降级安全执行' : '已放行'
+      const now = new Date().toISOString()
+
+      setDemoFeedExtras((prev) => [
+        {
+          id: `demo-res-${Date.now()}`,
+          ts: now,
+          category: 'approval',
+          actor: worker.name,
+          agentId: worker.agentId,
+          sessionId: worker.sessionId,
+          text: `${verb}：${approval.title || approval.summary}`,
+          tone: decision === 'deny' ? 'warn' : 'ok',
+        },
+        ...prev,
+      ])
+
+      const replyText =
+        decision === 'deny'
+          ? `收到，已中止「${approval.summary}」。请告诉我你希望改用什么方案。`
+          : decision === 'downgrade'
+            ? `已按安全降级方式（${approval.downgrade_label || '安全模式'}）继续执行，完成后会直接在这里回报。`
+            : `已收到放行确认，正在继续执行「${approval.summary}」。`
+
+      setDemoChats((prev) => {
+        const base = prev[worker.key] ?? buildInitialDemoMessages(worker)
+        return {
+          ...prev,
+          [worker.key]: [
+            ...base,
+            {
+              id: `demo-appr-msg-${Date.now()}`,
+              role: 'assistant',
+              ts: now,
+              text: replyText,
+            },
+          ],
+        }
+      })
+    },
+    [],
+  )
+
+  const handleDemoSend = useCallback((worker: WorldWorker, text: string) => {
+    const now = new Date().toISOString()
+    setDemoChats((prev) => {
+      const base = prev[worker.key] ?? buildInitialDemoMessages(worker)
+      return {
+        ...prev,
+        [worker.key]: [
+          ...base,
+          {
+            id: `demo-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: 'user',
+            ts: now,
+            text,
+          },
+        ],
+      }
+    })
+    setDemoTypingMap((prev) => ({ ...prev, [worker.key]: true }))
+    setDemoWorkingKeys((prev) => ({ ...prev, [worker.key]: text }))
     setDemoFeedExtras((prev) => [
       {
-        id: `demo-res-${Date.now()}`,
-        ts: new Date().toISOString(),
-        category: 'approval',
-        actor: worker.name,
+        id: `demo-user-${Date.now()}`,
+        ts: now,
+        category: 'chat',
+        actor: `我 → ${worker.name}`,
         agentId: worker.agentId,
         sessionId: worker.sessionId,
-        text: `${verb}：${approval.title || approval.summary}`,
-        tone: decision === 'deny' ? 'warn' : 'ok',
+        text,
+        tone: 'info',
       },
       ...prev,
     ])
-  }
 
-  async function handleSendQuickChat() {
-    const text = chatDraft.trim()
-    const target = selectedWorker ?? hubCommander
-    if (!text || !target || sending) return
-    setChatDraft('')
-
-    if (mode === 'demo') {
-      const now = new Date().toISOString()
+    const timerId = window.setTimeout(() => {
+      const replyTs = new Date().toISOString()
+      const reply = buildDemoAssistantReply(worker, text)
+      setDemoChats((prev) => {
+        const base = prev[worker.key] ?? buildInitialDemoMessages(worker)
+        return {
+          ...prev,
+          [worker.key]: [
+            ...base,
+            {
+              id: `demo-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              role: 'assistant',
+              ts: replyTs,
+              text: reply,
+            },
+          ],
+        }
+      })
+      setDemoTypingMap((prev) => ({ ...prev, [worker.key]: false }))
       setDemoFeedExtras((prev) => [
         {
-          id: `demo-user-${Date.now()}`,
-          ts: now,
+          id: `demo-reply-${Date.now()}`,
+          ts: replyTs,
           category: 'chat',
-          actor: `我 → ${target.name}`,
-          agentId: target.agentId,
-          sessionId: target.sessionId,
-          text,
+          actor: worker.name,
+          agentId: worker.agentId,
+          sessionId: worker.sessionId,
+          text: reply.replace(/\s+/g, ' ').slice(0, 140),
+          tone: 'ok',
+        },
+        ...prev,
+      ])
+    }, 520)
+    demoTimersRef.current.push(timerId)
+  }, [])
+
+  const handleSendLiveMessage = useCallback(
+    async ({
+      worker,
+      sessionId: rawSessionId,
+      message,
+    }: {
+      worker: WorldWorker
+      sessionId: string
+      message: string
+    }) => {
+      const sessionId = normalizeWorldSessionId(worker.agentId, rawSessionId)
+      const tKey = worldTurnKey(worker.agentId, sessionId)
+
+      liveAbortRefs.current.get(tKey)?.abort()
+      const controller = new AbortController()
+      liveAbortRefs.current.set(tKey, controller)
+
+      const nowIso = new Date().toISOString()
+      const initialTurn = createInitialWorldLiveTurn({
+        agentId: worker.agentId,
+        sessionId,
+        workerKey: worker.key,
+        workerName: worker.name,
+        userText: message,
+        startedAt: nowIso,
+      })
+
+      updateLiveTurns((prev) => ({ ...prev, [tKey]: initialTurn }))
+      setLiveFeedExtras((prev) => [
+        {
+          id: `live-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: nowIso,
+          category: 'chat',
+          actor: `我 → ${worker.name}`,
+          agentId: worker.agentId,
+          sessionId,
+          text: message.replace(/\s+/g, ' ').slice(0, 140),
           tone: 'info',
         },
         ...prev,
       ])
-      setDemoWorkingKeys((prev) => ({ ...prev, [target.key]: text }))
-      setFeedOpen(true)
-      window.setTimeout(() => {
-        setDemoFeedExtras((prev) => [
+
+      let sawError = false
+      try {
+        await sendChat(
+          worker.agentId,
+          message,
+          sessionId,
+          (event: RunEvent) => {
+            if (controller.signal.aborted || liveAbortRefs.current.get(tKey) !== controller) {
+              return
+            }
+            if (event.event === 'error') sawError = true
+            const current = liveTurnsRef.current[tKey]
+            if (!current) return
+            const { turn: nextTurn, feedItem } = applyWorldRunEvent(current, event)
+            updateLiveTurns((prev) => ({ ...prev, [tKey]: nextTurn }))
+            if (feedItem) {
+              setLiveFeedExtras((prev) => [feedItem, ...prev].slice(0, 40))
+            }
+          },
+          controller.signal,
+        )
+
+        if (controller.signal.aborted || liveAbortRefs.current.get(tKey) !== controller) {
+          return
+        }
+
+        await Promise.allSettled([
+          queryClient.refetchQueries({
+            queryKey: ['world-chat-journal', worker.agentId, sessionId],
+          }),
+          queryClient.invalidateQueries({ queryKey: ['journal', worker.agentId, sessionId] }),
+          queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] }),
+          queryClient.invalidateQueries({ queryKey: ['world-pending-approvals'] }),
+          queryClient.invalidateQueries({
+            queryKey: ['world-pending-choices', worker.agentId, sessionId],
+          }),
+          queryClient.invalidateQueries({ queryKey: ['agents'] }),
+        ])
+
+        if (liveAbortRefs.current.get(tKey) === controller && !sawError) {
+          updateLiveTurns((prev) => {
+            const next = { ...prev }
+            delete next[tKey]
+            return next
+          })
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return
+        const errMsg = err instanceof Error ? err.message : '发送消息失败'
+        updateLiveTurns((prev) => {
+          const current = prev[tKey]
+          if (!current) return prev
+          return {
+            ...prev,
+            [tKey]: {
+              ...current,
+              streaming: false,
+              statusText: '',
+              error: errMsg,
+            },
+          }
+        })
+        setLiveFeedExtras((prev) => [
           {
-            id: `demo-reply-${Date.now()}`,
+            id: `live-catch-${Date.now()}`,
             ts: new Date().toISOString(),
-            category: 'chat',
-            actor: target.name,
-            agentId: target.agentId,
-            sessionId: target.sessionId,
-            text: `收到「${text.slice(0, 32)}」，已在当前工位展开执行，完成后立即汇报。`,
-            tone: 'ok',
+            category: 'system',
+            actor: worker.name,
+            agentId: worker.agentId,
+            sessionId,
+            text: errMsg,
+            tone: 'danger',
           },
           ...prev,
         ])
-      }, 450)
+      } finally {
+        if (liveAbortRefs.current.get(tKey) === controller) {
+          liveAbortRefs.current.delete(tKey)
+        }
+      }
+    },
+    [queryClient, updateLiveTurns],
+  )
+
+  const handleStopLiveTurn = useCallback(
+    (agentId: string, rawSessionId: string) => {
+      const sessionId = normalizeWorldSessionId(agentId, rawSessionId)
+      const tKey = worldTurnKey(agentId, sessionId)
+      liveAbortRefs.current.get(tKey)?.abort()
+      liveAbortRefs.current.delete(tKey)
+
+      updateLiveTurns((prev) => {
+        const current = prev[tKey]
+        if (!current) return prev
+        if (!current.answer.trim() && current.tools.length === 0) {
+          const next = { ...prev }
+          delete next[tKey]
+          return next
+        }
+        return {
+          ...prev,
+          [tKey]: {
+            ...current,
+            streaming: false,
+            statusText: '已停止生成',
+          },
+        }
+      })
+
+      void stopChat(agentId, sessionId)
+        .catch(() => {})
+        .finally(() => {
+          void queryClient.invalidateQueries({
+            queryKey: ['world-chat-journal', agentId, sessionId],
+          })
+          void queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] })
+        })
+    },
+    [queryClient, updateLiveTurns],
+  )
+
+  const handleDismissLiveTurn = useCallback(
+    (agentId: string, rawSessionId: string) => {
+      const tKey = worldTurnKey(agentId, rawSessionId)
+      updateLiveTurns((prev) => {
+        if (!prev[tKey]) return prev
+        const next = { ...prev }
+        delete next[tKey]
+        return next
+      })
+    },
+    [updateLiveTurns],
+  )
+
+  async function handleSubmitSpotlightBar() {
+    const text = quickDraft.trim()
+    const target = commandTarget
+    if (!text || !target) return
+    setQuickDraft('')
+
+    // Immediately focus target & open in-world direct chat drawer — never navigate away
+    selectAndFocusWorker(target.key)
+
+    if (mode === 'demo') {
+      handleDemoSend(target, text)
       return
     }
 
-    setSending(true)
-    setFeedOpen(true)
-    const userItem: WorldFeedItem = {
-      id: `live-user-${Date.now()}`,
-      ts: new Date().toISOString(),
-      category: 'chat',
-      actor: `我 → ${target.name}`,
-      agentId: target.agentId,
-      sessionId: target.sessionId,
-      text,
-      tone: 'info',
+    const sessionId = normalizeWorldSessionId(target.agentId, target.sessionId)
+    const tKey = worldTurnKey(target.agentId, sessionId)
+    if (liveTurnsRef.current[tKey]?.streaming) {
+      try {
+        await steerChat(target.agentId, text, sessionId)
+      } catch {
+        // Error surfaces if user retries directly inside drawer
+      }
+      return
     }
-    setLiveFeedExtras((prev) => [userItem, ...prev])
 
-    let replyAcc = ''
-    const replyId = `live-reply-${Date.now()}`
-    try {
-      await sendChat(target.agentId, text, target.sessionId, (event: RunEvent) => {
-        const chunk =
-          typeof event.delta === 'string'
-            ? event.delta
-            : typeof event.content === 'string'
-              ? event.content
-              : typeof event.text === 'string'
-                ? event.text
-                : ''
-        if (
-          (event.event === 'text_delta' ||
-            event.event === 'assistant_delta' ||
-            event.event === 'message' ||
-            event.event === 'done') &&
-          chunk
-        ) {
-          replyAcc = event.event === 'done' && chunk.length > replyAcc.length ? chunk : replyAcc + chunk
-          const preview = replyAcc.replace(/\s+/g, ' ').trim().slice(0, 140)
-          if (preview) {
-            setLiveFeedExtras((prev) => {
-              const filtered = prev.filter((item) => item.id !== replyId)
-              return [
-                {
-                  id: replyId,
-                  ts: new Date().toISOString(),
-                  category: 'chat',
-                  actor: target.name,
-                  agentId: target.agentId,
-                  sessionId: target.sessionId,
-                  text: preview,
-                  tone: 'ok',
-                },
-                ...filtered,
-              ]
-            })
-          }
-        } else if (event.event === 'tool_call' || event.event === 'tool_start') {
-          const toolLabel = event.name || event.calls?.[0]?.name || 'tool'
-          setLiveFeedExtras((prev) => [
-            {
-              id: `live-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              ts: new Date().toISOString(),
-              category: 'tool',
-              actor: target.name,
-              agentId: target.agentId,
-              sessionId: target.sessionId,
-              text: `调用 ${toolLabel}${event.detail ? ` · ${event.detail}` : ''}`,
-              tone: 'info',
-            },
-            ...prev,
-          ])
-        } else if (event.event === 'error' && event.message) {
-          setLiveFeedExtras((prev) => [
-            {
-              id: `live-err-${Date.now()}`,
-              ts: new Date().toISOString(),
-              category: 'system',
-              actor: target.name,
-              agentId: target.agentId,
-              sessionId: target.sessionId,
-              text: event.message || '执行出错',
-              tone: 'danger',
-            },
-            ...prev,
-          ])
-        }
-      })
-      void overviewQuery.refetch()
-      void approvalsQuery.refetch()
-    } catch (err) {
-      setLiveFeedExtras((prev) => [
-        {
-          id: `live-catch-${Date.now()}`,
-          ts: new Date().toISOString(),
-          category: 'system',
-          actor: target.name,
-          agentId: target.agentId,
-          sessionId: target.sessionId,
-          text: err instanceof Error ? err.message : '发送消息失败',
-          tone: 'danger',
-        },
-        ...prev,
-      ])
-    } finally {
-      setSending(false)
-    }
+    await handleSendLiveMessage({
+      worker: target,
+      sessionId,
+      message: text,
+    })
   }
 
   const liveIdleSuggestion =
@@ -704,14 +819,136 @@ export function WorldScreen() {
     snapshot.telemetry.approvalCount === 0
 
   const hudPanelClass = isLight
-    ? 'border-stone-300/80 bg-white/86 text-slate-800 shadow-[0_8px_28px_rgba(15,23,42,0.07)] backdrop-blur-xl'
-    : 'border-slate-700/70 bg-slate-950/82 text-slate-100 shadow-[0_10px_32px_rgba(0,0,0,0.42)] backdrop-blur-xl'
+    ? 'border-stone-300/85 bg-[#faf7f2]/88 text-slate-800 shadow-[0_8px_28px_rgba(36,28,18,0.08)] backdrop-blur-xl'
+    : 'border-slate-700/70 bg-slate-950/84 text-slate-100 shadow-[0_10px_32px_rgba(0,0,0,0.46)] backdrop-blur-xl'
 
   const pillButtonClass = isLight
-    ? 'border-stone-300/80 bg-white/86 text-slate-700 hover:border-stone-400 hover:text-slate-950 shadow-[0_4px_16px_rgba(15,23,42,0.06)] backdrop-blur-xl'
-    : 'border-slate-700/70 bg-slate-950/82 text-slate-200 hover:border-slate-500 hover:text-white shadow-lg backdrop-blur-xl'
+    ? 'border-stone-300/85 bg-[#faf7f2]/88 text-slate-700 hover:border-stone-400 hover:text-slate-950 shadow-[0_4px_16px_rgba(36,28,18,0.07)] backdrop-blur-xl'
+    : 'border-slate-700/70 bg-slate-950/84 text-slate-200 hover:border-slate-500 hover:text-white shadow-lg backdrop-blur-xl'
 
-  const rootBgClass = isLight ? 'bg-[#d6dce4] text-slate-900' : 'bg-[#090d14] text-slate-100'
+  const rootBgClass = isLight ? 'bg-[#e4ddd2] text-slate-900' : 'bg-[#090d14] text-slate-100'
+  const showChatDrawer = Boolean(selectedWorker && !cinemaMode)
+
+  const activityFeedPanel = feedOpen ? (
+    <div className={`flex flex-col overflow-hidden rounded-2xl border ${hudPanelClass}`}>
+      <div
+        className={`flex items-center justify-between border-b px-3 py-1.5 ${
+          isLight ? 'border-stone-200' : 'border-slate-800/90'
+        }`}
+      >
+        <div className="flex items-center gap-1 text-[11px]">
+          {(
+            [
+              ['all', '全部'],
+              ['chat', '对话'],
+              ['tool', '工具'],
+              ['approval', '审批'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setFeedTab(id)}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                feedTab === id
+                  ? isLight
+                    ? 'bg-stone-200 font-medium text-slate-900'
+                    : 'bg-slate-800 font-medium text-white'
+                  : isLight
+                    ? 'text-slate-500 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          aria-label="收起动态"
+          onClick={() => setFeedOpen(false)}
+          className={isLight ? 'text-slate-400 hover:text-slate-700' : 'text-slate-400 hover:text-white'}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
+      <div className="h-36 overflow-y-auto px-3 py-2 text-[11.5px] leading-5">
+        {filteredFeed.length === 0 ? (
+          <div
+            className={`flex h-full items-center justify-center ${
+              isLight ? 'text-slate-400' : 'text-slate-500'
+            }`}
+          >
+            暂无动态记录
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {filteredFeed.map((item) => {
+              const targetWorker = item.agentId
+                ? snapshot.workers.find(
+                    (w) =>
+                      w.agentId === item.agentId &&
+                      (!item.sessionId || w.sessionId === item.sessionId),
+                  ) ?? snapshot.workers.find((w) => w.agentId === item.agentId)
+                : undefined
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={!targetWorker}
+                  onClick={() => targetWorker && selectAndFocusWorker(targetWorker.key)}
+                  className={`flex w-full items-baseline gap-1.5 rounded px-1 py-0.5 text-left transition-colors ${
+                    targetWorker
+                      ? isLight
+                        ? 'cursor-pointer hover:bg-stone-200/70'
+                        : 'cursor-pointer hover:bg-slate-800/70'
+                      : 'cursor-default'
+                  }`}
+                >
+                  <span
+                    className={`shrink-0 font-mono text-[10px] tabular-nums ${
+                      isLight ? 'text-slate-400' : 'text-slate-500'
+                    }`}
+                  >
+                    {shortClock(item.ts) || '实时'}
+                  </span>
+                  <span
+                    className={`shrink-0 font-medium ${
+                      item.tone === 'danger'
+                        ? isLight
+                          ? 'text-rose-600'
+                          : 'text-rose-300'
+                        : item.tone === 'warn'
+                          ? isLight
+                            ? 'text-amber-700'
+                            : 'text-amber-300'
+                          : item.tone === 'ok'
+                            ? isLight
+                              ? 'text-teal-700'
+                              : 'text-emerald-300'
+                            : isLight
+                              ? 'text-sky-700'
+                              : 'text-sky-300'
+                    }`}
+                  >
+                    {item.actor}:
+                  </span>
+                  <span
+                    className={`min-w-0 flex-1 truncate ${
+                      isLight ? 'text-slate-700' : 'text-slate-200'
+                    }`}
+                  >
+                    {item.text}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  ) : null
 
   return (
     <div className={`relative h-full w-full overflow-hidden select-none ${rootBgClass}`}>
@@ -756,7 +993,7 @@ export function WorldScreen() {
         </div>
       )}
 
-      {/* On-Demand Projected 2D Overlays (only Shaniu, active/approval/error, hovered, or selected) */}
+      {/* On-Demand Projected 2D Overlays (Shaniu, active/approval/error, hovered, or selected) */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         {snapshot.workers.map((worker) => {
           const isSelected = worker.key === selectedKey
@@ -785,9 +1022,9 @@ export function WorldScreen() {
                 >
                   {hasApproval && worker.approval && (
                     <div
-                      className={`max-w-[200px] rounded-lg border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md transition-transform group-hover:scale-[1.03] ${
+                      className={`max-w-[164px] rounded-lg border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md transition-transform group-hover:scale-[1.03] ${
                         isLight
-                          ? 'border-amber-300 bg-white/95 text-amber-900'
+                          ? 'border-amber-300 bg-[#fffdf8]/95 text-amber-900'
                           : 'border-amber-400/50 bg-slate-950/92 text-amber-200'
                       }`}
                     >
@@ -800,9 +1037,9 @@ export function WorldScreen() {
 
                   {!hasApproval && hasTool && worker.liveTool && (
                     <div
-                      className={`flex max-w-[200px] items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md ${
+                      className={`flex max-w-[152px] items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md ${
                         isLight
-                          ? 'border-stone-300 bg-white/92 text-slate-700'
+                          ? 'border-stone-300 bg-[#fffdf9]/92 text-slate-700'
                           : 'border-slate-700/80 bg-slate-950/88 text-slate-200'
                       }`}
                     >
@@ -993,6 +1230,19 @@ export function WorldScreen() {
 
           <button
             type="button"
+            onClick={() => {
+              setSelectedKey(null)
+              engineRef.current?.setSelectedWorker(null)
+              engineRef.current?.focusWallScreen()
+            }}
+            className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${pillButtonClass}`}
+          >
+            <Monitor size={12} />
+            <span>任务大屏</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => engineRef.current?.resetOverview()}
             className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${pillButtonClass}`}
           >
@@ -1002,338 +1252,136 @@ export function WorldScreen() {
         </div>
       </div>
 
-      {/* Top-Right Selected Worker / Approval Floating Drawer */}
-      {selectedWorker && (
-        <div
-          className={`pointer-events-auto absolute top-14 right-3 z-20 max-h-[calc(100vh-180px)] w-[min(400px,calc(100vw-24px))] overflow-y-auto rounded-2xl border p-3.5 ${hudPanelClass}`}
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {selectedWorker.isHubCommander ? (
-                  <Crown size={13} className={isLight ? 'text-amber-600' : 'text-amber-400'} />
-                ) : (
-                  <span className={`size-2 rounded-full ${statusDotClass(selectedWorker.status)}`} />
-                )}
-                <h3 className={`truncate text-sm font-semibold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                  {selectedWorker.name}
-                </h3>
-                <span
-                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                    isLight ? 'bg-stone-200 text-slate-700' : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  {selectedWorker.badge}
-                </span>
-                <span
-                  className={`rounded border px-1.5 py-0.5 text-[10px] ${
-                    isLight
-                      ? 'border-stone-300 text-slate-600'
-                      : 'border-slate-700 text-slate-300'
-                  }`}
-                >
-                  {statusText(selectedWorker.status)}
-                </span>
-              </div>
-              <p className={`mt-1 truncate text-[11px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                {selectedWorker.roleLabel} · {selectedWorker.projectSlug}
-                {selectedWorker.model ? ` · ${selectedWorker.model}` : ''}
-              </p>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭详情"
-              onClick={() => setSelectedKey(null)}
-              className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg ${
-                isLight
-                  ? 'text-slate-500 hover:bg-stone-200/70 hover:text-slate-900'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          <div className="mt-2.5 space-y-2 text-xs">
-            <div
-              className={`rounded-lg border px-2.5 py-2 ${
-                isLight
-                  ? 'border-stone-200 bg-stone-50/90'
-                  : 'border-slate-800 bg-slate-900/70'
-              }`}
-            >
-              <div className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                当前任务
-              </div>
-              <div className={`mt-0.5 ${isLight ? 'text-slate-900' : 'text-slate-100'}`}>
-                {selectedWorker.taskTitle}
-              </div>
-              {selectedWorker.liveTool && (
-                <div
-                  className={`mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] ${
-                    isLight ? 'text-teal-700' : 'text-emerald-300'
-                  }`}
-                >
-                  <Terminal size={11} />
-                  <span className="break-all">{selectedWorker.liveTool}</span>
-                </div>
-              )}
-            </div>
-
-            {selectedWorker.approval && (
-              mode === 'live' ? (
-                <SingleApprovalCard
-                  request={
-                    approvalsById.get(selectedWorker.approval.id) ??
-                    toFullApprovalRequest(selectedWorker.approval)
-                  }
-                  onResolved={() => {
-                    void approvalsQuery.refetch()
-                    void overviewQuery.refetch()
-                    void queryClient.invalidateQueries({ queryKey: ['agents'] })
-                  }}
-                />
-              ) : (
-                <DemoApprovalBox
-                  approval={selectedWorker.approval}
-                  isLight={isLight}
-                  onResolve={(decision) =>
-                    handleResolveDemoApproval(selectedWorker, selectedWorker.approval!, decision)
-                  }
-                />
-              )
-            )}
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <span className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                会话:{' '}
-                <span className={`font-mono ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  {selectedWorker.sessionId}
-                </span>
-              </span>
-              {mode === 'live' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void navigate({
-                      to: '/',
-                      search: { agent: selectedWorker.agentId, window: selectedWorker.sessionId },
-                    })
-                  }
-                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition-colors ${
-                    isLight
-                      ? 'border-stone-300 bg-white text-slate-800 hover:border-teal-600 hover:text-teal-700'
-                      : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-emerald-500/60 hover:text-emerald-200'
-                  }`}
-                >
-                  <span>进入完整会话</span>
-                  <ArrowUpRight size={12} />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* Direct In-World Worker Conversation Drawer (replaces navigating away to '/') */}
+      {showChatDrawer && selectedWorker && (
+        <WorldChatDrawer
+          worker={selectedWorker}
+          agent={agentsById.get(selectedWorker.agentId) ?? null}
+          mode={mode}
+          isLight={isLight}
+          isTabActive={isTabActive}
+          liveTurns={liveTurns}
+          pendingApprovals={approvalsQuery.data?.items ?? []}
+          demoMessages={demoChats[selectedWorker.key] ?? []}
+          demoTyping={Boolean(demoTypingMap[selectedWorker.key])}
+          onSendLiveMessage={handleSendLiveMessage}
+          onStopLiveTurn={handleStopLiveTurn}
+          onDismissLiveTurn={handleDismissLiveTurn}
+          onDemoSend={handleDemoSend}
+          onApprovalResolved={() => {
+            void approvalsQuery.refetch()
+            void overviewQuery.refetch()
+            void queryClient.invalidateQueries({ queryKey: ['agents'] })
+          }}
+          onResolveDemoApproval={handleResolveDemoApproval}
+          onClose={() => setSelectedKey(null)}
+        />
       )}
 
-      {/* Bottom-Center Spotlight Command Bar & Collapsible Activity Feed */}
-      {!cinemaMode && (
-        <div className="pointer-events-auto absolute bottom-4 left-1/2 z-20 flex w-[min(520px,calc(100vw-32px))] -translate-x-1/2 flex-col gap-2">
-          {feedOpen && (
-            <div className={`flex flex-col overflow-hidden rounded-2xl border ${hudPanelClass}`}>
-              <div
-                className={`flex items-center justify-between border-b px-3 py-1.5 ${
-                  isLight ? 'border-stone-200' : 'border-slate-800/90'
-                }`}
-              >
-                <div className="flex items-center gap-1 text-[11px]">
-                  {(
-                    [
-                      ['all', '全部'],
-                      ['chat', '对话'],
-                      ['tool', '工具'],
-                      ['approval', '审批'],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setFeedTab(id)}
-                      className={`rounded-md px-2 py-0.5 transition-colors ${
-                        feedTab === id
-                          ? isLight
-                            ? 'bg-stone-200 font-medium text-slate-900'
-                            : 'bg-slate-800 font-medium text-white'
-                          : isLight
-                            ? 'text-slate-500 hover:text-slate-900'
-                            : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  aria-label="收起动态"
-                  onClick={() => setFeedOpen(false)}
-                  className={isLight ? 'text-slate-400 hover:text-slate-700' : 'text-slate-400 hover:text-white'}
-                >
-                  <X size={13} />
-                </button>
-              </div>
-
-              <div className="h-36 overflow-y-auto px-3 py-2 text-[11.5px] leading-5">
-                {filteredFeed.length === 0 ? (
-                  <div
-                    className={`flex h-full items-center justify-center ${
-                      isLight ? 'text-slate-400' : 'text-slate-500'
-                    }`}
-                  >
-                    暂无动态记录
-                  </div>
-                ) : (
-                  <div className="space-y-1">
-                    {filteredFeed.map((item) => {
-                      const targetWorker = item.agentId
-                        ? snapshot.workers.find(
-                            (w) =>
-                              w.agentId === item.agentId &&
-                              (!item.sessionId || w.sessionId === item.sessionId),
-                          ) ?? snapshot.workers.find((w) => w.agentId === item.agentId)
-                        : undefined
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          disabled={!targetWorker}
-                          onClick={() => targetWorker && selectAndFocusWorker(targetWorker.key)}
-                          className={`flex w-full items-baseline gap-1.5 rounded px-1 py-0.5 text-left transition-colors ${
-                            targetWorker
-                              ? isLight
-                                ? 'hover:bg-stone-200/70 cursor-pointer'
-                                : 'hover:bg-slate-800/70 cursor-pointer'
-                              : 'cursor-default'
-                          }`}
-                        >
-                          <span
-                            className={`shrink-0 font-mono text-[10px] tabular-nums ${
-                              isLight ? 'text-slate-400' : 'text-slate-500'
-                            }`}
-                          >
-                            {shortClock(item.ts) || '实时'}
-                          </span>
-                          <span
-                            className={`shrink-0 font-medium ${
-                              item.tone === 'danger'
-                                ? isLight
-                                  ? 'text-rose-600'
-                                  : 'text-rose-300'
-                                : item.tone === 'warn'
-                                  ? isLight
-                                    ? 'text-amber-700'
-                                    : 'text-amber-300'
-                                  : item.tone === 'ok'
-                                    ? isLight
-                                      ? 'text-teal-700'
-                                      : 'text-emerald-300'
-                                    : isLight
-                                      ? 'text-sky-700'
-                                      : 'text-sky-300'
-                            }`}
-                          >
-                            {item.actor}:
-                          </span>
-                          <span
-                            className={`min-w-0 flex-1 truncate ${
-                              isLight ? 'text-slate-700' : 'text-slate-200'
-                            }`}
-                          >
-                            {item.text}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void handleSendQuickChat()
-            }}
-            className={`flex items-center gap-1.5 rounded-2xl border px-2.5 py-1.5 ${hudPanelClass}`}
-          >
+      {/* Bottom Controls: Spotlight Command Bar (overview) OR Compact Activity Dock (while chatting) */}
+      {!cinemaMode &&
+        (showChatDrawer ? (
+          <div className="pointer-events-auto absolute bottom-3 left-3 z-20 flex w-[min(420px,calc(100vw-24px))] flex-col items-start gap-2">
+            {activityFeedPanel && <div className="w-full">{activityFeedPanel}</div>}
             <button
               type="button"
               onClick={() => setFeedOpen((prev) => !prev)}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-xl px-2 text-[11px] font-medium transition-colors ${
-                feedOpen
-                  ? isLight
-                    ? 'bg-stone-200 text-slate-900'
-                    : 'bg-slate-800 text-white'
-                  : isLight
-                    ? 'text-slate-600 hover:bg-stone-100'
-                    : 'text-slate-300 hover:bg-slate-800/80'
-              }`}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-[11px] font-medium transition-colors ${pillButtonClass}`}
             >
               <span>动态 · {snapshot.feed.length}</span>
               {feedOpen ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
             </button>
+          </div>
+        ) : (
+          <div className="pointer-events-auto absolute inset-x-3 bottom-3 z-20 mx-auto flex max-w-[520px] flex-col gap-2 lg:right-auto lg:left-1/2 lg:mx-0 lg:w-[min(520px,calc(100vw-440px))] lg:-translate-x-1/2">
+            {activityFeedPanel}
 
-            <span className={isLight ? 'text-stone-300' : 'text-slate-700'}>|</span>
-
-            {commandTarget && (
-              <span
-                className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-0.5 text-[10.5px] font-medium ${
-                  commandTarget.isHubCommander
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleSubmitSpotlightBar()
+              }}
+              className={`flex items-center gap-1.5 rounded-2xl border px-2.5 py-1.5 ${hudPanelClass}`}
+            >
+              <button
+                type="button"
+                onClick={() => setFeedOpen((prev) => !prev)}
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-xl px-2 text-[11px] font-medium transition-colors ${
+                  feedOpen
                     ? isLight
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-amber-500/20 text-amber-200'
+                      ? 'bg-stone-200 text-slate-900'
+                      : 'bg-slate-800 text-white'
                     : isLight
-                      ? 'bg-stone-200 text-slate-700'
-                      : 'bg-slate-800 text-slate-200'
+                      ? 'text-slate-600 hover:bg-stone-100'
+                      : 'text-slate-300 hover:bg-slate-800/80'
                 }`}
               >
-                {commandTarget.isHubCommander && <Crown size={10} />}
-                <span>@{commandTarget.badge}</span>
-              </span>
-            )}
+                <span>动态 · {snapshot.feed.length}</span>
+                {feedOpen ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
+              </button>
 
-            <input
-              value={chatDraft}
-              onChange={(e) => setChatDraft(e.target.value)}
-              disabled={!commandTarget || sending}
-              placeholder={
-                commandTarget
-                  ? `给 ${commandTarget.name} 发送指令…`
-                  : '等待智能体就绪…'
-              }
-              className={`h-7 min-w-0 flex-1 bg-transparent text-xs focus:outline-none disabled:opacity-60 ${
-                isLight
-                  ? 'text-slate-900 placeholder:text-slate-400'
-                  : 'text-slate-100 placeholder:text-slate-500'
-              }`}
-            />
+              <span className={isLight ? 'text-stone-300' : 'text-slate-700'}>|</span>
 
-            <button
-              type="submit"
-              disabled={!commandTarget || !chatDraft.trim() || sending}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-xl px-2.5 text-[11px] font-medium text-white transition-colors disabled:opacity-40 ${
-                isLight ? 'bg-slate-800 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-500'
-              }`}
-            >
-              <Send size={11} />
-              <span>{sending ? '发送中' : '发送'}</span>
-            </button>
-          </form>
-        </div>
-      )}
+              {commandTarget && (
+                <button
+                  type="button"
+                  title={`打开 ${commandTarget.name} 对话面板`}
+                  onClick={() => selectAndFocusWorker(commandTarget.key)}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85 ${
+                    commandTarget.isHubCommander
+                      ? isLight
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-amber-500/20 text-amber-200'
+                      : isLight
+                        ? 'bg-stone-200 text-slate-700'
+                        : 'bg-slate-800 text-slate-200'
+                  }`}
+                >
+                  {commandTarget.isHubCommander ? (
+                    <Crown size={10} />
+                  ) : (
+                    <MessageSquare size={10} />
+                  )}
+                  <span>@{commandTarget.badge}</span>
+                </button>
+              )}
 
-      {/* Minimal Bottom-Right Control Dock (Help collapsed by default) */}
-      <div className="pointer-events-auto absolute right-3 bottom-3 z-20 flex flex-col items-end gap-2">
+              <input
+                value={quickDraft}
+                onChange={(e) => setQuickDraft(e.target.value)}
+                disabled={!commandTarget}
+                placeholder={
+                  commandTarget
+                    ? `直接和 ${commandTarget.name} 对话…`
+                    : '等待智能体就绪…'
+                }
+                className={`h-7 min-w-0 flex-1 bg-transparent text-xs focus:outline-none disabled:opacity-60 ${
+                  isLight
+                    ? 'text-slate-900 placeholder:text-slate-400'
+                    : 'text-slate-100 placeholder:text-slate-500'
+                }`}
+              />
+
+              <button
+                type="submit"
+                disabled={!commandTarget || !quickDraft.trim()}
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-xl px-2.5 text-[11px] font-medium text-white transition-colors disabled:opacity-40 ${
+                  isLight ? 'bg-slate-800 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
+              >
+                <Send size={11} />
+                <span>发送</span>
+              </button>
+            </form>
+          </div>
+        ))}
+
+      {/* Minimal Bottom-Right Control Dock */}
+      <div
+        className={`pointer-events-auto absolute right-3 z-20 flex flex-col items-end gap-2 ${
+          cinemaMode || showChatDrawer ? 'bottom-3' : 'bottom-16 lg:bottom-3'
+        }`}
+      >
         {!cinemaMode && helpOpen && (
           <div className={`hidden w-56 rounded-xl border p-2.5 text-[11px] sm:block ${hudPanelClass}`}>
             <div

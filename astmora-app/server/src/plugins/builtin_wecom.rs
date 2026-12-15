@@ -217,6 +217,7 @@ impl BuiltinWeComPluginManager {
             scripts: Vec::new(),
             has_skill_doc: true,
             has_remote_service: false,
+            has_native_ui: false,
             has_bundled_ui: false,
             has_managed_runtime: false,
             has_rpc: false,

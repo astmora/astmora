@@ -204,6 +204,48 @@ pub fn validate_html_entry_path(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// Validates a relative native ESM UI module entry path under a plugin's `ui/` directory.
+/// Normalizes `"entry.mjs"` -> `"ui/entry.mjs"` and enforces `.mjs` / `.js`.
+pub fn validate_ui_module_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("原生插件模块入口路径不能为空".to_owned());
+    }
+    if trimmed.len() > 512 {
+        return Err("原生插件模块入口路径长度超过 512 字符上限".to_owned());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("原生插件模块入口路径包含非法字符、反斜杠或空白".to_owned());
+    }
+    let stripped = trimmed.strip_prefix("ui/").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("原生插件模块入口路径不能为空".to_owned());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("原生插件模块入口路径不得包含空片段或父目录跳转 `..`".to_owned());
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(format!("原生插件模块入口路径片段 `{seg}` 含非法字符"));
+        }
+        parts.push(seg);
+    }
+    let normalized = format!("ui/{}", parts.join("/"));
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.ends_with(".mjs") && !lower.ends_with(".js") {
+        return Err("原生插件模块入口文件必须为 .mjs 或 .js".to_owned());
+    }
+    Ok(normalized)
+}
+
 /// Sanitizes and validates declared `window.astmora` bridge permission scopes.
 pub fn sanitize_bridge_scopes(raw: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -268,14 +310,16 @@ fn resolve_contrib_url(
         replaced = replaced.replace("${runtime.proxy_url}", proxy.trim_end_matches('/'));
     }
     if replaced.contains("${runtime.base_url}") {
-        let rt_base = runtime_base_url?;
-        replaced = replaced.replace("${runtime.base_url}", rt_base.trim_end_matches('/'));
+        // Always prefer the host reverse-proxy prefix (`/api/plugins/<id>/app`) for client-facing
+        // URLs so stateless remote/P2P clients never receive host-local `127.0.0.1:<port>` URLs.
+        let target = runtime_proxy_url.or(runtime_base_url)?;
+        replaced = replaced.replace("${runtime.base_url}", target.trim_end_matches('/'));
     }
     if replaced.starts_with("/api/plugins/") {
         return validate_nav_http_url(&replaced).ok();
     }
     if replaced.starts_with('/') && !replaced.starts_with("//") {
-        let base = external_base_url.or(runtime_base_url)?;
+        let base = external_base_url.or(runtime_proxy_url).or(runtime_base_url)?;
         let joined = format!("{}{}", base.trim_end_matches('/'), replaced);
         return validate_nav_http_url(&joined).ok();
     }
@@ -417,22 +461,26 @@ pub fn sanitize_contributes(
         let Some(title) = clean_contrib_label(&panel.title, 64) else {
             continue;
         };
+        let ui_module = panel
+            .ui_module
+            .as_deref()
+            .and_then(|e| validate_ui_module_path(e).ok());
         let html_entry = panel
             .html_entry
             .as_deref()
             .and_then(|e| validate_html_entry_path(e).ok());
-        let url = if html_entry.is_none() {
+        let url = if ui_module.is_none() && html_entry.is_none() {
             panel.url.as_deref().and_then(|u| {
                 resolve_contrib_url(u, runtime_base_url, external_base_url, runtime_proxy_url)
             })
         } else {
             None
         };
-        if html_entry.is_none() && url.is_none() {
+        if ui_module.is_none() && html_entry.is_none() && url.is_none() {
             continue;
         }
         let mut scopes = sanitize_bridge_scopes(&panel.bridge_scopes).unwrap_or_default();
-        if html_entry.is_some() && scopes.is_empty() {
+        if (ui_module.is_some() || html_entry.is_some()) && scopes.is_empty() {
             scopes.push("storage".to_owned());
         }
         if seen_panels.insert(id.clone()) {
@@ -443,6 +491,7 @@ pub fn sanitize_contributes(
                     .icon
                     .as_deref()
                     .and_then(|s| clean_contrib_label(s, 64)),
+                ui_module,
                 html_entry,
                 url,
                 bridge_scopes: scopes,
@@ -527,6 +576,8 @@ pub struct PluginNavEntry {
     #[serde(default)]
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bridge_scopes: Vec<String>,
@@ -577,6 +628,8 @@ pub struct PluginManifest {
     pub has_skill_doc: bool,
     #[serde(default)]
     pub has_remote_service: bool,
+    #[serde(default)]
+    pub has_native_ui: bool,
     #[serde(default)]
     pub has_bundled_ui: bool,
     #[serde(default)]

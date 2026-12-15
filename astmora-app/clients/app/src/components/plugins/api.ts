@@ -1,5 +1,17 @@
 import type { PluginBadge, PluginStatusTone } from '@/components/plugins/plugin-card-shell'
-import { apiUrl } from '@/server-base'
+import {
+  syncAndFetchNativePluginModule,
+  type NativePluginModulePayload,
+} from '@/lib/plugin-native-host'
+import { ensureInitialPeerPluginSync, syncPluginPeerWithActiveHost } from '@/lib/plugin-sync'
+import { fetchPluginUiBundleWithCache } from '@/lib/plugin-ui-cache'
+import {
+  activePluginRuntimeBaseUrl,
+  hasLocalDaemonEndpoint,
+  isConnectedToRemoteHost,
+  localApiUrl,
+  pluginApiUrl,
+} from '@/server-base'
 
 export type PluginCapability = 'tools' | 'prompt' | 'guard' | 'channel' | 'ui'
 export type PluginFieldType = 'url' | 'secret' | 'text' | 'boolean' | 'select'
@@ -58,6 +70,7 @@ export type PluginWorkbenchPanelContribution = {
   id: string
   title: string
   icon?: string
+  ui_module?: string
   html_entry?: string
   url?: string
   bridge_scopes?: string[]
@@ -123,6 +136,7 @@ export type PluginManifest = {
   has_skill_doc?: boolean
   has_remote_service?: boolean
   has_bundled_ui?: boolean
+  has_native_ui?: boolean
   has_managed_runtime?: boolean
   has_rpc?: boolean
   declared_mcp_count?: number
@@ -131,6 +145,7 @@ export type PluginManifest = {
 
 export type PluginNavEntry = {
   url: string
+  ui_module?: string
   html_entry?: string
   bridge_scopes?: string[]
   lan_url?: string
@@ -175,6 +190,7 @@ export type BundledPluginUiResponse = {
   html: string
   sha256: string
   bridge_scopes: string[]
+  from_cache?: boolean
 }
 
 export type PluginSummaryStats = {
@@ -260,7 +276,8 @@ export type UpsertSkillPluginPayload = {
 }
 
 export async function fetchPlugins(): Promise<PluginsListResponse> {
-  const response = await fetch(apiUrl('/api/plugins'), {
+  await ensureInitialPeerPluginSync()
+  const response = await fetch(pluginApiUrl('/api/plugins'), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
   })
@@ -271,10 +288,18 @@ export async function fetchPlugins(): Promise<PluginsListResponse> {
 }
 
 export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
+  await ensureInitialPeerPluginSync()
+  let response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
   })
+  if (response.status === 404 && isConnectedToRemoteHost()) {
+    await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
+    response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    })
+  }
   const payload = (await response.json().catch(() => null)) as
     | { ok?: boolean; plugin?: PluginRecord; error?: string }
     | null
@@ -287,19 +312,57 @@ export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
 export async function fetchPluginUiBundle(
   id: string,
   entry?: string,
+  options?: { forceRefresh?: boolean },
 ): Promise<BundledPluginUiResponse> {
+  await ensureInitialPeerPluginSync()
   const qs = entry && entry.trim() ? `?entry=${encodeURIComponent(entry.trim())}` : ''
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/ui${qs}`), {
-    headers: { accept: 'application/json' },
-    cache: 'no-store',
-  })
-  const payload = (await response.json().catch(() => null)) as
-    | (BundledPluginUiResponse & { error?: string })
-    | null
-  if (!response.ok || !payload?.ok || typeof payload.html !== 'string') {
-    throw new Error(payload?.error || '无法加载 HTML 插件界面')
+  const req = {
+    url: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/ui${qs}`),
+    hostBase: activePluginRuntimeBaseUrl(),
+    pluginId: id,
+    entry,
+    forceRefresh: options?.forceRefresh,
   }
-  return payload
+  try {
+    return await fetchPluginUiBundleWithCache(req)
+  } catch (err) {
+    if (isConnectedToRemoteHost()) {
+      await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
+      return fetchPluginUiBundleWithCache({ ...req, forceRefresh: true })
+    }
+    throw err
+  }
+}
+
+export async function fetchPluginUiModule(
+  id: string,
+  entry?: string,
+  options?: { forceRefresh?: boolean },
+): Promise<NativePluginModulePayload> {
+  await ensureInitialPeerPluginSync()
+  const trimmedEntry = entry?.trim() ?? ''
+  const qs = trimmedEntry ? `?entry=${encodeURIComponent(trimmedEntry)}` : ''
+  const canUseLocalDaemon = hasLocalDaemonEndpoint()
+  const fetchParams = {
+    hostModuleUrl: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/module${qs}`),
+    hostBase: activePluginRuntimeBaseUrl(),
+    pluginId: id,
+    entry: trimmedEntry || undefined,
+    localModuleGetUrl: canUseLocalDaemon
+      ? localApiUrl(`/api/plugins/local-modules/${encodeURIComponent(id)}${qs}`)
+      : null,
+    localModuleSyncUrl: canUseLocalDaemon ? localApiUrl('/api/plugins/local-modules/sync') : null,
+    forceRefresh: options?.forceRefresh,
+  }
+  try {
+    return await syncAndFetchNativePluginModule(fetchParams)
+  } catch (err) {
+    if (isConnectedToRemoteHost()) {
+      await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
+      return syncAndFetchNativePluginModule({ ...fetchParams, forceRefresh: true })
+    }
+    throw err
+  }
 }
 
 export async function callPluginRpc(
@@ -307,7 +370,7 @@ export async function callPluginRpc(
   method: string,
   params: Record<string, unknown> = {},
 ): Promise<unknown> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/rpc`), {
+  const response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/rpc`), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -325,7 +388,7 @@ export async function callPluginRpc(
 }
 
 export async function restartPluginRuntime(id: string): Promise<PluginRuntimeSnapshot> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/runtime/restart`), {
+  const response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/runtime/restart`), {
     method: 'POST',
     headers: { accept: 'application/json' },
   })
@@ -342,7 +405,7 @@ export async function updateUnifiedPluginConfig(
   id: string,
   body: { enabled?: boolean; values?: Record<string, unknown> },
 ): Promise<{ ok: boolean; plugin: PluginRecord }> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/config`), {
+  const response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/config`), {
     method: 'PUT',
     headers: {
       'content-type': 'application/json',
@@ -362,7 +425,7 @@ export async function updateUnifiedPluginConfig(
 export async function upsertSkillPlugin(
   body: UpsertSkillPluginPayload,
 ): Promise<{ ok: boolean; plugin: PluginRecord }> {
-  const response = await fetch(apiUrl('/api/plugins/skill'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/skill'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -380,7 +443,7 @@ export async function upsertSkillPlugin(
 }
 
 export async function removePlugin(id: string): Promise<void> {
-  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
+  const response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
     method: 'DELETE',
     headers: { accept: 'application/json' },
   })
@@ -393,7 +456,7 @@ export async function removePlugin(id: string): Promise<void> {
 export async function registerExternalPlugin(
   url: string,
 ): Promise<{ ok: boolean; plugin: PluginRecord }> {
-  const response = await fetch(apiUrl('/api/plugins/external'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/external'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -413,7 +476,7 @@ export async function registerExternalPlugin(
 export async function refreshExternalPlugin(
   id: string,
 ): Promise<{ ok: boolean; plugin: PluginRecord }> {
-  const response = await fetch(apiUrl(`/api/plugins/external/${encodeURIComponent(id)}/refresh`), {
+  const response = await fetch(pluginApiUrl(`/api/plugins/external/${encodeURIComponent(id)}/refresh`), {
     method: 'POST',
     headers: { accept: 'application/json' },
   })
@@ -427,7 +490,7 @@ export async function refreshExternalPlugin(
 }
 
 export async function fetchPluginMarket(): Promise<PluginMarketResponse> {
-  const response = await fetch(apiUrl('/api/plugins/market'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market'), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
   })
@@ -438,7 +501,7 @@ export async function fetchPluginMarket(): Promise<PluginMarketResponse> {
 }
 
 export async function syncPluginMarket(): Promise<PluginMarketResponse> {
-  const response = await fetch(apiUrl('/api/plugins/market/sync'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/sync'), {
     method: 'POST',
     headers: { accept: 'application/json' },
   })
@@ -454,7 +517,7 @@ export async function addMarketSource(body: {
   location: string
   branch?: string
 }): Promise<PluginMarketSource[]> {
-  const response = await fetch(apiUrl('/api/plugins/market/sources'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/sources'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -476,7 +539,7 @@ export async function installMarketPlugin(body: {
   id: string
   version?: string
 }): Promise<PluginRecord> {
-  const response = await fetch(apiUrl('/api/plugins/market/install/plugin'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/install/plugin'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -494,7 +557,7 @@ export async function installMarketPlugin(body: {
 }
 
 export async function uninstallMarketPlugin(id: string): Promise<void> {
-  const response = await fetch(apiUrl('/api/plugins/market/uninstall/plugin'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/uninstall/plugin'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -512,7 +575,7 @@ export async function installMarketBlueprint(body: {
   source_id?: string
   id: string
 }): Promise<{ installed_plugins: string[] }> {
-  const response = await fetch(apiUrl('/api/plugins/market/install/blueprint'), {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/install/blueprint'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',

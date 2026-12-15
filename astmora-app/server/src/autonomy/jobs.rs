@@ -1018,6 +1018,47 @@ impl JobStore {
         Ok(count)
     }
 
+    /// Requeues a job previously blocked by `dirty_repo_guard:` once its git worktree becomes clean.
+    pub fn requeue_unblocked_dirty_repo_job(&self, job_id: &str) -> Result<bool, String> {
+        let now_iso = Utc::now().to_rfc3339();
+        let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        let updated = conn
+            .execute(
+                "UPDATE jobs
+                 SET lane = 'immediate',
+                     status = 'queued',
+                     failure_class = '',
+                     last_error = '',
+                     updated_at = ?1
+                 WHERE id = ?2
+                   AND status = 'blocked'
+                   AND last_error LIKE 'dirty_repo_guard:%'",
+                params![now_iso, job_id],
+            )
+            .map_err(|e| format!("requeue_unblocked_dirty_repo_job: {e}"))?;
+        Ok(updated > 0)
+    }
+
+    /// Live self-healing: recovers a single orphaned `running`/`verifying` job whose worker task
+    /// is no longer alive (prevents permanent agent-lane deadlock without requiring a server restart).
+    pub fn recover_orphaned_running_job(&self, job_id: &str) -> Result<bool, String> {
+        let now_iso = Utc::now().to_rfc3339();
+        let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        let updated = conn
+            .execute(
+                "UPDATE jobs
+                 SET lane = 'immediate',
+                     status = 'queued',
+                     last_error = CASE WHEN last_error = '' THEN 'recovered orphaned running job by watchdog' ELSE last_error END,
+                     updated_at = ?1
+                 WHERE id = ?2
+                   AND status IN ('running', 'verifying')",
+                params![now_iso, job_id],
+            )
+            .map_err(|e| format!("recover_orphaned_running_job: {e}"))?;
+        Ok(updated > 0)
+    }
+
     /// Fetch unharvested golden samples (jobs that failed >= 1 time, self-corrected, and passed verification).
     pub fn list_unharvested_golden_samples(&self, limit: usize) -> Result<Vec<JobRecord>, String> {
         let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;

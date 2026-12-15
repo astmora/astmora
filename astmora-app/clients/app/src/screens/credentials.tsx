@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -1192,18 +1193,14 @@ export function Credentials() {
                     </span>
                   )}
                 </div>
-                <select
-                  value={auditFilterId}
-                  onChange={(e) => setAuditFilterId(e.target.value)}
-                  className="h-7 rounded-md border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"
-                >
-                  <option value="">全部凭证</option>
-                  {items.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.id})
-                    </option>
-                  ))}
-                </select>
+                <Select value={auditFilterId}
+                onChange={(e) => setAuditFilterId(e.target.value)}
+                className="h-7 rounded-md border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"><option value="">全部凭证</option>
+                {items.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.id})
+                  </option>
+                ))}</Select>
               </div>
               <div className="overflow-hidden rounded-lg border border-border bg-card">
                 {auditQuery.isLoading ? (
@@ -1314,17 +1311,13 @@ export function Credentials() {
             <div className="grid gap-2.5 sm:grid-cols-3">
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">凭证类型</label>
-                <select
-                  value={formKind}
-                  onChange={(e) => setFormKind(e.target.value as CredentialKind)}
-                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
-                >
-                  {(Object.keys(KIND_LABELS) as CredentialKind[]).map((k) => (
-                    <option key={k} value={k}>
-                      {KIND_LABELS[k]}
-                    </option>
-                  ))}
-                </select>
+                <Select value={formKind}
+                onChange={(e) => setFormKind(e.target.value as CredentialKind)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70">{(Object.keys(KIND_LABELS) as CredentialKind[]).map((k) => (
+                  <option key={k} value={k}>
+                    {KIND_LABELS[k]}
+                  </option>
+                ))}</Select>
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">外部系统标识</label>
@@ -1337,20 +1330,16 @@ export function Credentials() {
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">可见范围 (Scope)</label>
-                <select
-                  value={formScope}
-                  onChange={(e) => setFormScope(e.target.value)}
-                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70"
-                >
-                  {scopeOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                  {!scopeOptions.some((o) => o.value === formScope) && formScope && (
-                    <option value={formScope}>{formScope}</option>
-                  )}
-                </select>
+                <Select value={formScope}
+                onChange={(e) => setFormScope(e.target.value)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2.5 text-xs text-foreground outline-none dark:bg-input/70">{scopeOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {!scopeOptions.some((o) => o.value === formScope) && formScope && (
+                  <option value={formScope}>{formScope}</option>
+                )}</Select>
               </div>
             </div>
 
@@ -1606,18 +1595,14 @@ export function Credentials() {
             <div className="grid gap-2.5 rounded-lg border border-border p-2.5 sm:grid-cols-4">
               <div className="space-y-1">
                 <label className="text-[11px] font-medium text-foreground">HTTP 鉴权方式</label>
-                <select
-                  value={formPlacement}
-                  onChange={(e) => setFormPlacement(e.target.value as CredentialAuthPlacement)}
-                  className="block h-8 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"
-                >
-                  <option value="auto">自动推断</option>
-                  <option value="header">请求头 (Header)</option>
-                  <option value="query">Query 参数</option>
-                  <option value="basic">HTTP Basic</option>
-                  <option value="cookie">Cookie</option>
-                  <option value="none">不自动注入</option>
-                </select>
+                <Select value={formPlacement}
+                onChange={(e) => setFormPlacement(e.target.value as CredentialAuthPlacement)}
+                className="block h-8 w-full rounded-lg border border-border-accent/90 bg-card/85 px-2 text-xs text-foreground outline-none dark:bg-input/70"><option value="auto">自动推断</option>
+                <option value="header">请求头 (Header)</option>
+                <option value="query">Query 参数</option>
+                <option value="basic">HTTP Basic</option>
+                <option value="cookie">Cookie</option>
+                <option value="none">不自动注入</option></Select>
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] font-medium text-foreground">Header 名（可选）</label>

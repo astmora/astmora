@@ -7,7 +7,9 @@ import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.SocketFactory;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -39,7 +42,45 @@ public final class MobileStreamUplink {
     private static final byte FRAME_TYPE_AUDIO = 0x04;
     private static final long MAX_WS_QUEUE_BYTES = 512L * 1024L;
 
+    private static final class TcpNoDelaySocketFactory extends SocketFactory {
+        private final SocketFactory delegate = getDefault();
+
+        private static Socket tuned(Socket s) {
+            try {
+                s.setTcpNoDelay(true);
+            } catch (Throwable ignored) {
+            }
+            return s;
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return tuned(new Socket());
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return tuned(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return tuned(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return tuned(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            return tuned(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
     private static final OkHttpClient SHARED_CLIENT = new OkHttpClient.Builder()
+            .socketFactory(new TcpNoDelaySocketFactory())
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
@@ -180,6 +221,7 @@ public final class MobileStreamUplink {
         private volatile Socket shellSocket;
         private volatile OutputStream shellOut;
         private volatile long lastBackpressureKeyframeMs = 0L;
+        private volatile boolean waitingForIdr = false;
 
         Session(
                 String streamId,
@@ -280,9 +322,10 @@ public final class MobileStreamUplink {
 
                     if (type == FRAME_TYPE_H264) {
                         boolean isKeyframe = payload.length > 2 && ((payload[1] & 0x01) != 0);
-                        if (!isKeyframe && webSocket.queueSize() > MAX_WS_QUEUE_BYTES) {
+                        if (!isKeyframe && (waitingForIdr || webSocket.queueSize() > MAX_WS_QUEUE_BYTES)) {
+                            waitingForIdr = true;
                             long now = System.currentTimeMillis();
-                            if (now - lastBackpressureKeyframeMs >= 600L) {
+                            if (now - lastBackpressureKeyframeMs >= 450L) {
                                 lastBackpressureKeyframeMs = now;
                                 writeShellLine("KEYFRAME");
                             }
@@ -290,6 +333,9 @@ public final class MobileStreamUplink {
                         }
                         if (!webSocket.send(ByteString.of(payload))) {
                             break;
+                        }
+                        if (isKeyframe) {
+                            waitingForIdr = false;
                         }
                     } else if (type == FRAME_TYPE_AUDIO) {
                         if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {

@@ -54,6 +54,7 @@ class NetworkManagementParsingTest {
                 {
                   "node_id": "exit-184",
                   "name": "server-184",
+                  "mesh_ip": "10.123.45.10",
                   "os": "linux",
                   "arch": "x86_64",
                   "online": true,
@@ -114,10 +115,98 @@ class NetworkManagementParsingTest {
         assertEquals(listOf("10.20.0.0/16", ".corp.local"), status.config.excludeRoutes)
         assertEquals(1, status.availableExitNodes.size)
         assertTrue(status.availableExitNodes[0].advertiseExit)
+        assertEquals("10.123.45.10", status.availableExitNodes[0].meshIp)
         assertEquals(1, status.activeSubnetRoutes.size)
         assertEquals(1, status.jumpRules.size)
         assertEquals("办公室 RDP", status.jumpRules[0].name)
         assertEquals(3389, status.jumpRules[0].remotePort)
+    }
+
+    @Test
+    fun parseNetworkStatusParsesExitHealthAndDegradeReason() {
+        val raw = """
+            {
+              "ok": true,
+              "mesh_ready": true,
+              "self_node_id": "self-node-1",
+              "config": {
+                "exit_node_id": "relay-130",
+                "auto_select_exit": true,
+                "exit_health_failover": true,
+                "exit_rtt_threshold_ms": 1200
+              },
+              "effective_exit_node_id": "exit-184",
+              "effective_exit_node_name": "server-184",
+              "exit_health": {
+                "failover_enabled": true,
+                "rtt_threshold_ms": 1200,
+                "probe_interval_secs": 20,
+                "min_bad_probes": 3,
+                "sustain_secs": 45,
+                "recover_good_probes": 3,
+                "cooldown_secs": 180,
+                "degraded": true,
+                "degraded_node_id": "relay-130",
+                "degraded_reason": "首选出口节点「relay-130」连续 3 次健康探测失败（最近一次：Mesh Ping 超时（8s））",
+                "degraded_at": "2026-12-14T02:00:00Z",
+                "cooldown_until": "2026-12-14T02:03:00Z",
+                "nodes": [
+                  {
+                    "node_id": "relay-130",
+                    "name": "relay-130",
+                    "ok": false,
+                    "error": "Mesh Ping 超时（8s）",
+                    "last_probe_at": "2026-12-14T02:00:00Z",
+                    "consecutive_bad": 3,
+                    "unhealthy_secs": 60
+                  },
+                  {
+                    "node_id": "exit-184",
+                    "name": "server-184",
+                    "ok": true,
+                    "rtt_ms": 171,
+                    "path": "direct:144.225.124.184:16993",
+                    "last_probe_at": "2026-12-14T02:00:05Z",
+                    "consecutive_bad": 0
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val status = MeshNetworkClient.parseNetworkStatus(json.parseToJsonElement(raw) as JsonObject)
+
+        assertTrue(status.config.exitHealthFailover)
+        assertEquals(1200L, status.config.exitRttThresholdMs)
+
+        val health = status.exitHealth
+        assertTrue(health.failoverEnabled)
+        assertTrue(health.degraded)
+        assertEquals("relay-130", health.degradedNodeId)
+        assertTrue(health.degradedReason.contains("连续 3 次"))
+        assertEquals(180L, health.cooldownSecs)
+        assertEquals(3, health.recoverGoodProbes)
+        assertEquals(2, health.nodes.size)
+
+        val degradedNode = health.nodes.first { it.nodeId == "relay-130" }
+        assertFalse(degradedNode.ok)
+        assertFalse(degradedNode.hasRtt)
+        assertEquals(3, degradedNode.consecutiveBad)
+        assertEquals(60L, degradedNode.unhealthySecs)
+
+        val healthyNode = health.nodes.first { it.nodeId == "exit-184" }
+        assertTrue(healthyNode.ok)
+        assertTrue(healthyNode.hasRtt)
+        assertEquals(171L, healthyNode.rttMs)
+
+        // Older daemons without `exit_health` must still parse with safe defaults.
+        val bare = MeshNetworkClient.parseNetworkStatus(
+            json.parseToJsonElement("""{"ok":true,"config":{}}""") as JsonObject,
+        )
+        assertFalse(bare.exitHealth.degraded)
+        assertTrue(bare.exitHealth.nodes.isEmpty())
+        assertTrue(bare.config.exitHealthFailover)
+        assertEquals(1500L, bare.config.exitRttThresholdMs)
     }
 
     @Test

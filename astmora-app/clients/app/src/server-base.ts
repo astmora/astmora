@@ -311,6 +311,61 @@ export function localApiUrl(path: string): string {
   return localRuntimeBaseUrl() + path
 }
 
+/**
+ * True when the current UI context has a real loopback local Astmora daemon on
+ * this client computer (either Tauri desktop, an explicit loopback `localUrl`,
+ * or a browser loaded directly from `http://127.0.0.1:*` / `http://localhost:*`).
+ * Remote browsers on LAN/WAN hosts return `false` so they never spoof Host A's
+ * `node_id` or write client caches to Host A's disk.
+ */
+export function hasLocalDaemonEndpoint(): boolean {
+  if (isTauriBridgePresent()) return true
+  const localBase = localRuntimeBaseUrl()
+  if (localBase) return isLoopbackUrl(localBase)
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return isLoopbackUrl(window.location.origin)
+  }
+  return false
+}
+
+/**
+ * Local-First Plugin Execution:
+ * Whenever this computer runs a local Astmora daemon (Desktop app or loopback browser),
+ * plugins (both UI and managed runtimes like `ops-studio` / `astmora-studio`) ALWAYS
+ * execute locally on this computer so "直连" uses this machine's real network & IP,
+ * while plugin code packs, Vault credentials, KV, and `${DATA_DIR}` sync bidirectionally
+ * with the active remote Host A over P2P.
+ * Pure remote Web / mobile clients without a local daemon fall back seamlessly to Host A.
+ */
+export function shouldRunPluginsLocally(): boolean {
+  return hasLocalDaemonEndpoint()
+}
+
+export function activePluginRuntimeBaseUrl(): string {
+  return shouldRunPluginsLocally() ? localRuntimeBaseUrl() : activeRuntimeBaseUrl()
+}
+
+export function pluginApiUrl(path: string): string {
+  return shouldRunPluginsLocally() ? localApiUrl(path) : apiUrl(path)
+}
+
+/**
+ * True when this client has a local Astmora daemon AND is currently connected to a
+ * different remote Host A (LAN / WAN / Mesh P2P tunnel), so bidirectional P2P plugin
+ * pack + data sync should run between this local daemon and Host A.
+ */
+export function isConnectedToRemoteHost(): boolean {
+  if (!hasLocalDaemonEndpoint()) return false
+  const activeBase = activeRuntimeBaseUrl()
+  if (!activeBase) return false
+  const localBase = localRuntimeBaseUrl()
+  if (localBase) return activeBase !== localBase
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return normalizeBase(activeBase) !== normalizeBase(window.location.origin)
+  }
+  return true
+}
+
 export function apiUrl(path: string): string {
   return activeRuntimeBaseUrl() + path
 }
@@ -448,6 +503,19 @@ export async function resizeCurrentRemoteControlWindow(
     if (!call) return false
     await call
     return true
+  } catch {
+    return false
+  }
+}
+
+export async function setRemoteKeyboardGrab(enabled: boolean): Promise<boolean> {
+  if (!isTauriBridgePresent()) return false
+  const label = desktopWebviewLabel()
+  if (label && !isAuthorizedDesktopLabel(label)) return false
+  try {
+    const call = rawTauriInvoke<boolean>('set_remote_keyboard_grab', { enabled })
+    if (!call) return false
+    return Boolean(await call)
   } catch {
     return false
   }
@@ -1313,16 +1381,24 @@ export async function hydrateSharedHosts(): Promise<SavedHostProfile[]> {
 }
 
 export async function hydrateDesktopEnvironment(timeoutMs = 600): Promise<void> {
-  if (!isTauriDesktop()) return
-  await Promise.all([
-    hydrateDesktopConnectionProfile(timeoutMs),
-    Promise.race([
-      hydrateSharedHosts().catch(() => []),
-      new Promise<SavedHostProfile[]>((resolve) =>
-        window.setTimeout(() => resolve([]), timeoutMs),
-      ),
-    ]),
-  ])
+  if (isTauriDesktop()) {
+    await Promise.all([
+      hydrateDesktopConnectionProfile(timeoutMs),
+      Promise.race([
+        hydrateSharedHosts().catch(() => []),
+        new Promise<SavedHostProfile[]>((resolve) =>
+          window.setTimeout(() => resolve([]), timeoutMs),
+        ),
+      ]),
+    ])
+  }
+  if (resolveActiveMeshTarget()) {
+    const healBudgetMs = Math.max(timeoutMs, 1500)
+    await Promise.race([
+      healActiveMeshTunnelIfStale({ probeTimeoutMs: 1200, notify: false }).catch(() => 'pending'),
+      new Promise<void>((resolve) => window.setTimeout(resolve, healBudgetMs)),
+    ])
+  }
 }
 
 export function saveHostProfile(host: SavedHostProfile): SavedHostProfile[] {
@@ -1793,7 +1869,75 @@ export async function fetchMeshStatus(): Promise<MeshStatusView> {
   if (!response.ok) {
     throw await readDaemonError(response, '读取 Astmora Mesh 状态失败')
   }
-  return (await response.json()) as MeshStatusView
+  const view = (await response.json()) as MeshStatusView
+  if (view.node_id?.trim()) {
+    cachedLocalOrigin = {
+      deviceId: view.node_id.trim(),
+      deviceName: view.device_name?.trim() || undefined,
+      platform: detectClientOs(),
+    }
+    cachedLocalOriginAt = Date.now()
+  }
+  return view
+}
+
+export type LocalOriginDevice = {
+  deviceId: string
+  deviceName?: string
+  platform?: string
+}
+
+let cachedLocalOrigin: LocalOriginDevice | null = null
+let cachedLocalOriginAt = 0
+let inFlightOriginProbe: Promise<LocalOriginDevice | null> | null = null
+
+/**
+ * Resolves the current client computer's own Mesh `node_id` / device name / OS
+ * so every outgoing chat turn tells the remote host which computer sent the message
+ * (allowing `device_control` / browser open to execute on the sender's machine).
+ */
+export async function resolveLocalOriginDevice(): Promise<LocalOriginDevice | null> {
+  const now = Date.now()
+  if (cachedLocalOrigin && now - cachedLocalOriginAt < 60_000) {
+    return cachedLocalOrigin
+  }
+  if (!hasLocalDaemonEndpoint()) {
+    return cachedLocalOrigin
+  }
+  if (inFlightOriginProbe) return inFlightOriginProbe
+  inFlightOriginProbe = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+      const timer = controller ? window.setTimeout(() => controller.abort(), 900) : null
+      try {
+        const res = await fetch(localApiUrl('/api/mesh/status'), {
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+          signal: controller?.signal,
+        })
+        if (!res.ok) return cachedLocalOrigin
+        const view = (await res.json().catch(() => null)) as Partial<MeshStatusView> | null
+        const nid = typeof view?.node_id === 'string' ? view.node_id.trim() : ''
+        if (!nid) return cachedLocalOrigin
+        cachedLocalOrigin = {
+          deviceId: nid,
+          deviceName: typeof view?.device_name === 'string' && view.device_name.trim()
+            ? view.device_name.trim()
+            : undefined,
+          platform: detectClientOs(),
+        }
+        cachedLocalOriginAt = Date.now()
+        return cachedLocalOrigin
+      } finally {
+        if (timer !== null) window.clearTimeout(timer)
+      }
+    } catch {
+      return cachedLocalOrigin
+    } finally {
+      inFlightOriginProbe = null
+    }
+  })()
+  return inFlightOriginProbe
 }
 
 export async function setMeshTunEnabled(
@@ -2279,6 +2423,264 @@ export async function switchToMeshNode(node: {
   return tunnelUrl
 }
 
+export type ActiveMeshTarget = {
+  nodeId: string
+  serverUrl: string
+  name: string
+  hubUrl: string
+  daemonId: string
+}
+
+export type MeshTunnelHealStatus = 'not_mesh' | 'healthy' | 'healed' | 'pending'
+
+/**
+ * Resolves the currently active Mesh loopback target when the workbench is in Join Mode
+ * (`mode === 'server'`) pointing at an ephemeral local loopback tunnel (`127.0.0.1:<port>`)
+ * hosted by the local daemon's MeshManager.
+ */
+export function resolveActiveMeshTarget(): ActiveMeshTarget | null {
+  const profile = getConnectionProfile()
+  if (!profile || profile.mode !== 'server') return null
+  if (!hasLocalDaemonEndpoint()) return null
+
+  const serverUrl = normalizeBase(profile.serverUrl)
+  const localUrl = normalizeBase(localRuntimeBaseUrl())
+  const isNonLocalLoopback = !serverUrl || (isLoopbackUrl(serverUrl) && serverUrl !== localUrl)
+  if (!isNonLocalLoopback) return null
+
+  const hosts = listSavedHosts()
+  const matchedHost = hosts.find(
+    (h) =>
+      (Boolean(profile.meshNodeId) && h.nodeId === profile.meshNodeId) ||
+      (Boolean(serverUrl) && normalizeBase(h.activeUrl) === serverUrl),
+  )
+  const nodeId = (profile.meshNodeId || matchedHost?.nodeId || '').trim()
+  if (!nodeId) return null
+
+  return {
+    nodeId,
+    serverUrl,
+    name: matchedHost?.name || nodeId,
+    hubUrl: profile.meshHubUrl || matchedHost?.hubUrl || DEFAULT_MESH_HUB_URL,
+    daemonId: matchedHost?.daemonId || nodeId,
+  }
+}
+
+async function probeUrlHealth(baseUrl: string, timeoutMs: number): Promise<boolean> {
+  const clean = normalizeBase(baseUrl)
+  if (!clean) return false
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer =
+    controller && typeof globalThis.setTimeout === 'function'
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null
+  try {
+    const response = await fetch(`${clean}/health`, {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller?.signal,
+    })
+    return response.ok
+  } catch {
+    return false
+  } finally {
+    if (timer != null && typeof globalThis.clearTimeout === 'function') {
+      globalThis.clearTimeout(timer)
+    }
+  }
+}
+
+async function fetchLocalMeshStatusWithTimeout(timeoutMs: number): Promise<MeshStatusView | null> {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer =
+    controller && typeof globalThis.setTimeout === 'function'
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null
+  try {
+    const response = await fetch(localApiUrl('/api/mesh/status'), {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller?.signal,
+    })
+    if (!response.ok) return null
+    return (await response.json()) as MeshStatusView
+  } catch {
+    return null
+  } finally {
+    if (timer != null && typeof globalThis.clearTimeout === 'function') {
+      globalThis.clearTimeout(timer)
+    }
+  }
+}
+
+let activeMeshHealPromise: Promise<MeshTunnelHealStatus> | null = null
+let activeMeshHealNotify = false
+
+/**
+ * Checks whether the active Mesh loopback tunnel (`127.0.0.1:<ephemeral_port>`) is stale
+ * (e.g. after desktop reinstall, app restart, or local daemon restart) and seamlessly
+ * re-opens the tunnel via the local daemon, persists the fresh URL, and optionally fires
+ * `SPACE_SWITCHED_EVENT` so live queries and sockets reconnect automatically.
+ */
+export function healActiveMeshTunnelIfStale(opts?: {
+  probeTimeoutMs?: number
+  notify?: boolean
+}): Promise<MeshTunnelHealStatus> {
+  if (opts?.notify !== false) {
+    activeMeshHealNotify = true
+  }
+  if (activeMeshHealPromise) {
+    return activeMeshHealPromise
+  }
+
+  activeMeshHealNotify = opts?.notify !== false
+  const probeTimeoutMs = opts?.probeTimeoutMs ?? 1500
+
+  const task = (async (): Promise<MeshTunnelHealStatus> => {
+    const target = resolveActiveMeshTarget()
+    if (!target) return 'not_mesh'
+
+    const meshStatus = await fetchLocalMeshStatusWithTimeout(probeTimeoutMs)
+    if (!meshStatus || meshStatus.status !== 'ready') {
+      if (target.serverUrl && (await probeUrlHealth(target.serverUrl, probeTimeoutMs))) {
+        return 'healthy'
+      }
+      return 'pending'
+    }
+
+    const existingTunnel = (meshStatus.active_tunnels ?? []).find(
+      (item) => item.node_id === target.nodeId,
+    )
+    if (
+      existingTunnel &&
+      target.serverUrl &&
+      normalizeBase(existingTunnel.local_url) === target.serverUrl
+    ) {
+      if (await probeUrlHealth(target.serverUrl, probeTimeoutMs)) {
+        return 'healthy'
+      }
+    }
+
+    let tunnelUrl = ''
+    try {
+      const opened = await openMeshTunnel(target.nodeId)
+      tunnelUrl = normalizeBase(opened.local_url)
+    } catch {
+      return 'pending'
+    }
+    if (!tunnelUrl) return 'pending'
+
+    // Guard against clobbering a manual host switch that happened while healing.
+    const latestTarget = resolveActiveMeshTarget()
+    if (!latestTarget || latestTarget.nodeId !== target.nodeId) {
+      return 'not_mesh'
+    }
+
+    const now = new Date().toISOString()
+    const existingHost = listSavedHosts().find(
+      (h) => h.nodeId === target.nodeId || h.daemonId === target.daemonId,
+    )
+    saveHostProfile({
+      id: existingHost?.id || target.daemonId,
+      daemonId: existingHost?.daemonId || target.daemonId,
+      name: existingHost?.name || target.name,
+      activeUrl: tunnelUrl,
+      endpoints: existingHost?.endpoints ?? [],
+      deviceId: existingHost?.deviceId,
+      deviceToken: existingHost?.deviceToken,
+      nodeId: target.nodeId,
+      hubUrl: target.hubUrl || existingHost?.hubUrl || DEFAULT_MESH_HUB_URL,
+      transport: 'mesh',
+      meshPathKind: existingHost?.meshPathKind,
+      lastLatencyMs: existingHost?.lastLatencyMs,
+      addedAt: existingHost?.addedAt || now,
+      updatedAt: now,
+    })
+
+    if (isTauriDesktop()) {
+      const desktopState = await tauriInvoke<DesktopConnectionState>(
+        'get_desktop_connection_state',
+      ).catch(() => null)
+      const tauriAlreadyMatches =
+        desktopState &&
+        desktopState.mode === 'server' &&
+        normalizeBase(desktopState.server_url) === tunnelUrl &&
+        (desktopState.mesh_node_id || '') === target.nodeId
+      if (tauriAlreadyMatches) {
+        saveConnectionProfile({
+          mode: 'server',
+          localUrl: desktopState.local_url,
+          serverUrl: tunnelUrl,
+          workspace: desktopState.workspace ?? undefined,
+          readOnly: desktopState.read_only,
+          deviceId: desktopState.device_id,
+          deviceName: desktopState.device_name,
+          meshNodeId: target.nodeId,
+          meshHubUrl: desktopState.mesh_hub_url ?? target.hubUrl,
+        })
+      } else {
+        await switchDesktopConnectionMode({
+          mode: 'server',
+          server_url: tunnelUrl,
+          mesh_node_id: target.nodeId,
+          mesh_hub_url: target.hubUrl,
+        })
+      }
+    } else {
+      await switchDesktopConnectionMode({
+        mode: 'server',
+        server_url: tunnelUrl,
+        mesh_node_id: target.nodeId,
+        mesh_hub_url: target.hubUrl,
+      })
+    }
+
+    if (activeMeshHealNotify) {
+      notifySpaceSwitched()
+    }
+    return 'healed'
+  })().finally(() => {
+    activeMeshHealPromise = null
+    activeMeshHealNotify = false
+  })
+
+  activeMeshHealPromise = task
+  return task
+}
+
+export async function syncHealedMeshTunnelFromDesktop(payload?: {
+  node_id?: string
+  server_url?: string
+}): Promise<boolean> {
+  const prevUrl = normalizeBase(activeRuntimeBaseUrl())
+  if (isTauriDesktop()) {
+    await Promise.all([
+      fetchDesktopConnectionState().catch(() => null),
+      hydrateSharedHosts().catch(() => []),
+    ])
+  }
+  const hintedUrl = normalizeBase(payload?.server_url)
+  const hintedNodeId = (payload?.node_id || '').trim()
+  if (hintedUrl && hintedNodeId) {
+    const existingHost = listSavedHosts().find(
+      (h) => h.nodeId === hintedNodeId || h.daemonId === hintedNodeId,
+    )
+    if (existingHost && normalizeBase(existingHost.activeUrl) !== hintedUrl) {
+      saveHostProfile({
+        ...existingHost,
+        activeUrl: hintedUrl,
+        updatedAt: new Date().toISOString(),
+      })
+    }
+  }
+  const nextUrl = normalizeBase(activeRuntimeBaseUrl())
+  if (nextUrl && nextUrl !== prevUrl) {
+    notifySpaceSwitched()
+    return true
+  }
+  return false
+}
+
 export async function exchangePairingUri(
   rawUri: string,
   opts?: { alias?: string; deviceName?: string },
@@ -2518,11 +2920,14 @@ export type ExitNetworkConfig = {
   accept_routes: boolean
   allow_jump_lan: boolean
   exit_proxy_enabled: boolean
+  system_proxy_enabled?: boolean
   tun_exit_enabled?: boolean
   exit_proxy_bind: string
   exit_proxy_port: number
   exit_node_id?: string | null
   auto_select_exit: boolean
+  exit_health_failover?: boolean
+  exit_rtt_threshold_ms?: number
   bypass_lan: boolean
   bypass_china_ips: boolean
   exclude_routes: string[]
@@ -2534,11 +2939,14 @@ export type ExitNetworkPatch = {
   accept_routes?: boolean
   allow_jump_lan?: boolean
   exit_proxy_enabled?: boolean
+  system_proxy_enabled?: boolean
   tun_exit_enabled?: boolean
   exit_proxy_bind?: string
   exit_proxy_port?: number
   exit_node_id?: string | null
   auto_select_exit?: boolean
+  exit_health_failover?: boolean
+  exit_rtt_threshold_ms?: number
   bypass_lan?: boolean
   bypass_china_ips?: boolean
   exclude_routes?: string[]
@@ -2547,6 +2955,7 @@ export type ExitNetworkPatch = {
 export type ExitNodeCandidateView = {
   node_id: string
   name: string
+  mesh_ip?: string | null
   os: string
   arch: string
   online: boolean
@@ -2554,6 +2963,34 @@ export type ExitNodeCandidateView = {
   allow_jump_lan: boolean
   advertise_routes: string[]
   active: boolean
+}
+
+export type ExitNodeHealthView = {
+  node_id: string
+  name: string
+  ok: boolean
+  rtt_ms?: number | null
+  path?: string | null
+  error?: string | null
+  last_probe_at: string
+  consecutive_bad: number
+  unhealthy_secs?: number | null
+}
+
+export type ExitHealthView = {
+  failover_enabled: boolean
+  rtt_threshold_ms: number
+  probe_interval_secs: number
+  min_bad_probes: number
+  sustain_secs: number
+  recover_good_probes: number
+  cooldown_secs: number
+  degraded: boolean
+  degraded_node_id?: string | null
+  degraded_reason?: string | null
+  degraded_at?: string | null
+  cooldown_until?: string | null
+  nodes: ExitNodeHealthView[]
 }
 
 export type ActiveSubnetRouteView = {
@@ -2589,6 +3026,15 @@ export type MeshNetworkStatusView = {
   ok: boolean
   mesh_ready: boolean
   self_node_id: string
+  host_os?: string
+  is_desktop_host?: boolean
+  is_root?: boolean
+  system_proxy_supported?: boolean
+  system_proxy_backend?: string | null
+  system_proxy_active?: boolean
+  system_proxy_error?: string | null
+  tun_exit_supported?: boolean
+  tun_exit_unavailable_reason?: string | null
   config: ExitNetworkConfig
   effective_exit_node_id?: string | null
   effective_exit_node_name?: string | null
@@ -2601,6 +3047,7 @@ export type MeshNetworkStatusView = {
   inbound_traffic: MeshTrafficSnapshot
   local_physical_subnets: string[]
   available_exit_nodes: ExitNodeCandidateView[]
+  exit_health?: ExitHealthView
   active_subnet_routes: ActiveSubnetRouteView[]
   jump_rules: MeshJumpRuleView[]
   last_error?: string | null

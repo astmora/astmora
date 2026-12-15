@@ -104,10 +104,14 @@ UI_HTML = """<!doctype html>
     const listEl = document.getElementById('list');
     const metaEl = document.getElementById('meta');
     const qEl = document.getElementById('q');
+    const proxyPrefix = (typeof window.__ASTMORA_PLUGIN_PROXY_PREFIX__ === 'string'
+      ? window.__ASTMORA_PLUGIN_PROXY_PREFIX__.replace(/\\/+$/, '')
+      : ((window.location.pathname.match(/^(\\/api\\/plugins\\/[^/]+\\/app)(?:\\/|$)/) || [])[1] || ''));
+    const apiPath = (p) => (proxyPrefix && p.startsWith('/') && !p.startsWith(proxyPrefix + '/') ? proxyPrefix + p : p);
 
     async function load() {
       const q = encodeURIComponent(qEl.value.trim());
-      const res = await fetch('/api/bookmarks' + (q ? '?q=' + q : ''));
+      const res = await fetch(apiPath('/api/bookmarks' + (q ? '?q=' + q : '')));
       const data = await res.json();
       metaEl.textContent = '共 ' + data.bookmarks.length + ' 条书签 · 同一 SQLite 库同时通过 /mcp 暴露给 Agent';
       listEl.innerHTML = '';
@@ -136,7 +140,7 @@ UI_HTML = """<!doctype html>
         del.textContent = '删除';
         del.style.color = 'var(--danger)';
         del.onclick = async () => {
-          await fetch('/api/bookmarks/' + encodeURIComponent(b.id), { method: 'DELETE' });
+          await fetch(apiPath('/api/bookmarks/' + encodeURIComponent(b.id)), { method: 'DELETE' });
           await load();
         };
         row.append(left, del);
@@ -149,7 +153,7 @@ UI_HTML = """<!doctype html>
       const url = document.getElementById('url').value.trim();
       const tag = document.getElementById('tag').value.trim();
       if (!title || !url) return;
-      await fetch('/api/bookmarks', {
+      await fetch(apiPath('/api/bookmarks'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, url, tag })

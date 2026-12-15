@@ -59,6 +59,13 @@ impl Runtime {
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(&key);
         }
+        {
+            let mut guard = self
+                .session_origin_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key);
+        }
     }
 
     pub(in crate::runtime) fn cleanup_closed_session_state(

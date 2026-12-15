@@ -1,4 +1,11 @@
 import * as THREE from 'three'
+import {
+  buildInterior,
+  interiorBounds,
+  paintWallScreen,
+  wallScreenDigest,
+  wallScreenPose,
+} from './world-interior.ts'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
@@ -48,6 +55,8 @@ type WorkerRig = {
   headGroup: THREE.Group
   leftArmPivot: THREE.Group
   rightArmPivot: THREE.Group
+  leftForearmPivot: THREE.Group
+  rightForearmPivot: THREE.Group
   diamondMesh: THREE.Mesh | null
   diamondRing: THREE.Mesh | null
   statusHalo: THREE.Mesh | null
@@ -56,7 +65,6 @@ type WorkerRig = {
   hitMesh: THREE.Mesh
   anchorLocal: THREE.Vector3
 }
-
 type LinkRig = {
   link: WorldLink
   curve: THREE.QuadraticBezierCurve3
@@ -133,8 +141,13 @@ export class AstmoraWorldEngine {
   private skyTex: THREE.CanvasTexture | null = null
   private readonly floorMesh: THREE.Mesh
   private floorTex: THREE.CanvasTexture | null = null
+  private deskWoodTex: THREE.CanvasTexture | null = null
+  private rugWeaveTex: THREE.CanvasTexture | null = null
 
   // Scene hierarchy groups
+  private readonly interior = new THREE.Group()
+  private interiorKey = ''
+  private geometryKey = ''
   private readonly promenadeGroup = new THREE.Group()
   private readonly roomsGroup = new THREE.Group()
   private readonly workersGroup = new THREE.Group()
@@ -142,125 +155,143 @@ export class AstmoraWorldEngine {
   private readonly linksGroup = new THREE.Group()
 
   // Reusable sculpted architectural & character geometries
-  private readonly geoDeskTop = new RoundedBoxGeometry(1.62, 0.075, 0.86, 3, 0.025)
-  private readonly geoDeskMat = new RoundedBoxGeometry(1.1, 0.01, 0.52, 2, 0.004)
-  private readonly geoDeskLeg = new THREE.CylinderGeometry(0.024, 0.032, 0.68, 8)
-  private readonly geoMonitorFrame = new RoundedBoxGeometry(0.98, 0.48, 0.05, 2, 0.016)
-  private readonly geoMonitorScreen = new THREE.PlaneGeometry(0.91, 0.41)
-  private readonly geoMonitorStand = new RoundedBoxGeometry(0.075, 0.24, 0.045, 2, 0.01)
-  private readonly geoMonitorBase = new RoundedBoxGeometry(0.32, 0.024, 0.2, 2, 0.01)
-  private readonly geoMonitorBias = new RoundedBoxGeometry(0.68, 0.035, 0.018, 2, 0.008)
-  private readonly geoKeyboard = new RoundedBoxGeometry(0.46, 0.024, 0.16, 2, 0.008)
-  private readonly geoMouse = new RoundedBoxGeometry(0.08, 0.024, 0.11, 2, 0.012)
-  private readonly geoMug = new THREE.CylinderGeometry(0.052, 0.046, 0.12, 12)
-  private readonly geoLampBase = new THREE.CylinderGeometry(0.075, 0.09, 0.022, 12)
-  private readonly geoLampPole = new THREE.CylinderGeometry(0.013, 0.013, 0.32, 8)
-  private readonly geoLampArm = new THREE.CylinderGeometry(0.011, 0.011, 0.22, 8)
-  private readonly geoLampShade = new THREE.ConeGeometry(0.08, 0.1, 14)
-  private readonly geoLampBulb = new THREE.SphereGeometry(0.038, 10, 8)
+  private readonly geoDeskTop = new RoundedBoxGeometry(1.62, 0.048, 0.8, 3, 0.016)
+  private readonly geoDeskMat = new RoundedBoxGeometry(1.04, 0.007, 0.44, 2, 0.003)
+  private readonly geoDeskLegPost = new RoundedBoxGeometry(0.032, 0.705, 0.032, 2, 0.008)
+  private readonly geoDeskLegRunner = new RoundedBoxGeometry(0.034, 0.026, 0.68, 2, 0.008)
+  private readonly geoDeskModesty = new RoundedBoxGeometry(1.42, 0.065, 0.024, 2, 0.006)
+  private readonly geoMonitorFrame = new RoundedBoxGeometry(0.96, 0.45, 0.032, 2, 0.012)
+  private readonly geoMonitorScreen = new THREE.PlaneGeometry(0.91, 0.4)
+  private readonly geoMonitorStand = new RoundedBoxGeometry(0.052, 0.25, 0.032, 2, 0.008)
+  private readonly geoMonitorBase = new RoundedBoxGeometry(0.28, 0.016, 0.18, 2, 0.006)
+  private readonly geoMonitorBias = new RoundedBoxGeometry(0.68, 0.026, 0.014, 2, 0.006)
+  private readonly geoKeyboard = new RoundedBoxGeometry(0.42, 0.014, 0.145, 2, 0.005)
+  private readonly geoMouse = new RoundedBoxGeometry(0.068, 0.018, 0.105, 2, 0.009)
+  private readonly geoNotebook = new RoundedBoxGeometry(0.22, 0.014, 0.16, 2, 0.004)
+  private readonly geoMug = new THREE.CylinderGeometry(0.044, 0.039, 0.1, 14)
+  private readonly geoLampBase = new THREE.CylinderGeometry(0.068, 0.08, 0.018, 14)
+  private readonly geoLampPole = new THREE.CylinderGeometry(0.011, 0.012, 0.34, 8)
+  private readonly geoLampArm = new THREE.CylinderGeometry(0.009, 0.009, 0.22, 8)
+  private readonly geoLampShade = new THREE.ConeGeometry(0.072, 0.092, 16)
+  private readonly geoLampBulb = new THREE.SphereGeometry(0.032, 10, 8)
 
-  private readonly geoChairSeat = new RoundedBoxGeometry(0.46, 0.07, 0.44, 2, 0.024)
-  private readonly geoChairBack = new RoundedBoxGeometry(0.44, 0.46, 0.07, 2, 0.024)
-  private readonly geoChairStem = new THREE.CylinderGeometry(0.034, 0.04, 0.4, 10)
-  private readonly geoChairBase = new THREE.CylinderGeometry(0.22, 0.24, 0.032, 10)
+  private readonly geoChairSeat = new RoundedBoxGeometry(0.46, 0.056, 0.44, 3, 0.022)
+  private readonly geoChairBack = new RoundedBoxGeometry(0.42, 0.39, 0.046, 3, 0.02)
+  private readonly geoChairSpine = new RoundedBoxGeometry(0.05, 0.28, 0.032, 2, 0.01)
+  private readonly geoChairArm = new RoundedBoxGeometry(0.042, 0.026, 0.24, 2, 0.01)
+  private readonly geoChairArmPost = new THREE.CylinderGeometry(0.014, 0.016, 0.17, 8)
+  private readonly geoChairStem = new THREE.CylinderGeometry(0.028, 0.034, 0.38, 10)
+  private readonly geoChairSpoke = new THREE.BoxGeometry(0.028, 0.022, 0.24)
+  private readonly geoChairCaster = new THREE.CylinderGeometry(0.022, 0.022, 0.024, 8)
 
-  private readonly geoHead = new RoundedBoxGeometry(0.39, 0.37, 0.37, 3, 0.092)
-  private readonly geoHair = new RoundedBoxGeometry(0.42, 0.13, 0.4, 3, 0.048)
-  private readonly geoEye = new THREE.SphereGeometry(0.032, 10, 8)
-  private readonly geoBlush = new THREE.SphereGeometry(0.028, 8, 6)
-  private readonly geoTorso = new RoundedBoxGeometry(0.42, 0.45, 0.25, 3, 0.068)
-  private readonly geoCollar = new RoundedBoxGeometry(0.3, 0.055, 0.26, 2, 0.02)
-  private readonly geoBadgePlane = new THREE.PlaneGeometry(0.28, 0.16)
-  private readonly geoArm = new RoundedBoxGeometry(0.125, 0.37, 0.135, 2, 0.048)
-  private readonly geoLeg = new RoundedBoxGeometry(0.155, 0.31, 0.165, 2, 0.048)
+  // Sculpted architectural human-proportioned character geometries
+  private readonly geoHead = new THREE.SphereGeometry(0.132, 16, 14)
+  private readonly geoNeck = new THREE.CylinderGeometry(0.044, 0.05, 0.085, 10)
+  private readonly geoHairDome = new THREE.SphereGeometry(0.14, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.64)
+  private readonly geoHairBack = new THREE.SphereGeometry(0.132, 14, 10)
+  private readonly geoEye = new THREE.SphereGeometry(0.015, 8, 6)
+  private readonly geoTorso = new RoundedBoxGeometry(0.35, 0.4, 0.19, 3, 0.072)
+  private readonly geoShoulders = new THREE.CapsuleGeometry(0.072, 0.28, 6, 12)
+  private readonly geoCollar = new THREE.CylinderGeometry(0.076, 0.095, 0.045, 12)
+  private readonly geoUpperArm = new THREE.CapsuleGeometry(0.044, 0.15, 6, 10)
+  private readonly geoForearm = new THREE.CapsuleGeometry(0.036, 0.155, 6, 10)
+  private readonly geoHand = new THREE.SphereGeometry(0.035, 8, 8)
+  private readonly geoThigh = new THREE.CapsuleGeometry(0.058, 0.22, 6, 10)
+  private readonly geoCalf = new THREE.CapsuleGeometry(0.044, 0.27, 6, 10)
+  private readonly geoShoe = new RoundedBoxGeometry(0.082, 0.052, 0.165, 2, 0.02)
 
-  // Calm matte character accessories
-  private readonly geoHeadband = new THREE.TorusGeometry(0.21, 0.02, 8, 20, Math.PI)
-  private readonly geoEarCup = new THREE.CylinderGeometry(0.07, 0.07, 0.052, 12)
-  private readonly geoGlassLens = new RoundedBoxGeometry(0.13, 0.09, 0.02, 2, 0.01)
-  private readonly geoGlassBridge = new THREE.BoxGeometry(0.08, 0.018, 0.018)
-  private readonly geoVisor = new RoundedBoxGeometry(0.38, 0.095, 0.13, 2, 0.028)
-  private readonly geoCrownRing = new THREE.TorusGeometry(0.145, 0.02, 8, 18)
-  private readonly geoCrownPeak = new THREE.ConeGeometry(0.042, 0.1, 6)
-  private readonly geoCapCrown = new RoundedBoxGeometry(0.42, 0.125, 0.4, 3, 0.048)
-  private readonly geoCapBrim = new RoundedBoxGeometry(0.35, 0.026, 0.18, 2, 0.01)
+  // Refined character accessories scaled to sculpted head
+  private readonly geoHeadband = new THREE.TorusGeometry(0.145, 0.014, 8, 22, Math.PI)
+  private readonly geoEarCup = new THREE.CylinderGeometry(0.046, 0.046, 0.036, 12)
+  private readonly geoGlassLens = new RoundedBoxGeometry(0.058, 0.036, 0.01, 2, 0.005)
+  private readonly geoGlassBridge = new THREE.BoxGeometry(0.032, 0.008, 0.01)
+  private readonly geoVisor = new THREE.CylinderGeometry(0.144, 0.144, 0.05, 18, 1, true, -0.75, 1.5)
+  private readonly geoCrownRing = new THREE.TorusGeometry(0.105, 0.012, 8, 24)
+  private readonly geoCrownPeak = new THREE.ConeGeometry(0.024, 0.055, 6)
+  private readonly geoCapCrown = new THREE.SphereGeometry(0.142, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.52)
+  private readonly geoCapBrim = new RoundedBoxGeometry(0.19, 0.014, 0.11, 2, 0.006)
 
   // Minimalist status & link geometries
-  private readonly geoDiamond = new THREE.OctahedronGeometry(0.17, 0)
-  private readonly geoBeaconRing = new THREE.TorusGeometry(0.27, 0.014, 8, 28)
-  private readonly geoStatusHalo = new THREE.RingGeometry(0.56, 0.66, 32)
-  private readonly geoHoverRing = new THREE.RingGeometry(0.66, 0.73, 32)
-  private readonly geoSelectRing = new THREE.RingGeometry(0.73, 0.86, 36)
-  private readonly geoHit = new THREE.BoxGeometry(1.75, 2.3, 1.55)
-  private readonly geoLinkPulse = new THREE.SphereGeometry(0.052, 10, 10)
-  private readonly geoMonolith = new RoundedBoxGeometry(0.92, 2.05, 0.76, 3, 0.04)
-  private readonly geoMonolithCap = new RoundedBoxGeometry(0.96, 0.06, 0.8, 2, 0.02)
-  private readonly geoMonolithLed = new THREE.SphereGeometry(0.036, 10, 8)
+  private readonly geoDiamond = new THREE.OctahedronGeometry(0.14, 0)
+  private readonly geoBeaconRing = new THREE.TorusGeometry(0.23, 0.011, 8, 28)
+  private readonly geoStatusHalo = new THREE.RingGeometry(0.56, 0.64, 32)
+  private readonly geoHoverRing = new THREE.RingGeometry(0.65, 0.71, 32)
+  private readonly geoSelectRing = new THREE.RingGeometry(0.72, 0.84, 36)
+  private readonly geoHit = new THREE.BoxGeometry(1.75, 2.2, 1.55)
+  private readonly geoLinkPulse = new THREE.SphereGeometry(0.042, 10, 10)
+  private readonly geoMonolith = new RoundedBoxGeometry(0.92, 2.04, 0.76, 3, 0.036)
+  private readonly geoMonolithCap = new RoundedBoxGeometry(0.96, 0.05, 0.8, 2, 0.018)
+  private readonly geoMonolithLed = new THREE.SphereGeometry(0.03, 10, 8)
 
   // Quiet organic plant geometries
-  private readonly geoPot = new THREE.CylinderGeometry(0.18, 0.14, 0.32, 14)
-  private readonly geoSoil = new THREE.CylinderGeometry(0.165, 0.165, 0.028, 12)
-  private readonly geoStem = new THREE.CylinderGeometry(0.022, 0.028, 0.34, 8)
-  private readonly geoLeafBig = new THREE.SphereGeometry(0.2, 12, 10)
-  private readonly geoLeafMed = new THREE.SphereGeometry(0.145, 10, 8)
+  private readonly geoPot = new THREE.CylinderGeometry(0.16, 0.13, 0.3, 14)
+  private readonly geoSoil = new THREE.CylinderGeometry(0.145, 0.145, 0.025, 12)
+  private readonly geoStem = new THREE.CylinderGeometry(0.018, 0.024, 0.32, 8)
+  private readonly geoLeafBig = new THREE.SphereGeometry(0.18, 12, 10)
+  private readonly geoLeafMed = new THREE.SphereGeometry(0.13, 10, 8)
 
   // Theme-driven shared materials
-  private readonly matDesk = new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.04 })
-  private readonly matDeskMat = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.02 })
-  private readonly matLeg = new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.48 })
-  private readonly matFrame = new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.38 })
-  private readonly matPeriph = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65, metalness: 0.12 })
-  private readonly matMug = new THREE.MeshStandardMaterial({ roughness: 0.4, metalness: 0.04 })
-  private readonly matChairFabric = new THREE.MeshStandardMaterial({ roughness: 0.84, metalness: 0.03 })
-  private readonly matChairFrame = new THREE.MeshStandardMaterial({ roughness: 0.42, metalness: 0.52 })
-  private readonly matEye = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2, metalness: 0.08 })
-  private readonly matBlush = new THREE.MeshBasicMaterial({ color: 0xfb7185, transparent: true, opacity: 0.35 })
-  private readonly matPants = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.82 })
-  private readonly matPot = new THREE.MeshStandardMaterial({ roughness: 0.78 })
-  private readonly matSoil = new THREE.MeshStandardMaterial({ color: 0x4a392c, roughness: 0.96 })
-  private readonly matStem = new THREE.MeshStandardMaterial({ color: 0x624f40, roughness: 0.9 })
+  private readonly matDesk = new THREE.MeshStandardMaterial({ roughness: 0.46, metalness: 0.06 })
+  private readonly matDeskMat = new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.04 })
+  private readonly matLeg = new THREE.MeshStandardMaterial({ roughness: 0.34, metalness: 0.62 })
+  private readonly matFrame = new THREE.MeshStandardMaterial({ roughness: 0.36, metalness: 0.48 })
+  private readonly matPeriph = new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.42, metalness: 0.34 })
+  private readonly matNotebook = new THREE.MeshStandardMaterial({ color: 0xd8cfc2, roughness: 0.84, metalness: 0.02 })
+  private readonly matMug = new THREE.MeshStandardMaterial({ roughness: 0.32, metalness: 0.05 })
+  private readonly matChairFabric = new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0.04 })
+  private readonly matChairFrame = new THREE.MeshStandardMaterial({ roughness: 0.3, metalness: 0.72 })
+  private readonly matEye = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.22, metalness: 0.08 })
+  private readonly matPants = new THREE.MeshStandardMaterial({ color: 0x2a323e, roughness: 0.84 })
+  private readonly matShoe = new THREE.MeshStandardMaterial({ color: 0x1c2129, roughness: 0.52, metalness: 0.1 })
+  private readonly matRug = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0.02 })
+  private readonly matPot = new THREE.MeshStandardMaterial({ roughness: 0.72 })
+  private readonly matSoil = new THREE.MeshStandardMaterial({ color: 0x3d2f24, roughness: 0.96 })
+  private readonly matStem = new THREE.MeshStandardMaterial({ color: 0x564638, roughness: 0.9 })
   private readonly matLeaf = new THREE.MeshStandardMaterial({ roughness: 0.72 })
   private readonly matLeafAlt = new THREE.MeshStandardMaterial({ roughness: 0.7 })
-  private readonly matLampMetal = new THREE.MeshStandardMaterial({ roughness: 0.35, metalness: 0.65 })
-  private readonly matLampBulb = new THREE.MeshStandardMaterial({ roughness: 0.25 })
-  private readonly matAccessoryDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.38 })
+  private readonly matLampMetal = new THREE.MeshStandardMaterial({ roughness: 0.28, metalness: 0.76 })
+  private readonly matLampBulb = new THREE.MeshStandardMaterial({ roughness: 0.2 })
+  private readonly matAccessoryDark = new THREE.MeshStandardMaterial({ color: 0x1c2430, roughness: 0.36, metalness: 0.45 })
   private readonly matShaniuGold = new THREE.MeshStandardMaterial({
-    color: 0xc8963e,
-    emissive: 0xb4822c,
-    emissiveIntensity: 0.22,
-    roughness: 0.28,
-    metalness: 0.72,
+    color: 0xc29446,
+    emissive: 0xa6792c,
+    emissiveIntensity: 0.2,
+    roughness: 0.26,
+    metalness: 0.78,
   })
   private readonly matDiamond = new THREE.MeshStandardMaterial({
-    color: 0xeab308,
+    color: 0xf59e0b,
     emissive: 0xd97706,
     emissiveIntensity: 0.75,
-    roughness: 0.24,
-    metalness: 0.35,
+    roughness: 0.22,
+    metalness: 0.38,
   })
   private readonly matBeaconRing = new THREE.MeshStandardMaterial({
     color: 0xf59e0b,
     emissive: 0xd97706,
-    emissiveIntensity: 0.5,
-    roughness: 0.3,
+    emissiveIntensity: 0.48,
+    roughness: 0.28,
   })
   private readonly matHit = new THREE.MeshBasicMaterial({ visible: false })
-  private readonly matRack = new THREE.MeshStandardMaterial({ roughness: 0.68, metalness: 0.14 })
-  private readonly matRackTrim = new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.25 })
-
-  // Screen & Badge caches
-  private readonly badgeMaterials = new Map<string, THREE.MeshBasicMaterial>()
-  private readonly badgeTextures = new Map<string, THREE.CanvasTexture>()
+  private readonly matRack = new THREE.MeshStandardMaterial({ roughness: 0.48, metalness: 0.36 })
+  private readonly matRackTrim = new THREE.MeshStandardMaterial({ roughness: 0.38, metalness: 0.52 })
   private readonly screenMaterials = new Map<WorldWorkerStatus, THREE.MeshBasicMaterial>()
   private readonly workingScreenCanvas: HTMLCanvasElement
   private readonly workingScreenCtx: CanvasRenderingContext2D | null
   private workingScreenTex: THREE.CanvasTexture | null = null
   private lastWorkingScreenDraw = 0
 
+  // Live architectural wall-mounted Mission Control Big Screen
+  private readonly wallScreenCanvas: HTMLCanvasElement
+  private readonly wallScreenCtx: CanvasRenderingContext2D | null
+  private readonly wallScreenTex: THREE.CanvasTexture
+  private readonly wallScreenMesh: THREE.Mesh
+  private wallScreenKey = ''
+  private wallScreenHovered = false
+
   // Subtle side-screen telemetry for Shaniu's curved desk
   private commanderWingTex: THREE.CanvasTexture | null = null
   private hubCommanderHalo: THREE.Mesh | null = null
-
   private readonly disposableResources: Array<{ dispose: () => void }> = []
 
   private workerRigs: WorkerRig[] = []
@@ -268,7 +299,7 @@ export class AstmoraWorldEngine {
   private roomAnchors: Array<{ id: string; pos: THREE.Vector3 }> = []
   private lastSnapshot: WorldSnapshot | null = null
   private lastBounds: WorldBounds | null = null
-  private hasInitialFramed = false
+  private overviewActive = true
   private lastModeFramed: 'live' | 'demo' | null = null
   private selectedKey: string | null = null
   private hoveredKey: string | null = null
@@ -351,6 +382,7 @@ export class AstmoraWorldEngine {
       RIGHT: THREE.MOUSE.ROTATE,
     }
     this.controls.addEventListener('start', () => {
+      this.overviewActive = false
       this.lastUserInteractionAt = performance.now()
       this.flyAnim = null
     })
@@ -402,11 +434,12 @@ export class AstmoraWorldEngine {
     })
     this.floorMesh = new THREE.Mesh(floorGeo, floorMat)
     this.floorMesh.rotation.x = -Math.PI / 2
-    this.floorMesh.position.y = -0.005
+    this.floorMesh.position.y = -0.35
     this.floorMesh.receiveShadow = true
     this.scene.add(this.floorMesh)
 
     this.scene.add(
+      this.interior,
       this.promenadeGroup,
       this.roomsGroup,
       this.racksGroup,
@@ -418,6 +451,18 @@ export class AstmoraWorldEngine {
     this.workingScreenCanvas.width = 320
     this.workingScreenCanvas.height = 160
     this.workingScreenCtx = this.workingScreenCanvas.getContext('2d')
+
+    this.wallScreenCanvas = document.createElement('canvas')
+    this.wallScreenCanvas.width = 1536
+    this.wallScreenCanvas.height = 656
+    this.wallScreenCtx = this.wallScreenCanvas.getContext('2d')
+    this.wallScreenTex = this.applyCrispTexture(new THREE.CanvasTexture(this.wallScreenCanvas))
+    this.wallScreenMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.66, 1.98),
+      new THREE.MeshBasicMaterial({ map: this.wallScreenTex, toneMapped: false }),
+    )
+    this.wallScreenMesh.visible = false
+    this.scene.add(this.wallScreenMesh)
 
     this.syncThemeEnvironment()
     this.rebuildScreenMaterials()
@@ -439,8 +484,12 @@ export class AstmoraWorldEngine {
     this.clearSceneGroups()
     this.syncThemeEnvironment()
     this.rebuildScreenMaterials()
+    if (this.lastBounds) {
+      this.fitShadowCamera(this.lastBounds)
+    }
     if (this.lastSnapshot) {
       this.renderSnapshotScene(this.lastSnapshot)
+      this.refreshWallScreen(this.lastSnapshot, true)
     }
     this.renderNow()
   }
@@ -499,6 +548,56 @@ export class AstmoraWorldEngine {
     tex.repeat.set(42, 42)
     return this.applyCrispTexture(tex)
   }
+  private createDeskWoodTexture(theme: WorldThemeSpec): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas')
+    canvas.width = 512
+    canvas.height = 256
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      ctx.fillStyle = theme.deskTop
+      ctx.fillRect(0, 0, 512, 256)
+      for (let y = 0; y < 256; y += 3) {
+        const alpha = ((y * 37) % 13) * 0.007
+        ctx.fillStyle = y % 6 === 0 ? `rgba(255,240,215,${alpha})` : `rgba(38,20,10,${alpha + 0.03})`
+        ctx.fillRect(0, y, 512, 2)
+      }
+      for (let i = 0; i < 60; i++) {
+        const sx = (i * 73) % 512
+        const sy = (i * 41) % 256
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(255,240,210,0.06)' : 'rgba(32,16,8,0.08)'
+        ctx.fillRect(sx, sy, 85 + (i % 5) * 28, 1.5)
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    return this.applyCrispTexture(tex)
+  }
+
+  private createRugWeaveTexture(theme: WorldThemeSpec): THREE.CanvasTexture {
+    const size = 256
+    const canvas = document.createElement('canvas')
+    canvas.width = size
+    canvas.height = size
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      ctx.fillStyle = theme.roomRugBase
+      ctx.fillRect(0, 0, size, size)
+      for (let y = 0; y < size; y += 4) {
+        ctx.fillStyle = theme.isLight ? 'rgba(130,115,95,0.06)' : 'rgba(255,255,255,0.025)'
+        ctx.fillRect(0, y, size, 1)
+      }
+      for (let x = 0; x < size; x += 4) {
+        ctx.fillStyle = theme.isLight ? 'rgba(255,252,245,0.16)' : 'rgba(0,0,0,0.12)'
+        ctx.fillRect(x, 0, 1, size)
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    tex.repeat.set(8, 8)
+    return this.applyCrispTexture(tex)
+  }
 
   private syncThemeEnvironment() {
     const t = this.theme
@@ -537,27 +636,40 @@ export class AstmoraWorldEngine {
     this.floorTex?.dispose()
     this.floorTex = nextFloorTex
 
-    this.matDesk.color.set(t.deskTop)
+    const nextDeskWood = this.createDeskWoodTexture(t)
+    this.matDesk.color.set('#ffffff')
+    this.matDesk.map = nextDeskWood
+    this.matDesk.needsUpdate = true
+    this.deskWoodTex?.dispose()
+    this.deskWoodTex = nextDeskWood
+
+    const nextRugWeave = this.createRugWeaveTexture(t)
+    this.matRug.color.set('#ffffff')
+    this.matRug.map = nextRugWeave
+    this.matRug.needsUpdate = true
+    this.rugWeaveTex?.dispose()
+    this.rugWeaveTex = nextRugWeave
+
     this.matDeskMat.color.set(t.deskMat)
     this.matLeg.color.set(t.deskLeg)
     this.matChairFabric.color.set(t.chairFabric)
     this.matChairFrame.color.set(t.chairFrame)
     this.matFrame.color.set(t.monitorFrame)
     this.matMug.color.set(t.mugColor)
+    this.matNotebook.color.set(t.isLight ? '#dfd6c8' : '#2d3748')
     this.matPot.color.set(t.potColor)
     this.matLeaf.color.set(t.plantFoliage)
     this.matLeafAlt.color.set(t.plantFoliageAlt)
     this.matLampMetal.color.set(t.lampMetal)
     this.matLampBulb.color.set(t.deskLampEmissive)
     this.matLampBulb.emissive.set(t.deskLampEmissive)
-    this.matLampBulb.emissiveIntensity = t.isLight ? 0.3 : 1.05
+    this.matLampBulb.emissiveIntensity = t.isLight ? 0.35 : 1.35
     this.matShaniuGold.color.set(t.shaniuGold)
     this.matShaniuGold.emissive.set(t.shaniuBronze)
-    this.matShaniuGold.emissiveIntensity = t.isLight ? 0.14 : 0.35
+    this.matShaniuGold.emissiveIntensity = t.isLight ? 0.14 : 0.38
     this.matRack.color.set(t.rackBody)
     this.matRackTrim.color.set(t.rackTrim)
   }
-
   private rebuildScreenMaterials() {
     for (const mat of this.screenMaterials.values()) {
       mat.map?.dispose()
@@ -687,34 +799,6 @@ export class AstmoraWorldEngine {
     this.workingScreenTex.needsUpdate = true
   }
 
-  private getBadgeMaterial(badge: string, shirtColor: string): THREE.MeshBasicMaterial {
-    const key = `${this.theme.id}::${badge}::${shirtColor}`
-    const existing = this.badgeMaterials.get(key)
-    if (existing) return existing
-
-    const canvas = document.createElement('canvas')
-    canvas.width = 144
-    canvas.height = 80
-    const ctx = canvas.getContext('2d')
-    if (ctx) {
-      ctx.fillStyle = shirtColor
-      ctx.fillRect(0, 0, 144, 80)
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.52)'
-      drawRoundedRect(ctx, 18, 15, 108, 50, 10)
-      ctx.fill()
-      ctx.fillStyle = '#f8fafc'
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      ctx.font = 'bold 32px ui-sans-serif, system-ui, sans-serif'
-      ctx.fillText(badge.slice(0, 2), 72, 41)
-    }
-    const tex = this.applyCrispTexture(new THREE.CanvasTexture(canvas))
-    const mat = new THREE.MeshBasicMaterial({ map: tex })
-    this.badgeTextures.set(key, tex)
-    this.badgeMaterials.set(key, mat)
-    return mat
-  }
-
   private createGroundPlaqueTexture(room: WorldRoom, isHubPlaque = false): THREE.CanvasTexture {
     const t = this.theme
     const canvas = document.createElement('canvas')
@@ -758,7 +842,9 @@ export class AstmoraWorldEngine {
     return new Set<THREE.BufferGeometry>([
       this.geoDeskTop,
       this.geoDeskMat,
-      this.geoDeskLeg,
+      this.geoDeskLegPost,
+      this.geoDeskLegRunner,
+      this.geoDeskModesty,
       this.geoMonitorFrame,
       this.geoMonitorScreen,
       this.geoMonitorStand,
@@ -766,6 +852,7 @@ export class AstmoraWorldEngine {
       this.geoMonitorBias,
       this.geoKeyboard,
       this.geoMouse,
+      this.geoNotebook,
       this.geoMug,
       this.geoLampBase,
       this.geoLampPole,
@@ -774,17 +861,26 @@ export class AstmoraWorldEngine {
       this.geoLampBulb,
       this.geoChairSeat,
       this.geoChairBack,
+      this.geoChairSpine,
+      this.geoChairArm,
+      this.geoChairArmPost,
       this.geoChairStem,
-      this.geoChairBase,
+      this.geoChairSpoke,
+      this.geoChairCaster,
       this.geoHead,
-      this.geoHair,
+      this.geoNeck,
+      this.geoHairDome,
+      this.geoHairBack,
       this.geoEye,
-      this.geoBlush,
       this.geoTorso,
+      this.geoShoulders,
       this.geoCollar,
-      this.geoBadgePlane,
-      this.geoArm,
-      this.geoLeg,
+      this.geoUpperArm,
+      this.geoForearm,
+      this.geoHand,
+      this.geoThigh,
+      this.geoCalf,
+      this.geoShoe,
       this.geoHeadband,
       this.geoEarCup,
       this.geoGlassLens,
@@ -819,12 +915,14 @@ export class AstmoraWorldEngine {
       this.matLeg,
       this.matFrame,
       this.matPeriph,
+      this.matNotebook,
       this.matMug,
       this.matChairFabric,
       this.matChairFrame,
       this.matEye,
-      this.matBlush,
       this.matPants,
+      this.matShoe,
+      this.matRug,
       this.matPot,
       this.matSoil,
       this.matStem,
@@ -840,7 +938,6 @@ export class AstmoraWorldEngine {
       this.matRack,
       this.matRackTrim,
       ...this.screenMaterials.values(),
-      ...this.badgeMaterials.values(),
     ])
   }
 
@@ -865,6 +962,7 @@ export class AstmoraWorldEngine {
     ])
 
     group.traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh) obj.dispose()
       if (
         obj instanceof THREE.Mesh ||
         obj instanceof THREE.Line ||
@@ -887,29 +985,55 @@ export class AstmoraWorldEngine {
     group.clear()
   }
 
+  private refreshWallScreen(snapshot: WorldSnapshot, force = false) {
+    if (!this.wallScreenCtx) return
+    const digest = wallScreenDigest(snapshot, this.theme.isLight, this.wallScreenHovered)
+    if (!force && digest === this.wallScreenKey) return
+    this.wallScreenKey = digest
+    paintWallScreen(this.wallScreenCtx, snapshot, this.theme.isLight, this.wallScreenHovered)
+    this.wallScreenTex.needsUpdate = true
+  }
+
   public updateSnapshot(snapshot: WorldSnapshot) {
     this.lastSnapshot = snapshot
+    // Live mission board updates even when 3D geometry is unchanged.
+    this.refreshWallScreen(snapshot)
+    const key = JSON.stringify([snapshot.mode, snapshot.rooms, snapshot.racks, snapshot.links,
+      snapshot.workers.map(w => [w.key, w.x, w.z, w.facingYaw, w.status, w.isHubCommander,
+        w.badge, w.accessory, w.shirtColor, w.hairColor, w.skinColor])])
+    if (key === this.geometryKey) return
+    this.geometryKey = key
     const bounds = computeWorldBounds(snapshot)
+    const resized = !this.lastBounds || bounds.spanX !== this.lastBounds.spanX ||
+      bounds.spanZ !== this.lastBounds.spanZ || bounds.centerX !== this.lastBounds.centerX ||
+      bounds.centerZ !== this.lastBounds.centerZ
     this.lastBounds = bounds
     this.fitShadowCamera(bounds)
-
     this.renderSnapshotScene(snapshot)
 
-    if (!this.hasInitialFramed) {
-      this.hasInitialFramed = true
-      this.lastModeFramed = snapshot.mode
+    if (this.lastModeFramed === null || (resized && this.overviewActive && this.lastModeFramed === snapshot.mode)) {
       this.snapToOverview(bounds)
     } else if (this.lastModeFramed !== snapshot.mode) {
-      this.lastModeFramed = snapshot.mode
-      const framing = this.computeOverviewFraming(bounds)
-      this.startFly(framing.pos, framing.target, 700)
+      this.resetOverview()
     }
+    this.lastModeFramed = snapshot.mode
   }
 
   private renderSnapshotScene(snapshot: WorldSnapshot) {
     this.clearSceneGroups()
-
     const bounds = this.lastBounds ?? computeWorldBounds(snapshot)
+    const interiorKey = JSON.stringify([this.theme.id, bounds,
+      snapshot.rooms.map(r => [r.x, r.z, r.width, r.depth, r.isHub]),
+      snapshot.racks.map(r => [r.x, r.z, r.online])])
+    if (this.interiorKey !== interiorKey) {
+      this.clearGroupDisposables(this.interior)
+      buildInterior(this.interior, snapshot, bounds, this.theme.isLight)
+      this.interiorKey = interiorKey
+    }
+    const pose = wallScreenPose(snapshot, bounds)
+    this.wallScreenMesh.position.set(pose.x, pose.y, pose.z)
+    this.wallScreenMesh.visible = true
+    this.refreshWallScreen(snapshot)
     const hubRoomIds = new Set(
       snapshot.rooms.filter((r) => r.isHub || r.id === 'hub-core').map((r) => r.id),
     )
@@ -923,14 +1047,15 @@ export class AstmoraWorldEngine {
   }
 
   private fitShadowCamera(bounds: WorldBounds) {
-    this.keyLight.target.position.set(bounds.centerX, 0, bounds.centerZ * 0.35)
+    const inner = interiorBounds(bounds)
+    this.keyLight.target.position.set(inner.x, 0, inner.z)
     this.keyLight.target.updateMatrixWorld()
 
     const [kx, ky, kz] = this.theme.keyPosition
-    this.keyLight.position.set(bounds.centerX + kx, ky, bounds.centerZ * 0.35 + kz)
+    this.keyLight.position.set(inner.x + kx, ky, inner.z + kz)
 
-    const halfX = Math.max(12, bounds.spanX * 0.56)
-    const halfZ = Math.max(12, bounds.spanZ * 0.58)
+    const halfX = Math.max(10, inner.width * 0.58)
+    const halfZ = Math.max(10, inner.depth * 0.62)
     this.keyLight.shadow.camera.left = -halfX
     this.keyLight.shadow.camera.right = halfX
     this.keyLight.shadow.camera.top = halfZ
@@ -942,30 +1067,18 @@ export class AstmoraWorldEngine {
     pos: THREE.Vector3
     target: THREE.Vector3
   } {
-    const hasHub = this.lastSnapshot?.rooms.some((r) => r.isHub || r.id === 'hub-core') ?? false
-    const fovRad = THREE.MathUtils.degToRad(this.camera.fov)
-    const aspect = Math.max(0.6, this.camera.aspect || 1.6)
-    const hFovHalf = Math.atan(Math.tan(fovRad / 2) * aspect)
-    const distByWidth = (bounds.spanX * 0.54) / Math.max(0.2, Math.tan(hFovHalf))
-    const distByDepth = (bounds.spanZ * 0.54) / Math.max(0.2, Math.tan(fovRad / 2))
-    const dist = THREE.MathUtils.clamp(Math.max(distByWidth, distByDepth, 13.5), 13.5, 31)
-
-    if (hasHub) {
-      const target = new THREE.Vector3(0, 1.05, bounds.centerZ * 0.22)
-      const pos = new THREE.Vector3(
-        target.x + dist * 0.16,
-        Math.max(9.2, dist * 0.54),
-        target.z + dist * 0.88,
-      )
-      return { pos, target }
-    }
-
-    const target = new THREE.Vector3(bounds.centerX, 1.0, bounds.centerZ * 0.4 + 0.4)
-    const pos = new THREE.Vector3(
-      target.x + dist * 0.2,
-      Math.max(9.4, dist * 0.56),
-      target.z + dist * 0.86,
-    )
+    const { width, depth, x, z } = interiorBounds(bounds)
+    const halfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))
+    const slope = 0.68
+    const horizontal = Math.cos(slope)
+    const vertical = Math.sin(slope)
+    // Fit the desks and high window line, allowing for the perspective of the front row.
+    const extent = Math.max(0, depth / 2 - 2.4)
+    const byWidth = (width / 2) / (halfFov * this.camera.aspect * 0.95) + horizontal * extent
+    const byHeight = (vertical * depth / 2 + horizontal * 1.9) / (halfFov * 0.81)
+    const distance = Math.min(58, Math.max(14, byHeight, byWidth))
+    const target = new THREE.Vector3(x, 1.25, z + depth * 0.1)
+    const pos = target.clone().add(new THREE.Vector3(0, vertical * distance, horizontal * distance))
     return { pos, target }
   }
 
@@ -983,24 +1096,36 @@ export class AstmoraWorldEngine {
     const hubRoom = snapshot.rooms.find((r) => r.isHub || r.id === 'hub-core')
     if (!hubRoom) return
 
+    const inner = interiorBounds(bounds)
     const hubRadius = Math.max(hubRoom.width, hubRoom.depth) * 0.48
-    const hubEdgeZ = hubRoom.z + hubRadius + 0.5
-    const frontZ = Math.max(hubEdgeZ + 2.4, bounds.maxZ + 0.8)
+    const hubEdgeZ = hubRoom.z + hubRadius + 0.34
+    const frontZ = Math.min(inner.front - 0.16, Math.max(hubEdgeZ + 1.5, bounds.maxZ + 0.45))
     const length = frontZ - hubEdgeZ
+    if (length <= 0.25) return
 
-    // Single whisper-clean inlaid matte stone promenade slab (no neon strips or grid noise)
-    const roadMat = new THREE.MeshStandardMaterial({
+    // Flush honed-stone / wool architectural runner clamped strictly inside cutaway bounds
+    const runnerMat = new THREE.MeshStandardMaterial({
       color: t.promenadeSlab,
-      roughness: 0.86,
-      metalness: 0.02,
+      roughness: 0.84,
+      metalness: 0.03,
     })
-    const road = new THREE.Mesh(
-      new RoundedBoxGeometry(2.5, 0.026, length, 2, 0.01),
-      roadMat,
+    const runner = new THREE.Mesh(
+      new RoundedBoxGeometry(2.36, 0.016, length, 2, 0.006),
+      runnerMat,
     )
-    road.position.set(0, 0.01, hubEdgeZ + length / 2)
-    road.receiveShadow = true
-    this.promenadeGroup.add(road)
+    runner.position.set(hubRoom.x, 0.009, hubEdgeZ + length / 2)
+    runner.receiveShadow = true
+    this.promenadeGroup.add(runner)
+
+    // Subtle brushed-brass perimeter inlay strips along the runner sides
+    for (const side of [-1, 1]) {
+      const strip = new THREE.Mesh(
+        new THREE.BoxGeometry(0.024, 0.018, length - 0.08),
+        this.matShaniuGold,
+      )
+      strip.position.set(hubRoom.x + side * 1.15, 0.01, hubEdgeZ + length / 2)
+      this.promenadeGroup.add(strip)
+    }
   }
 
   private buildHubSanctuary(room: WorldRoom) {
@@ -1009,63 +1134,70 @@ export class AstmoraWorldEngine {
     const group = new THREE.Group()
     group.position.set(room.x, 0, room.z)
 
-    // 1. Clean dual-tier elevated circular dais with strong riser/deck contrast (y = 0.48m)
+    // 1. Sleek dual-tier architectural circular dais (total elevation y = 0.40m)
     const riserMat = new THREE.MeshStandardMaterial({
       color: t.hubRiser,
-      roughness: t.isLight ? 0.68 : 0.72,
-      metalness: t.isLight ? 0.08 : 0.22,
-    })
-    const plinthMat = new THREE.MeshStandardMaterial({
-      color: t.roomPlinth,
-      roughness: t.isLight ? 0.72 : 0.74,
-      metalness: t.isLight ? 0.03 : 0.14,
+      roughness: t.isLight ? 0.56 : 0.62,
+      metalness: t.isLight ? 0.1 : 0.24,
     })
     const deckMat = new THREE.MeshStandardMaterial({
       color: t.roomPlinth,
-      roughness: 0.78,
-      metalness: 0.04,
+      roughness: t.isLight ? 0.62 : 0.58,
+      metalness: t.isLight ? 0.04 : 0.12,
     })
-    const lowerTier = new THREE.Mesh(new THREE.CylinderGeometry(R, R + 0.2, 0.24, 56), riserMat)
-    lowerTier.position.y = 0.12
+    const lowerTier = new THREE.Mesh(new THREE.CylinderGeometry(R, R + 0.16, 0.2, 60), riserMat)
+    lowerTier.position.y = 0.1
     lowerTier.castShadow = true
     lowerTier.receiveShadow = true
 
-    const upperRadius = R * 0.86
+    const upperRadius = R * 0.87
     const upperTier = new THREE.Mesh(
-      new THREE.CylinderGeometry(upperRadius, R * 0.92, 0.24, 56),
+      new THREE.CylinderGeometry(upperRadius, R * 0.91, 0.2, 60),
       deckMat,
     )
-    upperTier.position.y = 0.36
+    upperTier.position.y = 0.3
     upperTier.castShadow = true
     upperTier.receiveShadow = true
     group.add(lowerTier, upperTier)
 
-    // 2. Single whisper-thin champagne-gold architectural inlay ring flush on upper deck perimeter
+    // 2. Satin-brass perimeter inlay ring + subtle indirect warm cove under upper tier
     const deckInlay = new THREE.Mesh(
-      new THREE.TorusGeometry(upperRadius - 0.04, 0.02, 8, 64),
+      new THREE.TorusGeometry(upperRadius - 0.05, 0.016, 8, 72),
       this.matShaniuGold,
     )
     deckInlay.rotation.x = Math.PI / 2
-    deckInlay.position.y = 0.482
+    deckInlay.position.y = 0.402
     group.add(deckInlay)
 
-    // 3. Clean 2-step front stone stairs (+Z)
-    const step1 = new THREE.Mesh(new RoundedBoxGeometry(2.4, 0.16, 0.46, 2, 0.03), riserMat)
-    step1.position.set(0, 0.08, R + 0.16)
+    if (!t.isLight) {
+      const coveMat = new THREE.MeshBasicMaterial({
+        color: 0xffd28a,
+        transparent: true,
+        opacity: 0.58,
+      })
+      const cove = new THREE.Mesh(new THREE.TorusGeometry(R * 0.915, 0.014, 8, 64), coveMat)
+      cove.rotation.x = Math.PI / 2
+      cove.position.y = 0.205
+      group.add(cove)
+    }
+
+    // 3. Clean 2-step front architectural stone stairs (+Z)
+    const step1 = new THREE.Mesh(new RoundedBoxGeometry(2.32, 0.13, 0.42, 2, 0.024), riserMat)
+    step1.position.set(0, 0.065, R + 0.12)
     step1.castShadow = true
     step1.receiveShadow = true
-    const step2 = new THREE.Mesh(new RoundedBoxGeometry(2.0, 0.16, 0.42, 2, 0.03), plinthMat)
-    step2.position.set(0, 0.24, R * 0.91)
+    const step2 = new THREE.Mesh(new RoundedBoxGeometry(1.96, 0.14, 0.38, 2, 0.024), deckMat)
+    step2.position.set(0, 0.2, R * 0.91)
     step2.castShadow = true
     step2.receiveShadow = true
     group.add(step1, step2)
 
-    // 4. Low beveled solid curved stone rear parapet (0.66m tall crescent, open sightline)
+    // 4. Curved slatted walnut & stone architectural rear half-wall with satin-brass rail
     const arcR = upperRadius * 0.94
-    const innerR = arcR - 0.075
-    const outerR = arcR + 0.075
-    const startA = Math.PI * 0.12
-    const endA = Math.PI * 0.88
+    const innerR = arcR - 0.055
+    const outerR = arcR + 0.055
+    const startA = Math.PI * 0.14
+    const endA = Math.PI * 0.86
     const crescent = new THREE.Shape()
     crescent.absarc(0, 0, outerR, startA, endA, false)
     crescent.lineTo(Math.cos(endA) * innerR, Math.sin(endA) * innerR)
@@ -1073,49 +1205,67 @@ export class AstmoraWorldEngine {
     crescent.closePath()
 
     const parapetGeo = new THREE.ExtrudeGeometry(crescent, {
-      depth: 0.64,
+      depth: 0.56,
       bevelEnabled: true,
-      bevelThickness: 0.02,
-      bevelSize: 0.02,
+      bevelThickness: 0.016,
+      bevelSize: 0.016,
       bevelSegments: 2,
-      curveSegments: 28,
+      curveSegments: 32,
     })
     const parapetMat = new THREE.MeshStandardMaterial({
       color: t.roomParapet,
-      roughness: 0.78,
-      metalness: 0.04,
+      roughness: 0.72,
+      metalness: 0.06,
     })
     const parapet = new THREE.Mesh(parapetGeo, parapetMat)
     parapet.rotation.x = -Math.PI / 2
-    parapet.position.y = 0.48
+    parapet.position.y = 0.4
     parapet.castShadow = true
     parapet.receiveShadow = true
     group.add(parapet)
 
-    // 5. Crisp 36-deg angled HiDPI museum plaque in front of the stairs
-    const tiltAngle = 0.63
-    const plaqueStand = new THREE.Mesh(
-      new RoundedBoxGeometry(1.94, 0.08, 0.48, 2, 0.02),
-      riserMat,
+    // Decorative vertical timber slats hugging the rear arc
+    const slatGeo = new THREE.BoxGeometry(0.045, 0.54, 0.028)
+    const slatCount = 26
+    for (let i = 0; i <= slatCount; i++) {
+      const a = startA + ((endA - startA) * i) / slatCount
+      const slat = new THREE.Mesh(slatGeo, this.matDesk)
+      slat.position.set(Math.cos(a) * (innerR - 0.012), 0.68, -Math.sin(a) * (innerR - 0.012))
+      slat.rotation.y = a - Math.PI / 2
+      group.add(slat)
+    }
+
+    // Curved brass top rail on the rear half-wall
+    const rail = new THREE.Mesh(
+      new THREE.TorusGeometry(arcR, 0.018, 8, 48, endA - startA),
+      this.matShaniuGold,
     )
-    plaqueStand.position.set(0, 0.14, R + 0.84)
-    plaqueStand.rotation.x = tiltAngle
-    plaqueStand.castShadow = true
-    plaqueStand.receiveShadow = true
+    rail.rotation.x = -Math.PI / 2
+    rail.rotation.z = startA
+    rail.position.y = 0.98
+    group.add(rail)
+
+    // 5. Sleek flush architectural floor nameplate inlaid right in front of the stairs
     const plaqueTex = this.createGroundPlaqueTexture(room, true)
+    const plaqueFrame = new THREE.Mesh(
+      new RoundedBoxGeometry(1.76, 0.024, 0.44, 2, 0.008),
+      this.matShaniuGold,
+    )
+    plaqueFrame.position.set(0, 0.018, R + 0.62)
+    plaqueFrame.receiveShadow = true
     const plaqueFace = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.82, 0.455),
+      new THREE.PlaneGeometry(1.68, 0.39),
       new THREE.MeshBasicMaterial({ map: plaqueTex }),
     )
-    plaqueFace.position.set(0, 0.14 + Math.cos(tiltAngle) * 0.044, R + 0.84 + Math.sin(tiltAngle) * 0.044)
-    plaqueFace.rotation.x = -Math.PI / 2 + tiltAngle
-    group.add(plaqueStand, plaqueFace)
+    plaqueFace.rotation.x = -Math.PI / 2
+    plaqueFace.position.set(0, 0.032, R + 0.62)
+    group.add(plaqueFrame, plaqueFace)
 
-    // 6. Flanking quiet potted plants on rear arc corners
+    // 6. Flanking sculptural potted plants on rear arc corners
     const cornerDist = upperRadius * 0.74
-    for (const angle of [Math.PI * 0.78, Math.PI * 0.22]) {
+    for (const angle of [Math.PI * 0.79, Math.PI * 0.21]) {
       const plantGroup = this.createPlantGroup()
-      plantGroup.position.set(Math.cos(angle) * cornerDist, 0.48, -Math.sin(angle) * cornerDist)
+      plantGroup.position.set(Math.cos(angle) * cornerDist, 0.4, -Math.sin(angle) * cornerDist)
       group.add(plantGroup)
     }
 
@@ -1125,21 +1275,21 @@ export class AstmoraWorldEngine {
   private createPlantGroup(): THREE.Group {
     const plantGroup = new THREE.Group()
     const pot = new THREE.Mesh(this.geoPot, this.matPot)
-    pot.position.y = 0.16
+    pot.position.y = 0.15
     pot.castShadow = true
     pot.receiveShadow = true
     const soil = new THREE.Mesh(this.geoSoil, this.matSoil)
-    soil.position.y = 0.315
+    soil.position.y = 0.295
     const stem = new THREE.Mesh(this.geoStem, this.matStem)
-    stem.position.y = 0.48
+    stem.position.y = 0.44
     const leaf1 = new THREE.Mesh(this.geoLeafBig, this.matLeaf)
-    leaf1.position.set(0, 0.69, 0)
+    leaf1.position.set(0, 0.64, 0)
     leaf1.castShadow = true
     const leaf2 = new THREE.Mesh(this.geoLeafMed, this.matLeafAlt)
-    leaf2.position.set(-0.13, 0.61, 0.06)
+    leaf2.position.set(-0.11, 0.57, 0.05)
     leaf2.castShadow = true
     const leaf3 = new THREE.Mesh(this.geoLeafMed, this.matLeaf)
-    leaf3.position.set(0.12, 0.64, -0.05)
+    leaf3.position.set(0.11, 0.6, -0.04)
     leaf3.castShadow = true
     plantGroup.add(pot, soil, stem, leaf1, leaf2, leaf3)
     return plantGroup
@@ -1155,95 +1305,46 @@ export class AstmoraWorldEngine {
       const group = new THREE.Group()
       group.position.set(room.x, 0, room.z)
 
-      // 1. Open, wall-free chamfered matte architectural island slab + crisp hairline outline
-      const plinthGeo = new RoundedBoxGeometry(room.width, 0.14, room.depth, 3, 0.045)
-      const plinthMat = new THREE.MeshStandardMaterial({
-        color: t.roomPlinth,
-        roughness: t.isLight ? 0.78 : 0.76,
-        metalness: t.isLight ? 0.02 : 0.1,
-      })
-      const plinth = new THREE.Mesh(plinthGeo, plinthMat)
-      plinth.position.y = 0.07
-      plinth.castShadow = true
-      plinth.receiveShadow = true
-      const outlineGeo = new THREE.EdgesGeometry(plinthGeo, 28)
-      const outlineMat = new THREE.LineBasicMaterial({
+      // 1. Low-profile architectural woven area rug & flush chamfered stone/metal border (y = 0.04m)
+      const borderGeo = new RoundedBoxGeometry(room.width, 0.032, room.depth, 2, 0.012)
+      const borderMat = new THREE.MeshStandardMaterial({
         color: t.islandOutline,
-        transparent: true,
-        opacity: t.isLight ? 0.65 : 0.72,
+        roughness: t.isLight ? 0.68 : 0.62,
+        metalness: t.isLight ? 0.16 : 0.24,
       })
-      const outline = new THREE.LineSegments(outlineGeo, outlineMat)
-      outline.position.copy(plinth.position)
-      group.add(plinth, outline)
+      const border = new THREE.Mesh(borderGeo, borderMat)
+      border.position.y = 0.016
+      border.receiveShadow = true
+      group.add(border)
 
-      // 2. Subtle inset acoustic rug pad
-      const rugGeo = new RoundedBoxGeometry(room.width - 0.52, 0.016, room.depth - 0.52, 2, 0.03)
-      const rugMat = new THREE.MeshStandardMaterial({
-        color: t.roomRugBase,
-        roughness: 0.94,
-        metalness: 0.01,
-      })
-      const rug = new THREE.Mesh(rugGeo, rugMat)
-      rug.position.y = 0.142
+      const rugGeo = new RoundedBoxGeometry(room.width - 0.14, 0.024, room.depth - 0.14, 2, 0.01)
+      const rug = new THREE.Mesh(rugGeo, this.matRug)
+      rug.position.y = 0.028
       rug.receiveShadow = true
       group.add(rug)
 
-      // 3. Angled (36-deg) HiDPI museum ground plaque at front-left corner of island
-      const tiltAngle = 0.63
-      const plaqueX = -room.width / 2 + 0.86
-      const plaqueZ = room.depth / 2 - 0.22
-      const standMat = new THREE.MeshStandardMaterial({
-        color: t.islandOutline,
-        roughness: 0.7,
-        metalness: 0.12,
-      })
-      const plaqueStand = new THREE.Mesh(
-        new RoundedBoxGeometry(1.48, 0.06, 0.38, 2, 0.015),
-        standMat,
-      )
-      plaqueStand.position.set(plaqueX, 0.18, plaqueZ)
-      plaqueStand.rotation.x = tiltAngle
-      plaqueStand.castShadow = true
-      const plaqueTex = this.createGroundPlaqueTexture(room, false)
-      const plaqueFace = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.4, 0.35),
-        new THREE.MeshBasicMaterial({ map: plaqueTex }),
-      )
-      plaqueFace.position.set(
-        plaqueX,
-        0.18 + Math.cos(tiltAngle) * 0.033,
-        plaqueZ + Math.sin(tiltAngle) * 0.033,
-      )
-      plaqueFace.rotation.x = -Math.PI / 2 + tiltAngle
-      group.add(plaqueStand, plaqueFace)
-
-      // Record front-center 2D overlay anchor for native crisp room captions
+      // Record front-center 2D overlay anchor for native crisp room captions (no duplicate 3D plaque)
       this.roomAnchors.push({
         id: room.id,
-        pos: new THREE.Vector3(room.x, 0.22, room.z + room.depth / 2 + 0.14),
+        pos: new THREE.Vector3(room.x, 0.08, room.z + room.depth / 2 + 0.16),
       })
 
-      // 4. Status-only hairline front indicator (silent when idle)
+      // 2. Refined architectural hairline front status bar (silent when idle)
       if (room.approvalCount > 0 || room.workingCount > 0) {
         const indColor = room.approvalCount > 0 ? 0xf59e0b : 0x10b981
         const indMat = new THREE.MeshStandardMaterial({
           color: indColor,
           emissive: indColor,
-          emissiveIntensity: t.isLight ? 0.25 : 0.85,
-          roughness: 0.35,
+          emissiveIntensity: t.isLight ? 0.3 : 0.95,
+          roughness: 0.3,
         })
         const ind = new THREE.Mesh(
-          new THREE.BoxGeometry(Math.min(1.6, room.width * 0.4), 0.022, 0.045),
+          new THREE.BoxGeometry(Math.min(1.8, room.width * 0.44), 0.014, 0.036),
           indMat,
         )
-        ind.position.set(0.35, 0.135, room.depth / 2 - 0.02)
+        ind.position.set(0, 0.036, room.depth / 2 - 0.022)
         group.add(ind)
       }
-
-      // 5. Single quiet corner plant in back-left corner
-      const plant = this.createPlantGroup()
-      plant.position.set(-room.width / 2 + 0.36, 0.14, -room.depth / 2 + 0.38)
-      group.add(plant)
 
       this.roomsGroup.add(group)
     }
@@ -1255,44 +1356,47 @@ export class AstmoraWorldEngine {
       const group = new THREE.Group()
       group.position.set(rack.x, 0, rack.z)
 
-      // Quiet matte architectural monolith pillar
+      // Sleek dark anodized titanium server cabinet
       const body = new THREE.Mesh(this.geoMonolith, this.matRack)
-      body.position.y = 1.025
+      body.position.y = 1.02
       body.castShadow = true
       body.receiveShadow = true
       group.add(body)
 
       const cap = new THREE.Mesh(this.geoMonolithCap, this.matRackTrim)
-      cap.position.y = 2.06
+      cap.position.y = 2.055
+      cap.castShadow = true
       group.add(cap)
 
-      // Single tiny quiet status dot
+      // Subtle top status LED + dark glass engraved header bar
       const ledColor = rack.online ? 0x10b981 : 0x64748b
       const ledMat = new THREE.MeshStandardMaterial({
         color: ledColor,
         emissive: ledColor,
-        emissiveIntensity: rack.online ? (t.isLight ? 0.3 : 1.0) : 0.05,
+        emissiveIntensity: rack.online ? (t.isLight ? 0.45 : 1.15) : 0.08,
       })
       const led = new THREE.Mesh(this.geoMonolithLed, ledMat)
-      led.position.set(-0.3, 1.84, 0.38)
+      led.position.set(-0.33, 1.84, 0.388)
       group.add(led)
 
-      // Clean subtle engraved nameplate
       const labelCanvas = document.createElement('canvas')
       labelCanvas.width = 256
       labelCanvas.height = 48
       const ctx = labelCanvas.getContext('2d')
       if (ctx) {
-        ctx.fillStyle = t.signBg
+        ctx.fillStyle = '#111824'
         ctx.fillRect(0, 0, 256, 48)
-        ctx.fillStyle = t.signTitle
-        ctx.font = '600 20px ui-monospace, Menlo, monospace'
+        ctx.strokeStyle = 'rgba(207, 162, 93, 0.38)'
+        ctx.lineWidth = 2
+        ctx.strokeRect(2, 2, 252, 44)
+        ctx.fillStyle = '#e5e7eb'
+        ctx.font = '600 19px ui-monospace, Menlo, monospace'
         ctx.textBaseline = 'middle'
-        ctx.fillText(rack.name.slice(0, 14), 18, 24)
+        ctx.fillText(rack.name.slice(0, 14), 16, 24)
       }
       const labelTex = this.applyCrispTexture(new THREE.CanvasTexture(labelCanvas))
       const labelMesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.76, 0.145),
+        new THREE.PlaneGeometry(0.68, 0.13),
         new THREE.MeshBasicMaterial({ map: labelTex }),
       )
       labelMesh.position.set(0.06, 1.84, 0.386)
@@ -1308,43 +1412,43 @@ export class AstmoraWorldEngine {
 
     if (acc === 'headphones') {
       const band = new THREE.Mesh(this.geoHeadband, this.matAccessoryDark)
-      band.position.set(0, 0.04, 0)
+      band.position.set(0, 0.025, 0)
       const leftCup = new THREE.Mesh(this.geoEarCup, this.matAccessoryDark)
       leftCup.rotation.z = Math.PI / 2
-      leftCup.position.set(-0.21, 0, 0)
+      leftCup.position.set(-0.145, -0.005, 0)
       const rightCup = new THREE.Mesh(this.geoEarCup, this.matAccessoryDark)
       rightCup.rotation.z = Math.PI / 2
-      rightCup.position.set(0.21, 0, 0)
+      rightCup.position.set(0.145, -0.005, 0)
       headGroup.add(band, leftCup, rightCup)
     } else if (acc === 'glasses') {
       const leftLens = new THREE.Mesh(this.geoGlassLens, this.matAccessoryDark)
-      leftLens.position.set(-0.085, 0.02, 0.188)
+      leftLens.position.set(-0.044, 0.008, 0.13)
       const rightLens = new THREE.Mesh(this.geoGlassLens, this.matAccessoryDark)
-      rightLens.position.set(0.085, 0.02, 0.188)
+      rightLens.position.set(0.044, 0.008, 0.13)
       const bridge = new THREE.Mesh(this.geoGlassBridge, this.matAccessoryDark)
-      bridge.position.set(0, 0.03, 0.19)
+      bridge.position.set(0, 0.012, 0.132)
       headGroup.add(leftLens, rightLens, bridge)
     } else if (acc === 'visor') {
       const visor = new THREE.Mesh(this.geoVisor, this.matAccessoryDark)
-      visor.position.set(0, 0.03, 0.145)
+      visor.position.set(0, 0.01, 0)
       headGroup.add(visor)
     } else if (acc === 'crown') {
       const ring = new THREE.Mesh(this.geoCrownRing, this.matShaniuGold)
       ring.rotation.x = Math.PI / 2
-      ring.position.set(0, 0.245, 0)
+      ring.position.set(0, 0.15, 0)
       const peakFront = new THREE.Mesh(this.geoCrownPeak, this.matShaniuGold)
-      peakFront.position.set(0, 0.3, 0.135)
+      peakFront.position.set(0, 0.185, 0.095)
       const peakLeft = new THREE.Mesh(this.geoCrownPeak, this.matShaniuGold)
-      peakLeft.position.set(-0.115, 0.3, -0.065)
+      peakLeft.position.set(-0.082, 0.185, -0.046)
       const peakRight = new THREE.Mesh(this.geoCrownPeak, this.matShaniuGold)
-      peakRight.position.set(0.115, 0.3, -0.065)
+      peakRight.position.set(0.082, 0.185, -0.046)
       headGroup.add(ring, peakFront, peakLeft, peakRight)
     } else if (acc === 'cap') {
       const capMat = new THREE.MeshStandardMaterial({ color: worker.shirtColor, roughness: 0.78 })
       const crown = new THREE.Mesh(this.geoCapCrown, capMat)
-      crown.position.set(0, 0.17, -0.015)
+      crown.position.set(0, 0.032, 0)
       const brim = new THREE.Mesh(this.geoCapBrim, capMat)
-      brim.position.set(0, 0.12, 0.215)
+      brim.position.set(0, 0.045, 0.135)
       headGroup.add(crown, brim)
     }
   }
@@ -1353,128 +1457,130 @@ export class AstmoraWorldEngine {
     const t = this.theme
     for (const worker of workers) {
       const inHubSanctuary = hubRoomIds.has(worker.roomId)
-      const deckY = inHubSanctuary ? 0.48 : 0.14
+      const deckY = inHubSanctuary ? 0.4 : 0.04
       const isCommander = Boolean(worker.isHubCommander)
       const root = new THREE.Group()
       root.position.set(worker.x, deckY, worker.z)
       root.rotation.y = worker.facingYaw
 
-      // Desk top + dark slate mat + 4 tapered legs
+      // 1. Sleek architectural woodgrain desk + steel sled-frame legs + stitched desk pad
       const deskTop = new THREE.Mesh(this.geoDeskTop, this.matDesk)
-      deskTop.position.set(0, 0.72, -0.05)
+      deskTop.position.set(0, 0.73, -0.14)
       deskTop.castShadow = true
       deskTop.receiveShadow = true
       root.add(deskTop)
 
       const deskMat = new THREE.Mesh(this.geoDeskMat, this.matDeskMat)
-      deskMat.position.set(isCommander ? 0 : 0.08, 0.762, 0.04)
+      deskMat.position.set(isCommander ? 0 : 0.06, 0.758, 0.0)
       deskMat.receiveShadow = true
       root.add(deskMat)
 
-      const legOffsets: Array<[number, number]> = [
-        [-0.7, -0.39],
-        [0.7, -0.39],
-        [-0.7, 0.27],
-        [0.7, 0.27],
-      ]
-      for (const [lx, lz] of legOffsets) {
-        const leg = new THREE.Mesh(this.geoDeskLeg, this.matLeg)
-        leg.position.set(lx, 0.34, lz)
-        leg.castShadow = true
-        root.add(leg)
+      // Architectural rectangular steel loop legs on left & right + subtle cable modesty bar
+      for (const sx of [-0.72, 0.72] as const) {
+        for (const sz of [-0.46, 0.18] as const) {
+          const post = new THREE.Mesh(this.geoDeskLegPost, this.matLeg)
+          post.position.set(sx, 0.352, sz)
+          post.castShadow = true
+          root.add(post)
+        }
+        const runner = new THREE.Mesh(this.geoDeskLegRunner, this.matLeg)
+        runner.position.set(sx, 0.015, -0.14)
+        runner.receiveShadow = true
+        root.add(runner)
       }
+      const modesty = new THREE.Mesh(this.geoDeskModesty, this.matLeg)
+      modesty.position.set(0, 0.65, -0.44)
+      root.add(modesty)
 
       if (isCommander) {
-        // Curved 3-segment warm architectural command console for 傻妞
-        const wingGeo = new RoundedBoxGeometry(0.7, 0.072, 0.52, 3, 0.022)
+        // Curved 3-segment architectural executive command console for Shaniu
+        const wingGeo = new RoundedBoxGeometry(0.72, 0.048, 0.52, 3, 0.016)
         for (const dir of [-1, 1] as const) {
           const wingGroup = new THREE.Group()
-          wingGroup.position.set(dir * 0.96, 0, 0.14)
+          wingGroup.position.set(dir * 0.96, 0, 0.06)
           wingGroup.rotation.y = -dir * 0.42
           const wingTop = new THREE.Mesh(wingGeo, this.matDesk)
-          wingTop.position.y = 0.72
+          wingTop.position.y = 0.73
           wingTop.castShadow = true
           wingTop.receiveShadow = true
-          const outerLeg = new THREE.Mesh(this.geoDeskLeg, this.matLeg)
-          outerLeg.position.set(dir * 0.24, 0.34, 0.1)
-          outerLeg.castShadow = true
-          wingGroup.add(wingTop, outerLeg)
+          const outerPost = new THREE.Mesh(this.geoDeskLegPost, this.matLeg)
+          outerPost.position.set(dir * 0.26, 0.352, 0.1)
+          outerPost.castShadow = true
+          wingGroup.add(wingTop, outerPost)
           root.add(wingGroup)
         }
       }
 
-      // Warm minimalist desk lamp in obsidian night mode only (studio daylight stays airy & crisp)
-      if (!t.isLight) {
-        const lampGroup = new THREE.Group()
-        lampGroup.position.set(isCommander ? 0.62 : 0.65, 0.755, -0.29)
-        const lBase = new THREE.Mesh(this.geoLampBase, this.matLampMetal)
-        lBase.position.y = 0.011
-        const lPole = new THREE.Mesh(this.geoLampPole, this.matLampMetal)
-        lPole.position.y = 0.16
-        lPole.rotation.z = 0.18
-        const lArm = new THREE.Mesh(this.geoLampArm, this.matLampMetal)
-        lArm.position.set(-0.085, 0.32, 0.04)
-        lArm.rotation.z = 1.05
-        const lShade = new THREE.Mesh(this.geoLampShade, this.matLampMetal)
-        lShade.position.set(-0.17, 0.29, 0.07)
-        lShade.rotation.z = 0.45
-        const lBulb = new THREE.Mesh(this.geoLampBulb, this.matLampBulb)
-        lBulb.position.set(-0.18, 0.255, 0.07)
-        lampGroup.add(lBase, lPole, lArm, lShade, lBulb)
-        root.add(lampGroup)
-      }
+      // Minimalist architectural brass desk lamp (present in both themes; warmly glowing at night)
+      const lampGroup = new THREE.Group()
+      lampGroup.position.set(isCommander ? 0.66 : 0.64, 0.754, -0.36)
+      const lBase = new THREE.Mesh(this.geoLampBase, this.matLampMetal)
+      lBase.position.y = 0.009
+      const lPole = new THREE.Mesh(this.geoLampPole, this.matLampMetal)
+      lPole.position.y = 0.16
+      lPole.rotation.z = 0.16
+      const lArm = new THREE.Mesh(this.geoLampArm, this.matLampMetal)
+      lArm.position.set(-0.08, 0.33, 0.04)
+      lArm.rotation.z = 1.05
+      const lShade = new THREE.Mesh(this.geoLampShade, this.matLampMetal)
+      lShade.position.set(-0.16, 0.3, 0.07)
+      lShade.rotation.z = 0.42
+      const lBulb = new THREE.Mesh(this.geoLampBulb, this.matLampBulb)
+      lBulb.position.set(-0.17, 0.27, 0.07)
+      lampGroup.add(lBase, lPole, lArm, lShade, lBulb)
+      root.add(lampGroup)
 
-      // Monitor(s) — bias light only when active/approval/error
+      // 2. Ultra-thin architectural monitor(s) facing the seated worker (+Z)
       const screenMat =
         this.screenMaterials.get(worker.status) ?? this.screenMaterials.get('idle')!
 
       if (isCommander) {
         const centerMon = new THREE.Group()
-        centerMon.position.set(0, 1.04, -0.27)
+        centerMon.position.set(0, 1.04, -0.36)
         const cFrame = new THREE.Mesh(this.geoMonitorFrame, this.matFrame)
         cFrame.castShadow = true
         const cScreen = new THREE.Mesh(this.geoMonitorScreen, screenMat)
-        cScreen.position.z = 0.027
+        cScreen.position.z = 0.018
         const cStand = new THREE.Mesh(this.geoMonitorStand, this.matChairFrame)
-        cStand.position.set(0, -0.22, -0.028)
+        cStand.position.set(0, -0.2, -0.022)
         const cBase = new THREE.Mesh(this.geoMonitorBase, this.matChairFrame)
-        cBase.position.set(0, -0.26, -0.02)
+        cBase.position.set(0, -0.28, -0.014)
         centerMon.add(cFrame, cScreen, cStand, cBase)
         root.add(centerMon)
 
-        const sideFrameGeo = new RoundedBoxGeometry(0.7, 0.42, 0.046, 2, 0.015)
-        const sideScreenGeo = new THREE.PlaneGeometry(0.64, 0.36)
+        const sideFrameGeo = new RoundedBoxGeometry(0.68, 0.4, 0.03, 2, 0.012)
+        const sideScreenGeo = new THREE.PlaneGeometry(0.63, 0.35)
         const sideMat = this.commanderWingTex
           ? new THREE.MeshBasicMaterial({ map: this.commanderWingTex })
           : screenMat
         for (const [sx, syaw] of [
-          [-0.82, 0.44],
-          [0.82, -0.44],
+          [-0.8, 0.44],
+          [0.8, -0.44],
         ] as const) {
           const sMon = new THREE.Group()
-          sMon.position.set(sx, 1.02, -0.04)
+          sMon.position.set(sx, 1.02, -0.14)
           sMon.rotation.y = syaw
           const sFrame = new THREE.Mesh(sideFrameGeo, this.matFrame)
           sFrame.castShadow = true
           const sScreen = new THREE.Mesh(sideScreenGeo, sideMat)
-          sScreen.position.z = 0.025
+          sScreen.position.z = 0.017
           const sStand = new THREE.Mesh(this.geoMonitorStand, this.matChairFrame)
-          sStand.position.set(0, -0.21, -0.025)
+          sStand.position.set(0, -0.19, -0.02)
           sMon.add(sFrame, sScreen, sStand)
           root.add(sMon)
         }
       } else {
         const monitorGroup = new THREE.Group()
-        monitorGroup.position.set(-0.22, 1.01, -0.24)
-        monitorGroup.rotation.y = 0.2
+        monitorGroup.position.set(-0.16, 1.02, -0.34)
+        monitorGroup.rotation.y = 0.16
         const frame = new THREE.Mesh(this.geoMonitorFrame, this.matFrame)
         frame.castShadow = true
         const screen = new THREE.Mesh(this.geoMonitorScreen, screenMat)
-        screen.position.z = 0.027
+        screen.position.z = 0.018
         const stand = new THREE.Mesh(this.geoMonitorStand, this.matChairFrame)
-        stand.position.set(0, -0.22, -0.028)
+        stand.position.set(0, -0.19, -0.022)
         const mBase = new THREE.Mesh(this.geoMonitorBase, this.matChairFrame)
-        mBase.position.set(0, -0.26, -0.02)
+        mBase.position.set(0, -0.26, -0.014)
         monitorGroup.add(frame, screen, stand, mBase)
 
         if (worker.status !== 'idle') {
@@ -1487,134 +1593,200 @@ export class AstmoraWorldEngine {
           const biasMat = new THREE.MeshStandardMaterial({
             color: biasColor,
             emissive: biasColor,
-            emissiveIntensity: t.isLight ? 0.35 : 1.0,
+            emissiveIntensity: t.isLight ? 0.38 : 1.05,
           })
           const biasBar = new THREE.Mesh(this.geoMonitorBias, biasMat)
-          biasBar.position.set(0, 0.02, -0.03)
+          biasBar.position.set(0, 0.02, -0.022)
           monitorGroup.add(biasBar)
         }
         root.add(monitorGroup)
       }
 
-      // Clean peripherals: keyboard + mouse + ceramic mug (no RGB strips)
+      // 3. Refined workspace peripherals: slim keyboard, ergonomic mouse, ceramic mug, notebook
+      const charX = isCommander ? 0 : 0.12
       const kb = new THREE.Mesh(this.geoKeyboard, this.matPeriph)
-      kb.position.set(isCommander ? 0 : 0.14, 0.778, 0.06)
+      kb.position.set(charX, 0.764, 0.04)
+      kb.rotation.y = isCommander ? 0 : -0.1
       const mouse = new THREE.Mesh(this.geoMouse, this.matPeriph)
-      mouse.position.set(isCommander ? 0.36 : 0.48, 0.778, 0.08)
+      mouse.position.set(charX + 0.3, 0.764, 0.05)
       const mug = new THREE.Mesh(this.geoMug, this.matMug)
-      mug.position.set(-0.6, 0.818, 0.14)
+      mug.position.set(-0.62, 0.804, 0.05)
       mug.castShadow = true
-      root.add(kb, mouse, mug)
+      const notebook = new THREE.Mesh(this.geoNotebook, this.matNotebook)
+      notebook.position.set(-0.44, 0.761, -0.02)
+      notebook.rotation.y = 0.14
+      root.add(kb, mouse, mug, notebook)
 
-      // Ergonomic office chair
-      const charX = isCommander ? 0 : 0.22
+      // 4. Refined ergonomic 5-star task chair facing the desk (-Z)
+      const chairYaw = isCommander ? 0 : -0.14
       const chair = new THREE.Group()
-      chair.position.set(charX, 0, 0.42)
-      chair.rotation.y = isCommander ? 0 : -0.22
-      const seat = new THREE.Mesh(this.geoChairSeat, this.matChairFabric)
-      seat.position.y = 0.44
-      seat.castShadow = true
-      const cBack = new THREE.Mesh(this.geoChairBack, this.matChairFabric)
-      cBack.position.set(0, 0.72, 0.19)
-      cBack.castShadow = true
-      const stem = new THREE.Mesh(this.geoChairStem, this.matChairFrame)
-      stem.position.y = 0.22
-      const cBase = new THREE.Mesh(this.geoChairBase, this.matChairFrame)
-      cBase.position.y = 0.02
-      chair.add(seat, cBack, stem, cBase)
-      root.add(chair)
+      chair.position.set(charX, 0, 0.46)
+      chair.rotation.y = chairYaw
 
-      // Designer-Toy Character seated cleanly
-      const charGroup = new THREE.Group()
-      charGroup.position.set(charX, 0.47, 0.36)
-      charGroup.rotation.y = isCommander ? 0 : -0.2
-      if (isCommander) {
-        charGroup.scale.setScalar(1.16)
+      const seat = new THREE.Mesh(this.geoChairSeat, this.matChairFabric)
+      seat.position.y = 0.435
+      seat.castShadow = true
+      seat.receiveShadow = true
+
+      const cBack = new THREE.Mesh(this.geoChairBack, this.matChairFabric)
+      cBack.position.set(0, 0.71, 0.21)
+      cBack.rotation.x = 0.12
+      cBack.castShadow = true
+
+      const spine = new THREE.Mesh(this.geoChairSpine, this.matChairFrame)
+      spine.position.set(0, 0.56, 0.22)
+      spine.rotation.x = -0.14
+
+      const stem = new THREE.Mesh(this.geoChairStem, this.matChairFrame)
+      stem.position.y = 0.23
+
+      for (const side of [-1, 1] as const) {
+        const armPost = new THREE.Mesh(this.geoChairArmPost, this.matChairFrame)
+        armPost.position.set(side * 0.23, 0.52, 0.04)
+        const armPad = new THREE.Mesh(this.geoChairArm, this.matChairFabric)
+        armPad.position.set(side * 0.23, 0.61, 0.02)
+        chair.add(armPost, armPad)
       }
 
-      const shirtMat = new THREE.MeshStandardMaterial({ color: worker.shirtColor, roughness: 0.74 })
-      const skinMat = new THREE.MeshStandardMaterial({ color: worker.skinColor, roughness: 0.72 })
-      const hairMat = new THREE.MeshStandardMaterial({ color: worker.hairColor, roughness: 0.84 })
+      for (let i = 0; i < 5; i++) {
+        const angle = (i * Math.PI * 2) / 5
+        const spoke = new THREE.Mesh(this.geoChairSpoke, this.matChairFrame)
+        spoke.position.set(Math.sin(angle) * 0.115, 0.044, Math.cos(angle) * 0.115)
+        spoke.rotation.y = angle
+        const caster = new THREE.Mesh(this.geoChairCaster, this.matAccessoryDark)
+        caster.rotation.z = Math.PI / 2
+        caster.position.set(Math.sin(angle) * 0.225, 0.022, Math.cos(angle) * 0.225)
+        chair.add(spoke, caster)
+      }
 
+      chair.add(seat, cBack, spine, stem)
+      root.add(chair)
+
+      // 5. Sculpted architectural character seated naturally FACING THE DESK & MONITOR (-Z)
+      const charGroup = new THREE.Group()
+      charGroup.position.set(charX, 0.465, 0.43)
+      charGroup.rotation.y = Math.PI + chairYaw
+      if (isCommander) {
+        charGroup.scale.setScalar(1.08)
+      }
+
+      const shirtMat = new THREE.MeshStandardMaterial({ color: worker.shirtColor, roughness: 0.72 })
+      const skinMat = new THREE.MeshStandardMaterial({ color: worker.skinColor, roughness: 0.62 })
+      const hairMat = new THREE.MeshStandardMaterial({ color: worker.hairColor, roughness: 0.78 })
+
+      // Tailored upper body (tapered torso + smooth rounded shoulder yoke + collar)
       const torso = new THREE.Mesh(this.geoTorso, shirtMat)
-      torso.position.y = 0.25
+      torso.position.set(0, 0.24, 0)
       torso.castShadow = true
+      const shoulders = new THREE.Mesh(this.geoShoulders, shirtMat)
+      shoulders.rotation.z = Math.PI / 2
+      shoulders.position.set(0, 0.375, 0)
+      shoulders.castShadow = true
       const collar = new THREE.Mesh(this.geoCollar, this.matAccessoryDark)
-      collar.position.y = 0.45
-      charGroup.add(torso, collar)
+      collar.position.set(0, 0.44, 0.005)
+      const neck = new THREE.Mesh(this.geoNeck, skinMat)
+      neck.position.set(0, 0.49, 0.01)
+      charGroup.add(torso, shoulders, collar, neck)
 
-      const badgeMat = this.getBadgeMaterial(worker.badge, worker.shirtColor)
-      const badge = new THREE.Mesh(this.geoBadgePlane, badgeMat)
-      badge.position.set(0, 0.26, 0.128)
-      charGroup.add(badge)
+      // Seated legs tucked neatly beneath the desk (thighs + calves + shoes resting on deck)
+      for (const side of [-1, 1] as const) {
+        const thigh = new THREE.Mesh(this.geoThigh, this.matPants)
+        thigh.rotation.x = Math.PI / 2
+        thigh.position.set(side * 0.095, 0.035, 0.14)
+        thigh.castShadow = true
 
-      const leftLeg = new THREE.Mesh(this.geoLeg, this.matPants)
-      leftLeg.position.set(-0.095, -0.02, 0.1)
-      leftLeg.rotation.x = -Math.PI * 0.38
-      leftLeg.castShadow = true
-      const rightLeg = new THREE.Mesh(this.geoLeg, this.matPants)
-      rightLeg.position.set(0.095, -0.02, 0.1)
-      rightLeg.rotation.x = -Math.PI * 0.38
-      rightLeg.castShadow = true
-      charGroup.add(leftLeg, rightLeg)
+        const calf = new THREE.Mesh(this.geoCalf, this.matPants)
+        calf.position.set(side * 0.095, -0.18, 0.275)
+        calf.rotation.x = 0.06
+        calf.castShadow = true
 
+        const shoe = new THREE.Mesh(this.geoShoe, this.matShoe)
+        shoe.position.set(side * 0.095, -0.43, 0.31)
+        charGroup.add(thigh, calf, shoe)
+      }
+
+      // Articulated arms: upper arm + elbow forearm pivot + sculpted hands reaching the keyboard!
       const leftArmPivot = new THREE.Group()
-      leftArmPivot.position.set(-0.285, 0.425, 0)
-      const leftArm = new THREE.Mesh(this.geoArm, shirtMat)
-      leftArm.position.y = -0.145
-      leftArm.castShadow = true
-      leftArmPivot.add(leftArm)
-      leftArmPivot.rotation.x = -0.6
+      leftArmPivot.position.set(-0.205, 0.375, 0.01)
+      leftArmPivot.rotation.set(-0.56, 0.14, -0.06)
+      const leftUpper = new THREE.Mesh(this.geoUpperArm, shirtMat)
+      leftUpper.position.y = -0.105
+      leftUpper.castShadow = true
+      const leftForearmPivot = new THREE.Group()
+      leftForearmPivot.position.set(0, -0.215, 0)
+      leftForearmPivot.rotation.x = -1.28
+      const leftForearm = new THREE.Mesh(this.geoForearm, shirtMat)
+      leftForearm.position.y = -0.105
+      leftForearm.castShadow = true
+      const leftHand = new THREE.Mesh(this.geoHand, skinMat)
+      leftHand.position.set(0, -0.22, 0)
+      leftForearmPivot.add(leftForearm, leftHand)
+      leftArmPivot.add(leftUpper, leftForearmPivot)
 
       const rightArmPivot = new THREE.Group()
-      rightArmPivot.position.set(0.285, 0.425, 0)
-      const rightArm = new THREE.Mesh(this.geoArm, shirtMat)
-      rightArm.position.y = -0.145
-      rightArm.castShadow = true
-      rightArmPivot.add(rightArm)
-      rightArmPivot.rotation.x = -0.6
+      rightArmPivot.position.set(0.205, 0.375, 0.01)
+      rightArmPivot.rotation.set(-0.56, -0.14, 0.06)
+      const rightUpper = new THREE.Mesh(this.geoUpperArm, shirtMat)
+      rightUpper.position.y = -0.105
+      rightUpper.castShadow = true
+      const rightForearmPivot = new THREE.Group()
+      rightForearmPivot.position.set(0, -0.215, 0)
+      rightForearmPivot.rotation.x = -1.28
+      const rightForearm = new THREE.Mesh(this.geoForearm, shirtMat)
+      rightForearm.position.y = -0.105
+      rightForearm.castShadow = true
+      const rightHand = new THREE.Mesh(this.geoHand, skinMat)
+      rightHand.position.set(0, -0.22, 0)
+      rightForearmPivot.add(rightForearm, rightHand)
+      rightArmPivot.add(rightUpper, rightForearmPivot)
+
       charGroup.add(leftArmPivot, rightArmPivot)
 
+      // Sculpted organic head + layered hair silhouette
       const headGroup = new THREE.Group()
-      headGroup.position.set(0, 0.68, 0)
+      headGroup.position.set(0, 0.625, 0.025)
       const headMesh = new THREE.Mesh(this.geoHead, skinMat)
+      headMesh.scale.set(0.94, 1.07, 1.0)
       headMesh.castShadow = true
-      const hairMesh = new THREE.Mesh(this.geoHair, hairMat)
-      hairMesh.position.set(0, 0.16, -0.015)
-      hairMesh.castShadow = true
+
+      const hairDome = new THREE.Mesh(this.geoHairDome, hairMat)
+      hairDome.scale.set(0.98, 1.06, 1.02)
+      hairDome.position.set(0, 0.02, -0.012)
+      hairDome.castShadow = true
+
+      const hairBack = new THREE.Mesh(this.geoHairBack, hairMat)
+      hairBack.scale.set(0.92, 0.86, 0.72)
+      hairBack.position.set(0, -0.01, -0.048)
+      hairBack.castShadow = true
 
       const leftEye = new THREE.Mesh(this.geoEye, this.matEye)
-      leftEye.position.set(-0.082, 0.02, 0.184)
+      leftEye.position.set(-0.042, 0.01, 0.12)
       const rightEye = new THREE.Mesh(this.geoEye, this.matEye)
-      rightEye.position.set(0.082, 0.02, 0.184)
-      const leftBlush = new THREE.Mesh(this.geoBlush, this.matBlush)
-      leftBlush.position.set(-0.12, -0.04, 0.178)
-      const rightBlush = new THREE.Mesh(this.geoBlush, this.matBlush)
-      rightBlush.position.set(0.12, -0.04, 0.178)
+      rightEye.position.set(0.042, 0.01, 0.12)
 
-      headGroup.add(headMesh, hairMesh, leftEye, rightEye, leftBlush, rightBlush)
+      headGroup.add(headMesh, hairDome, hairBack, leftEye, rightEye)
       this.buildAccessory(headGroup, worker)
       charGroup.add(headGroup)
       root.add(charGroup)
 
-      // Single delicate ultra-thin floating halo ring above 傻妞's crown
+      // Subtle floating gold architectural halo above Shaniu's crown
       if (isCommander) {
         const neuralHalo = new THREE.Mesh(
-          new THREE.TorusGeometry(0.32, 0.014, 8, 36),
+          new THREE.TorusGeometry(0.24, 0.011, 8, 40),
           this.matShaniuGold,
         )
-        neuralHalo.position.set(charX, 1.96, 0.36)
+        neuralHalo.position.set(charX, 1.62, 0.43)
         neuralHalo.rotation.x = Math.PI * 0.44
         root.add(neuralHalo)
         this.hubCommanderHalo = neuralHalo
       }
 
-      // Clean Approval Beacon (single crystal + single ring, zero giant light cone)
+      // Clean Approval Beacon
       let diamondMesh: THREE.Mesh | null = null
       let diamondRing: THREE.Mesh | null = null
       if (worker.status === 'approval') {
         diamondMesh = new THREE.Mesh(this.geoDiamond, this.matDiamond)
-        diamondMesh.position.set(charX, isCommander ? 2.26 : 1.78, 0.34)
+        diamondMesh.position.set(charX, isCommander ? 1.88 : 1.56, 0.42)
         diamondRing = new THREE.Mesh(this.geoBeaconRing, this.matBeaconRing)
         diamondRing.position.copy(diamondMesh.position)
         root.add(diamondMesh, diamondRing)
@@ -1632,13 +1804,13 @@ export class AstmoraWorldEngine {
         const haloMat = new THREE.MeshBasicMaterial({
           color: haloColor,
           transparent: true,
-          opacity: t.isLight ? 0.28 : 0.42,
+          opacity: t.isLight ? 0.28 : 0.44,
           side: THREE.DoubleSide,
           depthWrite: false,
         })
         statusHalo = new THREE.Mesh(this.geoStatusHalo, haloMat)
         statusHalo.rotation.x = -Math.PI / 2
-        statusHalo.position.set(isCommander ? 0 : 0.08, 0.012, 0.12)
+        statusHalo.position.set(charX, 0.012, 0.14)
         if (isCommander) statusHalo.scale.set(1.22, 1.22, 1)
         root.add(statusHalo)
       }
@@ -1647,13 +1819,13 @@ export class AstmoraWorldEngine {
       const hoverRingMat = new THREE.MeshBasicMaterial({
         color: t.isLight ? 0x334155 : 0xe2e8f0,
         transparent: true,
-        opacity: 0.38,
+        opacity: 0.36,
         side: THREE.DoubleSide,
         depthWrite: false,
       })
       const hoverRing = new THREE.Mesh(this.geoHoverRing, hoverRingMat)
       hoverRing.rotation.x = -Math.PI / 2
-      hoverRing.position.set(isCommander ? 0 : 0.08, 0.015, 0.12)
+      hoverRing.position.set(charX, 0.015, 0.14)
       hoverRing.visible = false
       root.add(hoverRing)
 
@@ -1667,13 +1839,13 @@ export class AstmoraWorldEngine {
       })
       const selectionRing = new THREE.Mesh(this.geoSelectRing, selectMat)
       selectionRing.rotation.x = -Math.PI / 2
-      selectionRing.position.set(isCommander ? 0 : 0.08, 0.018, 0.12)
+      selectionRing.position.set(charX, 0.018, 0.14)
       selectionRing.visible = false
       root.add(selectionRing)
 
       // Invisible raycast hitbox
       const hitMesh = new THREE.Mesh(this.geoHit, this.matHit)
-      hitMesh.position.set(0, 0.96, 0.08)
+      hitMesh.position.set(0, 0.92, 0.08)
       hitMesh.userData.workerKey = worker.key
       root.add(hitMesh)
 
@@ -1685,6 +1857,8 @@ export class AstmoraWorldEngine {
         headGroup,
         leftArmPivot,
         rightArmPivot,
+        leftForearmPivot,
+        rightForearmPivot,
         diamondMesh,
         diamondRing,
         statusHalo,
@@ -1692,9 +1866,9 @@ export class AstmoraWorldEngine {
         selectionRing,
         hitMesh,
         anchorLocal: new THREE.Vector3(
-          isCommander ? 0 : 0.2,
-          isCommander ? (worker.status === 'approval' ? 2.6 : 2.34) : worker.status === 'approval' ? 2.18 : 1.74,
-          0.25,
+          charX,
+          isCommander ? (worker.status === 'approval' ? 2.18 : 1.92) : worker.status === 'approval' ? 1.88 : 1.54,
+          0.2,
         ),
       })
     }
@@ -1704,29 +1878,31 @@ export class AstmoraWorldEngine {
     const isNearHub = (pt: { x: number; z: number }) =>
       hubRoomIds.size > 0 && Math.hypot(pt.x, pt.z) < 3.6
     for (const link of links) {
-      const startY = isNearHub(link.from) ? 1.65 : 1.28
-      const endY = isNearHub(link.to) ? 1.65 : 1.42
+      const startY = isNearHub(link.from) ? 1.55 : 1.24
+      const endY = isNearHub(link.to) ? 1.55 : 1.32
       const start = new THREE.Vector3(link.from.x, startY, link.from.z)
       const end = new THREE.Vector3(link.to.x, endY, link.to.z)
       const mid = start.clone().add(end).multiplyScalar(0.5)
       const dist = start.distanceTo(end)
-      mid.y += Math.min(4.6, 1.4 + dist * 0.2)
+      mid.y += Math.min(4.2, 1.3 + dist * 0.18)
 
       const curve = new THREE.QuadraticBezierCurve3(start, mid, end)
-      const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.016, 8, false)
+      const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.012, 8, false)
       const tubeMat = new THREE.MeshBasicMaterial({
         color: link.color,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.34,
         depthWrite: false,
       })
       const tube = new THREE.Mesh(tubeGeo, tubeMat)
       this.linksGroup.add(tube)
 
       const pulseMat = new THREE.MeshBasicMaterial({ color: link.color })
-      const pulse = new THREE.Mesh(this.geoLinkPulse, pulseMat)
-      this.linksGroup.add(pulse)
-      this.linkRigs.push({ link, curve, particles: [pulse] })
+      const pulseA = new THREE.Mesh(this.geoLinkPulse, pulseMat)
+      const pulseB = new THREE.Mesh(this.geoLinkPulse, pulseMat)
+      pulseB.scale.setScalar(0.68)
+      this.linksGroup.add(pulseA, pulseB)
+      this.linkRigs.push({ link, curve, particles: [pulseA, pulseB] })
     }
   }
 
@@ -1746,11 +1922,10 @@ export class AstmoraWorldEngine {
   public focusWorker(key: string) {
     const rig = this.workerRigs.find((item) => item.worker.key === key)
     if (!rig) return
-    const target = new THREE.Vector3(rig.worker.x + 0.15, 1.0, rig.worker.z + 0.1)
-    const pos = new THREE.Vector3(rig.worker.x + 1.85, 5.1, rig.worker.z + 6.4)
+    const target = new THREE.Vector3(rig.worker.x, 0.92, rig.worker.z)
+    const pos = new THREE.Vector3(rig.worker.x + 2.25, 3.65, rig.worker.z + 4.4)
     this.startFly(pos, target, 550)
   }
-
   public focusRoom(roomId: string) {
     const room = this.lastSnapshot?.rooms.find((r) => r.id === roomId)
     if (!room) return
@@ -1778,6 +1953,14 @@ export class AstmoraWorldEngine {
     )
   }
 
+  public focusWallScreen() {
+    if (!this.wallScreenMesh.visible) return
+    const target = this.wallScreenMesh.position.clone()
+    const dist = this.camera.aspect < 1.1 ? 6.4 : 4.45
+    const pos = new THREE.Vector3(target.x, target.y + 0.14, target.z + dist)
+    this.startFly(pos, target, 620)
+  }
+
   public resetOverview() {
     const bounds = this.lastBounds ?? (this.lastSnapshot ? computeWorldBounds(this.lastSnapshot) : null)
     if (bounds) {
@@ -1786,9 +1969,11 @@ export class AstmoraWorldEngine {
     } else {
       this.startFly(FALLBACK_OVERVIEW_POS.clone(), FALLBACK_OVERVIEW_TARGET.clone(), 620)
     }
+    this.overviewActive = true
   }
 
   public zoomBy(factor: number) {
+    this.overviewActive = false
     this.lastUserInteractionAt = performance.now()
     this.flyAnim = null
     const offset = this.camera.position.clone().sub(this.controls.target)
@@ -1823,6 +2008,7 @@ export class AstmoraWorldEngine {
   }
 
   private startFly(endPos: THREE.Vector3, endTarget: THREE.Vector3, durationMs: number) {
+    this.overviewActive = false
     this.flyAnim = {
       startPos: this.camera.position.clone(),
       startTarget: this.controls.target.clone(),
@@ -1844,6 +2030,7 @@ export class AstmoraWorldEngine {
     this.camera.updateProjectionMatrix()
     this.renderer.setPixelRatio(dpr)
     this.renderer.setSize(width, height, false)
+    if (this.overviewActive && this.lastBounds) this.snapToOverview(this.lastBounds)
     this.projectWorkers()
   }
 
@@ -1860,12 +2047,17 @@ export class AstmoraWorldEngine {
   private onPointerMove = (event: PointerEvent) => {
     this.updatePointerNdc(event)
     const hitKey = this.pickWorkerKey()
+    const hitWall = !hitKey && this.pickWallScreen()
+    if (hitWall !== this.wallScreenHovered) {
+      this.wallScreenHovered = hitWall
+      if (this.lastSnapshot) this.refreshWallScreen(this.lastSnapshot)
+    }
     if (hitKey !== this.hoveredKey) {
       this.hoveredKey = hitKey
-      this.renderer.domElement.style.cursor = hitKey ? 'pointer' : 'grab'
       this.syncSelectionAndHoverRings()
       this.callbacks.onHoverWorker?.(hitKey)
     }
+    this.renderer.domElement.style.cursor = hitKey || hitWall ? 'pointer' : 'grab'
   }
 
   private onPointerUp = (event: PointerEvent) => {
@@ -1882,6 +2074,10 @@ export class AstmoraWorldEngine {
       this.setSelectedWorker(hitKey)
       this.focusWorker(hitKey)
       this.callbacks.onSelectWorker?.(hitKey)
+    } else if (this.pickWallScreen()) {
+      this.setSelectedWorker(null)
+      this.callbacks.onSelectWorker?.(null)
+      this.focusWallScreen()
     } else {
       this.setSelectedWorker(null)
       this.callbacks.onSelectWorker?.(null)
@@ -1891,7 +2087,7 @@ export class AstmoraWorldEngine {
   private onDoubleClick = (event: MouseEvent) => {
     this.updatePointerNdc(event)
     const hitKey = this.pickWorkerKey()
-    if (!hitKey) {
+    if (!hitKey && !this.pickWallScreen()) {
       this.resetOverview()
     }
   }
@@ -1900,6 +2096,7 @@ export class AstmoraWorldEngine {
     if (isEditableFocused()) return
     const key = event.key.toLowerCase()
     if (key === 'w' || key === 'a' || key === 's' || key === 'd' || key === 'q' || key === 'e') {
+      this.overviewActive = false
       this.keysPressed.add(key)
       this.lastUserInteractionAt = performance.now()
       this.flyAnim = null
@@ -1945,6 +2142,12 @@ export class AstmoraWorldEngine {
     if (hits.length === 0) return null
     const key = hits[0].object.userData.workerKey
     return typeof key === 'string' ? key : null
+  }
+
+  private pickWallScreen(): boolean {
+    if (!this.wallScreenMesh.visible) return false
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    return this.raycaster.intersectObject(this.wallScreenMesh, false).length > 0
   }
 
   private applyKeyboardNavigation(dt: number) {
@@ -2084,49 +2287,57 @@ export class AstmoraWorldEngine {
 
     if (this.hubCommanderHalo) {
       this.hubCommanderHalo.rotation.z = -this.simTime * 0.45
-      this.hubCommanderHalo.position.y = 1.96 + Math.sin(this.simTime * 2.0) * 0.03
+      this.hubCommanderHalo.position.y = 1.62 + Math.sin(this.simTime * 2.0) * 0.025
     }
 
-    // Animate workers cleanly
+    // Animate articulated workers naturally at their desks
     for (let idx = 0; idx < this.workerRigs.length; idx += 1) {
       const rig = this.workerRigs[idx]
       const phase = this.simTime + idx * 1.17
       if (rig.worker.status === 'working') {
-        rig.leftArmPivot.rotation.x = -0.74 + Math.sin(phase * 12) * 0.2
-        rig.rightArmPivot.rotation.x = -0.74 + Math.cos(phase * 12) * 0.2
-        rig.headGroup.rotation.x = Math.sin(phase * 2.2) * 0.05
-        rig.headGroup.rotation.y = Math.sin(phase * 1.3) * 0.09
-        rig.charGroup.position.y = 0.47 + Math.sin(phase * 6) * 0.007
+        rig.leftArmPivot.rotation.x = -0.58 + Math.sin(phase * 4.5) * 0.03
+        rig.rightArmPivot.rotation.x = -0.58 + Math.cos(phase * 4.5) * 0.03
+        rig.leftForearmPivot.rotation.x = -1.28 + Math.sin(phase * 13.5) * 0.1
+        rig.rightForearmPivot.rotation.x = -1.28 + Math.cos(phase * 13.5) * 0.1
+        rig.headGroup.rotation.x = -0.06 + Math.sin(phase * 1.8) * 0.04
+        rig.headGroup.rotation.y = Math.sin(phase * 1.1) * (rig.worker.isHubCommander ? 0.24 : 0.1)
+        rig.charGroup.position.y = 0.465 + Math.sin(phase * 4) * 0.004
       } else if (rig.worker.status === 'approval') {
-        rig.leftArmPivot.rotation.x = -0.44
-        rig.rightArmPivot.rotation.x = -1.05 + Math.sin(phase * 2.2) * 0.07
-        rig.headGroup.rotation.x = -0.16 + Math.sin(phase * 2.0) * 0.04
-        rig.headGroup.rotation.y = Math.sin(phase * 1.0) * 0.07
+        rig.leftArmPivot.rotation.x = -0.5
+        rig.rightArmPivot.rotation.x = -0.62 + Math.sin(phase * 2.0) * 0.04
+        rig.leftForearmPivot.rotation.x = -1.2
+        rig.rightForearmPivot.rotation.x = -1.42 + Math.sin(phase * 2.2) * 0.08
+        rig.headGroup.rotation.x = -0.02 + Math.sin(phase * 1.6) * 0.04
+        rig.headGroup.rotation.y = Math.sin(phase * 0.9) * 0.14
         if (rig.diamondMesh) {
-          const baseY = rig.worker.isHubCommander ? 2.26 : 1.78
-          const yBob = baseY + Math.sin(phase * 3.0) * 0.08
-          rig.diamondMesh.rotation.y = phase * 1.9
+          const baseY = rig.worker.isHubCommander ? 1.88 : 1.56
+          const yBob = baseY + Math.sin(phase * 3.0) * 0.065
+          rig.diamondMesh.rotation.y = phase * 1.8
           rig.diamondMesh.position.y = yBob
           if (rig.diamondRing) {
             rig.diamondRing.position.y = yBob
-            rig.diamondRing.rotation.x = phase * 1.4
-            rig.diamondRing.rotation.y = phase * 0.9
+            rig.diamondRing.rotation.x = phase * 1.3
+            rig.diamondRing.rotation.y = phase * 0.85
           }
         }
       } else if (rig.worker.status === 'error') {
-        rig.leftArmPivot.rotation.x = -0.55
-        rig.rightArmPivot.rotation.x = -0.55
-        rig.headGroup.rotation.z = Math.sin(phase * 4.2) * 0.04
+        rig.leftArmPivot.rotation.x = -0.52
+        rig.rightArmPivot.rotation.x = -0.52
+        rig.leftForearmPivot.rotation.x = -1.22
+        rig.rightForearmPivot.rotation.x = -1.22
+        rig.headGroup.rotation.z = Math.sin(phase * 3.8) * 0.04
         if (rig.statusHalo) {
           const errPulse = 1 + Math.sin(phase * 4.5) * 0.06
           rig.statusHalo.scale.set(errPulse, errPulse, 1)
         }
       } else {
-        rig.leftArmPivot.rotation.x = -0.52 + Math.sin(phase * 1.2) * 0.025
-        rig.rightArmPivot.rotation.x = -0.52 - Math.sin(phase * 1.2) * 0.025
-        rig.headGroup.rotation.x = Math.sin(phase * 1.0) * 0.03
-        rig.headGroup.rotation.y = Math.sin(phase * 0.4) * 0.1
-        rig.charGroup.position.y = 0.47 + Math.sin(phase * 1.5) * 0.006
+        rig.leftArmPivot.rotation.x = -0.52 + Math.sin(phase * 1.0) * 0.015
+        rig.rightArmPivot.rotation.x = -0.52 - Math.sin(phase * 1.0) * 0.015
+        rig.leftForearmPivot.rotation.x = -1.22 + Math.sin(phase * 1.0) * 0.02
+        rig.rightForearmPivot.rotation.x = -1.22 - Math.sin(phase * 1.0) * 0.02
+        rig.headGroup.rotation.x = -0.04 + Math.sin(phase * 0.8) * 0.025
+        rig.headGroup.rotation.y = Math.sin(phase * 0.35) * 0.12
+        rig.charGroup.position.y = 0.465 + Math.sin(phase * 1.4) * 0.003
       }
 
       if (rig.selectionRing.visible) {
@@ -2135,12 +2346,12 @@ export class AstmoraWorldEngine {
       }
     }
 
-    // Restrained single-sphere pulses along active energy arcs
+    // Smooth dual-pulse packets along collaboration arcs
     for (let i = 0; i < this.linkRigs.length; i += 1) {
       const rig = this.linkRigs[i]
-      const speed = rig.link.kind === 'approval' ? 0.34 : 0.46
+      const speed = rig.link.kind === 'approval' ? 0.32 : 0.44
       for (let pIdx = 0; pIdx < rig.particles.length; pIdx += 1) {
-        const t = (this.simTime * speed + i * 0.19) % 1
+        const t = (this.simTime * speed + i * 0.19 + pIdx * 0.5) % 1
         rig.curve.getPointAt(t, rig.particles[pIdx].position)
       }
     }
@@ -2167,9 +2378,8 @@ export class AstmoraWorldEngine {
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
 
     this.clearSceneGroups()
+    this.clearGroupDisposables(this.interior)
 
-    for (const tex of this.badgeTextures.values()) tex.dispose()
-    for (const mat of this.badgeMaterials.values()) mat.dispose()
     for (const mat of this.screenMaterials.values()) {
       mat.map?.dispose()
       mat.dispose()
@@ -2179,9 +2389,14 @@ export class AstmoraWorldEngine {
     for (const res of this.disposableResources) res.dispose()
 
     this.workingScreenTex?.dispose()
+    this.wallScreenTex.dispose()
+    this.wallScreenMesh.geometry.dispose()
+    if (!Array.isArray(this.wallScreenMesh.material)) this.wallScreenMesh.material.dispose()
     this.commanderWingTex?.dispose()
     this.skyTex?.dispose()
     this.floorTex?.dispose()
+    this.deskWoodTex?.dispose()
+    this.rugWeaveTex?.dispose()
     this.envTarget?.dispose()
 
     this.skyMesh.geometry.dispose()

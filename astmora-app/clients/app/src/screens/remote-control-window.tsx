@@ -20,6 +20,7 @@ import {
   Keyboard,
   Laptop,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Minus,
@@ -42,6 +43,7 @@ import {
   Smartphone,
   Square,
   Sun,
+  Unlock,
   Volume1,
   Volume2,
   VolumeX,
@@ -148,18 +150,24 @@ type PersistedRemotePrefs = {
   desktopBitrateMbps: number
   fitMode: VirtualScreenFitMode
   matchLocalResolution: boolean
+  invertScroll: boolean
+  fullscreenAutoGrab: boolean
 }
 
 function loadPersistedRemotePrefs(): PersistedRemotePrefs {
-  // On plain Web tabs (especially mobile or browser windows), default matchLocalResolution=false
-  // so opening a remote session doesn't unexpectedly change the host monitor's resolution.
-  const defaultMatchLocal = isTauriBridgePresent()
+  // Match remote display resolution to the stage viewport by default on desktop-sized windows
+  // (both Tauri and standalone Web tabs) so virtual/Wayland/VDD displays render 1:1 with zero black bars.
+  const defaultMatchLocal =
+    isTauriBridgePresent() ||
+    (typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) >= 500)
   const defaults: PersistedRemotePrefs = {
     liveFps: 60,
     phoneBitrateMbps: 8,
-    desktopBitrateMbps: 8,
+    desktopBitrateMbps: 12,
     fitMode: 'contain',
     matchLocalResolution: defaultMatchLocal,
+    invertScroll: false,
+    fullscreenAutoGrab: true,
   }
   if (typeof window === 'undefined') return defaults
   try {
@@ -172,7 +180,7 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
       : 8
     const desktopMbps = [4, 6, 8, 12, 20, 32].includes(Number(parsed.desktopBitrateMbps))
       ? Number(parsed.desktopBitrateMbps)
-      : 8
+      : 12
     const fit: VirtualScreenFitMode =
       parsed.fitMode === 'cover' || parsed.fitMode === 'stretch' || parsed.fitMode === 'contain'
         ? parsed.fitMode
@@ -181,12 +189,17 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
       typeof parsed.matchLocalResolution === 'boolean'
         ? parsed.matchLocalResolution
         : defaultMatchLocal
+    const invertScroll = typeof parsed.invertScroll === 'boolean' ? parsed.invertScroll : false
+    const fullscreenAutoGrab =
+      typeof parsed.fullscreenAutoGrab === 'boolean' ? parsed.fullscreenAutoGrab : true
     return {
       liveFps: fps,
       phoneBitrateMbps: phoneMbps,
       desktopBitrateMbps: desktopMbps,
       fitMode: fit,
       matchLocalResolution,
+      invertScroll,
+      fullscreenAutoGrab,
     }
   } catch {
     return defaults
@@ -212,13 +225,44 @@ function formatTelemetryPill(stats: VirtualScreenStats, codec?: string) {
   const isVfrIdle = stats.fps === 0 && !isJpeg
   const isVfrLow = !isJpeg && stats.fps > 0 && stats.fps < 20
   const fpsDisplay = isVfrIdle ? '静止省流' : `${stats.fps} FPS`
+  const rttMs =
+    typeof stats.rttMs === 'number' && Number.isFinite(stats.rttMs)
+      ? Math.round(stats.rttMs)
+      : undefined
+  const rttDisplay = rttMs !== undefined ? `${rttMs}ms` : ''
+  const pathLabel =
+    stats.path === 'local'
+      ? '本机'
+      : stats.path === 'direct'
+        ? '直连'
+        : stats.path === 'relay'
+          ? '中继'
+          : ''
+  const rttToneClass =
+    rttMs === undefined
+      ? ''
+      : rttMs <= 25
+        ? 'text-emerald-300'
+        : rttMs <= 60
+          ? 'text-sky-200'
+          : 'text-amber-300'
   const toneClass =
     isJpeg
       ? 'border-amber-400/30 bg-amber-500/12 text-amber-200'
-      : isVfrIdle || isVfrLow
-        ? 'border-sky-400/25 bg-sky-500/10 text-sky-200'
-        : 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
-  return { backendLabel, bitrateDisplay, fpsDisplay, toneClass }
+      : stats.path === 'relay' && (rttMs ?? 0) > 60
+        ? 'border-amber-400/30 bg-amber-500/12 text-amber-200'
+        : isVfrIdle || isVfrLow
+          ? 'border-sky-400/25 bg-sky-500/10 text-sky-200'
+          : 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
+  return {
+    backendLabel,
+    bitrateDisplay,
+    fpsDisplay,
+    rttDisplay,
+    pathLabel,
+    rttToneClass,
+    toneClass,
+  }
 }
 
 type InitialTargetParams = {
@@ -337,6 +381,13 @@ export function RemoteControlWindowScreen() {
   const [desktopSharpen, setDesktopSharpen] = useState(true)
   const [autoBitrate, setAutoBitrate] = useState(true)
   const [decoderPreference, setDecoderPreference] = useState<'auto' | 'webcodecs' | 'mse'>('auto')
+  const [localCursorMode, setLocalCursorMode] = useState(false)
+  const [invertScroll, setInvertScroll] = useState(initialPrefsRef.current.invertScroll)
+  const [fullscreenAutoGrab, setFullscreenAutoGrab] = useState(
+    initialPrefsRef.current.fullscreenAutoGrab,
+  )
+  const [keyboardGrabActive, setKeyboardGrabActive] = useState(false)
+  const [grabReleasedInFs, setGrabReleasedInFs] = useState(false)
   const [rdpBusy, setRdpBusy] = useState(false)
   const [rdpPopoverOpen, setRdpPopoverOpen] = useState(false)
   const [rdpUsername, setRdpUsername] = useState('')
@@ -363,12 +414,22 @@ export function RemoteControlWindowScreen() {
         desktopBitrateMbps,
         fitMode,
         matchLocalResolution,
+        invertScroll,
+        fullscreenAutoGrab,
       }
       window.localStorage.setItem(REMOTE_PREFS_STORAGE_KEY, JSON.stringify(payload))
     } catch {
       // Ignore storage errors.
     }
-  }, [desktopBitrateMbps, fitMode, liveBitrateMbps, liveFps, matchLocalResolution])
+  }, [
+    desktopBitrateMbps,
+    fitMode,
+    fullscreenAutoGrab,
+    invertScroll,
+    liveBitrateMbps,
+    liveFps,
+    matchLocalResolution,
+  ])
 
   // Close desktop header popovers on outside click or Escape.
   useEffect(() => {
@@ -416,11 +477,19 @@ export function RemoteControlWindowScreen() {
     const onFs = () => {
       const active = Boolean(document.fullscreenElement)
       setIsFullscreen(active)
-      if (!active) setFsHeaderVisible(false)
+      if (!active) {
+        setFsHeaderVisible(false)
+        setKeyboardGrabActive(false)
+        setGrabReleasedInFs(false)
+      } else if (fullscreenAutoGrab) {
+        setKeyboardGrabActive(true)
+        setGrabReleasedInFs(false)
+        showToast('全屏已锁定键鼠焦点（支持 Win 快捷键 · 双击 Win 退回本机）')
+      }
     }
     document.addEventListener('fullscreenchange', onFs)
     return () => document.removeEventListener('fullscreenchange', onFs)
-  }, [])
+  }, [fullscreenAutoGrab, showToast])
 
   // Listen for target updates when refocusing an existing native window.
   useEffect(() => {
@@ -1169,6 +1238,13 @@ export function RemoteControlWindowScreen() {
                     {remoteDims.w}×{remoteDims.h} ·
                   </span>
                   <span className="font-semibold">{phoneTelemetry.fpsDisplay}</span>
+                  {(phoneTelemetry.pathLabel || phoneTelemetry.rttDisplay) && (
+                    <span className={`hidden sm:inline ${phoneTelemetry.rttToneClass}`}>
+                      · {phoneTelemetry.pathLabel}
+                      {phoneTelemetry.pathLabel && phoneTelemetry.rttDisplay ? ' ' : ''}
+                      {phoneTelemetry.rttDisplay}
+                    </span>
+                  )}
                   {phoneTelemetry.bitrateDisplay && (
                     <span className="hidden opacity-85 sm:inline">
                       · {phoneTelemetry.bitrateDisplay}
@@ -1359,10 +1435,14 @@ export function RemoteControlWindowScreen() {
                       fitMode={fitMode}
                       fillContainer
                       audioEnabled={remoteAudioEnabled}
+                      invertScroll={invertScroll}
+                      autoBitrate={autoBitrate}
+                      decoderPreference={decoderPreference}
                       onMetaChange={setMeta}
                       onStatusChange={setStreamStatus}
                       onStatsChange={setStats}
                       onControlChange={(cs) => setControlState(cs)}
+                      onNotice={showToast}
                     />
                   ) : (
                     <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
@@ -1952,6 +2032,13 @@ export function RemoteControlWindowScreen() {
           >
             {desktopDims && <span className="hidden md:inline">{desktopDims} ·</span>}
             <span className="font-semibold">{desktopTelemetry.fpsDisplay}</span>
+            {(desktopTelemetry.pathLabel || desktopTelemetry.rttDisplay) && (
+              <span className={`hidden md:inline ${desktopTelemetry.rttToneClass}`}>
+                · {desktopTelemetry.pathLabel}
+                {desktopTelemetry.pathLabel && desktopTelemetry.rttDisplay ? ' ' : ''}
+                {desktopTelemetry.rttDisplay}
+              </span>
+            )}
             {desktopTelemetry.bitrateDisplay && (
               <span className="hidden opacity-85 sm:inline">· {desktopTelemetry.bitrateDisplay}</span>
             )}
@@ -2279,6 +2366,35 @@ export function RemoteControlWindowScreen() {
             {alwaysOnTop ? <Pin size={12.5} /> : <PinOff size={12.5} />}
           </button>
         )}
+
+        <button
+          type="button"
+          title={
+            keyboardGrabActive
+              ? '已接管键鼠（Win/Alt+Tab 发往远端 · 双击 Win 退回本机）'
+              : '开启键鼠接管（抓取 Win 快捷键与焦点 · 双击 Win 退回本机）'
+          }
+          onClick={() => {
+            setKeyboardGrabActive((v) => {
+              const next = !v
+              setGrabReleasedInFs(!next && isFullscreen)
+              showToast(
+                next
+                  ? '已锁定键盘焦点（Win 快捷键发往远端 · 双击 Win 退回本机）'
+                  : '已退回本机键盘焦点',
+              )
+              return next
+            })
+          }}
+          className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+            keyboardGrabActive
+              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          {keyboardGrabActive ? <Lock size={12} /> : <Unlock size={12} />}
+          <span className="hidden lg:inline">{keyboardGrabActive ? '已锁键' : '锁键盘'}</span>
+        </button>
 
         {!isFullscreen && (
           <button
@@ -2991,6 +3107,104 @@ export function RemoteControlWindowScreen() {
           </div>
 
           <div className="mb-3">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>光标模式</span>
+              <span className="font-mono text-[10px] text-slate-500">
+                {localCursorMode ? '本地零延迟' : '远端原画单光标'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setLocalCursorMode(false)
+                  showToast('已切换远端原画单光标（防止双鼠标）')
+                }}
+                className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                  !localCursorMode
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                远端原画（推荐）
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLocalCursorMode(true)
+                  showToast('已开启本地零延迟光标（需远端支持隐藏光标）')
+                }}
+                className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                  localCursorMode
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                本地零延迟
+              </button>
+            </div>
+          </div>
+
+          <div className="mb-3">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span>滚轮方向 & 焦点接管</span>
+              <span className="font-mono text-[10px] text-slate-500">双击 Win 退回本机</span>
+            </div>
+            <div className="mb-1.5 grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setInvertScroll(false)
+                  showToast('滚轮方向：标准滚动')
+                }}
+                className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                  !invertScroll
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                标准滚轮
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInvertScroll(true)
+                  showToast('滚轮方向：反向（自然滚动）')
+                }}
+                className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                  invertScroll
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                反向滚轮
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setFullscreenAutoGrab((v) => {
+                  const next = !v
+                  showToast(
+                    next
+                      ? '已开启全屏自动锁定键鼠焦点（双击 Win 退回本机）'
+                      : '已关闭全屏自动锁定键鼠焦点',
+                  )
+                  return next
+                })
+              }}
+              className={`flex h-7 w-full items-center justify-between rounded-lg border px-2.5 text-[11px] font-medium transition-colors ${
+                fullscreenAutoGrab
+                  ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                  : 'border-white/10 bg-white/[0.05] text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              <span>全屏自动锁定键盘与 Win 键</span>
+              <span className="font-mono text-[10px]">{fullscreenAutoGrab ? '开' : '关'}</span>
+            </button>
+          </div>
+
+          <div className="mb-3">
             <div className="mb-1 text-[10px] text-slate-400">画面比例</div>
             <div className="grid grid-cols-3 gap-1">
               {(
@@ -3087,6 +3301,21 @@ export function RemoteControlWindowScreen() {
             sharpen={desktopSharpen}
             autoBitrate={autoBitrate}
             decoderPreference={decoderPreference}
+            localCursorMode={localCursorMode}
+            invertScroll={invertScroll}
+            keyboardGrabActive={keyboardGrabActive}
+            onKeyboardGrabRelease={() => {
+              setKeyboardGrabActive(false)
+              if (isFullscreen) setGrabReleasedInFs(true)
+              showToast('已双击 Win 退回本机焦点（点击画面可重新接管）')
+            }}
+            onKeyboardGrabReacquire={() => {
+              if (isFullscreen && fullscreenAutoGrab && grabReleasedInFs) {
+                setGrabReleasedInFs(false)
+                setKeyboardGrabActive(true)
+                showToast('已恢复远端键鼠接管（双击 Win 退回本机）')
+              }
+            }}
             interactive={interactive}
             active
             compact={false}

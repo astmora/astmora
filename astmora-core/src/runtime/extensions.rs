@@ -19,6 +19,18 @@ use super::{
     tools::{ToolExecutionOutput, ToolSafetyClass},
 };
 
+/// Originating client device metadata attached to an interactive chat turn so device-oriented
+/// tools (`device_control`, browser open, etc.) default to operating on the computer/phone where
+/// the user sent the message instead of the remote server host.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnOriginDevice {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+}
+
 /// Context passed to external `ToolProvider` implementations and `RuntimeHook` interceptors.
 #[derive(Clone, Debug)]
 pub struct ToolContext {
@@ -27,6 +39,7 @@ pub struct ToolContext {
     pub session_kind: SessionKind,
     pub base_cwd: PathBuf,
     pub workspace_root: PathBuf,
+    pub origin_device: Option<TurnOriginDevice>,
 }
 
 /// Declarative visibility bitmask specifying which `intelligence-hub` execution planes may

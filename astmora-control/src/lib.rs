@@ -23,12 +23,12 @@ pub use proto::{
     WS_BIN_H264_MAGIC,
 };
 pub use stream_engine::{
-    spawn_local_stream, ControlStreamCommand, ControlStreamPacket, LocalStreamController,
-    LocalStreamHandle,
+    spawn_local_stream, video_queue_channel, ControlStreamCommand, ControlStreamPacket,
+    LocalStreamController, LocalStreamHandle, VideoQueueRx, VideoQueueTx, VideoTrySendError,
 };
 pub use transport::{
     handle_control_stream, handle_control_stream_with_initial_frame, invoke_control_rpc,
     invoke_control_rpc_with_auth, open_remote_control_stream, open_remote_control_stream_with_auth,
-    read_control_frame, recv_stream_packet, send_stream_command, write_control_frame,
-    RemoteControlStream,
+    read_control_frame, recv_raw_stream_packet, recv_stream_packet, send_stream_command,
+    write_control_frame, RawControlStreamPacket, RemoteControlStream,
 };

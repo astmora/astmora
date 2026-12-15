@@ -34,7 +34,7 @@ use std::{collections::BTreeMap, convert::Infallible, path::PathBuf};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -936,6 +936,38 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/plugins/events", get(plugins::stream_plugin_events))
         .route("/api/plugins/skill", post(plugins::upsert_skill_plugin))
         .route(
+            "/api/plugins/local-modules/sync",
+            post(plugins::sync_local_native_module),
+        )
+        .route(
+            "/api/plugins/local-modules/{id}",
+            get(plugins::get_local_native_module),
+        )
+        .route(
+            "/api/plugins/sync/catalog",
+            get(plugins::get_plugin_sync_catalog),
+        )
+        .route(
+            "/api/plugins/sync/kv",
+            post(plugins::sync_plugin_kv).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugins/sync/credentials",
+            post(plugins::sync_plugin_credentials).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugins/sync/files/{id}",
+            post(plugins::sync_plugin_data_files).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugins/sync/peer",
+            post(plugins::configure_plugin_peer_sync),
+        )
+        .route(
+            "/api/plugins/sync/status",
+            get(plugins::get_plugin_peer_sync_status),
+        )
+        .route(
             "/api/plugins/external",
             post(plugins::register_external_plugin),
         )
@@ -1072,6 +1104,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/plugins/{id}/runtime/restart",
             post(plugins::restart_plugin_runtime),
         )
+        .route("/api/plugins/{id}/module", get(plugins::get_plugin_ui_module))
+        .route("/api/plugins/{id}/pack", get(plugins::get_plugin_pack))
         .route("/api/plugins/{id}/ui", get(plugins::get_plugin_ui_bundle))
         .route(
             "/api/plugins/{id}/ui/{*asset_path}",
@@ -1697,6 +1731,12 @@ struct ChatBody {
     interrupt: bool,
     #[serde(default)]
     steer: bool,
+    #[serde(default)]
+    origin_device_id: Option<String>,
+    #[serde(default)]
+    origin_device_name: Option<String>,
+    #[serde(default)]
+    origin_platform: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1774,6 +1814,12 @@ struct SteerBody {
     images: Vec<ImageAttachment>,
     #[serde(default)]
     attachment_paths: Vec<String>,
+    #[serde(default)]
+    origin_device_id: Option<String>,
+    #[serde(default)]
+    origin_device_name: Option<String>,
+    #[serde(default)]
+    origin_platform: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2915,6 +2961,113 @@ async fn cancel_schedule(
     })))
 }
 
+fn normalize_client_device_name(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    loop {
+        let trimmed = s.trim_end();
+        let next = if let Some(v) = trimmed.strip_suffix("桌面端") {
+            v
+        } else if trimmed.to_ascii_lowercase().ends_with("(mesh)") {
+            &trimmed[..trimmed.len() - 6]
+        } else if trimmed.ends_with("（Mesh）") || trimmed.ends_with("（mesh）") {
+            &trimmed[..trimmed.len() - "（Mesh）".len()]
+        } else {
+            break;
+        };
+        s = next.trim_end().to_owned();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn row_available_acp_count(row: &Value) -> usize {
+    row.get("acp_agents")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| item.get("available").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn merge_mesh_client_into_clients(
+    clients: &mut Vec<Value>,
+    mesh_row: Value,
+    active_work: Option<&str>,
+) {
+    let mesh_client_id = mesh_row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let mesh_node_id = mesh_row
+        .get("mesh_node_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mesh_name = mesh_row.get("name").and_then(Value::as_str).unwrap_or_default();
+    let mesh_os = mesh_row.get("os").and_then(Value::as_str).unwrap_or_default();
+    let mesh_online = mesh_row.get("online").and_then(Value::as_bool) == Some(true);
+    let mesh_acp_count = row_available_acp_count(&mesh_row);
+    let norm_mesh = normalize_client_device_name(mesh_name);
+
+    let is_active_mesh_work = !mesh_client_id.is_empty() && active_work == Some(mesh_client_id);
+    if !is_active_mesh_work {
+        if let Some(existing) = clients.iter_mut().find(|existing| {
+            if existing.get("online").and_then(Value::as_bool) != Some(true) {
+                return false;
+            }
+            let ex_id = existing.get("id").and_then(Value::as_str).unwrap_or_default();
+            let ex_mesh_id = existing
+                .get("mesh_node_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !mesh_node_id.is_empty() && (ex_mesh_id == mesh_node_id || ex_id == mesh_node_id) {
+                return true;
+            }
+            if norm_mesh.is_empty() {
+                return false;
+            }
+            let ex_name = existing.get("name").and_then(Value::as_str).unwrap_or_default();
+            if normalize_client_device_name(ex_name) != norm_mesh {
+                return false;
+            }
+            let ex_os = existing.get("os").and_then(Value::as_str).unwrap_or_default();
+            ex_os.is_empty() || mesh_os.is_empty() || ex_os.eq_ignore_ascii_case(mesh_os)
+        }) {
+            let ex_id = existing.get("id").and_then(Value::as_str).unwrap_or_default();
+            let ex_is_active_work = !ex_id.is_empty() && active_work == Some(ex_id);
+            let ex_acp_count = row_available_acp_count(existing);
+            let mesh_has_hands = mesh_row.get("hands").and_then(Value::as_bool) == Some(true);
+            let ex_has_hands = existing.get("hands").and_then(Value::as_bool) == Some(true);
+
+            // Never paste mesh `acp_agents` onto a native client row because native IDs route
+            // through `DeviceHub` rather than `MeshManager`. If the online Mesh row exposes more
+            // available ACP agents (and preserves hands capability when needed) and the native row
+            // is not pinned as `active_work`, promote the Mesh row as the canonical entry.
+            if mesh_online && mesh_acp_count > ex_acp_count && (!ex_has_hands || mesh_has_hands) {
+                if !ex_is_active_work {
+                    *existing = mesh_row;
+                    return;
+                }
+                if ex_acp_count == 0 {
+                    clients.push(mesh_row);
+                    return;
+                }
+            }
+
+            if let Some(obj) = existing.as_object_mut() {
+                let missing_mesh_id = obj
+                    .get("mesh_node_id")
+                    .and_then(Value::as_str)
+                    .map(str::is_empty)
+                    .unwrap_or(true);
+                if missing_mesh_id && !mesh_node_id.is_empty() {
+                    obj.insert("mesh_node_id".to_owned(), Value::String(mesh_node_id.to_owned()));
+                }
+            }
+            return;
+        }
+    }
+
+    clients.push(mesh_row);
+}
+
 async fn list_clients(
     State(state): State<AppState>,
     Extension(mesh): Extension<MeshManager>,
@@ -2957,7 +3110,7 @@ async fn list_clients(
         let is_work = active_work.as_deref() == Some(client_id.as_str());
         let workspace = mesh.cached_workspace(&node.node_id).unwrap_or_default();
         let acp_agents = mesh.cached_acp_agents(&node.node_id);
-        clients.push(json!({
+        let mesh_row = json!({
             "id": client_id,
             "kind": "mesh",
             "role": "hands",
@@ -2976,7 +3129,8 @@ async fn list_clients(
             "created_at": node.last_seen_at,
             "work": is_work,
             "source": "mesh",
-        }));
+        });
+        merge_mesh_client_into_clients(&mut clients, mesh_row, active_work.as_deref());
     }
 
     if let Some((_, peers)) = mesh.compute_catalogs() {
@@ -2986,7 +3140,7 @@ async fn list_clients(
             {
                 continue;
             }
-            clients.push(row);
+            merge_mesh_client_into_clients(&mut clients, row, active_work.as_deref());
         }
     }
 
@@ -3133,11 +3287,41 @@ async fn put_agent_guide(
     })))
 }
 
+fn resolve_origin_device(
+    headers: &HeaderMap,
+    body_id: Option<&str>,
+    body_name: Option<&str>,
+    body_platform: Option<&str>,
+) -> Option<crate::runtime::TurnOriginDevice> {
+    let header_str = |key: &str| -> Option<String> {
+        headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(ToOwned::to_owned)
+    };
+    let clean = |v: Option<&str>| -> Option<String> {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(ToOwned::to_owned)
+    };
+    let device_id = clean(body_id).or_else(|| header_str("x-astmora-origin-device-id"))?;
+    let device_name = clean(body_name).or_else(|| header_str("x-astmora-origin-device-name"));
+    let platform = clean(body_platform).or_else(|| header_str("x-astmora-origin-platform"));
+    Some(crate::runtime::TurnOriginDevice {
+        device_id,
+        device_name,
+        platform,
+    })
+}
+
 async fn agent_chat_sse(
     State(state): State<AppState>,
     Extension(mesh): Extension<crate::mesh::MeshManager>,
     Extension(daemon): Extension<DaemonManager>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<ChatBody>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let agent = state.runtime.agents().get(&id)?;
@@ -3166,6 +3350,13 @@ async fn agent_chat_sse(
     let (tx, rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let runtime = state.runtime.clone();
     let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    let origin_device = resolve_origin_device(
+        &headers,
+        body.origin_device_id.as_deref(),
+        body.origin_device_name.as_deref(),
+        body.origin_platform.as_deref(),
+    );
+    runtime.set_session_origin_device(&id, &session_id, origin_device);
     if body.steer && !body.interrupt && runtime.is_session_running(&id, &session_id) {
         let preview = body.message.trim().to_owned();
         let queue_len = runtime.steer(&id, &session_id, body.message, images);
@@ -3202,6 +3393,7 @@ async fn agent_chat_sse(
 async fn steer_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<SteerBody>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = state.runtime.agents().get(&id)?;
@@ -3218,6 +3410,16 @@ async fn steer_agent(
         });
     }
     let session_id = normalize_session_id(body.session_id.as_deref(), &id);
+    if let Some(origin) = resolve_origin_device(
+        &headers,
+        body.origin_device_id.as_deref(),
+        body.origin_device_name.as_deref(),
+        body.origin_platform.as_deref(),
+    ) {
+        state
+            .runtime
+            .set_session_origin_device(&id, &session_id, Some(origin));
+    }
     let queue_len = state.runtime.steer(&id, &session_id, body.message, images);
     Ok(Json(json!({
         "ok": true,
@@ -6068,6 +6270,112 @@ mod tests {
                 .any(|d| d.target_brain == BRAIN_OPS_SESSION_ID
                     && d.source == "autonomy_long_term"),
             "expected brain-ops long_term promotion directive in {active:?}"
+        );
+    }
+
+    #[test]
+    fn merge_mesh_client_deduplicates_online_native_by_mesh_id_and_normalized_name() {
+        let mut clients = vec![
+            json!({
+                "id": "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                "name": "DESKTOP-SK8HL3A 桌面端",
+                "os": "windows",
+                "online": true,
+                "mesh_node_id": "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                "acp_agents": [{"id": "codex", "available": true}],
+                "source": "native"
+            }),
+            json!({
+                "id": "69ecf875-ae1a-4681-9cfb-ecce3214f2ba",
+                "name": "workstation",
+                "os": "linux",
+                "online": true,
+                "mesh_node_id": null,
+                "acp_agents": [{"id": "codex", "available": true}],
+                "source": "native"
+            }),
+        ];
+
+        merge_mesh_client_into_clients(
+            &mut clients,
+            json!({
+                "id": "mesh:c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                "name": "DESKTOP-SK8HL3A",
+                "os": "windows",
+                "online": true,
+                "mesh_node_id": "c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18",
+                "acp_agents": [{"id": "codex", "available": true}],
+                "source": "mesh"
+            }),
+            None,
+        );
+        merge_mesh_client_into_clients(
+            &mut clients,
+            json!({
+                "id": "mesh:a52e12ffa597b2806410baf880ae82aeaf43f3558c81c67fcc27ed068e397e62",
+                "name": "workstation",
+                "os": "linux",
+                "online": true,
+                "mesh_node_id": "a52e12ffa597b2806410baf880ae82aeaf43f3558c81c67fcc27ed068e397e62",
+                "acp_agents": [{"id": "codex", "available": true}],
+                "source": "mesh"
+            }),
+            None,
+        );
+        merge_mesh_client_into_clients(
+            &mut clients,
+            json!({
+                "id": "mesh:standalone123456",
+                "name": "remote-box",
+                "os": "linux",
+                "online": true,
+                "mesh_node_id": "standalone123456",
+                "acp_agents": [{"id": "claude", "available": true}],
+                "source": "mesh"
+            }),
+            None,
+        );
+
+        assert_eq!(clients.len(), 3);
+        assert_eq!(
+            clients[1]["mesh_node_id"].as_str(),
+            Some("a52e12ffa597b2806410baf880ae82aeaf43f3558c81c67fcc27ed068e397e62")
+        );
+        assert_eq!(clients[2]["id"].as_str(), Some("mesh:standalone123456"));
+    }
+
+    #[test]
+    fn merge_mesh_client_promotes_mesh_row_when_native_lacks_acp() {
+        let mut clients = vec![json!({
+            "id": "dev-no-acp",
+            "name": "WORK-M",
+            "os": "windows",
+            "online": true,
+            "hands": true,
+            "mesh_node_id": null,
+            "acp_agents": [],
+            "source": "native"
+        })];
+
+        merge_mesh_client_into_clients(
+            &mut clients,
+            json!({
+                "id": "mesh:0c88b1732535b3db77e0668022150c94cd9f0fca4b5b4250bed2f872e812c4b2",
+                "name": "WORK-M",
+                "os": "windows",
+                "online": true,
+                "hands": true,
+                "mesh_node_id": "0c88b1732535b3db77e0668022150c94cd9f0fca4b5b4250bed2f872e812c4b2",
+                "acp_agents": [{"id": "codex", "available": true}],
+                "source": "mesh"
+            }),
+            None,
+        );
+
+        assert_eq!(clients.len(), 1);
+        assert_eq!(
+            clients[0]["id"].as_str(),
+            Some("mesh:0c88b1732535b3db77e0668022150c94cd9f0fca4b5b4250bed2f872e812c4b2")
         );
     }
 }

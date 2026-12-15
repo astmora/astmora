@@ -8,6 +8,7 @@ use std::{
 
 use astmora_hands::{astmora_acp::AcpAgentInfo, NodeHost};
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -196,11 +197,19 @@ pub struct SwitchDesktopModeInput {
     pub mesh_hub_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct MeshTunnelHealedEvent {
+    node_id: String,
+    server_url: String,
+}
+
 struct BridgeInner {
     profile: DesktopProfile,
     node_stop: Option<watch::Sender<bool>>,
+    heal_stop: Option<watch::Sender<bool>>,
     local_server_child: Option<Child>,
     cached_acp_agents: Vec<AcpAgentInfo>,
+    app_handle: Option<AppHandle>,
 }
 
 pub struct DesktopNodeBridge {
@@ -239,10 +248,17 @@ impl DesktopNodeBridge {
             inner: Mutex::new(BridgeInner {
                 profile,
                 node_stop: None,
+                heal_stop: None,
                 local_server_child: None,
                 cached_acp_agents,
+                app_handle: None,
             }),
         }
+    }
+
+    pub fn attach_app_handle(&self, handle: AppHandle) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.app_handle = Some(handle);
     }
 
     pub fn active_base_url(&self) -> String {
@@ -290,23 +306,32 @@ impl DesktopNodeBridge {
 
     /// Start whichever background helper matches the current mode:
     /// - `Server` (Join Mode): connect `astmora-hands` to Host A so this machine exposes full-disk Hands + local ACP.
+    ///   When joining via a Mesh loopback tunnel whose ephemeral port died across app reinstall/restart,
+    ///   automatically re-open the tunnel via the local daemon, persist the fresh URL, and notify the WebView.
     /// - `Local` (Host Mode): best-effort ensure local daemon is reachable on `local_url`.
     pub fn apply_runtime_services(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Stop any previous background node task first.
+        // Stop any previous background node / tunnel-heal tasks first.
         if let Some(stop_tx) = guard.node_stop.take() {
+            let _ = stop_tx.send(true);
+        }
+        if let Some(stop_tx) = guard.heal_stop.take() {
             let _ = stop_tx.send(true);
         }
 
         let profile = guard.profile.clone();
+        let app_handle = guard.app_handle.clone();
         match profile.mode {
             DesktopConnectionMode::Server => {
                 // Tear down desktop-owned local server ONLY when switching to a direct remote URL.
                 // When joining via Astmora Mesh loopback tunnel (`mesh_node_id` set on loopback URL),
                 // keep the local server alive because its MeshManager hosts the loopback tunnel.
                 let primary_url = profile.server_url.trim_end_matches('/').to_owned();
-                let is_mesh_loopback =
-                    profile.mesh_node_id.is_some() && is_loopback_endpoint("", &primary_url);
+                let store = crate::hosts_store::load_store_at(
+                    &crate::hosts_store::resolve_astmora_home(),
+                );
+                let mesh_target_node_id = resolve_mesh_loopback_target(&profile, &store);
+                let is_mesh_loopback = mesh_target_node_id.is_some();
                 if is_mesh_loopback {
                     if guard.local_server_child.is_none() && !is_local_port_open(&profile.local_url) {
                         guard.local_server_child = try_spawn_local_server(
@@ -318,6 +343,72 @@ impl DesktopNodeBridge {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
+
+                let tunnel_port_open =
+                    !is_mesh_loopback || (!primary_url.is_empty() && is_local_port_open(&primary_url));
+
+                if let Some(target_node_id) = mesh_target_node_id {
+                    if let Some(handle) = app_handle {
+                        let (heal_tx, mut heal_rx) = watch::channel(false);
+                        guard.heal_stop = Some(heal_tx);
+                        let local_url = profile.local_url.trim_end_matches('/').to_owned();
+                        let current_url = primary_url.clone();
+                        let needs_immediate_heal = !tunnel_port_open;
+                        tauri::async_runtime::spawn(async move {
+                            let backoffs_ms: &[u64] = &[250, 500, 1000, 1500, 2000, 3000, 5000];
+                            let mut attempt: usize = 0;
+                            loop {
+                                if *heal_rx.borrow() {
+                                    break;
+                                }
+                                match request_live_mesh_tunnel(
+                                    &local_url,
+                                    &target_node_id,
+                                    &current_url,
+                                )
+                                .await
+                                {
+                                    Ok(Some(new_url)) => {
+                                        handle
+                                            .state::<DesktopNodeBridge>()
+                                            .apply_healed_mesh_tunnel(&target_node_id, &new_url);
+                                        break;
+                                    }
+                                    Ok(None) => {
+                                        if needs_immediate_heal {
+                                            // Same port came back live; ensure hands bridge starts.
+                                            handle
+                                                .state::<DesktopNodeBridge>()
+                                                .apply_runtime_services();
+                                        }
+                                        break;
+                                    }
+                                    Err(()) => {
+                                        if !needs_immediate_heal && attempt >= 2 {
+                                            // Port was already open and local daemon isn't ready; stop polling.
+                                            break;
+                                        }
+                                        let wait_ms = backoffs_ms
+                                            [attempt.min(backoffs_ms.len() - 1)];
+                                        attempt = attempt.saturating_add(1);
+                                        tokio::select! {
+                                            _ = heal_rx.changed() => break,
+                                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // If this is a Mesh loopback tunnel whose ephemeral port died across restart/install,
+                // wait for the heal task above to re-open the tunnel and invoke `apply_runtime_services`
+                // with the live URL instead of hammering the dead loopback port.
+                if !tunnel_port_open {
+                    return;
+                }
+
                 let ws_path = profile
                     .workspace
                     .as_deref()
@@ -333,9 +424,6 @@ impl DesktopNodeBridge {
                 guard.node_stop = Some(stop_tx);
                 let mut candidate_urls = vec![primary_url.clone()];
                 let mut device_token: Option<String> = None;
-                let store = crate::hosts_store::load_store_at(
-                    &crate::hosts_store::resolve_astmora_home(),
-                );
                 for saved in &store.hosts {
                     let matches_url = saved
                         .last_working_url
@@ -467,8 +555,74 @@ impl DesktopNodeBridge {
         Ok(self.state_view())
     }
 
+    pub fn apply_healed_mesh_tunnel(&self, node_id: &str, new_url: &str) -> bool {
+        let clean_node = node_id.trim();
+        let clean_url = new_url.trim().trim_end_matches('/');
+        if clean_node.is_empty()
+            || (!clean_url.starts_with("http://") && !clean_url.starts_with("https://"))
+        {
+            return false;
+        }
+        let home = crate::hosts_store::resolve_astmora_home();
+        let app_handle = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = crate::hosts_store::load_store_at(&home);
+            let current_target = resolve_mesh_loopback_target(&guard.profile, &store);
+            if !current_target
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(clean_node))
+            {
+                return false;
+            }
+            let same_url = guard
+                .profile
+                .server_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(clean_url);
+            if same_url && guard.node_stop.is_some() {
+                return false;
+            }
+            guard.profile.server_url = clean_url.to_owned();
+            guard.profile.mesh_node_id = Some(clean_node.to_owned());
+            let _ = save_profile(&guard.profile);
+
+            let mut host_updated = false;
+            for saved in &mut store.hosts {
+                let matches = saved
+                    .node_id
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(clean_node))
+                    || saved.daemon_id.eq_ignore_ascii_case(clean_node)
+                    || saved.id.eq_ignore_ascii_case(clean_node);
+                if matches {
+                    saved.last_working_url = Some(clean_url.to_owned());
+                    saved.updated_at = chrono::Utc::now().to_rfc3339();
+                    host_updated = true;
+                }
+            }
+            if host_updated {
+                let _ = crate::hosts_store::save_store_at(&home, &store);
+            }
+            guard.app_handle.clone()
+        };
+        self.apply_runtime_services();
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "desktop://mesh-tunnel-healed",
+                MeshTunnelHealedEvent {
+                    node_id: clean_node.to_owned(),
+                    server_url: clean_url.to_owned(),
+                },
+            );
+        }
+        true
+    }
+
     pub fn shutdown(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stop_tx) = guard.heal_stop.take() {
+            let _ = stop_tx.send(true);
+        }
         if let Some(stop_tx) = guard.node_stop.take() {
             let _ = stop_tx.send(true);
         }
@@ -505,6 +659,139 @@ fn save_profile(profile: &DesktopProfile) -> Result<(), String> {
     let body = serde_json::to_string_pretty(profile)
         .map_err(|e| format!("序列化桌面配置失败：{e}"))?;
     fs::write(&path, body).map_err(|e| format!("写入桌面配置失败：{e}"))
+}
+
+fn resolve_mesh_loopback_target(
+    profile: &DesktopProfile,
+    store: &crate::hosts_store::SharedHostStore,
+) -> Option<String> {
+    if profile.mode != DesktopConnectionMode::Server {
+        return None;
+    }
+    let primary_url = profile.server_url.trim().trim_end_matches('/');
+    let local_url = profile.local_url.trim().trim_end_matches('/');
+    let is_non_local_loopback = primary_url.is_empty()
+        || (is_loopback_endpoint("", primary_url) && !primary_url.eq_ignore_ascii_case(local_url));
+    if !is_non_local_loopback {
+        return None;
+    }
+    if let Some(node_id) = profile
+        .mesh_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(node_id.to_owned());
+    }
+    for saved in &store.hosts {
+        let matches_url = !primary_url.is_empty()
+            && saved
+                .last_working_url
+                .as_deref()
+                .map(|u| u.trim().trim_end_matches('/'))
+                .is_some_and(|u| u.eq_ignore_ascii_case(primary_url));
+        let matches_active = store.active_host.as_deref().is_some_and(|active| {
+            let clean = active.trim();
+            !clean.is_empty()
+                && (saved.daemon_id.eq_ignore_ascii_case(clean)
+                    || saved.id.eq_ignore_ascii_case(clean)
+                    || saved
+                        .node_id
+                        .as_deref()
+                        .is_some_and(|nid| nid.eq_ignore_ascii_case(clean)))
+        });
+        if matches_url || matches_active {
+            if let Some(nid) = saved
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(nid.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn request_live_mesh_tunnel(
+    local_url: &str,
+    node_id: &str,
+    current_tunnel_url: &str,
+) -> Result<Option<String>, ()> {
+    let base = local_url.trim().trim_end_matches('/');
+    if base.is_empty() || node_id.trim().is_empty() {
+        return Err(());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| ())?;
+    let status_resp = client
+        .get(format!("{base}/api/mesh/status"))
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !status_resp.status().is_success() {
+        return Err(());
+    }
+    let status_json: serde_json::Value = status_resp.json().await.map_err(|_| ())?;
+    if status_json.get("status").and_then(|v| v.as_str()) != Some("ready") {
+        return Err(());
+    }
+    if let Some(tunnels) = status_json
+        .get("active_tunnels")
+        .and_then(|v| v.as_array())
+    {
+        for entry in tunnels {
+            let entry_node = entry
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if entry_node.eq_ignore_ascii_case(node_id) {
+                let live_url = entry
+                    .get("local_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_end_matches('/'))
+                    .unwrap_or_default();
+                if (live_url.starts_with("http://") || live_url.starts_with("https://"))
+                    && is_local_port_open(live_url)
+                {
+                    if live_url.eq_ignore_ascii_case(current_tunnel_url.trim().trim_end_matches('/'))
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(live_url.to_owned()));
+                }
+            }
+        }
+    }
+
+    let open_resp = client
+        .post(format!("{base}/api/mesh/tunnels/open"))
+        .json(&serde_json::json!({ "node_id": node_id }))
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !open_resp.status().is_success() {
+        return Err(());
+    }
+    let open_json: serde_json::Value = open_resp.json().await.map_err(|_| ())?;
+    let opened_url = open_json
+        .get("local_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .unwrap_or_default();
+    if opened_url.starts_with("http://") || opened_url.starts_with("https://") {
+        if opened_url.eq_ignore_ascii_case(current_tunnel_url.trim().trim_end_matches('/')) {
+            Ok(None)
+        } else {
+            Ok(Some(opened_url.to_owned()))
+        }
+    } else {
+        Err(())
+    }
 }
 
 fn is_loopback_endpoint(kind: &str, url: &str) -> bool {
@@ -739,4 +1026,80 @@ pub fn switch_desktop_connection_mode(
     input: SwitchDesktopModeInput,
 ) -> Result<DesktopConnectionStateView, String> {
     bridge.switch_mode(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts_store::{SharedHost, SharedHostStore};
+
+    fn base_profile() -> DesktopProfile {
+        DesktopProfile {
+            mode: DesktopConnectionMode::Server,
+            local_url: "http://127.0.0.1:8000".into(),
+            server_url: "http://127.0.0.1:54321".into(),
+            workspace: None,
+            read_only: false,
+            full_disk: true,
+            device_id: "desktop-test".into(),
+            device_name: "Test Desktop".into(),
+            mesh_node_id: Some("node-home-server".into()),
+            mesh_hub_url: None,
+            web_access: WebAccessConfig::default(),
+        }
+    }
+
+    #[test]
+    fn resolves_mesh_loopback_target_from_profile() {
+        let profile = base_profile();
+        let store = SharedHostStore::default();
+        assert_eq!(
+            resolve_mesh_loopback_target(&profile, &store).as_deref(),
+            Some("node-home-server")
+        );
+    }
+
+    #[test]
+    fn skips_local_mode_and_direct_lan_hosts() {
+        let store = SharedHostStore::default();
+        let mut local_profile = base_profile();
+        local_profile.mode = DesktopConnectionMode::Local;
+        assert_eq!(resolve_mesh_loopback_target(&local_profile, &store), None);
+
+        let mut lan_profile = base_profile();
+        lan_profile.server_url = "http://192.168.31.110:8000".into();
+        assert_eq!(resolve_mesh_loopback_target(&lan_profile, &store), None);
+
+        let mut same_as_local = base_profile();
+        same_as_local.server_url = "http://127.0.0.1:8000".into();
+        assert_eq!(resolve_mesh_loopback_target(&same_as_local, &store), None);
+    }
+
+    #[test]
+    fn recovers_mesh_node_id_from_shared_hosts_store_when_profile_omits_it() {
+        let mut profile = base_profile();
+        profile.mesh_node_id = None;
+        let store = SharedHostStore {
+            active_host: Some("home-server".into()),
+            hosts: vec![SharedHost {
+                id: "home-server".into(),
+                daemon_id: "home-server".into(),
+                name: "home-server".into(),
+                endpoints: vec![],
+                device_id: None,
+                device_token: None,
+                last_working_url: Some("http://127.0.0.1:54321".into()),
+                node_id: Some("node-from-store".into()),
+                hub_url: None,
+                transport: Some("mesh".into()),
+                last_path_kind: None,
+                last_rtt_ms: None,
+                updated_at: String::new(),
+            }],
+        };
+        assert_eq!(
+            resolve_mesh_loopback_target(&profile, &store).as_deref(),
+            Some("node-from-store")
+        );
+    }
 }

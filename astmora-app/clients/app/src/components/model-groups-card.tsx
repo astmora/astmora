@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -386,20 +387,16 @@ export function ModelGroupsCard() {
             <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1 text-xs">
                 <span className="text-muted-foreground">故障转移策略</span>
-                <select
-                  value={draft.fallback_policy}
-                  onChange={(e) =>
-                    setDraft((d) => ({
-                      ...d,
-                      fallback_policy: e.target.value as LlmModelGroup['fallback_policy'],
-                    }))
-                  }
-                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
-                >
-                  <option value="same_group_only">仅同组（默认，防降级）</option>
-                  <option value="allow_cross_group">允许跨组（沿用环境变量兜底）</option>
-                  <option value="fallback_group">指定兜底组</option>
-                </select>
+                <Select value={draft.fallback_policy}
+                onChange={(e) =>
+                  setDraft((d) => ({
+                    ...d,
+                    fallback_policy: e.target.value as LlmModelGroup['fallback_policy'],
+                  }))
+                }
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"><option value="same_group_only">仅同组（默认，防降级）</option>
+                <option value="allow_cross_group">允许跨组（沿用环境变量兜底）</option>
+                <option value="fallback_group">指定兜底组</option></Select>
               </label>
               {draft.fallback_policy === 'fallback_group' && (
                 <label className="space-y-1 text-xs">

@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
@@ -2959,7 +2960,7 @@ export function GroupChatPane({
                           </button>
                         )}
                       </div>
-                      <select
+                      <Select
                         aria-label="按发送人筛选"
                         value={searchSender}
                         onChange={(e) => setSearchSender(e.target.value)}
@@ -2972,7 +2973,7 @@ export function GroupChatPane({
                             {opt.isAgent ? ' (智能体)' : ''} · {opt.messageCount}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                       <button
                         type="button"
                         aria-label="关闭消息搜索"

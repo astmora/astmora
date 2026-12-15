@@ -23,6 +23,7 @@ import {
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+import { Select } from '@/components/ui/select'
 
 import {
   VirtualScreenStage,
@@ -401,13 +402,13 @@ export function GlobalVirtualScreenPip() {
           </span>
           {!isNarrowPip && (
             !isPhone && displays.length > 1 ? (
-              <select
+              <Select
                 aria-label="切换远端显示器"
-                data-select-variant="compact"
-                data-select-surface="dark"
+                variant="compact"
+                surface="dark"
                 value={state.display}
                 onChange={(e) => setVirtualScreenTarget({ display: e.target.value })}
-                className="h-5 max-w-[104px] shrink-0 rounded border border-zinc-700 bg-zinc-800 px-1.5 font-mono text-[10px] text-zinc-200 outline-none"
+                className="h-5 max-w-[104px] shrink-0 rounded border-zinc-700 bg-zinc-800 px-1.5 font-mono text-[10px] text-zinc-200 dark:bg-zinc-800"
               >
                 <option value="auto">主屏</option>
                 {displays.map((d, idx) => (
@@ -415,7 +416,7 @@ export function GlobalVirtualScreenPip() {
                     {d.is_virtual ? `虚拟${idx + 1}` : d.primary ? '主屏' : d.name.replace(/^\\\\\.\\/, '')}
                   </option>
                 ))}
-              </select>
+              </Select>
             ) : (
               <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
                 {targetLabel}
@@ -600,13 +601,13 @@ export function GlobalVirtualScreenPip() {
               </button>
             ))}
             {virtualSessions.length > 0 && (
-              <select
+              <Select
                 aria-label="切换手机虚拟屏"
-                data-select-variant="compact"
-                data-select-surface="dark"
+                variant="compact"
+                surface="dark"
                 value={state.displayId}
                 onChange={(e) => setVirtualScreenTarget({ displayId: Number(e.target.value) })}
-                className="ml-auto h-5.5 max-w-[128px] truncate rounded border border-zinc-700 bg-zinc-800 px-1.5 text-[10.5px] text-zinc-200 outline-none"
+                className="ml-auto h-5.5 max-w-[128px] rounded border-zinc-700 bg-zinc-800 px-1.5 text-[10.5px] text-zinc-200 dark:bg-zinc-800"
               >
                 <option value={0}>主屏</option>
                 {virtualSessions.map((s) => (
@@ -614,7 +615,7 @@ export function GlobalVirtualScreenPip() {
                     {s.label} #{s.displayId}
                   </option>
                 ))}
-              </select>
+              </Select>
             )}
           </>
         ) : (

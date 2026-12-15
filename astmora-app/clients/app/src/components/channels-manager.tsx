@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
@@ -612,24 +613,20 @@ export function ChannelsManager() {
           }
           control={
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="企业微信默认智能体"
-                value={wecomBot?.default_agent_id || 'intelligence-hub'}
-                disabled={busyId === 'wecom-aibot-agent' || savingWecom}
-                onChange={(e) => void handleQuickChangeWeComAgent(e.target.value)}
-                className="h-8 max-w-52 rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none disabled:opacity-60"
-              >
-                {agents.length === 0 && (
-                  <option value={wecomBot?.default_agent_id || 'intelligence-hub'}>
-                    {wecomBot?.default_agent_id || 'intelligence-hub'}
-                  </option>
-                )}
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.nickname || a.name || a.id} ({a.id})
-                  </option>
-                ))}
-              </select>
+              <Select aria-label="企业微信默认智能体"
+              value={wecomBot?.default_agent_id || 'intelligence-hub'}
+              disabled={busyId === 'wecom-aibot-agent' || savingWecom}
+              onChange={(e) => void handleQuickChangeWeComAgent(e.target.value)}
+              className="h-8 max-w-52 rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none disabled:opacity-60">{agents.length === 0 && (
+                <option value={wecomBot?.default_agent_id || 'intelligence-hub'}>
+                  {wecomBot?.default_agent_id || 'intelligence-hub'}
+                </option>
+              )}
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.nickname || a.name || a.id} ({a.id})
+                </option>
+              ))}</Select>
               <Button size="sm" variant="outline" onClick={openWeComModal}>
                 <Settings2 size={14} />
                 配置
@@ -1004,30 +1001,22 @@ export function ChannelsManager() {
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <label className="font-medium text-foreground">默认智能体</label>
-                <select
-                  value={formAgentId}
-                  onChange={(e) => setFormAgentId(e.target.value)}
-                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
-                >
-                  {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
-                  {agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.nickname || a.name || a.id} ({a.id})
-                    </option>
-                  ))}
-                </select>
+                <Select value={formAgentId}
+                onChange={(e) => setFormAgentId(e.target.value)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70">{agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.nickname || a.name || a.id} ({a.id})
+                  </option>
+                ))}</Select>
               </div>
 
               <div className="space-y-1.5">
                 <label className="font-medium text-foreground">会话模式</label>
-                <select
-                  value={formSessionMode}
-                  onChange={(e) => setFormSessionMode(e.target.value as SessionMode)}
-                  className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
-                >
-                  <option value="per_peer">按用户独立会话 (per_peer)</option>
-                  <option value="main">共享主会话 (main)</option>
-                </select>
+                <Select value={formSessionMode}
+                onChange={(e) => setFormSessionMode(e.target.value as SessionMode)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"><option value="per_peer">按用户独立会话 (per_peer)</option>
+                <option value="main">共享主会话 (main)</option></Select>
               </div>
             </div>
 
@@ -1330,18 +1319,14 @@ export function ChannelsManager() {
           <div className="space-y-3 text-xs">
             <div className="space-y-1">
               <label className="font-medium text-foreground">适用通道</label>
-              <select
-                value={bindChannelId}
-                onChange={(e) => setBindChannelId(e.target.value)}
-                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
-              >
-                <option value="*">全部通道 (*)</option>
-                {channels.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    {ch.name} ({ch.id})
-                  </option>
-                ))}
-              </select>
+              <Select value={bindChannelId}
+              onChange={(e) => setBindChannelId(e.target.value)}
+              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"><option value="*">全部通道 (*)</option>
+              {channels.map((ch) => (
+                <option key={ch.id} value={ch.id}>
+                  {ch.name} ({ch.id})
+                </option>
+              ))}</Select>
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">外部用户 ID</label>
@@ -1353,18 +1338,14 @@ export function ChannelsManager() {
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">目标智能体</label>
-              <select
-                value={bindAgentId}
-                onChange={(e) => setBindAgentId(e.target.value)}
-                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
-              >
-                {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.nickname || a.name || a.id} ({a.id})
-                  </option>
-                ))}
-              </select>
+              <Select value={bindAgentId}
+              onChange={(e) => setBindAgentId(e.target.value)}
+              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70">{agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.nickname || a.name || a.id} ({a.id})
+                </option>
+              ))}</Select>
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">备注别名（可选）</label>
@@ -1415,18 +1396,14 @@ export function ChannelsManager() {
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">默认智能体</label>
-              <select
-                value={wecomAgentId}
-                onChange={(e) => setWecomAgentId(e.target.value)}
-                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
-              >
-                {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.nickname || a.name || a.id} ({a.id})
-                  </option>
-                ))}
-              </select>
+              <Select value={wecomAgentId}
+              onChange={(e) => setWecomAgentId(e.target.value)}
+              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70">{agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.nickname || a.name || a.id} ({a.id})
+                </option>
+              ))}</Select>
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">欢迎语（可选）</label>

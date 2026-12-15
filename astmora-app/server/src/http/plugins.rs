@@ -15,15 +15,20 @@ use axum::{
     },
     Json,
 };
+use chrono::Utc;
 use futures::{stream::Stream, SinkExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
 
+use crate::domain::validate_id;
 use crate::mesh::MeshManager;
 use crate::plugins::{
-    AddMarketSourceRequest, InstallMarketItemRequest, PluginDataError, PluginDataStore,
-    PluginNetFetchRequest, PluginRegistry, PluginRpcRequest, PluginUpsertCredentialRequest,
+    merge_plugin_data_files, AddMarketSourceRequest, ConfigurePeerSyncRequest,
+    CredentialSyncExchangeRequest, CredentialSyncExchangeResponse, InstallMarketItemRequest,
+    KvSyncExchangeRequest, KvSyncExchangeResponse, PluginDataError, PluginDataFilesSyncRequest,
+    PluginDataFilesSyncResponse, PluginDataStore, PluginNetFetchRequest, PluginRegistry,
+    PluginRpcRequest, PluginUpsertCredentialRequest, SyncNativeModuleRequest,
     UpdatePluginConfigRequest, UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
@@ -291,11 +296,38 @@ pub struct PluginUiBundleQuery {
     pub entry: Option<String>,
 }
 
+fn if_none_match_matches(headers: &HeaderMap, sha256: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let target = sha256.trim();
+    if target.is_empty() {
+        return false;
+    }
+    raw.split(',').any(|part| {
+        let token = part.trim();
+        if token == "*" {
+            return true;
+        }
+        let stripped = token
+            .strip_prefix("W/")
+            .or_else(|| token.strip_prefix("w/"))
+            .unwrap_or(token)
+            .trim()
+            .trim_matches('"');
+        stripped.eq_ignore_ascii_case(target)
+    })
+}
+
 pub async fn get_plugin_ui_bundle(
     Extension(registry): Extension<PluginRegistry>,
     Path(id): Path<String>,
     Query(query): Query<PluginUiBundleQuery>,
-) -> Result<Json<Value>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     registry
         .get_record(&id, false)
         .await
@@ -310,13 +342,147 @@ pub async fn get_plugin_ui_bundle(
             };
             ApiError::new(code, e)
         })?;
-    Ok(Json(json!({
+    let etag_val = format!("\"{}\"", bundled.sha256);
+    if if_none_match_matches(&headers, &bundled.sha256) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+            resp.headers_mut().insert(header::ETAG, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("x-astmora-device-token"),
+        );
+        return Ok(resp);
+    }
+    let mut resp = Json(json!({
         "ok": true,
         "plugin_id": bundled.plugin_id,
         "entry": bundled.entry,
         "html": bundled.html,
         "sha256": bundled.sha256,
         "bridge_scopes": bundled.bridge_scopes,
+    }))
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("x-astmora-device-token"),
+    );
+    Ok(resp)
+}
+
+pub async fn get_plugin_ui_module(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    Query(query): Query<PluginUiBundleQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    registry
+        .get_record(&id, false)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let module = registry
+        .bundle_ui_module_for_entry(&id, query.entry.as_deref())
+        .map_err(|e| {
+            let code = if e.contains("未提供")
+                || e.contains("未找到")
+                || e.contains("缺少")
+                || e.contains("未声明")
+            {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(code, e)
+        })?;
+    let etag_val = format!("\"{}\"", module.sha256);
+    if if_none_match_matches(&headers, &module.sha256) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+            resp.headers_mut().insert(header::ETAG, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("x-astmora-device-token"),
+        );
+        return Ok(resp);
+    }
+    let mut resp = Json(json!({
+        "ok": true,
+        "plugin_id": module.plugin_id,
+        "version": module.version,
+        "entry": module.entry,
+        "code": module.code,
+        "css": module.css,
+        "sha256": module.sha256,
+        "bridge_scopes": module.bridge_scopes,
+    }))
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("x-astmora-device-token"),
+    );
+    Ok(resp)
+}
+
+pub async fn sync_local_native_module(
+    Extension(registry): Extension<PluginRegistry>,
+    Json(body): Json<SyncNativeModuleRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let stored = registry
+        .sync_local_native_module(body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "plugin_id": stored.plugin_id,
+        "version": stored.version,
+        "entry": stored.entry,
+        "sha256": stored.sha256,
+    })))
+}
+
+pub async fn get_local_native_module(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    Query(query): Query<PluginUiBundleQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(module) = registry
+        .get_local_native_module(&id, query.entry.as_deref())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?
+    else {
+        // Return 200 `{ installed: false }` on cache miss to avoid noisy 404 console errors
+        // during cold P2P client auto-sync.
+        return Ok(Json(json!({
+            "ok": true,
+            "installed": false,
+            "plugin_id": id,
+        })));
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "installed": true,
+        "plugin_id": module.plugin_id,
+        "version": module.version,
+        "entry": module.entry,
+        "code": module.code,
+        "css": module.css,
+        "sha256": module.sha256,
+        "bridge_scopes": module.bridge_scopes,
     })))
 }
 
@@ -430,6 +596,7 @@ pub async fn put_plugin_data(
                     "action": "put",
                 }),
             );
+            registry.notify_local_data_changed();
             Json(json!({
                 "ok": true,
                 "entry": entry,
@@ -459,6 +626,7 @@ pub async fn delete_plugin_data(
                         "action": "delete",
                     }),
                 );
+                registry.notify_local_data_changed();
             }
             Json(json!({
                 "ok": true,
@@ -822,6 +990,63 @@ pub async fn proxy_plugin_net_fetch(
 }
 
 const MAX_PLUGIN_APP_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PLUGIN_APP_HTML_SHIM_BYTES: usize = 4 * 1024 * 1024;
+
+fn strip_device_token_from_query(query: Option<&str>) -> String {
+    let Some(q) = query else {
+        return String::new();
+    };
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let key = pair.split('=').next().unwrap_or("");
+            key != "device_token"
+        })
+        .collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", kept.join("&"))
+    }
+}
+
+fn build_plugin_app_proxy_shim(prefix: &str) -> String {
+    let prefix_json = serde_json::to_string(prefix)
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace("</", "<\\/");
+    format!(
+        r#"<script data-astmora-proxy-shim="1">(function(){{var P={prefix_json};window.__ASTMORA_PLUGIN_PROXY_PREFIX__=P;var tok="";try{{var sp=new URLSearchParams(window.location.search);tok=sp.get("device_token")||sp.get("token")||"";}}catch(_){{}}function rw(u){{if(typeof u!=="string"||!u)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"){{if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return u;return P+u;}}try{{var p=new URL(u,window.location.href);if(p.origin===window.location.origin){{var pn=p.pathname||"/";if(pn!==P&&pn.indexOf(P+"/")!==0){{p.pathname=P+(pn.charAt(0)==="/"?pn:"/"+pn);return p.toString();}}}}}}catch(_){{}}return u;}}function isOwn(u){{try{{var p=new URL(u,window.location.href);if(p.origin!==window.location.origin)return false;var pn=p.pathname||"";return pn===P||pn.indexOf(P+"/")===0;}}catch(_){{return false;}}}}function addTok(u){{if(!tok||!isOwn(u))return u;try{{var p=new URL(u,window.location.href);if(!p.searchParams.has("device_token"))p.searchParams.set("device_token",tok);return p.toString();}}catch(_){{return u;}}}}if(typeof window.fetch==="function"){{var of=window.fetch.bind(window);window.fetch=function(input,init){{var s=null;if(typeof input==="string"){{s=rw(input);input=s;}}else if(typeof URL!=="undefined"&&input instanceof URL){{s=rw(input.toString());input=s;}}else if(typeof Request!=="undefined"&&input instanceof Request){{s=rw(input.url);if(s!==input.url)input=new Request(s,input);}}if(tok&&s&&isOwn(s)){{var ni=init?Object.assign({{}},init):{{}};var h=new Headers(ni.headers||(typeof Request!=="undefined"&&input instanceof Request?input.headers:undefined));if(!h.has("x-astmora-device-token"))h.set("x-astmora-device-token",tok);ni.headers=h;return of(input,ni);}}return of(input,init);}};}}if(typeof XMLHttpRequest!=="undefined"&&XMLHttpRequest.prototype){{var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){{var r=typeof u==="string"?rw(u):u;this.__astmoraNeedTok=Boolean(tok&&typeof r==="string"&&isOwn(r));var a=Array.prototype.slice.call(arguments);a[1]=r;return oo.apply(this,a);}};XMLHttpRequest.prototype.send=function(){{if(this.__astmoraNeedTok){{try{{this.setRequestHeader("X-Astmora-Device-Token",tok);}}catch(_){{}}this.__astmoraNeedTok=false;}}return os.apply(this,arguments);}};}}if(typeof window.EventSource==="function"){{var OES=window.EventSource;var PES=function(u,c){{var r=addTok(rw(String(u)));return c!==undefined?new OES(r,c):new OES(r);}};PES.prototype=OES.prototype;PES.CONNECTING=OES.CONNECTING;PES.OPEN=OES.OPEN;PES.CLOSED=OES.CLOSED;window.EventSource=PES;}}if(typeof window.WebSocket==="function"){{var OWS=window.WebSocket;var PWS=function(u,pr){{var r=String(u);try{{var p=new URL(r,window.location.href);var wo=(window.location.protocol==="https:"?"wss:":"ws:")+"//"+window.location.host;if(p.origin===wo){{var pn=p.pathname||"/";if(pn!==P&&pn.indexOf(P+"/")!==0)p.pathname=P+(pn.charAt(0)==="/"?pn:"/"+pn);if(tok&&!p.searchParams.has("device_token"))p.searchParams.set("device_token",tok);r=p.toString();}}}}catch(_){{}}return pr!==undefined?new OWS(r,pr):new OWS(r);}};PWS.prototype=OWS.prototype;PWS.CONNECTING=OWS.CONNECTING;PWS.OPEN=OWS.OPEN;PWS.CLOSING=OWS.CLOSING;PWS.CLOSED=OWS.CLOSED;window.WebSocket=PWS;}}}})();</script>"#
+    )
+}
+
+fn inject_plugin_app_proxy_shim(html: &str, prefix: &str) -> String {
+    if html.contains("data-astmora-proxy-shim=\"1\"") {
+        return html.to_owned();
+    }
+    let shim = build_plugin_app_proxy_shim(prefix);
+    let lower = html.to_ascii_lowercase();
+    if let Some(head_start) = lower.find("<head") {
+        if let Some(rel_end) = lower[head_start..].find('>') {
+            let insert_at = head_start + rel_end + 1;
+            let mut out = String::with_capacity(html.len() + shim.len());
+            out.push_str(&html[..insert_at]);
+            out.push_str(&shim);
+            out.push_str(&html[insert_at..]);
+            return out;
+        }
+    }
+    if let Some(script_pos) = lower.find("<script") {
+        let mut out = String::with_capacity(html.len() + shim.len());
+        out.push_str(&html[..script_pos]);
+        out.push_str(&shim);
+        out.push_str(&html[script_pos..]);
+        return out;
+    }
+    format!("{shim}{html}")
+}
 
 fn plugin_app_proxy_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -991,10 +1216,7 @@ async fn proxy_plugin_app_inner(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "非法插件路径"));
     }
 
-    let query_suffix = match &orig_query {
-        Some(q) if !q.is_empty() => format!("?{q}"),
-        _ => String::new(),
-    };
+    let query_suffix = strip_device_token_from_query(orig_query.as_deref());
     let upstream_http_url = format!(
         "{}/{}{}",
         base_url.trim_end_matches('/'),
@@ -1025,7 +1247,11 @@ async fn proxy_plugin_app_inner(
     let mut builder = plugin_app_proxy_client().request(method, &upstream_http_url);
     for (k, v) in in_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_header(&lower) || lower == "x-astmora-device-token" || lower == "cookie" {
+        if is_hop_by_hop_header(&lower)
+            || lower == "x-astmora-device-token"
+            || lower == "cookie"
+            || lower == "accept-encoding"
+        {
             continue;
         }
         if let Ok(val) = v.to_str() {
@@ -1046,15 +1272,49 @@ async fn proxy_plugin_app_inner(
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
     let up_headers = upstream.headers().clone();
-    let byte_stream = futures::StreamExt::map(upstream.bytes_stream(), |chunk| {
-        chunk.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-    });
-    let mut resp = Response::new(Body::from_stream(byte_stream));
+    let is_plain_html = status.is_success()
+        && up_headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        && up_headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|enc| enc.trim().is_empty() || enc.eq_ignore_ascii_case("identity"))
+        && upstream
+            .content_length()
+            .is_none_or(|len| len <= MAX_PLUGIN_APP_HTML_SHIM_BYTES as u64);
+
+    let mut resp = if is_plain_html {
+        let raw_bytes = upstream.bytes().await.map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("读取插件 `{id}` HTML 响应失败: {e}"),
+            )
+        })?;
+        if raw_bytes.len() <= MAX_PLUGIN_APP_HTML_SHIM_BYTES {
+            if let Ok(html) = std::str::from_utf8(&raw_bytes) {
+                let rewritten = inject_plugin_app_proxy_shim(html, &prefix);
+                Response::new(Body::from(rewritten))
+            } else {
+                Response::new(Body::from(raw_bytes))
+            }
+        } else {
+            Response::new(Body::from(raw_bytes))
+        }
+    } else {
+        let byte_stream = futures::StreamExt::map(upstream.bytes_stream(), |chunk| {
+            chunk.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+        Response::new(Body::from_stream(byte_stream))
+    };
     *resp.status_mut() = status;
 
     for (k, v) in up_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
-        if is_stripped_plugin_app_resp_header(&lower) {
+        if is_stripped_plugin_app_resp_header(&lower)
+            || (is_plain_html && matches!(lower.as_str(), "content-length" | "etag"))
+        {
             continue;
         }
         if lower == "location" {
@@ -1099,4 +1359,157 @@ pub async fn proxy_plugin_app(
     req: Request,
 ) -> Result<Response, ApiError> {
     proxy_plugin_app_inner(registry, id, Some(rest), req).await
+}
+
+// --- P2P Local-First Plugin Pack & Bidirectional Data Sync Routes ---
+
+pub async fn get_plugin_sync_catalog(
+    Extension(registry): Extension<PluginRegistry>,
+    Extension(store): Extension<PluginDataStore>,
+) -> Json<Value> {
+    let catalog = registry.build_sync_catalog(&store);
+    Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({ "ok": true })))
+}
+
+pub async fn get_plugin_pack(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let bundle = registry.export_plugin_pack(&id).map_err(|e| {
+        let code = if e.contains("未找到") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError::new(code, e)
+    })?;
+    let etag_val = format!("\"{}\"", bundle.tree_sha256);
+    if if_none_match_matches(&headers, &bundle.tree_sha256) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+            resp.headers_mut().insert(header::ETAG, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Ok(resp);
+    }
+    let mut resp = Json(bundle).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(resp)
+}
+
+pub async fn sync_plugin_kv(
+    Extension(registry): Extension<PluginRegistry>,
+    Extension(store): Extension<PluginDataStore>,
+    Json(body): Json<KvSyncExchangeRequest>,
+) -> Response {
+    match store.merge_sync_entries(&body.entries) {
+        Ok((merged, touched_plugins)) => {
+            for pid in touched_plugins {
+                registry.event_bus().publish(
+                    "plugin.data_changed",
+                    &pid,
+                    json!({ "action": "sync" }),
+                );
+            }
+            match store.export_sync_entries(body.since.as_deref()) {
+                Ok(entries) => Json(KvSyncExchangeResponse {
+                    ok: true,
+                    server_time: Utc::now().to_rfc3339(),
+                    merged,
+                    entries,
+                })
+                .into_response(),
+                Err(err) => map_data_error(err),
+            }
+        }
+        Err(err) => map_data_error(err),
+    }
+}
+
+pub async fn sync_plugin_credentials(
+    Extension(registry): Extension<PluginRegistry>,
+    Json(body): Json<CredentialSyncExchangeRequest>,
+) -> Result<Json<CredentialSyncExchangeResponse>, ApiError> {
+    let merged = registry
+        .credentials()
+        .merge_sync_records(&body.records)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("合并凭证同步数据失败: {e}")))?;
+    if merged.applied > 0 || merged.deleted > 0 {
+        registry.event_bus().publish(
+            "plugin.credentials_changed",
+            "system",
+            json!({
+                "action": "sync",
+                "applied": merged.applied,
+                "deleted": merged.deleted,
+            }),
+        );
+    }
+    let records = registry
+        .credentials()
+        .export_sync_records(body.since.as_deref())
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("导出凭证同步数据失败: {e}")))?;
+    Ok(Json(CredentialSyncExchangeResponse {
+        ok: true,
+        server_time: Utc::now().to_rfc3339(),
+        merged,
+        records,
+    }))
+}
+
+pub async fn sync_plugin_data_files(
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    Json(body): Json<PluginDataFilesSyncRequest>,
+) -> Result<Json<PluginDataFilesSyncResponse>, ApiError> {
+    validate_id(&id).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效插件 ID: {e}")))?;
+    let data_dir = registry.plugin_data_dir(&id);
+    let (applied, files) = merge_plugin_data_files(&data_dir, &body.files)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    if applied > 0 {
+        registry.event_bus().publish(
+            "plugin.data_changed",
+            &id,
+            json!({ "action": "files_sync", "applied": applied }),
+        );
+    }
+    Ok(Json(PluginDataFilesSyncResponse {
+        ok: true,
+        plugin_id: id,
+        applied,
+        files,
+    }))
+}
+
+pub async fn configure_plugin_peer_sync(
+    Extension(registry): Extension<PluginRegistry>,
+    Extension(store): Extension<PluginDataStore>,
+    Json(body): Json<ConfigurePeerSyncRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let status = registry
+        .sync_coordinator()
+        .configure_peer(registry.clone(), store, body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "status": status,
+    })))
+}
+
+pub async fn get_plugin_peer_sync_status(
+    Extension(registry): Extension<PluginRegistry>,
+) -> Json<Value> {
+    let status = registry.sync_coordinator().status().await;
+    Json(json!({
+        "ok": true,
+        "status": status,
+    }))
 }

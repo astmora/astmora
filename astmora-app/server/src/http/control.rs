@@ -3,16 +3,19 @@
 //! Powered directly by `astmora-control` + `astmora-mesh` (`/astmora/control/1`).
 
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
     convert::Infallible,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 use astmora_control::{
-    recv_stream_packet, send_stream_command, ControlRpcRequest, ControlStreamPacket,
-    ControlStreamStart,
+    recv_raw_stream_packet, send_stream_command, ControlRpcRequest, ControlStreamStart,
+    RawControlStreamPacket, VIDEO_FLAG_KEYFRAME, WS_BIN_H264_MAGIC,
 };
 use axum::{
     body::Bytes,
@@ -959,7 +962,153 @@ fn build_stream_start(q: &ControlStreamQuery) -> ControlStreamStart {
         target_scale_percent,
         audio: q.audio.unwrap_or(false),
         hide_cursor: q.hide_cursor.unwrap_or(false),
+        pacing_ack: true,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsQueueTrySendError {
+    Full,
+    Closed,
+}
+
+struct FrameQueueState<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+}
+
+struct FrameQueueShared<T> {
+    state: StdMutex<FrameQueueState<T>>,
+    notify: Notify,
+}
+
+struct FrameQueueTxInner<T>(Arc<FrameQueueShared<T>>);
+
+impl<T> Drop for FrameQueueTxInner<T> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.state.lock() {
+            guard.closed = true;
+        }
+        self.0.notify.notify_waiters();
+    }
+}
+
+#[derive(Clone)]
+struct FrameQueueTx<T> {
+    inner: Arc<FrameQueueTxInner<T>>,
+    max_delta_depth: usize,
+}
+
+impl<T> FrameQueueTx<T> {
+    fn send_idr(&self, item: T) -> Result<(), ()> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(());
+        }
+        guard.queue.clear();
+        guard.queue.push_back(item);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    fn try_send_delta(&self, item: T) -> Result<(), WsQueueTrySendError> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(WsQueueTrySendError::Closed);
+        }
+        if guard.queue.len() >= self.max_delta_depth {
+            return Err(WsQueueTrySendError::Full);
+        }
+        guard.queue.push_back(item);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    fn send_latest(&self, item: T) -> Result<(), ()> {
+        self.send_idr(item)
+    }
+}
+
+struct FrameQueueRx<T> {
+    shared: Arc<FrameQueueShared<T>>,
+}
+
+impl<T> Drop for FrameQueueRx<T> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.closed = true;
+        }
+        self.shared.notify.notify_waiters();
+    }
+}
+
+impl<T> FrameQueueRx<T> {
+    async fn recv(&mut self) -> Option<T> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = guard.queue.pop_front() {
+                    return Some(item);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+fn frame_queue_channel<T>(max_delta_depth: usize) -> (FrameQueueTx<T>, FrameQueueRx<T>) {
+    let cap = max_delta_depth.max(1);
+    let shared = Arc::new(FrameQueueShared {
+        state: StdMutex::new(FrameQueueState {
+            queue: VecDeque::with_capacity(cap),
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    let tx = FrameQueueTx {
+        inner: Arc::new(FrameQueueTxInner(Arc::clone(&shared))),
+        max_delta_depth: cap,
+    };
+    let rx = FrameQueueRx { shared };
+    (tx, rx)
+}
+
+fn is_ws_h264_keyframe(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == WS_BIN_H264_MAGIC && (bytes[1] & VIDEO_FLAG_KEYFRAME) != 0
+}
+
+fn format_mesh_transport_event(conn: &astmora_mesh::Connection) -> Value {
+    let (path_kind, rtt_opt) = astmora_mesh::observe_connection_path(conn);
+    let path_str = match path_kind {
+        astmora_mesh::PathKind::Direct(_) => "direct",
+        astmora_mesh::PathKind::Relay(_) | astmora_mesh::PathKind::Unknown => "relay",
+    };
+    let mut ev = json!({
+        "type": "transport",
+        "path": path_str,
+    });
+    if let Some(rtt) = rtt_opt {
+        ev["rtt_ms"] = json!(rtt);
+    }
+    ev
 }
 
 #[derive(Clone, Debug)]
@@ -1143,6 +1292,8 @@ pub async fn screen_stream_ws(
                             label,
                             bus_opt,
                             Some(devices_hub),
+                            None,
+                            true,
                         )
                         .await;
                     }
@@ -1152,8 +1303,8 @@ pub async fn screen_stream_ws(
                 }
                 host_task.abort();
             } else {
-                match mesh.open_control_stream(&raw_id, start).await {
-                    Ok(stream) => {
+                match mesh.open_control_stream_with_conn(&raw_id, start).await {
+                    Ok((stream, conn)) => {
                         let (send, recv) = stream.into_split();
                         bridge_ws_and_control_stream(
                             socket,
@@ -1162,6 +1313,8 @@ pub async fn screen_stream_ws(
                             label,
                             bus_opt,
                             Some(devices_hub),
+                            Some(conn),
+                            false,
                         )
                         .await;
                     }
@@ -1194,6 +1347,7 @@ async fn send_ws_fatal_error(mut socket: WebSocket, message: String) {
     let _ = socket.close().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bridge_ws_and_control_stream<W, R>(
     socket: WebSocket,
     mut ctrl_send: W,
@@ -1201,72 +1355,125 @@ async fn bridge_ws_and_control_stream<W, R>(
     label: DeviceStreamLabel,
     bus: Option<AttentionBus>,
     devices: Option<DeviceHub>,
+    mesh_conn: Option<astmora_mesh::Connection>,
+    is_local: bool,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + Unpin + Send + 'static,
 {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    // Keep bounded 4-frame video channel (~66ms at 60fps) so live interaction never builds
-    // bufferbloat lag while text & audio control frames stay strictly prioritized.
+    // Bounded 3-slot IDR-flushing video queue + coalesced hover-move + receiver ACK feedback so
+    // normal 2-3 packet QUIC bursts never drop P-frames while interactive clicks stay zero-backlog.
     let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
     let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(24);
-    let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
+    let (video_tx, mut video_rx) = frame_queue_channel::<(Message, Option<u64>)>(3);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(64);
+    let latest_hover_move: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
+    let hover_notify = Arc::new(tokio::sync::Notify::new());
 
+    let latest_ack_pts = Arc::new(AtomicU64::new(0));
+    let ack_notify = Arc::new(Notify::new());
     let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
     let (cmd_closed_tx, mut cmd_closed_rx) = tokio::sync::oneshot::channel::<()>();
     let (ctrl_closed_tx, mut ctrl_closed_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let writer_task = tokio::spawn(async move {
-        let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
-        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ping_ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                maybe_text = text_rx.recv() => {
-                    let Some(msg) = maybe_text else { break };
-                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) | Err(_) => break,
+    let writer_task = {
+        let latest_ack_pts = Arc::clone(&latest_ack_pts);
+        let ack_notify = Arc::clone(&ack_notify);
+        tokio::spawn(async move {
+            let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_text = text_rx.recv() => {
+                        let Some(msg) = maybe_text else { break };
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
-                }
-                maybe_audio = audio_rx.recv() => {
-                    let Some(msg) = maybe_audio else { break };
-                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) | Err(_) => break,
+                    maybe_audio = audio_rx.recv() => {
+                        let Some(msg) = maybe_audio else { break };
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
-                }
-                maybe_video = video_rx.recv() => {
-                    let Some(msg) = maybe_video else { break };
-                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) | Err(_) => break,
+                    maybe_video = video_rx.recv() => {
+                        let Some((msg, maybe_pts)) = maybe_video else { break };
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await {
+                            Ok(Ok(())) => {
+                                if let Some(pts_us) = maybe_pts {
+                                    if pts_us > 0 {
+                                        latest_ack_pts.store(pts_us, Ordering::Release);
+                                        ack_notify.notify_one();
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
-                }
-                _ = ping_ticker.tick() => {
-                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) | Err(_) => break,
+                    _ = ping_ticker.tick() => {
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
                 }
             }
-        }
-        let _ = writer_closed_tx.send(());
-    });
+            let _ = writer_closed_tx.send(());
+        })
+    };
 
-    // Dedicated writer task owns `ctrl_send` exclusively.
-    let cmd_writer_task = tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            if send_stream_command(&mut ctrl_send, &cmd).await.is_err() {
-                break;
+    // Dedicated writer task owns `ctrl_send` exclusively: discrete commands > coalesced hover move > ACKs.
+    let cmd_writer_task = {
+        let latest_ack_pts = Arc::clone(&latest_ack_pts);
+        let ack_notify = Arc::clone(&ack_notify);
+        let latest_hover_move = Arc::clone(&latest_hover_move);
+        let hover_notify = Arc::clone(&hover_notify);
+        tokio::spawn(async move {
+            let mut last_acked_pts = 0u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break };
+                        if send_stream_command(&mut ctrl_send, &cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = hover_notify.notified() => {
+                        let mv = latest_hover_move.lock().ok().and_then(|mut slot| slot.take());
+                        if let Some(cmd) = mv {
+                            if send_stream_command(&mut ctrl_send, &cmd).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ = ack_notify.notified() => {
+                        let pts = latest_ack_pts.load(Ordering::Acquire);
+                        if pts > last_acked_pts && cmd_rx.is_empty() {
+                            last_acked_pts = pts;
+                            if send_stream_command(
+                                &mut ctrl_send,
+                                &json!({ "type": "ack", "pts_us": pts }),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-        }
-        let _ = cmd_closed_tx.send(());
-    });
+            let _ = cmd_closed_tx.send(());
+        })
+    };
 
-    // Dedicated reader task owns `ctrl_recv` exclusively so `recv_stream_packet` (which calls
+    // Dedicated reader task owns `ctrl_recv` exclusively so `recv_raw_stream_packet` (which calls
     // non-cancel-safe `read_exact`) is NEVER cancelled mid-frame by browser WebSocket traffic.
     let ctrl_reader_task = {
         let text_tx = text_tx.clone();
@@ -1276,9 +1483,9 @@ async fn bridge_ws_and_control_stream<W, R>(
         let label = label.clone();
         tokio::spawn(async move {
             let mut need_keyframe_recovery = false;
-            while let Ok(pkt) = recv_stream_packet(&mut ctrl_recv).await {
+            while let Ok(pkt) = recv_raw_stream_packet(&mut ctrl_recv).await {
                 match pkt {
-                    ControlStreamPacket::Meta(meta) => {
+                    RawControlStreamPacket::Meta(meta) => {
                         let meta_msg = json!({
                             "type": "meta",
                             "assetId": label.id,
@@ -1311,43 +1518,45 @@ async fn bridge_ws_and_control_stream<W, R>(
                             let _ = text_tx.try_send(Message::Text(ctrl_msg.to_string().into()));
                         }
                     }
-                    ControlStreamPacket::Video(frame) => {
+                    RawControlStreamPacket::VideoRaw {
+                        keyframe,
+                        pts_us,
+                        ws_packet,
+                    } => {
                         // If a previous P-frame was dropped due to WS backpressure, drop further
                         // P-frames until the requested IDR arrives so WebCodecs/MSE never glitches.
-                        if need_keyframe_recovery && !frame.keyframe {
+                        if need_keyframe_recovery && !keyframe {
                             continue;
                         }
-                        let raw = frame.encode_ws_packet();
-                        if frame.keyframe {
-                            if video_tx.send(Message::Binary(raw.into())).await.is_err() {
+                        let msg = Message::Binary(ws_packet.into());
+                        if keyframe {
+                            if video_tx.send_idr((msg, Some(pts_us))).is_err() {
                                 break;
                             }
                             need_keyframe_recovery = false;
                         } else {
-                            match video_tx.try_send(Message::Binary(raw.into())) {
+                            match video_tx.try_send_delta((msg, Some(pts_us))) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                Err(WsQueueTrySendError::Full) => {
                                     need_keyframe_recovery = true;
                                     let _ = cmd_tx.try_send(json!({ "type": "keyframe" }));
                                 }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                Err(WsQueueTrySendError::Closed) => break,
                             }
                         }
                     }
-                    ControlStreamPacket::Image(img) => {
-                        match video_tx.try_send(Message::Binary(img.data.into())) {
+                    RawControlStreamPacket::Image(img) => {
+                        if video_tx.send_latest((Message::Binary(img.data.into()), None)).is_err() {
+                            break;
+                        }
+                    }
+                    RawControlStreamPacket::AudioRaw(ws_packet) => {
+                        match audio_tx.try_send(Message::Binary(ws_packet.into())) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
-                    ControlStreamPacket::Audio(audio) => {
-                        let raw = audio.encode_ws_packet();
-                        match audio_tx.try_send(Message::Binary(raw.into())) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                    ControlStreamPacket::Event(ev) => {
+                    RawControlStreamPacket::Event(ev) => {
                         if text_tx
                             .send(Message::Text(ev.to_string().into()))
                             .await
@@ -1361,6 +1570,24 @@ async fn bridge_ws_and_control_stream<W, R>(
             let _ = ctrl_closed_tx.send(());
         })
     };
+
+    if is_local {
+        let _ = text_tx.try_send(Message::Text(
+            json!({
+                "type": "transport",
+                "path": "local",
+                "rtt_ms": 0,
+            })
+            .to_string()
+            .into(),
+        ));
+    } else if let Some(ref conn) = mesh_conn {
+        let ev = format_mesh_transport_event(conn);
+        let _ = text_tx.try_send(Message::Text(ev.to_string().into()));
+    }
+    let mut transport_ticker = tokio::time::interval(Duration::from_secs(2));
+    transport_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    transport_ticker.tick().await;
 
     // Push initial unified takeover state so Mesh phones & remote desktops immediately render
     // the live Human/Agent takeover pill and stay synced with DeviceTakeoverArbiter.
@@ -1383,6 +1610,12 @@ async fn bridge_ws_and_control_stream<W, R>(
             _ = &mut writer_closed_rx => break,
             _ = &mut cmd_closed_rx => break,
             _ = &mut ctrl_closed_rx => break,
+            _ = transport_ticker.tick(), if mesh_conn.is_some() => {
+                if let Some(ref conn) = mesh_conn {
+                    let ev = format_mesh_transport_event(conn);
+                    let _ = text_tx.try_send(Message::Text(ev.to_string().into()));
+                }
+            }
             Ok(snap) = takeover_rx.recv() => {
                 if snap.device_id == label.id {
                     let _ = text_tx.try_send(Message::Text(
@@ -1473,8 +1706,34 @@ async fn bridge_ws_and_control_stream<W, R>(
                                     }
                                 }
                             }
-                            if cmd_tx.try_send(cmd).is_err() && cmd_tx.is_closed() {
-                                break;
+                            let is_input_msg =
+                                cmd.get("type").and_then(Value::as_str) == Some("input");
+                            let is_hover_move = is_input_msg
+                                && cmd
+                                    .get("payload")
+                                    .is_some_and(|p| {
+                                        p.get("kind")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("mouse")
+                                            .eq_ignore_ascii_case("mouse")
+                                            && p.get("action")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|a| a.eq_ignore_ascii_case("move"))
+                                    });
+                            if is_hover_move {
+                                if let Ok(mut slot) = latest_hover_move.lock() {
+                                    *slot = Some(cmd);
+                                }
+                                hover_notify.notify_one();
+                            } else {
+                                if is_input_msg {
+                                    if let Ok(mut slot) = latest_hover_move.lock() {
+                                        *slot = None;
+                                    }
+                                }
+                                if cmd_tx.try_send(cmd).is_err() && cmd_tx.is_closed() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1647,7 +1906,7 @@ async fn push_mobile_virtual_sessions(
 }
 
 struct MobileUplinkHandle {
-    video_rx: mpsc::Receiver<Bytes>,
+    video_rx: FrameQueueRx<Bytes>,
     meta_rx: mpsc::Receiver<Value>,
     cmd_tx: mpsc::Sender<String>,
 }
@@ -1685,10 +1944,11 @@ pub async fn mobile_uplink_ws(
     Ok(ws
         .on_upgrade(move |socket| async move {
             let (mut ws_tx, mut ws_rx) = socket.split();
-            let (video_tx, video_rx) = mpsc::channel::<Bytes>(4);
+            // Depth-4 IDR-flushing uplink queue absorbs normal WiFi TCP bursts without dropping
+            // P-frames or triggering IDR storms while IDR still flushes stale frames immediately.
+            let (video_tx, video_rx) = frame_queue_channel::<Bytes>(4);
             let (meta_tx, meta_rx) = mpsc::channel::<Value>(16);
             let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
-
             if ready_tx
                 .send(MobileUplinkHandle {
                     video_rx,
@@ -1732,6 +1992,8 @@ pub async fn mobile_uplink_ws(
                 let _ = writer_closed_tx.send(());
             });
 
+            let mut need_keyframe_recovery = false;
+            let mut last_kf_req = Instant::now() - Duration::from_secs(5);
             loop {
                 tokio::select! {
                     biased;
@@ -1739,13 +2001,27 @@ pub async fn mobile_uplink_ws(
                     maybe_msg = ws_rx.next() => {
                         match maybe_msg {
                             Some(Ok(Message::Binary(bytes))) => {
-                                match video_tx.try_send(bytes) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        // Backpressure: drop stale P-frame and request fresh IDR immediately.
-                                        let _ = internal_cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                                let is_idr = is_ws_h264_keyframe(&bytes);
+                                if need_keyframe_recovery && !is_idr {
+                                    continue;
+                                }
+                                if is_idr {
+                                    if video_tx.send_idr(bytes).is_err() {
+                                        break;
                                     }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    need_keyframe_recovery = false;
+                                } else {
+                                    match video_tx.try_send_delta(bytes) {
+                                        Ok(()) => {}
+                                        Err(WsQueueTrySendError::Full) => {
+                                            need_keyframe_recovery = true;
+                                            if last_kf_req.elapsed() >= Duration::from_millis(400) {
+                                                last_kf_req = Instant::now();
+                                                let _ = internal_cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                                            }
+                                        }
+                                        Err(WsQueueTrySendError::Closed) => break,
+                                    }
                                 }
                             }
                             Some(Ok(Message::Text(text))) => {
@@ -1897,9 +2173,10 @@ async fn run_mobile_h264_relay(
     futures::stream::SplitStream<WebSocket>,
 )> {
     let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
-    let (video_tx, mut video_rx) = mpsc::channel::<Message>(4);
+    let (video_tx, mut video_rx) = frame_queue_channel::<Message>(4);
     let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
-
+    let latest_touch_move: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let touch_move_notify = Arc::new(Notify::new());
     let writer_task = tokio::spawn(async move {
         let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1949,6 +2226,11 @@ async fn run_mobile_h264_relay(
 
     let active_did = query.display_id.unwrap_or(0).max(0);
     let exit;
+    let mut need_relay_idr = false;
+    let mut last_relay_kf_req = Instant::now() - Duration::from_secs(5);
+    let _ = text_tx.try_send(Message::Text(
+        json!({ "type": "transport", "path": "local" }).to_string().into(),
+    ));
 
     loop {
         tokio::select! {
@@ -1983,13 +2265,32 @@ async fn run_mobile_h264_relay(
             }
             maybe_meta = handle.meta_rx.recv() => {
                 let Some(val) = maybe_meta else {
-                    // Phone uplink closed unexpectedly: gracefully fall back to JPEG capture loop.
+                    // Phone uplink closed unexpectedly: gracefully fall back to snappy JPEG loop.
                     query.codec = Some("jpeg".to_owned());
+                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
+                    query.quality = Some(query.quality.unwrap_or(65).min(68));
+                    query.fps = Some(query.fps.unwrap_or(15).min(15));
                     exit = MobileH264Exit::SwitchToJpeg(query);
                     break;
                 };
                 if val.get("type").and_then(Value::as_str) == Some("error") {
+                    let err_msg = val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Android H.264 硬件串流启动失败");
+                    tracing::warn!(device_id = %device_id, error = %err_msg, "mobile H.264 uplink reported error; falling back to JPEG");
+                    let _ = text_tx.try_send(Message::Text(
+                        json!({
+                            "type": "notice",
+                            "message": format!("手机 H.264 硬件串流不可用，已回退兼容模式：{err_msg}"),
+                        })
+                        .to_string()
+                        .into(),
+                    ));
                     query.codec = Some("jpeg".to_owned());
+                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
+                    query.quality = Some(query.quality.unwrap_or(65).min(68));
+                    query.fps = Some(query.fps.unwrap_or(15).min(15));
                     exit = MobileH264Exit::SwitchToJpeg(query);
                     break;
                 }
@@ -2022,18 +2323,44 @@ async fn run_mobile_h264_relay(
             maybe_video = handle.video_rx.recv() => {
                 let Some(bytes) = maybe_video else {
                     query.codec = Some("jpeg".to_owned());
+                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
+                    query.quality = Some(query.quality.unwrap_or(65).min(68));
+                    query.fps = Some(query.fps.unwrap_or(15).min(15));
                     exit = MobileH264Exit::SwitchToJpeg(query);
                     break;
                 };
-                match video_tx.try_send(Message::Binary(bytes)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                let is_idr = is_ws_h264_keyframe(&bytes);
+                if need_relay_idr && !is_idr {
+                    continue;
+                }
+                let msg = Message::Binary(bytes);
+                if is_idr {
+                    if video_tx.send_idr(msg).is_err() {
                         exit = MobileH264Exit::Closed;
                         break;
                     }
+                    need_relay_idr = false;
+                } else {
+                    match video_tx.try_send_delta(msg) {
+                        Ok(()) => {}
+                        Err(WsQueueTrySendError::Full) => {
+                            need_relay_idr = true;
+                            if last_relay_kf_req.elapsed() >= Duration::from_millis(400) {
+                                last_relay_kf_req = Instant::now();
+                                let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
+                            }
+                        }
+                        Err(WsQueueTrySendError::Closed) => {
+                            exit = MobileH264Exit::Closed;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = touch_move_notify.notified() => {
+                let mv = latest_touch_move.lock().ok().and_then(|mut s| s.take());
+                if let Some(txt) = mv {
+                    let _ = handle.cmd_tx.try_send(txt);
                 }
             }
             _ = sessions_ticker.tick() => {
@@ -2046,6 +2373,14 @@ async fn run_mobile_h264_relay(
                             continue;
                         };
                         match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "ping" => {
+                                let pong = if let Some(t) = val.get("t") {
+                                    json!({ "type": "pong", "t": t })
+                                } else {
+                                    json!({ "type": "pong" })
+                                };
+                                let _ = text_tx.try_send(Message::Text(pong.to_string().into()));
+                            }
                             "keyframe" | "refresh" => {
                                 let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
                             }
@@ -2131,13 +2466,26 @@ async fn run_mobile_h264_relay(
                                 }
                                 let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
                                 let params = normalize_mobile_input_params(&payload, active_did);
-                                let _ = handle.cmd_tx.try_send(
-                                    json!({
-                                        "type": "input",
-                                        "payload": params,
-                                    })
-                                    .to_string(),
-                                );
+                                let op = params
+                                    .get("operation")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let serialized = json!({
+                                    "type": "input",
+                                    "payload": params,
+                                })
+                                .to_string();
+                                if op.eq_ignore_ascii_case("touch_move") {
+                                    if let Ok(mut slot) = latest_touch_move.lock() {
+                                        *slot = Some(serialized);
+                                    }
+                                    touch_move_notify.notify_one();
+                                } else {
+                                    if let Ok(mut slot) = latest_touch_move.lock() {
+                                        *slot = None;
+                                    }
+                                    let _ = handle.cmd_tx.try_send(serialized);
+                                }
                             }
                             "audio" => {
                                 let enabled = val
@@ -2904,10 +3252,20 @@ pub async fn control_session_stream_ws(
 
     Ok(ws
         .on_upgrade(move |socket| async move {
-            match mesh.open_control_stream_by_session(&session_id, start).await {
-                Ok(stream) => {
+            match mesh.open_control_stream_by_session_with_conn(&session_id, start).await {
+                Ok((stream, conn)) => {
                     let (send, recv) = stream.into_split();
-                    bridge_ws_and_control_stream(socket, send, recv, label, None, None).await;
+                    bridge_ws_and_control_stream(
+                        socket,
+                        send,
+                        recv,
+                        label,
+                        None,
+                        None,
+                        Some(conn),
+                        false,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     send_ws_fatal_error(socket, err).await;
@@ -3080,5 +3438,32 @@ mod tests {
         assert_eq!(inv_val["ok"], true);
         assert_eq!(inv_val["result"]["model"], "2206122SC");
         assert_eq!(inv_val["result"]["shellPrivileged"], true);
+    }
+
+    #[tokio::test]
+    async fn ws_frame_queue_flushes_stale_deltas_on_idr_and_detects_h264_keyframes() {
+        let idr_pkt = vec![WS_BIN_H264_MAGIC, VIDEO_FLAG_KEYFRAME, 0, 1, 0, 1];
+        let delta_pkt = vec![WS_BIN_H264_MAGIC, 0, 0, 1, 0, 1];
+        let jpeg_pkt = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        assert!(is_ws_h264_keyframe(&idr_pkt));
+        assert!(!is_ws_h264_keyframe(&delta_pkt));
+        assert!(!is_ws_h264_keyframe(&jpeg_pkt));
+
+        let (tx, mut rx) = frame_queue_channel::<Bytes>(2);
+        assert!(tx.try_send_delta(Bytes::from_static(b"p1")).is_ok());
+        assert!(tx.try_send_delta(Bytes::from_static(b"p2")).is_ok());
+        assert_eq!(
+            tx.try_send_delta(Bytes::from_static(b"p3")),
+            Err(WsQueueTrySendError::Full)
+        );
+        // IDR flushes stale deltas cleanly.
+        assert!(tx.send_idr(Bytes::from_static(b"idr")).is_ok());
+        assert_eq!(rx.recv().await.as_deref(), Some(b"idr".as_slice()));
+
+        drop(rx);
+        assert_eq!(
+            tx.try_send_delta(Bytes::from_static(b"p4")),
+            Err(WsQueueTrySendError::Closed)
+        );
     }
 }

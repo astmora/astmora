@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BrainCircuit,
@@ -292,19 +293,15 @@ export function HubGatekeeperDialog({
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
                   <span>预审限流超窗 (秒)</span>
-                  <select
-                    value={policy.choice_timeout_secs}
-                    disabled={!policy.enabled || !policy.intercept_choices || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({ choice_timeout_secs: Number(e.target.value) })
-                    }
-                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
-                  >
-                    <option value={30}>30s</option>
-                    <option value={60}>60s</option>
-                    <option value={90}>90s</option>
-                    <option value={150}>150s</option>
-                  </select>
+                  <Select value={policy.choice_timeout_secs}
+                  disabled={!policy.enabled || !policy.intercept_choices || patchMutation.isPending}
+                  onChange={(e) =>
+                    patchMutation.mutate({ choice_timeout_secs: Number(e.target.value) })
+                  }
+                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value={30}>30s</option>
+                  <option value={60}>60s</option>
+                  <option value={90}>90s</option>
+                  <option value={150}>150s</option></Select>
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
@@ -322,20 +319,16 @@ export function HubGatekeeperDialog({
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">
                   <span>自动批准上限等级</span>
-                  <select
-                    value={policy.max_auto_approve_risk}
-                    disabled={!policy.enabled || !policy.intercept_approvals || patchMutation.isPending}
-                    onChange={(e) =>
-                      patchMutation.mutate({
-                        max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
-                      })
-                    }
-                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
-                  >
-                    <option value="low">仅 Low</option>
-                    <option value="medium">Low / Medium（推荐）</option>
-                    <option value="high">含 High（不含 Critical）</option>
-                  </select>
+                  <Select value={policy.max_auto_approve_risk}
+                  disabled={!policy.enabled || !policy.intercept_approvals || patchMutation.isPending}
+                  onChange={(e) =>
+                    patchMutation.mutate({
+                      max_auto_approve_risk: e.target.value as 'low' | 'medium' | 'high',
+                    })
+                  }
+                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"><option value="low">仅 Low</option>
+                  <option value="medium">Low / Medium（推荐）</option>
+                  <option value="high">含 High（不含 Critical）</option></Select>
                 </label>
 
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2">

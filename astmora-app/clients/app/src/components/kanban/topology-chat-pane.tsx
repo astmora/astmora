@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AudioLines,
@@ -327,22 +328,18 @@ export function TopologyChatPane({
           }`}
         />
         <Face name={agentLabel} seed={agentId} className="size-5 shrink-0 text-[9px]" />
-        <select
-          aria-label="切换对话对象"
-          value={targetKey}
-          onChange={(e) => {
-            const picked = targetOptions.find((opt) => opt.key === e.target.value)
-            if (picked) onSelectTarget(picked.agentId, picked.sessionId)
-          }}
-          className="h-7 min-w-0 flex-1 truncate rounded-md border border-border bg-background/85 px-2 text-xs font-medium text-foreground outline-none focus:border-brand/60"
-        >
-          {targetOptions.map((opt) => (
-            <option key={opt.key} value={opt.key}>
-              {opt.label}
-              {opt.badge ? ` (${opt.badge})` : ''}
-            </option>
-          ))}
-        </select>
+        <Select aria-label="切换对话对象"
+        value={targetKey}
+        onChange={(e) => {
+          const picked = targetOptions.find((opt) => opt.key === e.target.value)
+          if (picked) onSelectTarget(picked.agentId, picked.sessionId)
+        }}
+        className="h-7 min-w-0 flex-1 truncate rounded-md border border-border bg-background/85 px-2 text-xs font-medium text-foreground outline-none focus:border-brand/60">{targetOptions.map((opt) => (
+          <option key={opt.key} value={opt.key}>
+            {opt.label}
+            {opt.badge ? ` (${opt.badge})` : ''}
+          </option>
+        ))}</Select>
         {modelLabel ? (
           <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline">
             {modelLabel}

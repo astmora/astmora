@@ -10,7 +10,9 @@
 //! - Mobile virtual display / OCR / app actions (`virtual.*`, `apps.list`, `screen.ocr`, `ui.dump`)
 
 #[cfg(feature = "desktop-host")]
-use std::sync::Arc;
+use std::collections::VecDeque;
+#[cfg(feature = "desktop-host")]
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -636,9 +638,9 @@ mod linux_native_input {
                         move_to(ri)?;
                         for _ in 0..2 {
                             ri.apply(InputEvent::Button { button: btn, pressed: true })?;
-                            std::thread::sleep(Duration::from_millis(12));
+                            std::thread::sleep(Duration::from_millis(4));
                             ri.apply(InputEvent::Button { button: btn, pressed: false })?;
-                            std::thread::sleep(Duration::from_millis(28));
+                            std::thread::sleep(Duration::from_millis(16));
                         }
                         Ok(())
                     }
@@ -646,7 +648,11 @@ mod linux_native_input {
                         move_to(ri)?;
                         let dy = params.get("dy").and_then(Value::as_i64).unwrap_or(0);
                         if dy != 0 {
-                            let delta = (dy * 120).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+                            // Web console sends `dy > 0` for scroll-down; `InputEvent::Wheel` uses
+                            // Win32 convention (negative = scroll-down, positive = scroll-up) to
+                            // match Windows and Linux Wayland/uinput backends consistently.
+                            let delta =
+                                (-dy * 120).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
                             ri.apply(InputEvent::Wheel { delta })?;
                         }
                         Ok(())
@@ -654,7 +660,7 @@ mod linux_native_input {
                     _ => {
                         move_to(ri)?;
                         ri.apply(InputEvent::Button { button: btn, pressed: true })?;
-                        std::thread::sleep(Duration::from_millis(12));
+                        std::thread::sleep(Duration::from_millis(4));
                         ri.apply(InputEvent::Button { button: btn, pressed: false })?;
                         Ok(())
                     }
@@ -705,7 +711,7 @@ mod linux_native_input {
                     for &sc in &codes {
                         ri.apply(InputEvent::Key { scan_code: sc, pressed: true })?;
                     }
-                    std::thread::sleep(Duration::from_millis(15));
+                    std::thread::sleep(Duration::from_millis(5));
                     for &sc in codes.iter().rev() {
                         ri.apply(InputEvent::Key { scan_code: sc, pressed: false })?;
                     }
@@ -841,6 +847,7 @@ pub fn supported_actions_for(platform: &str) -> Vec<String> {
         actions.extend([
             "desktop.status".to_owned(),
             "desktop.control".to_owned(),
+            "desktop.open_url".to_owned(),
             "display.virtual.status".to_owned(),
             "display.virtual.apply".to_owned(),
         ]);
@@ -899,6 +906,7 @@ pub async fn execute_local_action(
         }
         "desktop.status" => Ok(desktop_status_snapshot().await),
         "desktop.control" => desktop_control(&effective_params).await,
+        "desktop.open_url" => desktop_open_url(platform, &effective_params).await,
         "display.virtual.status" => virtual_display_status().await,
         "display.virtual.apply" => virtual_display_apply(&effective_params).await,
         "screen.capture" => capture_screen(platform, &effective_params).await,
@@ -946,6 +954,84 @@ async fn virtual_display_status() -> Result<Value, String> {
         "ok": true,
         "virtualDisplay": vd,
         "displays": displays,
+    }))
+}
+
+fn validate_desktop_open_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("desktop.open_url 缺少 url 参数".to_owned());
+    }
+    if trimmed.len() > 2048 {
+        return Err("URL 长度超过 2048 字符上限".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err("URL 包含非法空白或控制字符".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("desktop.open_url 仅允许 http:// 或 https:// 网址".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn desktop_open_url(platform: &str, params: &Value) -> Result<Value, String> {
+    let raw = params
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "desktop.open_url 缺少 url 参数".to_owned())?;
+    let url = validate_desktop_open_url(raw)?;
+    let url_clone = url.clone();
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    let plat_owned = platform.to_owned();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", &url_clone])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Windows 打开浏览器失败: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&url_clone)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("macOS 打开浏览器失败: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&url_clone)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Linux xdg-open 打开浏览器失败: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+        Err(format!("unsupported platform {plat_owned} for desktop.open_url"))
+    })
+    .await
+    .map_err(|e| format!("desktop.open_url task error: {e}"))??;
+
+    Ok(json!({
+        "ok": true,
+        "opened": true,
+        "url": url,
+        "platform": platform,
     }))
 }
 
@@ -1968,5 +2054,204 @@ async fn windows_clip_set(text: &str) -> Result<Value, String> {
     {
         let _ = text;
         Err("Windows clipboard runs only on Windows".to_owned())
+    }
+}
+
+/// Result of attempting synchronous desktop input execution on the persistent input thread.
+#[cfg_attr(not(all(feature = "desktop-host", any(target_os = "linux", windows))), allow(dead_code))]
+pub(crate) enum SyncInputResult {
+    Ok,
+    NeedAsyncFallback,
+    Err(String),
+}
+
+/// Executes human remote-control input directly without spawning a Tokio `spawn_blocking` task.
+/// Returns `NeedAsyncFallback` when async clipboard/external tools (e.g. Unicode paste or X11
+/// `xdotool`) or non-desktop targets are required.
+pub(crate) fn execute_stream_input_sync(params: &Value) -> SyncInputResult {
+    let platform = host_platform();
+    let mut effective_params = params.clone();
+    if let Some(obj) = effective_params.as_object_mut() {
+        obj.entry("human").or_insert(Value::Bool(true));
+    }
+
+    #[cfg(all(feature = "desktop-host", windows))]
+    if platform == "windows" {
+        let hub = Arc::clone(SharedDesktopHub::global());
+        return match winmedia::desktop::perform_agent_input(&hub, &effective_params) {
+            Ok(_) => SyncInputResult::Ok,
+            Err(err) => SyncInputResult::Err(format!("{err:#}")),
+        };
+    }
+
+    #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+    if platform == "linux" {
+        if let Err(err) = authorize_desktop_input(&effective_params) {
+            return SyncInputResult::Err(err);
+        }
+        return match linux_native_input::dispatch_sync(&effective_params) {
+            Ok(_) => SyncInputResult::Ok,
+            Err(_) => SyncInputResult::NeedAsyncFallback,
+        };
+    }
+
+    let _ = effective_params;
+    SyncInputResult::NeedAsyncFallback
+}
+
+/// Dedicated persistent OS input worker thread for live desktop remote control streams.
+/// Eliminates per-event `tokio::task::spawn_blocking` scheduling overhead at 125Hz mouse tracking
+/// while preserving strict FIFO ordering for discrete actions and coalescing hover moves.
+pub(crate) struct StreamInputWorker {
+    #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+    inner: Option<Arc<DesktopInputWorkerState>>,
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+struct DesktopInputWorkerState {
+    queue: StdMutex<(VecDeque<Value>, Option<Value>, bool)>,
+    cv: Condvar,
+}
+
+impl StreamInputWorker {
+    pub(crate) fn spawn(
+        ev_tx: tokio::sync::mpsc::Sender<Value>,
+        async_fallback_tx: tokio::sync::mpsc::Sender<Value>,
+    ) -> Self {
+        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        {
+            if matches!(host_platform(), "windows" | "linux") {
+                let state = Arc::new(DesktopInputWorkerState {
+                    queue: StdMutex::new((VecDeque::with_capacity(16), None, false)),
+                    cv: Condvar::new(),
+                });
+                let worker_state = Arc::clone(&state);
+                let _ = std::thread::Builder::new()
+                    .name("astmora-input".to_owned())
+                    .spawn(move || {
+                        loop {
+                            let item = {
+                                let mut guard = worker_state
+                                    .queue
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(cmd) = guard.0.pop_front() {
+                                        // Discrete actions supersede any older hover move.
+                                        guard.1 = None;
+                                        break cmd;
+                                    }
+                                    if let Some(mv) = guard.1.take() {
+                                        break mv;
+                                    }
+                                    if guard.2 {
+                                        return;
+                                    }
+                                    guard = worker_state
+                                        .cv
+                                        .wait(guard)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            match execute_stream_input_sync(&item) {
+                                SyncInputResult::Ok => {}
+                                SyncInputResult::NeedAsyncFallback => {
+                                    let _ = async_fallback_tx.try_send(item);
+                                }
+                                SyncInputResult::Err(err) => {
+                                    let _ = ev_tx.try_send(json!({
+                                        "type": "input_error",
+                                        "message": err,
+                                    }));
+                                }
+                            }
+                        }
+                    });
+                return Self { inner: Some(state) };
+            }
+        }
+        let _ = (ev_tx, async_fallback_tx);
+        Self {
+            #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+            inner: None,
+        }
+    }
+
+    pub(crate) fn is_native_active(&self) -> bool {
+        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        {
+            self.inner.is_some()
+        }
+        #[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn push_discrete(&self, payload: Value) {
+        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        if let Some(ref inner) = self.inner {
+            let mut guard = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.2 {
+                if guard.0.len() >= 64 {
+                    guard.0.pop_front();
+                }
+                guard.0.push_back(payload);
+                inner.cv.notify_one();
+            }
+            return;
+        }
+        let _ = payload;
+    }
+
+    pub(crate) fn set_latest_move(&self, payload: Value) {
+        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        if let Some(ref inner) = self.inner {
+            let mut guard = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.2 {
+                guard.1 = Some(payload);
+                inner.cv.notify_one();
+            }
+            return;
+        }
+        let _ = payload;
+    }
+}
+
+impl Drop for StreamInputWorker {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        if let Some(ref inner) = self.inner {
+            if let Ok(mut guard) = inner.queue.lock() {
+                guard.2 = true;
+                inner.cv.notify_one();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_open_url_validates_http_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_desktop_open_url("https://example.com/docs?q=1").unwrap(),
+            "https://example.com/docs?q=1"
+        );
+        assert_eq!(
+            validate_desktop_open_url("http://127.0.0.1:8080/app").unwrap(),
+            "http://127.0.0.1:8080/app"
+        );
+        assert!(validate_desktop_open_url("file:///etc/passwd").is_err());
+        assert!(validate_desktop_open_url("javascript:alert(1)").is_err());
+        assert!(validate_desktop_open_url("https://example.com/a b").is_err());
+        assert!(validate_desktop_open_url("https://example.com/\nfoo").is_err());
+        assert!(validate_desktop_open_url("").is_err());
+        assert!(supported_actions_for("linux").iter().any(|a| a == "desktop.open_url"));
+        assert!(supported_actions_for("windows").iter().any(|a| a == "desktop.open_url"));
+        assert!(supported_actions_for("macos").iter().any(|a| a == "desktop.open_url"));
+        assert!(!supported_actions_for("android").iter().any(|a| a == "desktop.open_url"));
     }
 }

@@ -35,8 +35,8 @@ void mlv_encoder_free(MlvEncoder *e) {
     free(e);
 }
 
-MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int height,
-                            int fps, int bitrate, int max_qp, int *error) {
+static MlvEncoder *mlv_encoder_new_impl(const char *name, const char *device, int width, int height,
+                                        int fps, int bitrate, int max_qp, int try_low_power, int *error) {
     *error = AVERROR(EINVAL);
     if (width < 2 || width > 4096 || height < 2 || height > 4096 || (width & 1) || (height & 1)
         || fps < 1 || fps > 240 || bitrate < 100000 || bitrate > 200000000
@@ -58,8 +58,17 @@ MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int
     e->ctx->framerate = (AVRational){fps, 1};
     e->ctx->bit_rate = bitrate;
     e->ctx->rc_max_rate = bitrate;
-    /* 四帧 VBV；高码率关键帧减少 QP 剧烈波动 */
-    e->ctx->rc_buffer_size = (int)((int64_t)bitrate * 4 / fps);
+    /* Crisp low-latency VBV (~166ms target, clamped to [bitrate/8, bitrate/3]) so dense
+     * desktop IDE/text IDRs stay razor-sharp without causing multi-frame WAN bufferbloat. */
+    {
+        int64_t vbv = (int64_t)bitrate / 6;
+        int64_t min_vbv = (int64_t)bitrate / 8;
+        int64_t max_vbv = (int64_t)bitrate / 3;
+        if (vbv < min_vbv) vbv = min_vbv;
+        if (vbv > max_vbv) vbv = max_vbv;
+        if (vbv < 131072) vbv = 131072;
+        e->ctx->rc_buffer_size = (int)vbv;
+    }
     /* 恢复路径 100ms 内 IDR 即可：安全 GOP 有界，不做每秒大 I 帧 */
     e->ctx->gop_size = fps * 10;
     e->ctx->max_b_frames = 0;
@@ -74,7 +83,7 @@ MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int
         /* 硬件编码优先 VBR（上限 rc_max_rate = bitrate，平均 bit_rate 略低）：
          * 避免 bit_rate == rc_max_rate 触发 VAAPI CBR 填充大量无效 NAL 12（0xFF stuffing）
          * 导致静态/轻交互桌面也持续狂飙满码率并拖慢 WAN/WebView 解码。 */
-        e->ctx->bit_rate = (int)((int64_t)bitrate * 7 / 10);
+        e->ctx->bit_rate = (int)((int64_t)bitrate * 17 / 20);
         if (e->ctx->bit_rate < 100000) e->ctx->bit_rate = bitrate;
         *error = av_hwdevice_ctx_create(&e->device, AV_HWDEVICE_TYPE_VAAPI, device, NULL, 0);
         if (*error < 0) goto fail;
@@ -88,6 +97,9 @@ MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int
         *error = av_hwframe_ctx_init(e->ctx->hw_frames_ctx);
         if (*error < 0) goto fail;
         if ((*error = av_opt_set_int(e->ctx->priv_data, "async_depth", 1, 0)) < 0) goto fail;
+        if (try_low_power) {
+            (void)av_opt_set_int(e->ctx->priv_data, "low_power", 1, 0);
+        }
         /* 尽力显式切 VBR，若个别驱动不支持则忽略并由 bit_rate < rc_max_rate 触发 auto->VBR */
         (void)av_opt_set(e->ctx->priv_data, "rc_mode", "VBR", 0);
         (void)av_opt_set_int(e->ctx->priv_data, "aud", 0, 0);
@@ -112,10 +124,15 @@ MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int
 #endif
         }
     } else {
-        /* libx264：显式软件回退（--sw-fallback），非静默降级 */
+        /* libx264：slice-threaded zerolatency software fallback */
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        int threads = (ncpu >= 2) ? (int)(ncpu > 8 ? 8 : ncpu) : 2;
+        e->ctx->thread_count = threads;
+        e->ctx->thread_type = FF_THREAD_SLICE;
         if ((*error = av_opt_set(e->ctx->priv_data, "preset", "ultrafast", 0)) < 0) goto fail;
         if ((*error = av_opt_set(e->ctx->priv_data, "tune", "zerolatency", 0)) < 0) goto fail;
-        if ((*error = av_opt_set(e->ctx->priv_data, "x264-params", "repeat-headers=1:scenecut=0:rc-lookahead=0", 0)) < 0) goto fail;
+        if ((*error = av_opt_set(e->ctx->priv_data, "x264-params",
+                                 "repeat-headers=1:scenecut=0:rc-lookahead=0:sliced-threads=1:sync-lookahead=0:bframes=0", 0)) < 0) goto fail;
     }
     *error = avcodec_open2(e->ctx, codec, NULL);
     if (*error < 0) goto fail;
@@ -136,6 +153,24 @@ MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int
 fail:
     mlv_encoder_free(e);
     return NULL;
+}
+
+static int g_vaapi_lp_unsupported = 0;
+
+MlvEncoder *mlv_encoder_new(const char *name, const char *device, int width, int height,
+                            int fps, int bitrate, int max_qp, int *error) {
+    if (name && !strcmp(name, "h264_vaapi") && !g_vaapi_lp_unsupported) {
+        MlvEncoder *lp = mlv_encoder_new_impl(name, device, width, height, fps, bitrate, max_qp, 1, error);
+        if (lp) return lp;
+        /* Cache low_power failure only when non-low-power succeeds on the same device. */
+        MlvEncoder *normal = mlv_encoder_new_impl(name, device, width, height, fps, bitrate, max_qp, 0, error);
+        if (normal) {
+            g_vaapi_lp_unsupported = 1;
+            return normal;
+        }
+        return NULL;
+    }
+    return mlv_encoder_new_impl(name, device, width, height, fps, bitrate, max_qp, 0, error);
 }
 
 /* 0 接受；1 先排水（输入未消费）；负数失败 */

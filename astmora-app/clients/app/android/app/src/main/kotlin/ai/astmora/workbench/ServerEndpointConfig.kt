@@ -44,6 +44,14 @@ const val MANUAL_SPACE_KEY = "__manual__"
 
 fun ServerEndpoint.spaceKey(): String = daemonId.trim().ifEmpty { MANUAL_SPACE_KEY }
 
+private val REPEATED_MESH_SUFFIX_REGEX = Regex("""(?:\s*[\(（]\s*mesh\s*[\)）])+\s*$""", RegexOption.IGNORE_CASE)
+
+internal fun sanitizeHostDisplayName(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return trimmed.replace(REPEATED_MESH_SUFFIX_REGEX, "").trim()
+}
+
 @Immutable
 data class ServerHostSpace(
     val key: String,
@@ -65,7 +73,7 @@ fun groupEndpointsByHostSpace(
     val activeNorm = normalizeServerBaseUrl(activeBaseUrl).orEmpty()
     return grouped.entries.map { (key, list) ->
         val daemonId = if (key == MANUAL_SPACE_KEY) "" else key
-        val name = if (daemonId.isNotEmpty()) {
+        val rawName = if (daemonId.isNotEmpty()) {
             list.firstNotNullOfOrNull { it.daemonName.trim().ifBlank { null } }
                 ?: list.firstNotNullOfOrNull { ep ->
                     val lbl = ep.label.trim()
@@ -79,6 +87,7 @@ fun groupEndpointsByHostSpace(
                 "自定义服务器"
             }
         }
+        val name = sanitizeHostDisplayName(rawName).ifBlank { rawName.trim() }
         val active = activeNorm.isNotEmpty() && list.any {
             it.enabled && it.baseUrl.equals(activeNorm, ignoreCase = true)
         }
@@ -874,7 +883,7 @@ object ServerEndpointStore {
         val cleanNodeId = nodeId.trim().ifEmpty {
             return Result.failure(IllegalArgumentException("缺少节点 ID"))
         }
-        val cleanName = nodeName.trim().ifEmpty { cleanNodeId.take(12) }
+        val cleanName = sanitizeHostDisplayName(nodeName).ifEmpty { cleanNodeId.take(12) }
         val meshDaemonId = "mesh:$cleanNodeId"
 
         synchronized(lock) {
@@ -889,7 +898,7 @@ object ServerEndpointStore {
                 kind = ServerNetworkKind.Lan,
                 enabled = true,
                 daemonId = meshDaemonId,
-                daemonName = "$cleanName (Mesh)",
+                daemonName = cleanName,
                 deviceToken = "",
             )
             val filtered = current.filterNot {

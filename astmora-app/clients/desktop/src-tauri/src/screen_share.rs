@@ -149,6 +149,7 @@ async fn run_stream_socket(socket: WebSocket, state: LoopbackWsState) {
         target_scale_percent: None,
         audio: false,
         hide_cursor: false,
+        pacing_ack: false,
     });
     let ctrl = handle.controller();
     if let Ok(mut slot) = state.controller.lock() {
@@ -174,7 +175,7 @@ async fn run_stream_socket(socket: WebSocket, state: LoopbackWsState) {
     });
 
     let mut seq: u32 = 0;
-    while let Some(pkt) = handle.rx.recv().await {
+    while let Some(pkt) = handle.recv().await {
         match pkt {
             ControlStreamPacket::Meta(meta) => {
                 let txt = json!({
@@ -385,11 +386,12 @@ mod tests {
             target_scale_percent: None,
             audio: false,
             hide_cursor: false,
+            pacing_ack: false,
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         let mut got_frame = None;
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await {
+            match tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
                 Ok(Some(ControlStreamPacket::Meta(m))) => {
                     eprintln!("META: codec={} {}x{} backend={}", m.codec, m.width, m.height, m.backend);
                 }

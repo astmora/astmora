@@ -504,6 +504,7 @@ mod tests {
             session_kind: SessionKind::Main,
             base_cwd: ws.to_path_buf(),
             workspace_root: ws.to_path_buf(),
+            origin_device: None,
         }
     }
 

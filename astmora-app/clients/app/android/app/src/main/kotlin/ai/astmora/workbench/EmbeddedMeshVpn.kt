@@ -7,8 +7,13 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -69,6 +74,9 @@ internal object EmbeddedMeshNative {
 
     @JvmStatic
     external fun nativeDetachTun(): String
+
+    @JvmStatic
+    external fun nativeNotifyNetworkChange()
 
     @JvmStatic
     external fun nativeGetLastError(): String
@@ -165,6 +173,11 @@ internal object EmbeddedMeshEngine {
         return parseTunResult(raw)
     }
 
+    fun notifyNetworkChange() {
+        if (!EmbeddedMeshNative.isLoaded || boundPort !in 1..65535) return
+        runCatching { EmbeddedMeshNative.nativeNotifyNetworkChange() }
+    }
+
     private fun parseTunResult(raw: String): Result<MeshTunStatusData> {
         val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
             ?: return Result.failure(IllegalStateException("解析虚拟网卡状态失败"))
@@ -191,6 +204,11 @@ class AstmoraVpnService : VpnService() {
         private const val EXTRA_MTU = "mtu"
         private const val CHANNEL_ID = "astmora_mesh_vpn"
         private const val NOTIF_ID = 10880
+        // Virtual non-public DNS IP (matches `astmora_mesh::exit_stack::VIRTUAL_VPN_DNS_IP`) so
+        // Android 9+ Opportunistic Private DNS (DoT TCP/853) and Android 13+ hardcoded DoH
+        // (`1.1.1.1` / `8.8.8.8`) never silently bypass our anti-pollution Split-DNS resolver.
+        private const val VIRTUAL_VPN_DNS_IP = "198.18.0.2"
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 1_500L
 
         private val _stateFlow = MutableStateFlow(AstmoraVpnState())
         internal val stateFlow: StateFlow<AstmoraVpnState> = _stateFlow.asStateFlow()
@@ -262,9 +280,62 @@ class AstmoraVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
+    private var underlyingNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastUnderlyingNetworkId: Long = -1L
+
+    @Volatile
+    private var lastNetworkNotifyAtMs: Long = 0L
+
+    private fun registerUnderlyingNetworkMonitor() {
+        unregisterUnderlyingNetworkMonitor()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val netId = network.networkHandle
+                val prev = lastUnderlyingNetworkId
+                lastUnderlyingNetworkId = netId
+                // Skip initial registration callback; notify Rust only on actual network switches.
+                if (prev == -1L || prev == netId) return
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastNetworkNotifyAtMs < NETWORK_CHANGE_DEBOUNCE_MS) return
+                lastNetworkNotifyAtMs = now
+                Log.i(TAG, "Underlying network switched ($prev -> $netId); notifying EmbeddedMeshEngine")
+                EmbeddedMeshEngine.notifyNetworkChange()
+            }
+
+            override fun onLost(network: Network) {
+                if (network.networkHandle == lastUnderlyingNetworkId) {
+                    lastUnderlyingNetworkId = 0L
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            underlyingNetworkCallback = cb
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to register underlying network callback: ${err.message}")
+        }
+    }
+
+    private fun unregisterUnderlyingNetworkMonitor() {
+        val cb = underlyingNetworkCallback ?: return
+        underlyingNetworkCallback = null
+        lastUnderlyingNetworkId = -1L
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                unregisterUnderlyingNetworkMonitor()
                 serviceScope.launch {
                     val res = EmbeddedMeshEngine.detachTun()
                     _stateFlow.value = AstmoraVpnState(running = false)
@@ -325,8 +396,7 @@ class AstmoraVpnService : VpnService() {
             .setSession("Astmora Mesh ($meshIp)")
             .addAddress(meshIp, 24)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
+            .addDnsServer(VIRTUAL_VPN_DNS_IP)
             .setMtu(mtu)
         // Exclude Astmora itself so iroh QUIC/Hub traffic and direct China/LAN bypass sockets
         // inside libastmora_mesh_android.so never loop back into tun0.
@@ -343,7 +413,11 @@ class AstmoraVpnService : VpnService() {
 
         // Transfer exclusive ownership of the raw TUN fd to Rust `FdTunDevice::from_owned_fd`.
         val rawFd = pfd.detachFd()
-        return EmbeddedMeshEngine.attachTunFd(rawFd, "tun0", mtu)
+        val attached = EmbeddedMeshEngine.attachTunFd(rawFd, "tun0", mtu)
+        if (attached.isSuccess) {
+            registerUnderlyingNetworkMonitor()
+        }
+        return attached
     }
 
     private fun promoteToForeground(meshIp: String) {
@@ -401,6 +475,7 @@ class AstmoraVpnService : VpnService() {
 
     override fun onRevoke() {
         Log.i(TAG, "Android system revoked AstmoraVpnService")
+        unregisterUnderlyingNetworkMonitor()
         serviceScope.launch {
             EmbeddedMeshEngine.detachTun()
             _stateFlow.value = AstmoraVpnState(running = false)
@@ -413,6 +488,7 @@ class AstmoraVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterUnderlyingNetworkMonitor()
         EmbeddedMeshEngine.detachTun()
         _stateFlow.value = AstmoraVpnState(running = false)
         serviceScope.cancel()

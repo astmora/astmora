@@ -1,5 +1,7 @@
 # Astmora 通用插件开发者参考示例集 (`examples/plugins`)
 
+> **完整开发规范、零 `<iframe>` SDK 参考与脚手架手册**：请优先阅读 [docs/design/plugin-developer-guide.md](../../docs/design/plugin-developer-guide.md)，配套 SDK 位于 [packages/astmora-plugin-sdk/](../../packages/astmora-plugin-sdk/README.md)，脚手架与规范校验工具为 [scripts/astmora_plugin_tool.py](../../scripts/astmora_plugin_tool.py)。
+
 本目录提供 **4 个渐进式、零宿主源码修改、开箱即跑** 的参考示例插件，完整覆盖 Astmora 通用插件平台的全部能力——且本目录本身就是一个标准的本地插件市场源（内置 `registry.json`）。
 
 ---
@@ -8,9 +10,9 @@
 
 | 示例目录 | 难度 | 形态 | 演示的核心能力 |
 | :--- | :--- | :--- | :--- |
-| `plugins/hello-workbench/` | 入门 | **纯前端 HTML 沙箱**（无后端） | `nav_entry` + 5 类工作台 `contributes`（命令面板、`/note` 斜杠命令、右侧工作台独立面板 `ui/panel.html`、底部状态栏、输入框按钮）、`window.astmora` v2（乐观锁 KV 存储、SSE 跨视图实时同步、对话上下文注入、动态状态栏徽标、主题跟随） |
+| `plugins/hello-workbench/` | 入门 | **原生 ESM 零 iframe**（无后端） | `nav_entry.ui_module: ui/entry.mjs` + `workbench_panels[].ui_module: ui/panel.mjs`（P2P 自动同步安装到本地客户端 + 直接挂载宿主 DOM，零 `<iframe>`，同时保留 `html_entry` 兼容兜底）+ 5 类工作台 `contributes` + 统一主控主机存储（乐观锁 KV / SSE 实时同步 / 对话上下文注入 / 动态状态栏） |
 | `plugins/script-rpc-toolkit/` | 进阶 | **按需脚本后端 (`script_rpc`)** | 零常驻进程后端 `scripts/rpc.py`、前端 `window.astmora.rpc.call()`、Cmd+K 直接调用 RPC、Vault 加密凭据自动注入（`secret: true`）、插件独立 `${DATA_DIR}` 读写、`SKILL.md` 给 Agent 赋能 |
-| `plugins/managed-http-service/` | 全栈 | **自动托管常驻服务 (`http_service`)** | 纯 Python 标准库常驻服务（SQLite + `/health` + `/ui` + `/rpc` + Streamable HTTP `/mcp`），Astmora 自动分配空闲端口、拉起/重启/停用回收、自动同步 3 个 MCP 工具给 Agent、`${runtime.base_url}/ui` 自动挂到侧栏和右侧面板 |
+| `plugins/managed-http-service/` | 全栈 | **自动托管常驻服务 (`http_service`)** | 纯 Python 标准库常驻服务（SQLite + `/health` + `/ui` + `/rpc` + Streamable HTTP `/mcp`），Astmora 自动分配空闲端口、拉起/重启/停用回收、自动同步 3 个 MCP 工具给 Agent、`${runtime.proxy_url}/ui` 自动通过宿主反向代理挂到侧栏和右侧面板（无状态 P2P 客户端零安装直接访问） |
 | `plugins/guard-hook-policy/` | 安全 | **声明式安全守卫 (`guard` / `hooks`)** | 不改内核源码实现 `before_tool` 阻断、生产变更人工审批、脚本审查与 `--dry-run` 降级参数、`after_tool` 敏感凭据/手机号自动脱敏 |
 
 ---
@@ -41,14 +43,14 @@ cp -r examples/plugins/plugins/hello-workbench _ai/plugins/
 my-plugin/
 ├── PLUGIN.yaml          # 必需：统一清单（元数据 / config_schema / contributes / runtime / hooks / mcp_servers）
 ├── SKILL.md             # 可选：给 Agent 读的操作手册（纯 UI 插件可省略，避免污染 Agent Skill 池）
-├── ui/                  # 可选：HTML 沙箱入口（如 index.html、panel.html，本地 CSS/JS 自动内联打包）
+├── ui/                  # 可选：原生零 iframe 模块（推荐：entry.mjs + entry.css / panel.mjs）或兼容 HTML 沙箱（index.html）
 └── scripts/             # 可选：script_rpc 脚本、http_service 启动器、或 Guard Hook 脚本
 ```
 
 ### 工作台贡献点（`contributes`）
 - `commands`：挂载到 `Cmd/Ctrl+K` 命令面板，支持动作 `open_ui` | `open_panel` | `run_prompt` | `emit_event` | `rpc` | `open_url`
 - `slash_commands`：挂载到聊天输入框 `/` 自动补全，支持 `{{args}}` 参数插值
-- `workbench_panels`：挂载到聊天页右侧工作台 Tab（支持 `html_entry` 本地沙箱或 `url: "${runtime.base_url}/ui"`）
+- `workbench_panels`：挂载到聊天页右侧工作台 Tab（支持 `ui_module` 原生零 iframe 模块、`html_entry` 本地沙箱或 `url: "${runtime.proxy_url}/ui"` 宿主反向代理）
 - `status_bar`：挂载到底部状态栏（`left` / `right`），点击可触发任意已声明 `command`
 - `composer_actions`：挂载到聊天输入框工具栏快捷按钮
 

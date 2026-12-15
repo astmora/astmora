@@ -103,12 +103,18 @@ def verify_hello_workbench() -> None:
     pdir = PLUGINS_DIR / "hello-workbench"
     meta = yaml.safe_load((pdir / "PLUGIN.yaml").read_text(encoding="utf-8"))
     assert meta["id"] == "hello-workbench"
+    assert meta["nav_entry"].get("ui_module") == "ui/entry.mjs"
+    assert (pdir / "ui/entry.mjs").is_file()
+    assert (pdir / "ui/entry.css").is_file()
+    assert (pdir / "ui/panel.mjs").is_file()
+    assert (pdir / "ui/panel.css").is_file()
     assert (pdir / "ui/index.html").is_file()
     assert (pdir / "ui/panel.html").is_file()
+    assert meta["contributes"]["workbench_panels"][0].get("ui_module") == "ui/panel.mjs"
     assert not (pdir / "SKILL.md").exists(), "pure UI example should not have SKILL.md"
     for key in ("commands", "slash_commands", "workbench_panels", "status_bar", "composer_actions"):
         assert len(meta["contributes"][key]) >= 1, f"missing contributes.{key}"
-    print("OK: hello-workbench manifest + dual HTML views verified")
+    print("OK: hello-workbench manifest + native ESM (zero-iframe) + fallback HTML views verified")
 
 
 def verify_script_rpc_toolkit() -> None:

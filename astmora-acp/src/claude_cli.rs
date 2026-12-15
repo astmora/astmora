@@ -200,6 +200,7 @@ pub(crate) async fn run_claude_stream_json_turn(
     let mut discovered_model: Option<String> = None;
     let mut content = String::new();
     let mut thinking = String::new();
+    let mut needs_paragraph_break = false;
     let mut streamed_text = false;
     let mut active_tools: HashMap<String, (String, String)> = HashMap::new();
     let mut usage: Option<AcpUsage> = None;
@@ -300,14 +301,21 @@ pub(crate) async fn run_claude_stream_json_turn(
                             if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
                                     streamed_text = true;
-                                    content.push_str(text);
-                                    emit(&events, AcpEvent::AnswerDelta(text.to_owned()));
+                                    crate::protocol::append_answer_chunk(
+                                        &mut content,
+                                        text,
+                                        &mut needs_paragraph_break,
+                                        &events,
+                                    );
                                 }
                             }
                         }
                         "thinking_delta" => {
                             if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
                                 if !text.is_empty() {
+                                    if !content.is_empty() {
+                                        needs_paragraph_break = true;
+                                    }
                                     thinking.push_str(text);
                                     emit(&events, AcpEvent::ThinkingDelta(text.to_owned()));
                                 }
@@ -324,12 +332,19 @@ pub(crate) async fn run_claude_stream_json_turn(
                             "text" if !streamed_text => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
-                                        content.push_str(text);
-                                        emit(&events, AcpEvent::AnswerDelta(text.to_owned()));
+                                        crate::protocol::append_answer_chunk(
+                                            &mut content,
+                                            text,
+                                            &mut needs_paragraph_break,
+                                            &events,
+                                        );
                                     }
                                 }
                             }
                             "tool_use" => {
+                                if !content.is_empty() {
+                                    needs_paragraph_break = true;
+                                }
                                 let call_id = block
                                     .get("id")
                                     .and_then(Value::as_str)

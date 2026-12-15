@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { Check, Loader2, Monitor, Play, Plus, RefreshCw, Search } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
@@ -178,18 +179,14 @@ export function LocalAppsModal({
             />
           </div>
 
-          <select
-            value={targetGroupId}
-            onChange={(e) => setTargetGroupId(e.target.value)}
-            aria-label="添加到分组"
-            className="h-8 rounded-lg border border-border-accent/90 bg-card/85 px-2 text-[12px] text-foreground outline-none dark:bg-input/70"
-          >
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                加入：{g.name}
-              </option>
-            ))}
-          </select>
+          <Select value={targetGroupId}
+          onChange={(e) => setTargetGroupId(e.target.value)}
+          aria-label="添加到分组"
+          className="h-8 rounded-lg border border-border-accent/90 bg-card/85 px-2 text-[12px] text-foreground outline-none dark:bg-input/70">{groups.map((g) => (
+            <option key={g.id} value={g.id}>
+              加入：{g.name}
+            </option>
+          ))}</Select>
 
           <button
             type="button"

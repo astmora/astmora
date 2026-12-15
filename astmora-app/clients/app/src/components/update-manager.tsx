@@ -193,6 +193,7 @@ export function DesktopUpdateController() {
   const [result, setResult] = useState<DesktopUpdateCheck | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null)
+  const [serverApplyNote, setServerApplyNote] = useState<string | null>(null)
 
   const runCheck = useCallback(async (silent = false) => {
     if (!silent) {
@@ -232,6 +233,7 @@ export function DesktopUpdateController() {
     const onOpen = () => {
       setOpen(true)
       setProgress(null)
+      setServerApplyNote(null)
       void runCheck(false)
     }
     window.addEventListener(OPEN_UPDATE_DIALOG_EVENT, onOpen)
@@ -269,12 +271,64 @@ export function DesktopUpdateController() {
   }, [open, installing])
 
   const handleInstall = async () => {
+    setError(null)
+    setServerApplyNote(null)
     if (!isDesktop) {
-      openReleasePage(result?.release_page_url || DEFAULT_RELEASE_PAGE_URL)
+      setInstalling(true)
+      setProgress({
+        stage: 'downloading',
+        downloaded: 0,
+        total: result?.size_bytes ?? 0,
+        percent: 25,
+        message: '正在下载、校验 SHA-256 并切换服务端版本槽位...',
+      })
+      try {
+        const resp = await fetch(apiUrl('/api/system/updates/apply'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ restart: true, force: false }),
+        })
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: string
+          apply?: {
+            ok?: boolean
+            updated?: boolean
+            version_name?: string
+            restarted?: boolean
+            rolled_back?: boolean
+            error?: string | null
+          }
+        }
+        if (!resp.ok || !data.ok || !data.apply?.ok) {
+          throw new Error(
+            data.apply?.error || data.error || `服务端自升级失败（HTTP ${resp.status}）`,
+          )
+        }
+        const apply = data.apply
+        setProgress({
+          stage: 'done',
+          downloaded: result?.size_bytes ?? 0,
+          total: result?.size_bytes ?? 0,
+          percent: 100,
+          message: apply.restarted
+            ? `已升级至 v${apply.version_name || result?.latest_version || ''} 并触发服务重启`
+            : `已将新版本 v${apply.version_name || result?.latest_version || ''} 切换至 current 槽位`,
+        })
+        setServerApplyNote(
+          apply.restarted
+            ? `服务端已升级至 v${apply.version_name || result?.latest_version || ''} 并执行重启，请稍候刷新页面。`
+            : `服务端已备份数据库并切换至 v${apply.version_name || result?.latest_version || ''} 槽位；未配置 ASTMORA_APP_RESTART_CMD，请手动重启 astmora-server 服务生效。`,
+        )
+        await runCheck(true)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setInstalling(false)
+      }
       return
     }
     setInstalling(true)
-    setError(null)
     setProgress({
       stage: 'checking',
       downloaded: 0,
@@ -410,6 +464,13 @@ export function DesktopUpdateController() {
               </div>
             </div>
           )}
+
+          {serverApplyNote && !installing && (
+            <div className="flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-3 text-xs text-foreground">
+              <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-500" />
+              <p className="leading-relaxed">{serverApplyNote}</p>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2.5">
@@ -445,7 +506,7 @@ export function DesktopUpdateController() {
                 ) : (
                   <Download size={12.5} />
                 )}
-                <span>{isDesktop ? '立即下载并更新' : '前往下载'}</span>
+                <span>{isDesktop ? '立即下载并更新' : '一键升级服务端'}</span>
               </button>
             )}
           </div>

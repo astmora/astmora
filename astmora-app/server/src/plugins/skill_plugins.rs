@@ -25,7 +25,7 @@ use super::{
     protocol::{
         normalize_nav_open_mode, sanitize_bridge_scopes, sanitize_contributes,
         validate_html_entry_path, validate_nav_http_url, validate_nav_url_or_runtime_template,
-        DeclarativeMcpServerSpec, PluginBadge,
+        validate_ui_module_path, DeclarativeMcpServerSpec, PluginBadge,
         PluginBadgeTone, PluginCapability, PluginConfigField, PluginContributes,
         PluginExternalLink, PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry,
         PluginPermissions, PluginRecord, PluginRuntimeSnapshot, PluginRuntimeSpec,
@@ -48,6 +48,8 @@ const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
 const MAX_HTML_BODY_BYTES: usize = 1024 * 1024;
 const MAX_UI_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BUNDLED_HTML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NATIVE_MODULE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NATIVE_CSS_BYTES: usize = 512 * 1024;
 const MAX_METADATA_FILE_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 64;
 const MAX_CONFIG_FIELDS: usize = 32;
@@ -60,6 +62,33 @@ pub struct BundledPluginUi {
     pub entry: String,
     pub html: String,
     pub sha256: String,
+    pub bridge_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativePluginModule {
+    pub plugin_id: String,
+    pub version: String,
+    pub entry: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub bridge_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SyncNativeModuleRequest {
+    pub plugin_id: String,
+    #[serde(default)]
+    pub version: String,
+    pub entry: String,
+    pub code: String,
+    #[serde(default)]
+    pub css: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
     pub bridge_scopes: Vec<String>,
 }
 
@@ -134,6 +163,7 @@ struct DiscoveredSkillPlugin {
     body: String,
     has_skill_doc: bool,
     nav_entry: Option<PluginNavEntry>,
+    has_native_ui: bool,
     has_bundled_ui: bool,
     mcp_servers: Vec<DeclarativeMcpServerSpec>,
     contributes: PluginContributes,
@@ -198,40 +228,53 @@ fn is_non_empty_json_value(v: &Value) -> bool {
 }
 
 fn sanitize_nav_entry(raw: PluginNavEntry) -> Result<PluginNavEntry, String> {
+    let raw_ui_module = raw
+        .ui_module
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let raw_html_entry = raw
         .html_entry
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (url, lan_url, html_entry, bridge_scopes, open_mode) = if let Some(entry) = raw_html_entry
-    {
-        let clean_entry = validate_html_entry_path(entry)?;
-        let mut scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
-        if scopes.is_empty() {
-            scopes.push("storage".to_owned());
-        }
-        let clean_url = if raw.url.trim().is_empty() {
-            String::new()
-        } else {
-            validate_nav_http_url(&raw.url)?
-        };
-        (clean_url, None, Some(clean_entry), scopes, "embed".to_owned())
-    } else {
-        let url = validate_nav_url_or_runtime_template(&raw.url)?;
-        let lan_url = match raw.lan_url.as_deref().map(str::trim) {
-            Some(s) if !s.is_empty() => Some(validate_nav_url_or_runtime_template(s)?),
-            _ => None,
-        };
-        let scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
-        (
-            url,
-            lan_url,
-            None,
-            scopes,
-            normalize_nav_open_mode(&raw.open_mode),
-        )
+    let ui_module = match raw_ui_module {
+        Some(m) => Some(validate_ui_module_path(m)?),
+        None => None,
     };
+
+    let (url, lan_url, html_entry, bridge_scopes, open_mode) =
+        if raw_html_entry.is_some() || ui_module.is_some() {
+            let clean_html = match raw_html_entry {
+                Some(entry) => Some(validate_html_entry_path(entry)?),
+                None => None,
+            };
+            let mut scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
+            if scopes.is_empty() {
+                scopes.push("storage".to_owned());
+            }
+            let clean_url = if raw.url.trim().is_empty() {
+                String::new()
+            } else {
+                validate_nav_http_url(&raw.url)?
+            };
+            (clean_url, None, clean_html, scopes, "embed".to_owned())
+        } else {
+            let url = validate_nav_url_or_runtime_template(&raw.url)?;
+            let lan_url = match raw.lan_url.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() => Some(validate_nav_url_or_runtime_template(s)?),
+                _ => None,
+            };
+            let scopes = sanitize_bridge_scopes(&raw.bridge_scopes)?;
+            (
+                url,
+                lan_url,
+                None,
+                scopes,
+                normalize_nav_open_mode(&raw.open_mode),
+            )
+        };
 
     let title = raw
         .title
@@ -253,6 +296,7 @@ fn sanitize_nav_entry(raw: PluginNavEntry) -> Result<PluginNavEntry, String> {
         .map(|s| s.chars().take(32).collect::<String>());
     Ok(PluginNavEntry {
         url,
+        ui_module,
         html_entry,
         bridge_scopes,
         lan_url,
@@ -267,7 +311,7 @@ fn sanitize_nav_entry(raw: PluginNavEntry) -> Result<PluginNavEntry, String> {
 
 fn build_default_nav_config_schema(nav: &PluginNavEntry) -> Vec<PluginConfigField> {
     let mut fields = Vec::new();
-    if nav.html_entry.is_none() {
+    if nav.html_entry.is_none() && nav.ui_module.is_none() {
         fields.push(PluginConfigField {
             key: "nav_url".to_owned(),
             label: "外部链接地址".to_owned(),
@@ -392,12 +436,18 @@ fn resolve_nav_entry(
     };
     let cfg_bool = |key: &str| -> Option<bool> { config_values.get(key).and_then(Value::as_bool) };
 
-    if let Some(html_entry) = base
+    let ui_module = base
+        .and_then(|b| b.ui_module.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| validate_ui_module_path(s).ok());
+    let html_entry = base
         .and_then(|b| b.html_entry.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| validate_html_entry_path(s).ok())
-    {
+        .and_then(|s| validate_html_entry_path(s).ok());
+
+    if ui_module.is_some() || html_entry.is_some() {
         let title = cfg_str("nav_title")
             .or_else(|| {
                 base.and_then(|b| b.title.as_deref())
@@ -438,7 +488,8 @@ fn resolve_nav_entry(
             .unwrap_or_else(|| vec!["storage".to_owned()]);
         return Some(PluginNavEntry {
             url: String::new(),
-            html_entry: Some(html_entry),
+            ui_module,
+            html_entry,
             bridge_scopes,
             lan_url: None,
             title,
@@ -468,8 +519,11 @@ fn resolve_nav_entry(
             s = s.replace("${runtime.proxy_url}", proxy.trim_end_matches('/'));
         }
         if s.contains("${runtime.base_url}") {
-            let rt_base = runtime_base_url?;
-            s = s.replace("${runtime.base_url}", rt_base.trim_end_matches('/'));
+            // Prefer the host reverse-proxy prefix (`/api/plugins/<id>/app`) so stateless
+            // remote/P2P clients always reach the managed service on the host instead of
+            // their own `127.0.0.1` loopback.
+            let target = runtime_proxy_url.or(runtime_base_url)?;
+            s = s.replace("${runtime.base_url}", target.trim_end_matches('/'));
         }
         validate_nav_http_url(&s).ok()
     };
@@ -530,6 +584,7 @@ fn resolve_nav_entry(
 
     Some(PluginNavEntry {
         url,
+        ui_module: None,
         html_entry: None,
         bridge_scopes: Vec::new(),
         lan_url,
@@ -626,10 +681,7 @@ fn read_bounded_regular_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-fn is_regular_non_symlink_ui_file(plugin_dir: &Path, rel_entry: &str) -> bool {
-    let Ok(clean) = validate_html_entry_path(rel_entry) else {
-        return false;
-    };
+fn is_regular_non_symlink_ui_subpath(plugin_dir: &Path, clean_rel_under_ui: &str, max_bytes: u64) -> bool {
     let ui_dir = plugin_dir.join("ui");
     let Ok(ui_meta) = std::fs::symlink_metadata(&ui_dir) else {
         return false;
@@ -640,9 +692,12 @@ fn is_regular_non_symlink_ui_file(plugin_dir: &Path, rel_entry: &str) -> bool {
     let Ok(canon_ui) = std::fs::canonicalize(&ui_dir) else {
         return false;
     };
-    let stripped = clean.strip_prefix("ui/").unwrap_or(&clean);
+    let stripped = clean_rel_under_ui.strip_prefix("ui/").unwrap_or(clean_rel_under_ui);
     let mut cur = plugin_dir.join("ui");
     let parts: Vec<&str> = stripped.split('/').collect();
+    if parts.is_empty() {
+        return false;
+    }
     for seg in &parts[..parts.len() - 1] {
         cur = cur.join(seg);
         let Ok(m) = std::fs::symlink_metadata(&cur) else {
@@ -656,13 +711,81 @@ fn is_regular_non_symlink_ui_file(plugin_dir: &Path, rel_entry: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(&target) else {
         return false;
     };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_HTML_BODY_BYTES as u64
-    {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
         return false;
     }
     std::fs::canonicalize(&target).is_ok_and(|c| c.starts_with(&canon_ui))
+}
+
+fn is_regular_non_symlink_ui_file(plugin_dir: &Path, rel_entry: &str) -> bool {
+    let Ok(clean) = validate_html_entry_path(rel_entry) else {
+        return false;
+    };
+    is_regular_non_symlink_ui_subpath(plugin_dir, &clean, MAX_HTML_BODY_BYTES as u64)
+}
+
+fn is_regular_non_symlink_ui_module(plugin_dir: &Path, rel_entry: &str) -> bool {
+    let Ok(clean) = validate_ui_module_path(rel_entry) else {
+        return false;
+    };
+    is_regular_non_symlink_ui_subpath(plugin_dir, &clean, MAX_NATIVE_MODULE_BYTES as u64)
+}
+
+fn detect_native_ui_module(
+    plugin_dir: &Path,
+    declared_nav: Option<&PluginNavEntry>,
+) -> Option<String> {
+    if let Some(raw) = declared_nav
+        .and_then(|n| n.ui_module.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(norm) = validate_ui_module_path(raw) {
+            if is_regular_non_symlink_ui_module(plugin_dir, &norm) {
+                return Some(norm);
+            }
+        }
+    }
+    if declared_nav.is_some_and(|n| !n.url.trim().is_empty()) {
+        return None;
+    }
+    if is_regular_non_symlink_ui_module(plugin_dir, "ui/entry.mjs") {
+        return Some("ui/entry.mjs".to_owned());
+    }
+    None
+}
+
+fn merge_native_module_nav_entry(
+    existing: Option<PluginNavEntry>,
+    module_entry: &str,
+    fallback_name: &str,
+    fallback_icon: &str,
+) -> PluginNavEntry {
+    let mut base = existing.unwrap_or(PluginNavEntry {
+        url: String::new(),
+        ui_module: Some(module_entry.to_owned()),
+        html_entry: None,
+        bridge_scopes: vec!["storage".to_owned()],
+        lan_url: None,
+        title: Some(fallback_name.to_owned()),
+        icon: (!fallback_icon.trim().is_empty()).then(|| fallback_icon.trim().to_owned()),
+        open_mode: "embed".to_owned(),
+        show_in_sidebar: true,
+        app_chrome: true,
+        accent_color: None,
+    });
+    base.ui_module = Some(module_entry.to_owned());
+    base.open_mode = "embed".to_owned();
+    let scopes = sanitize_bridge_scopes(&base.bridge_scopes).unwrap_or_default();
+    base.bridge_scopes = if scopes.is_empty() {
+        vec!["storage".to_owned()]
+    } else {
+        scopes
+    };
+    if base.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        base.title = Some(fallback_name.to_owned());
+    }
+    base
 }
 
 fn detect_bundled_ui_entry(
@@ -700,6 +823,7 @@ fn merge_bundled_nav_entry(
 ) -> PluginNavEntry {
     let mut base = existing.unwrap_or(PluginNavEntry {
         url: String::new(),
+        ui_module: None,
         html_entry: Some(entry.to_owned()),
         bridge_scopes: vec!["storage".to_owned()],
         lan_url: None,
@@ -1304,9 +1428,19 @@ impl SkillPluginManager {
         let bundled_entry = dir_path
             .as_deref()
             .and_then(|dir| detect_bundled_ui_entry(dir, nav_entry.as_ref()));
+        let native_module_entry = dir_path
+            .as_deref()
+            .and_then(|dir| detect_native_ui_module(dir, nav_entry.as_ref()));
         let has_bundled_ui = bundled_entry.is_some();
+        let has_native_ui = native_module_entry.is_some()
+            || plugin_yaml
+                .as_ref()
+                .is_some_and(|y| y.contributes.workbench_panels.iter().any(|p| p.ui_module.is_some()));
         if let Some(ref entry) = bundled_entry {
             nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
+        }
+        if let Some(ref mod_entry) = native_module_entry {
+            nav_entry = Some(merge_native_module_nav_entry(nav_entry, mod_entry, &name, &icon));
         }
         let (mut config_schema, mcp_servers, contributes, runtime_spec, permissions) =
             match plugin_yaml {
@@ -1337,7 +1471,7 @@ impl SkillPluginManager {
                 .as_ref()
                 .and_then(|r| r.ui_path.as_deref())
                 .is_some_and(|s| !s.trim().is_empty());
-        if (nav_entry.is_some() || has_nav_schema || has_bundled_ui || has_ui_contrib)
+        if (nav_entry.is_some() || has_nav_schema || has_bundled_ui || has_native_ui || has_ui_contrib)
             && !capabilities.contains(&PluginCapability::Ui)
         {
             capabilities.push(PluginCapability::Ui);
@@ -1364,6 +1498,7 @@ impl SkillPluginManager {
             body: doc.body,
             has_skill_doc: true,
             nav_entry,
+            has_native_ui,
             has_bundled_ui,
             mcp_servers,
             contributes,
@@ -1386,8 +1521,16 @@ impl SkillPluginManager {
         let plugin_yaml: SkillPluginYaml = serde_yaml_ng::from_str(&raw).ok()?;
 
         let bundled_entry = detect_bundled_ui_entry(dir, plugin_yaml.nav_entry.as_ref());
+        let native_module_entry = detect_native_ui_module(dir, plugin_yaml.nav_entry.as_ref());
         let has_bundled_ui = bundled_entry.is_some();
+        let has_native_ui = native_module_entry.is_some()
+            || plugin_yaml
+                .contributes
+                .workbench_panels
+                .iter()
+                .any(|p| p.ui_module.is_some());
         let has_ui_decl = has_bundled_ui
+            || has_native_ui
             || plugin_yaml.nav_entry.is_some()
             || plugin_yaml.capabilities.contains(&PluginCapability::Ui)
             || !plugin_yaml.contributes.is_empty()
@@ -1439,6 +1582,7 @@ impl SkillPluginManager {
 
         let mut capabilities = plugin_yaml.capabilities;
         let has_ui = has_bundled_ui
+            || has_native_ui
             || plugin_yaml.nav_entry.is_some()
             || !plugin_yaml.contributes.workbench_panels.is_empty()
             || !plugin_yaml.contributes.status_bar.is_empty()
@@ -1461,6 +1605,9 @@ impl SkillPluginManager {
         if let Some(ref entry) = bundled_entry {
             nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
         }
+        if let Some(ref mod_entry) = native_module_entry {
+            nav_entry = Some(merge_native_module_nav_entry(nav_entry, mod_entry, &name, &icon));
+        }
         let mut config_schema = plugin_yaml.config_schema;
         if let Some(ref nav) = nav_entry {
             config_schema = merge_nav_config_schema(config_schema, nav);
@@ -1482,6 +1629,7 @@ impl SkillPluginManager {
             body: String::new(),
             has_skill_doc: false,
             nav_entry,
+            has_native_ui,
             has_bundled_ui,
             mcp_servers: plugin_yaml.mcp_servers,
             contributes: plugin_yaml.contributes,
@@ -1634,10 +1782,11 @@ impl SkillPluginManager {
             runtime_proxy_url.as_deref(),
         );
         // If plugin declares a managed runtime with `ui_path` and no static nav_entry yet,
-        // automatically resolve its embedded URL from the managed service's live loopback port.
+        // automatically route its embedded URL through the host reverse proxy (`/api/plugins/<id>/app`)
+        // so both local and stateless P2P/remote clients reach the host-managed runtime seamlessly.
         if nav_entry.is_none() {
             if let (Some(base), Some(ui_path)) = (
-                runtime_base_url,
+                runtime_proxy_url.as_deref().or(runtime_base_url),
                 item.runtime_spec
                     .as_ref()
                     .and_then(|r| r.ui_path.as_deref())
@@ -1648,6 +1797,7 @@ impl SkillPluginManager {
                 if let Ok(valid_url) = validate_nav_http_url(&target_url) {
                     nav_entry = Some(PluginNavEntry {
                         url: valid_url,
+                        ui_module: None,
                         html_entry: None,
                         bridge_scopes: Vec::new(),
                         lan_url: None,
@@ -1742,7 +1892,12 @@ impl SkillPluginManager {
                 tone: PluginBadgeTone::Info,
             });
         }
-        if item.has_bundled_ui {
+        if item.has_native_ui {
+            badges.push(PluginBadge {
+                label: "原生 ESM 插件".to_owned(),
+                tone: PluginBadgeTone::Success,
+            });
+        } else if item.has_bundled_ui {
             badges.push(PluginBadge {
                 label: "HTML 沙箱应用".to_owned(),
                 tone: PluginBadgeTone::Info,
@@ -1859,6 +2014,7 @@ impl SkillPluginManager {
                 scripts: item.scripts.clone(),
                 has_skill_doc: item.has_skill_doc,
                 has_remote_service: false,
+                has_native_ui: item.has_native_ui,
                 has_bundled_ui: item.has_bundled_ui,
                 has_managed_runtime,
                 has_rpc,
@@ -2429,6 +2585,7 @@ impl SkillPluginManager {
                 }
                 None => Some(PluginNavEntry {
                     url: String::new(),
+                    ui_module: None,
                     html_entry: Some("ui/index.html".to_owned()),
                     bridge_scopes: vec!["storage".to_owned()],
                     lan_url: None,
@@ -2813,6 +2970,359 @@ impl SkillPluginManager {
             bridge_scopes,
         })
     }
+
+    /// Reads and hashes a plugin's native zero-iframe ESM module (`ui_module: ui/entry.mjs`)
+    /// plus optional co-located CSS (`ui/entry.css`), ready for P2P client auto-sync & native mount.
+    pub fn bundle_ui_module_for_entry(
+        &self,
+        id: &str,
+        entry_override: Option<&str>,
+    ) -> Result<NativePluginModule, String> {
+        validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let item = self
+            .discover_all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("未找到插件 `{id}`"))?;
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let rec = self.build_record(&item, &disabled, &values_map, false, None);
+
+        let (entry, bridge_scopes) = if let Some(raw_override) = entry_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = validate_ui_module_path(raw_override)?;
+            let matched_panel = rec
+                .manifest
+                .contributes
+                .workbench_panels
+                .iter()
+                .find(|p| p.ui_module.as_deref() == Some(norm.as_str()));
+            let nav_matches = rec
+                .status
+                .nav_entry
+                .as_ref()
+                .and_then(|n| n.ui_module.as_deref())
+                == Some(norm.as_str());
+            let scopes = if let Some(panel) = matched_panel {
+                if panel.bridge_scopes.is_empty() {
+                    rec.status
+                        .nav_entry
+                        .as_ref()
+                        .map(|n| n.bridge_scopes.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| vec!["storage".to_owned()])
+                } else {
+                    panel.bridge_scopes.clone()
+                }
+            } else if nav_matches {
+                rec.status
+                    .nav_entry
+                    .as_ref()
+                    .map(|n| n.bridge_scopes.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| vec!["storage".to_owned()])
+            } else {
+                return Err(format!("插件 `{id}` 未声明原生模块入口 `{norm}`"));
+            };
+            (norm, scopes)
+        } else {
+            let nav = rec
+                .status
+                .nav_entry
+                .ok_or_else(|| format!("插件 `{id}` 未提供原生模块入口"))?;
+            let entry = nav
+                .ui_module
+                .ok_or_else(|| format!("插件 `{id}` 缺少 `ui_module`"))?;
+            (entry, nav.bridge_scopes)
+        };
+
+        let (code_bytes, _) = self.read_ui_asset(id, &entry)?;
+        if code_bytes.len() > MAX_NATIVE_MODULE_BYTES {
+            return Err(format!("插件 `{id}` 原生模块体积超过上限"));
+        }
+        let code = String::from_utf8(code_bytes)
+            .map_err(|_| format!("插件 `{id}` 原生模块不是有效的 UTF-8 文本"))?;
+
+        // Optionally bundle a co-located stylesheet (`ui/entry.mjs` -> `ui/entry.css`).
+        let css_candidate = entry
+            .strip_suffix(".mjs")
+            .or_else(|| entry.strip_suffix(".js"))
+            .map(|stem| format!("{stem}.css"));
+        let css = match css_candidate {
+            Some(ref rel_css) => match self.read_ui_asset(id, rel_css) {
+                Ok((bytes, _)) if bytes.len() <= MAX_NATIVE_CSS_BYTES => {
+                    String::from_utf8(bytes).ok()
+                }
+                _ => None,
+            },
+            None => None,
+        };
+
+        let sha256 = compute_native_module_sha256(&entry, &code, css.as_deref());
+        Ok(NativePluginModule {
+            plugin_id: id.to_owned(),
+            version: rec.manifest.version,
+            entry,
+            code,
+            css,
+            sha256,
+            bridge_scopes,
+        })
+    }
+
+    fn local_client_module_path(&self, plugin_id: &str, entry: &str) -> Result<PathBuf, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let clean_entry = validate_ui_module_path(entry)?;
+        let safe_key = clean_entry.replace('/', "__");
+        let root = self
+            .runtime
+            .agents()
+            .paths()
+            .data_dir()
+            .join("plugin-client-modules")
+            .join(plugin_id);
+        Ok(root.join(format!("{safe_key}.json")))
+    }
+
+    /// Client-side stateless local code install: verifies `sha256` and runs Zero-Trust static
+    /// scanning before atomically writing a host-synced native ESM module onto the client host.
+    pub fn sync_local_native_module(
+        &self,
+        req: SyncNativeModuleRequest,
+    ) -> Result<NativePluginModule, String> {
+        validate_id(&req.plugin_id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let clean_entry = validate_ui_module_path(&req.entry)?;
+        if req.code.len() > MAX_NATIVE_MODULE_BYTES {
+            return Err("同步的插件模块代码超过体积上限".to_owned());
+        }
+        if let Some(ref css) = req.css {
+            if css.len() > MAX_NATIVE_CSS_BYTES {
+                return Err("同步的插件样式超过体积上限".to_owned());
+            }
+        }
+        let computed = compute_native_module_sha256(&clean_entry, &req.code, req.css.as_deref());
+        if !computed.eq_ignore_ascii_case(req.sha256.trim()) {
+            return Err(format!(
+                "插件模块 SHA-256 校验失败（期望 {}，实际 {computed}）",
+                req.sha256.trim()
+            ));
+        }
+
+        // Zero-Trust static scan on staged UI pack before installing on the client computer.
+        // Stage under `ui/` with a minimal `PLUGIN.yaml` so `static_scan_pack` applies full UI
+        // asset Zero-Trust rules (hidden Unicode, secrets, prompt injection, exfil) without
+        // falsely treating browser ESM code as an undeclared server shell script.
+        let stage = tempfile::tempdir().map_err(|e| format!("创建安全扫描临时目录失败: {e}"))?;
+        let safe_ver = req
+            .version
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(32)
+            .collect::<String>();
+        let staged_ver = if safe_ver.is_empty() {
+            "1.0.0".to_owned()
+        } else {
+            safe_ver
+        };
+        std::fs::write(
+            stage.path().join("PLUGIN.yaml"),
+            format!(
+                "schema_version: 2\nid: {}\nname: {}\nversion: {}\ndescription: synced client ui module\ncapabilities:\n  - ui\n",
+                req.plugin_id, req.plugin_id, staged_ver
+            ),
+        )
+        .map_err(|e| format!("写入扫描临时清单失败: {e}"))?;
+        let stage_file = stage.path().join(&clean_entry);
+        if let Some(parent) = stage_file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建扫描临时目录失败: {e}"))?;
+        }
+        std::fs::write(&stage_file, req.code.as_bytes())
+            .map_err(|e| format!("写入扫描临时文件失败: {e}"))?;
+        if let Some(ref css) = req.css {
+            let css_rel = clean_entry
+                .strip_suffix(".mjs")
+                .or_else(|| clean_entry.strip_suffix(".js"))
+                .map(|stem| format!("{stem}.css"))
+                .unwrap_or_else(|| "ui/entry.css".to_owned());
+            let stage_css = stage.path().join(css_rel);
+            if let Some(parent) = stage_css.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建扫描临时样式目录失败: {e}"))?;
+            }
+            std::fs::write(&stage_css, css.as_bytes())
+                .map_err(|e| format!("写入扫描临时样式失败: {e}"))?;
+        }
+        let scan = astmora_core::capability::static_scan_pack(stage.path())
+            .map_err(|e| format!("插件模块安全扫描失败: {e}"))?;
+        if !scan.passed {
+            let summary = scan
+                .findings
+                .iter()
+                .take(3)
+                .map(|f| format!("{}: {}", f.rule, f.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("插件模块未通过零信任静态安全扫描：{summary}"));
+        }
+
+        let scopes = sanitize_bridge_scopes(&req.bridge_scopes).unwrap_or_default();
+        let stored = NativePluginModule {
+            plugin_id: req.plugin_id.clone(),
+            version: if req.version.trim().is_empty() {
+                "1.0.0".to_owned()
+            } else {
+                req.version.trim().to_owned()
+            },
+            entry: clean_entry.clone(),
+            code: req.code,
+            css: req.css,
+            sha256: computed,
+            bridge_scopes: if scopes.is_empty() {
+                vec!["storage".to_owned()]
+            } else {
+                scopes
+            },
+        };
+        let target = self.local_client_module_path(&stored.plugin_id, &clean_entry)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建本机插件模块目录失败: {e}"))?;
+        }
+        atomic_write_json(&target, &stored)
+            .map_err(|e| format!("写入本机同步插件模块失败: {e}"))?;
+        Ok(stored)
+    }
+
+    /// Reads a previously P2P-synced native ESM module installed locally on this client computer.
+    pub fn get_local_native_module(
+        &self,
+        plugin_id: &str,
+        entry_override: Option<&str>,
+    ) -> Result<Option<NativePluginModule>, String> {
+        let entry = entry_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ui/entry.mjs");
+        let target = self.local_client_module_path(plugin_id, entry)?;
+        let Ok(raw) = std::fs::read_to_string(&target) else {
+            return Ok(None);
+        };
+        let Ok(parsed) = serde_json::from_str::<NativePluginModule>(&raw) else {
+            return Ok(None);
+        };
+        let expected =
+            compute_native_module_sha256(&parsed.entry, &parsed.code, parsed.css.as_deref());
+        if !expected.eq_ignore_ascii_case(&parsed.sha256) {
+            let _ = std::fs::remove_file(&target);
+            return Ok(None);
+        }
+        Ok(Some(parsed))
+    }
+
+    /// Primary writable directory where peer-synced & market-installed plugins live (`<caps_root>/plugins`).
+    pub fn plugins_install_root(&self) -> PathBuf {
+        self.runtime.capabilities().root().join("plugins")
+    }
+
+    /// Resolves an installed plugin's root directory, version, enabled state, and non-secret config values.
+    pub fn plugin_pack_source(
+        &self,
+        id: &str,
+    ) -> Result<(PathBuf, String, bool, BTreeMap<String, Value>), String> {
+        validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let item = self
+            .discover_all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("未找到插件 `{id}`"))?;
+        let dir = item
+            .plugin_root_dir
+            .or(item.dir_path)
+            .ok_or_else(|| format!("插件 `{id}` 没有可导出的本地目录"))?;
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let enabled = !disabled.contains(&item.id);
+        let config_values = values_map.get(&item.id).cloned().unwrap_or_default();
+        Ok((dir, item.version, enabled, config_values))
+    }
+
+    /// Lists all locally installed plugins eligible for P2P peer sync.
+    pub fn list_sync_catalog_items(
+        &self,
+    ) -> Vec<(String, String, String, PathBuf, bool, bool, bool, BTreeMap<String, Value>)> {
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let mut out = Vec::new();
+        for item in self.discover_all() {
+            let Some(dir) = item.plugin_root_dir.or(item.dir_path) else {
+                continue;
+            };
+            let enabled = !disabled.contains(&item.id);
+            let has_runtime = item.runtime_spec.is_some();
+            let has_ui = item.has_native_ui || item.has_bundled_ui || item.nav_entry.is_some();
+            let config_values = values_map.get(&item.id).cloned().unwrap_or_default();
+            out.push((
+                item.id,
+                item.name,
+                item.version,
+                dir,
+                enabled,
+                has_runtime,
+                has_ui,
+                config_values,
+            ));
+        }
+        out
+    }
+
+    /// Applies peer-synced enabled state & non-secret config values without requiring user interaction.
+    pub fn apply_synced_state(
+        &self,
+        id: &str,
+        enabled: bool,
+        config_values: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
+        let mut disabled = self.load_disabled_set();
+        let changed_enabled = if enabled {
+            disabled.remove(id)
+        } else {
+            disabled.insert(id.to_owned())
+        };
+        if changed_enabled {
+            self.save_disabled_set(&disabled)?;
+        }
+        if !config_values.is_empty() {
+            let mut values_map = self.load_values_map();
+            let entry = values_map.entry(id.to_owned()).or_default();
+            let mut changed_vals = false;
+            for (k, v) in config_values {
+                if entry.get(k) != Some(v) {
+                    entry.insert(k.clone(), v.clone());
+                    changed_vals = true;
+                }
+            }
+            if changed_vals {
+                self.save_values_map(&values_map)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compute_native_module_sha256(entry: &str, code: &str, css: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(entry.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(code.as_bytes());
+    hasher.update(b"\0");
+    if let Some(c) = css {
+        hasher.update(c.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn mcp_spec_semantically_eq(cur: &McpServerSpec, desired: &McpServerSpec) -> bool {
@@ -3247,6 +3757,7 @@ mod tests {
                 config_schema: Vec::new(),
                 nav_entry: Some(PluginNavEntry {
                     url: "https://grafana.example.com".to_owned(),
+                    ui_module: None,
                     html_entry: None,
                     bridge_scopes: Vec::new(),
                     lan_url: Some("http://192.168.1.50:3000".to_owned()),
@@ -3333,6 +3844,7 @@ mod tests {
                 config_schema: Vec::new(),
                 nav_entry: Some(PluginNavEntry {
                     url: String::new(),
+                    ui_module: None,
                     html_entry: Some("ui/index.html".to_owned()),
                     bridge_scopes: vec!["storage".to_owned(), "queues:read".to_owned()],
                     lan_url: None,
@@ -3381,6 +3893,7 @@ mod tests {
                 config_schema: Vec::new(),
                 nav_entry: Some(PluginNavEntry {
                     url: String::new(),
+                    ui_module: None,
                     html_entry: Some("ui/index.html".to_owned()),
                     bridge_scopes: vec!["storage".to_owned()],
                     lan_url: None,

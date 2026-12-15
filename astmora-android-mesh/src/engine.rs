@@ -262,6 +262,7 @@ pub struct AndroidMeshEngine {
     exit_router: Arc<std::sync::RwLock<ExitProxyRouter>>,
     forward_policy: Arc<std::sync::RwLock<ForwardServerPolicy>>,
     inbound_counters: Arc<TrafficCounters>,
+    tun_exit_counters: Arc<TrafficCounters>,
 }
 
 pub struct EmbeddedServerHandle {
@@ -334,6 +335,7 @@ impl AndroidMeshEngine {
             exit_router: Arc::new(std::sync::RwLock::new(router)),
             forward_policy: Arc::new(std::sync::RwLock::new(policy)),
             inbound_counters: Arc::new(TrafficCounters::default()),
+            tun_exit_counters: Arc::new(TrafficCounters::default()),
         }))
     }
 
@@ -363,8 +365,8 @@ impl AndroidMeshEngine {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
@@ -983,6 +985,14 @@ impl AndroidMeshEngine {
             old.shutdown().await;
         }
 
+        let need_initial_sync = {
+            let g = self.runtime.read().await;
+            g.cached_nodes.is_empty() || g.effective_exit.is_none()
+        };
+        if need_initial_sync {
+            let _ = self.refresh_peers_and_reconcile().await;
+        }
+
         let peers = self.collect_tun_peers().await;
         let handle = unsafe {
             start_vpn_stack_with_raw_fd(
@@ -993,6 +1003,7 @@ impl AndroidMeshEngine {
                 if_name.clone(),
                 mtu,
                 &peers,
+                Some(Arc::clone(&self.tun_exit_counters)),
             )
         }
         .map_err(|e| e.to_string())?;
@@ -1106,6 +1117,42 @@ impl AndroidMeshEngine {
         }
 
         self.reconcile_network().await;
+    }
+
+    /// Triggered by Android `ConnectivityManager.NetworkCallback` when the underlying physical
+    /// network switches (e.g. WiFi <-> 5G/Cellular) or recovers from Doze.
+    pub async fn notify_network_change(self: &Arc<Self>) {
+        let node_opt = self.runtime.read().await.node.clone();
+        if let Some(node) = node_opt {
+            info!("Android underlying network changed; refreshing iroh endpoint and exit paths");
+            node.notify_network_change().await;
+            #[cfg(unix)]
+            {
+                if let Some(ref tun) = self.runtime.read().await.tun {
+                    tun.clear_dns_cache();
+                }
+            }
+            let _ = self.refresh_peers_and_reconcile().await;
+            let exit_ep = self
+                .exit_router
+                .read()
+                .ok()
+                .and_then(|r| r.exit_peer);
+            if let Some(ep) = exit_ep {
+                tokio::spawn(async move {
+                    let _ = node.warm_forward_connection(ep).await;
+                });
+            }
+            return;
+        }
+        let should_retry_connect = {
+            let g = self.runtime.read().await;
+            !g.persisted.hub_url.trim().is_empty() && g.status == "error"
+        };
+        if should_retry_connect {
+            info!("Android network recovered while engine was in error state; retrying persisted Hub reconnect");
+            let _ = self.reconnect_from_persisted().await;
+        }
     }
 
     pub async fn refresh_peers_and_reconcile(self: &Arc<Self>) -> Result<(), String> {
@@ -1226,16 +1273,11 @@ impl AndroidMeshEngine {
             }
         }
 
-        let effective = if let Some(ref pref) = net_cfg.exit_node_id {
-            exit_candidates
-                .iter()
-                .find(|(id, _, _)| id == pref)
-                .cloned()
-        } else if net_cfg.auto_select_exit {
-            exit_candidates.first().cloned()
-        } else {
-            None
-        };
+        let effective = select_effective_exit(
+            net_cfg.exit_node_id.as_deref(),
+            net_cfg.auto_select_exit,
+            &exit_candidates,
+        );
 
         let bypass = ExitBypassPolicy::from_lines(
             net_cfg.bypass_lan,
@@ -1260,10 +1302,18 @@ impl AndroidMeshEngine {
             prev
         };
 
-        // Pre-warm the pooled BBRv3 `/astmora/fwd/1` QUIC connection whenever an Exit Node is
-        // selected or changed so the very first DNS query and HTTPS request open at 0-RTT.
-        if let (Some(node), Some(ep)) = (node_opt.clone(), effective_ep) {
-            if prev_effective != effective_pair {
+        if prev_effective != effective_pair {
+            // Flush Split-DNS cache whenever the effective Exit Node changes (e.g. initial boot
+            // `None -> Some(...)`, failover, or recovery) so poisoned/stale answers never linger.
+            #[cfg(unix)]
+            {
+                if let Some(ref tun) = self.runtime.read().await.tun {
+                    tun.clear_dns_cache();
+                }
+            }
+            // Pre-warm the pooled BBRv3 `/astmora/fwd/1` QUIC connection whenever an Exit Node is
+            // selected or changed so the very first DNS query and HTTPS request open at 0-RTT.
+            if let (Some(node), Some(ep)) = (node_opt.clone(), effective_ep) {
                 tokio::spawn(async move {
                     let _ = node.warm_forward_connection(ep).await;
                 });
@@ -1447,6 +1497,7 @@ impl AndroidMeshEngine {
             candidates.push(json!({
                 "node_id": n.node_id,
                 "name": n.name,
+                "mesh_ip": n.mesh_ip,
                 "os": n.os,
                 "arch": n.arch,
                 "online": n.online,
@@ -1500,6 +1551,11 @@ impl AndroidMeshEngine {
             })
             .collect();
 
+        #[cfg(unix)]
+        let tun_exit_active = g.tun.as_ref().is_some_and(|t| t.status().running);
+        #[cfg(not(unix))]
+        let tun_exit_active = false;
+
         json!({
             "ok": true,
             "mesh_ready": mesh_ready,
@@ -1510,6 +1566,8 @@ impl AndroidMeshEngine {
             "proxy_active": proxy_active,
             "proxy_addr": proxy_addr,
             "proxy_traffic": proxy_traffic,
+            "tun_exit_active": tun_exit_active,
+            "tun_exit_traffic": self.tun_exit_counters.snapshot(),
             "inbound_traffic": self.inbound_counters.snapshot(),
             "local_physical_subnets": Vec::<String>::new(),
             "available_exit_nodes": candidates,
@@ -1834,6 +1892,26 @@ fn jump_signature(r: &JumpRuleConfig) -> String {
     )
 }
 
+fn select_effective_exit(
+    preferred_id: Option<&str>,
+    auto_select_exit: bool,
+    exit_candidates: &[(String, String, EndpointId)],
+) -> Option<(String, String, EndpointId)> {
+    if let Some(pref) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = exit_candidates.iter().find(|(id, _, _)| id == pref) {
+            return Some(found.clone());
+        }
+        if auto_select_exit {
+            return exit_candidates.first().cloned();
+        }
+        return None;
+    }
+    if auto_select_exit {
+        return exit_candidates.first().cloned();
+    }
+    None
+}
+
 fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -1845,4 +1923,44 @@ fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()>
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&tmp, data)?;
     std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astmora_mesh::SecretKey;
+
+    fn sample_ep(seed: u8) -> EndpointId {
+        SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[test]
+    fn select_effective_exit_respects_pinned_and_auto_failover() {
+        let ep_a = sample_ep(1);
+        let ep_b = sample_ep(2);
+        let candidates = vec![
+            (ep_a.to_string(), "relay-a".to_owned(), ep_a),
+            (ep_b.to_string(), "relay-b".to_owned(), ep_b),
+        ];
+
+        // Pinned online candidate is chosen even when it is not first.
+        let picked = select_effective_exit(Some(&ep_b.to_string()), false, &candidates)
+            .expect("pinned online exit should be selected");
+        assert_eq!(picked.0, ep_b.to_string());
+
+        // Offline pinned candidate falls back to first online candidate when auto_select_exit is enabled.
+        let offline_id = sample_ep(9).to_string();
+        let fallback = select_effective_exit(Some(&offline_id), true, &candidates)
+            .expect("auto_select_exit should fall back when pinned exit is offline");
+        assert_eq!(fallback.0, ep_a.to_string());
+
+        // Offline pinned candidate returns None when auto_select_exit is disabled.
+        assert!(select_effective_exit(Some(&offline_id), false, &candidates).is_none());
+
+        // Unpinned with auto_select_exit chooses first candidate; disabled chooses None.
+        let auto = select_effective_exit(None, true, &candidates)
+            .expect("auto_select_exit should select first candidate");
+        assert_eq!(auto.0, ep_a.to_string());
+        assert!(select_effective_exit(None, false, &candidates).is_none());
+    }
 }

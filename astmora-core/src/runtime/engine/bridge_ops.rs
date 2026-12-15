@@ -401,6 +401,7 @@ impl Runtime {
                     session_kind: session.kind,
                     base_cwd,
                     workspace_root: self.workspace_root.clone(),
+                    origin_device: self.get_session_origin_device(&agent.id, &session.id),
                 };
                 Ok(match self.extensions.remote_workspace_executor() {
                     Some(exec) => exec.execute(device_id, &tool_ctx, canonical, args).await,

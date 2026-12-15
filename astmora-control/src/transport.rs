@@ -11,12 +11,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::debug;
 
-use crate::desktop::{desktop_status_snapshot, execute_local_action};
+use crate::desktop::{desktop_status_snapshot, execute_local_action, StreamInputWorker};
 use crate::proto::{
     AudioPcmFrame, ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
-    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, FRAME_AUDIO_PCM, FRAME_CONTROL_AUTH,
-    FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT,
-    FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264, MAX_CONTROL_FRAME_BYTES,
+    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, AUDIO_HEADER_BYTES, FRAME_AUDIO_PCM,
+    FRAME_CONTROL_AUTH, FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD,
+    FRAME_STREAM_EVENT, FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264,
+    H264_HEADER_BYTES, MAX_CONTROL_FRAME_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC,
+    WS_BIN_H264_MAGIC,
 };
 use crate::stream_engine::{spawn_local_stream, ControlStreamCommand, ControlStreamPacket};
 
@@ -160,11 +162,13 @@ async fn serve_live_control_stream<W, R>(
     let stream_ctrl = stream.controller();
     let (ev_tx, mut ev_rx) = mpsc::channel::<Value>(32);
 
-    // Single ordered input worker: discrete inputs (down/up/click/key/scroll) execute strictly
-    // FIFO, while high-frequency pointer moves coalesce to the latest coordinate with zero queue lag.
+    // Single ordered input worker: desktop hosts execute via a persistent `"astmora-input"` OS
+    // thread (zero Tokio spawn_blocking per 125Hz mouse move), falling back cleanly to `input_tx`
+    // for Android/macOS or Unicode text paste; discrete actions stay FIFO while hover moves coalesce.
     let (input_tx, mut input_rx) = mpsc::channel::<Value>(64);
     let latest_move: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
     let move_notify = Arc::new(Notify::new());
+    let input_worker = Arc::new(StreamInputWorker::spawn(ev_tx.clone(), input_tx.clone()));
 
     let input_task = {
         let latest_move = Arc::clone(&latest_move);
@@ -203,6 +207,7 @@ async fn serve_live_control_stream<W, R>(
     let reader_task = {
         let stream_ctrl = stream_ctrl.clone();
         let ev_tx = ev_tx.clone();
+        let input_worker = Arc::clone(&input_worker);
         let latest_move = Arc::clone(&latest_move);
         let move_notify = Arc::clone(&move_notify);
         let active_display_id = Arc::clone(&active_display_id);
@@ -219,7 +224,21 @@ async fn serve_live_control_stream<W, R>(
                     "keyframe" => stream_ctrl.send_command(ControlStreamCommand::RequestKeyframe),
                     "refresh" => stream_ctrl.send_command(ControlStreamCommand::Refresh),
                     "ping" => {
-                        let _ = ev_tx.try_send(json!({ "type": "pong" }));
+                        let pong = if let Some(t) = val.get("t") {
+                            json!({ "type": "pong", "t": t })
+                        } else {
+                            json!({ "type": "pong" })
+                        };
+                        let _ = ev_tx.try_send(pong);
+                    }
+                    "ack" => {
+                        if let Some(pts_us) = val
+                            .get("pts_us")
+                            .or_else(|| val.get("ptsUs"))
+                            .and_then(Value::as_u64)
+                        {
+                            stream_ctrl.on_frame_ack(pts_us);
+                        }
                     }
                     "config" => {
                         let next_display_id = val
@@ -280,9 +299,6 @@ async fn serve_live_control_stream<W, R>(
                         let mut input_payload =
                             val.get("payload").cloned().unwrap_or_else(|| val.clone());
                         let did = active_display_id.load(Ordering::Acquire);
-                        if did == 0 && stream_ctrl.try_send_fast_input(input_payload.clone()) {
-                            continue;
-                        }
                         if did > 0 {
                             if let Some(obj) = input_payload.as_object_mut() {
                                 if !obj.contains_key("displayId") && !obj.contains_key("display_id") {
@@ -304,7 +320,17 @@ async fn serve_live_control_stream<W, R>(
                                 }
                             }
                         }
-                        if is_mouse_move_payload(&input_payload) {
+                        if stream_ctrl.try_send_fast_input(input_payload.clone()) {
+                            continue;
+                        }
+                        let is_move = is_mouse_move_payload(&input_payload);
+                        if input_worker.is_native_active() {
+                            if is_move {
+                                input_worker.set_latest_move(input_payload);
+                            } else {
+                                input_worker.push_discrete(input_payload);
+                            }
+                        } else if is_move {
                             if let Ok(mut slot) = latest_move.lock() {
                                 *slot = Some(input_payload);
                             }
@@ -344,8 +370,14 @@ async fn serve_live_control_stream<W, R>(
         })
     };
 
-    // Outbound writer loop selects only cancel-safe channel receivers.
+    // Outbound writer loop selects only cancel-safe channel receivers with strict priority:
+    // control replies > control/audio stream events > low-latency video frames.
+    let mut ctrl_closed = false;
+    let mut video_closed = false;
     loop {
+        if ctrl_closed && video_closed {
+            break;
+        }
         tokio::select! {
             biased;
             _ = &mut reader_closed_rx => {
@@ -360,42 +392,21 @@ async fn serve_live_control_stream<W, R>(
                     }
                 }
             }
-            maybe_pkt = stream.rx.recv() => {
-                let Some(pkt) = maybe_pkt else { break };
-                let write_res = match pkt {
-                    ControlStreamPacket::Meta(meta) => {
-                        if let Some(ref disp) = meta.display {
-                            if !disp.trim().is_empty() {
-                                if let Ok(mut slot) = active_display_name.lock() {
-                                    *slot = Some(disp.clone());
-                                }
-                            }
-                        }
-                        match serde_json::to_vec(&meta) {
-                            Ok(b) => write_control_frame(&mut send, FRAME_STREAM_META, &b).await,
-                            Err(_) => Ok(()),
-                        }
-                    }
-                    ControlStreamPacket::Video(frame) => {
-                        let raw = frame.encode_ws_packet();
-                        write_control_frame(&mut send, FRAME_VIDEO_H264, &raw).await
-                    }
-                    ControlStreamPacket::Image(img) => {
-                        let raw = img.encode();
-                        write_control_frame(&mut send, FRAME_IMAGE_FALLBACK, &raw).await
-                    }
-                    ControlStreamPacket::Audio(audio) => {
-                        let raw = audio.encode_ws_packet();
-                        write_control_frame(&mut send, FRAME_AUDIO_PCM, &raw).await
-                    }
-                    ControlStreamPacket::Event(ev) => {
-                        match serde_json::to_vec(&ev) {
-                            Ok(b) => write_control_frame(&mut send, FRAME_STREAM_EVENT, &b).await,
-                            Err(_) => Ok(()),
-                        }
-                    }
+            maybe_ctrl = stream.ctrl_rx.recv(), if !ctrl_closed => {
+                let Some(pkt) = maybe_ctrl else {
+                    ctrl_closed = true;
+                    continue;
                 };
-                if write_res.is_err() {
+                if write_stream_packet(&mut send, pkt, &active_display_name).await.is_err() {
+                    break;
+                }
+            }
+            maybe_vid = stream.video_rx.recv(), if !video_closed => {
+                let Some(pkt) = maybe_vid else {
+                    video_closed = true;
+                    continue;
+                };
+                if write_stream_packet(&mut send, pkt, &active_display_name).await.is_err() {
                     break;
                 }
             }
@@ -405,7 +416,49 @@ async fn serve_live_control_stream<W, R>(
     stream.stop();
     reader_task.abort();
     input_task.abort();
+    drop(input_worker);
     let _ = send.shutdown().await;
+}
+
+async fn write_stream_packet<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    pkt: ControlStreamPacket,
+    active_display_name: &StdMutex<Option<String>>,
+) -> Result<(), ControlProtoError> {
+    match pkt {
+        ControlStreamPacket::Meta(meta) => {
+            if let Some(ref disp) = meta.display {
+                if !disp.trim().is_empty() {
+                    if let Ok(mut slot) = active_display_name.lock() {
+                        *slot = Some(disp.clone());
+                    }
+                }
+            }
+            if let Ok(b) = serde_json::to_vec(&meta) {
+                write_control_frame(send, FRAME_STREAM_META, &b).await?;
+            }
+        }
+        ControlStreamPacket::Video(frame) => {
+            let wire = frame.encode_control_frame()?;
+            send.write_all(&wire).await?;
+            send.flush().await?;
+        }
+        ControlStreamPacket::Image(img) => {
+            let raw = img.encode();
+            write_control_frame(send, FRAME_IMAGE_FALLBACK, &raw).await?;
+        }
+        ControlStreamPacket::Audio(audio) => {
+            let wire = audio.encode_control_frame()?;
+            send.write_all(&wire).await?;
+            send.flush().await?;
+        }
+        ControlStreamPacket::Event(ev) => {
+            if let Ok(b) = serde_json::to_vec(&ev) {
+                write_control_frame(send, FRAME_STREAM_EVENT, &b).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Client-side single RPC call over an opened `/astmora/control/1` bi-stream.
@@ -483,6 +536,19 @@ pub async fn send_stream_command<W: AsyncWrite + Unpin>(
     write_control_frame(send, FRAME_STREAM_CMD, &bytes).await
 }
 
+#[derive(Clone, Debug)]
+pub enum RawControlStreamPacket {
+    Meta(ControlStreamMeta),
+    VideoRaw {
+        keyframe: bool,
+        pts_us: u64,
+        ws_packet: Vec<u8>,
+    },
+    Image(ImageFallbackFrame),
+    AudioRaw(Vec<u8>),
+    Event(Value),
+}
+
 pub async fn recv_stream_packet<R: AsyncRead + Unpin>(
     recv: &mut R,
 ) -> Result<ControlStreamPacket, ControlProtoError> {
@@ -507,6 +573,56 @@ pub async fn recv_stream_packet<R: AsyncRead + Unpin>(
         FRAME_STREAM_EVENT => {
             let ev: Value = serde_json::from_slice(&payload)?;
             Ok(ControlStreamPacket::Event(ev))
+        }
+        _ => Err(ControlProtoError::InvalidHeader),
+    }
+}
+
+/// Receives a stream packet while preserving raw H.264 / PCM WebSocket binary payloads verbatim
+/// (zero decode + re-encode copy on the WebSocket bridge relay path).
+pub async fn recv_raw_stream_packet<R: AsyncRead + Unpin>(
+    recv: &mut R,
+) -> Result<RawControlStreamPacket, ControlProtoError> {
+    let (tag, payload) = read_control_frame(recv).await?;
+    match tag {
+        FRAME_STREAM_META => {
+            let meta: ControlStreamMeta = serde_json::from_slice(&payload)?;
+            Ok(RawControlStreamPacket::Meta(meta))
+        }
+        FRAME_VIDEO_H264 => {
+            if payload.len() < H264_HEADER_BYTES || payload[0] != WS_BIN_H264_MAGIC {
+                return Err(ControlProtoError::InvalidHeader);
+            }
+            let keyframe = (payload[1] & VIDEO_FLAG_KEYFRAME) != 0;
+            let pts_us = u64::from_be_bytes([
+                payload[6],
+                payload[7],
+                payload[8],
+                payload[9],
+                payload[10],
+                payload[11],
+                payload[12],
+                payload[13],
+            ]);
+            Ok(RawControlStreamPacket::VideoRaw {
+                keyframe,
+                pts_us,
+                ws_packet: payload,
+            })
+        }
+        FRAME_IMAGE_FALLBACK => {
+            let img = ImageFallbackFrame::decode(&payload)?;
+            Ok(RawControlStreamPacket::Image(img))
+        }
+        FRAME_AUDIO_PCM => {
+            if payload.len() < AUDIO_HEADER_BYTES || payload[0] != WS_BIN_AUDIO_MAGIC {
+                return Err(ControlProtoError::InvalidHeader);
+            }
+            Ok(RawControlStreamPacket::AudioRaw(payload))
+        }
+        FRAME_STREAM_EVENT => {
+            let ev: Value = serde_json::from_slice(&payload)?;
+            Ok(RawControlStreamPacket::Event(ev))
         }
         _ => Err(ControlProtoError::InvalidHeader),
     }
@@ -690,5 +806,58 @@ mod tests {
         .expect("auth-prefixed rpc");
         srv.await.unwrap();
         assert!(resp.ok);
+    }
+
+    #[tokio::test]
+    async fn raw_stream_packet_roundtrips_single_alloc_video_and_audio_frames() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (mut c_read, mut _c_write) = tokio::io::split(client_io);
+        let (_s_read, mut s_write) = tokio::io::split(server_io);
+
+        let video = H264VideoFrame {
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            pts_us: 999_111,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88],
+        };
+        let expected_v = video.encode_ws_packet();
+        let wire_v = video.encode_control_frame().unwrap();
+
+        let audio = AudioPcmFrame {
+            codec: crate::proto::AUDIO_CODEC_PCM16LE,
+            channels: 2,
+            sample_rate: 24_000,
+            pts_us: 888_222,
+            data: vec![1, 2, 3, 4],
+        };
+        let expected_a = audio.encode_ws_packet();
+        let wire_a = audio.encode_control_frame().unwrap();
+
+        tokio::spawn(async move {
+            s_write.write_all(&wire_v).await.unwrap();
+            s_write.write_all(&wire_a).await.unwrap();
+            let _ = s_write.shutdown().await;
+        });
+
+        match recv_raw_stream_packet(&mut c_read).await.unwrap() {
+            RawControlStreamPacket::VideoRaw {
+                keyframe,
+                pts_us,
+                ws_packet,
+            } => {
+                assert!(keyframe);
+                assert_eq!(pts_us, 999_111);
+                assert_eq!(ws_packet, expected_v);
+            }
+            other => panic!("expected VideoRaw, got {other:?}"),
+        }
+
+        match recv_raw_stream_packet(&mut c_read).await.unwrap() {
+            RawControlStreamPacket::AudioRaw(ws_packet) => {
+                assert_eq!(ws_packet, expected_a);
+            }
+            other => panic!("expected AudioRaw, got {other:?}"),
+        }
     }
 }

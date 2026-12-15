@@ -857,6 +857,7 @@ impl LiveAcpSession {
 
         let mut content = String::new();
         let mut thinking = String::new();
+        let mut needs_paragraph_break = false;
         let mut tools: HashMap<String, ToolState> = HashMap::new();
         let mut usage: Option<AcpUsage> = None;
 
@@ -920,6 +921,7 @@ impl LiveAcpSession {
                         update,
                         &mut content,
                         &mut thinking,
+                        &mut needs_paragraph_break,
                         &mut tools,
                         &mut usage,
                         &events,

@@ -58,7 +58,10 @@ export function splitAnnexBNals(data: Uint8Array): Uint8Array[] {
   return nals
 }
 
-export function parseAnnexBAu(annexB: Uint8Array): ParsedH264Au {
+export function parseAnnexBAu(
+  annexB: Uint8Array,
+  scratch?: { buf: Uint8Array },
+): ParsedH264Au {
   const nals = splitAnnexBNals(annexB)
   let sps: Uint8Array | null = null
   let pps: Uint8Array | null = null
@@ -92,17 +95,27 @@ export function parseAnnexBAu(annexB: Uint8Array): ParsedH264Au {
     totalBytes += 4 + nal.length
   }
 
-  const avccSample = new Uint8Array(totalBytes)
-  const view = new DataView(avccSample.buffer)
+  let outBuf: Uint8Array
+  if (scratch) {
+    if (scratch.buf.length < totalBytes) {
+      let nextCap = Math.max(65536, scratch.buf.length || 65536)
+      while (nextCap < totalBytes) nextCap *= 2
+      scratch.buf = new Uint8Array(nextCap)
+    }
+    outBuf = scratch.buf.subarray(0, totalBytes)
+  } else {
+    outBuf = new Uint8Array(totalBytes)
+  }
+  const view = new DataView(outBuf.buffer, outBuf.byteOffset, totalBytes)
   let offset = 0
   for (const nal of sampleNals) {
     view.setUint32(offset, nal.length, false)
     offset += 4
-    avccSample.set(nal, offset)
+    outBuf.set(nal, offset)
     offset += nal.length
   }
 
-  return { sps, pps, avccSample, hasIdr, hasVcl }
+  return { sps, pps, avccSample: outBuf, hasIdr, hasVcl }
 }
 
 export function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean {

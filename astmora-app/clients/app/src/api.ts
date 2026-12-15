@@ -11,7 +11,13 @@ import {
   type RunEvent,
   type TokenUsage,
 } from './lib/runtime-stream'
-import { apiUrl, getConnectionProfile, isTauriDesktop, websocketUrl } from './server-base'
+import {
+  apiUrl,
+  getConnectionProfile,
+  isTauriDesktop,
+  resolveLocalOriginDevice,
+  websocketUrl,
+} from './server-base'
 
 export type { GitDiffFile, GitDiffHunk, GitDiffLine, LlmProtocol, RunEvent, TokenUsage }
 
@@ -1957,12 +1963,15 @@ export async function sendChat(
 ) {
   const sessionId = normalizeSessionForNext(agent, session)
   const attachmentPaths = extractUploadedImagePaths(message)
+  const originDevice = await resolveLocalOriginDevice().catch(() => null)
   const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agent)}/chat`), {
     method: 'POST',
     headers: {
       accept: 'text/event-stream',
       'content-type': 'application/json',
       'x-astmora-device': deviceId(),
+      ...(originDevice?.deviceId ? { 'x-astmora-origin-device-id': originDevice.deviceId } : {}),
+      ...(originDevice?.platform ? { 'x-astmora-origin-platform': originDevice.platform } : {}),
     },
     body: JSON.stringify({
       message,
@@ -1971,6 +1980,9 @@ export async function sendChat(
       ...(steer ? { steer: true } : {}),
       ...(attachmentPaths.length > 0 ? { attachment_paths: attachmentPaths } : {}),
       ...(images && images.length > 0 ? { images } : {}),
+      ...(originDevice?.deviceId ? { origin_device_id: originDevice.deviceId } : {}),
+      ...(originDevice?.deviceName ? { origin_device_name: originDevice.deviceName } : {}),
+      ...(originDevice?.platform ? { origin_platform: originDevice.platform } : {}),
     }),
     signal,
   })
@@ -2151,17 +2163,23 @@ export async function steerChat(
 ): Promise<SteerResult> {
   const sessionId = normalizeSessionForNext(agent, session)
   const attachmentPaths = extractUploadedImagePaths(message)
+  const originDevice = await resolveLocalOriginDevice().catch(() => null)
   const response = await fetch(apiUrl(`/api/agent/${encodeURIComponent(agent)}/steer`), {
     method: 'POST',
     headers: {
       ...jsonHeaders,
       'content-type': 'application/json',
       'x-astmora-device': deviceId(),
+      ...(originDevice?.deviceId ? { 'x-astmora-origin-device-id': originDevice.deviceId } : {}),
+      ...(originDevice?.platform ? { 'x-astmora-origin-platform': originDevice.platform } : {}),
     },
     body: JSON.stringify({
       message,
       session_id: sessionId,
       ...(attachmentPaths.length > 0 ? { attachment_paths: attachmentPaths } : {}),
+      ...(originDevice?.deviceId ? { origin_device_id: originDevice.deviceId } : {}),
+      ...(originDevice?.deviceName ? { origin_device_name: originDevice.deviceName } : {}),
+      ...(originDevice?.platform ? { origin_platform: originDevice.platform } : {}),
     }),
   })
   if (!response.ok) throw new Error(await readError(response, '插队纠偏没有发出去'))

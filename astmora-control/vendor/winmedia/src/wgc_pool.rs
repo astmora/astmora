@@ -54,6 +54,7 @@ pub(crate) struct WgcPool {
     closed_token: i64,
     size: (u32, u32),
     display: Option<CaptureDisplay>,
+    cursor_hidden: bool,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -274,7 +275,7 @@ impl WgcPool {
                 Ok(())
             });
             let closed_token = item.Closed(&closed_handler).context("注册 Closed")?;
-            let result = Self {
+            let mut result = Self {
                 session,
                 pool,
                 device: device.clone(),
@@ -286,9 +287,18 @@ impl WgcPool {
                 closed_token,
                 size: (src_w, src_h),
                 display,
+                cursor_hidden: false,
                 _thread: Default::default(),
             };
             result.session.StartCapture().context("StartCapture")?;
+            if !capture_cursor {
+                // Some Windows 10/11 WGC builds ignore SetIsCursorCaptureEnabled(false) until
+                // capture has started; re-assert and verify actual state so we never lie to viewers.
+                if result.session.IsCursorCaptureEnabled().unwrap_or(true) {
+                    let _ = result.session.SetIsCursorCaptureEnabled(false);
+                }
+                result.cursor_hidden = matches!(result.session.IsCursorCaptureEnabled(), Ok(false));
+            }
             Ok(result)
         }
     }
@@ -298,10 +308,15 @@ impl WgcPool {
     pub fn display(&self) -> Option<&CaptureDisplay> {
         self.display.as_ref()
     }
+    pub fn is_cursor_hidden(&self) -> bool {
+        self.cursor_hidden
+    }
     pub fn set_cursor_capture(&mut self, enabled: bool) -> Result<()> {
         self.session
             .SetIsCursorCaptureEnabled(enabled)
-            .with_context(|| format!("SetIsCursorCaptureEnabled({enabled})"))
+            .with_context(|| format!("SetIsCursorCaptureEnabled({enabled})"))?;
+        self.cursor_hidden = !enabled && matches!(self.session.IsCursorCaptureEnabled(), Ok(false));
+        Ok(())
     }
 
     /// Waits only when empty; drops bounded stale capture leases before encoding.

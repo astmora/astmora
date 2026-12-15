@@ -14,11 +14,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 零拷贝硬件 H.264（Annex-B）解码器（低延迟硬件管线）：
- * - 高优先级单线程 `HandlerThread` 独占访问 `MediaCodec`，零竞态、零 UI 掉帧；
- * - 浅队列（最多积压 2 帧）防抖动堆积：网络突发时直接丢弃过期 P 帧并即时请求 IDR，杜绝延迟累积；
- * - API 30+ 开启 `KEY_LOW_LATENCY`、`KEY_PRIORITY=0`、`KEY_OPERATING_RATE` 与 `Surface.setFrameRate`；
- * - 分辨率切换（如切显示器 1080p <-> 2K/4K）自动重建解码器；异常过多时回调切换 JPEG 兜底。
+ * 零拷贝硬件 H.264（Annex-B）异步解码器（Sunshine 同款低延迟硬件管线）：
+ * - 使用 `MediaCodec.setCallback(..., handler)` 绑定高优先级单线程 `HandlerThread`：硬件每解完一帧
+ *   立即在 `onOutputBufferAvailable` 零等待渲染上屏（彻底消除同步 `dequeue(0)` 导致的 1 帧 / 静止 1s 滞留）；
+ * - 浅队列（最多积压 2 帧）+ IDR 到达自动清空旧待解码帧，网络突发后秒级追平实时画面；
+ * - 开启 `KEY_LOW_LATENCY`、`KEY_PRIORITY=0`、`KEY_OPERATING_RATE` 与 `Surface.setFrameRate`。
  */
 internal class H264SurfaceDecoder(
     private val onNeedKeyframe: () -> Unit,
@@ -27,8 +27,14 @@ internal class H264SurfaceDecoder(
 ) {
     companion object {
         private const val TAG = "AstmoraH264Dec"
-        private const val MAX_QUEUED_PACKETS = 3
+        private const val MAX_QUEUED_PACKETS = 4
     }
+
+    private data class PendingFrame(
+        val keyframe: Boolean,
+        val ptsUs: Long,
+        val annexB: ByteArray,
+    )
 
     private val thread = HandlerThread("astmora-h264-dec", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -46,11 +52,13 @@ internal class H264SurfaceDecoder(
     private var consecutiveFailures = 0
     private var fallbackNotified = false
 
+    private val availableInputs = ArrayDeque<Int>()
+    private val pendingFrames = ArrayDeque<PendingFrame>()
+
     private var renderedInWindow = 0
     private var fpsWindowStartMs = SystemClock.elapsedRealtime()
     private var currentFps = 0
     private var firstFrameOnCurrentSurface = false
-    private val bufferInfo = MediaCodec.BufferInfo()
 
     fun setTargetFrameRate(fps: Int) {
         val clamped = fps.coerceIn(15, 120)
@@ -174,7 +182,14 @@ internal class H264SurfaceDecoder(
                     return
                 }
             }
+            // IDR supersedes any older queued frames waiting for decoder input.
+            pendingFrames.clear()
             waitingForKeyframe = false
+        } else if (pendingFrames.size >= MAX_QUEUED_PACKETS) {
+            pendingFrames.clear()
+            waitingForKeyframe = true
+            requestKeyframeThrottledLocked()
+            return
         }
 
         val dec = codec ?: run {
@@ -183,46 +198,40 @@ internal class H264SurfaceDecoder(
             return
         }
 
+        pendingFrames.addLast(PendingFrame(keyframe, ptsUs, annexB))
+        pumpInputsLocked(dec)
+    }
+
+    private fun pumpInputsLocked(dec: MediaCodec) {
+        if (dec !== codec || released.get()) return
         try {
-            val inIdx = dec.dequeueInputBuffer(10_000L)
-            if (inIdx >= 0) {
+            while (availableInputs.isNotEmpty() && pendingFrames.isNotEmpty()) {
+                val frame = pendingFrames.first()
+                val inIdx = availableInputs.first()
                 val inputBuf = dec.getInputBuffer(inIdx)
-                if (inputBuf != null) {
-                    inputBuf.clear()
-                    if (inputBuf.capacity() < annexB.size) {
-                        // Input buffer too small for oversized IDR; drop and request fresh keyframe.
-                        dec.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
-                        waitingForKeyframe = true
-                        requestKeyframeThrottledLocked()
-                        return
-                    }
-                    inputBuf.put(annexB)
-                    val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    dec.queueInputBuffer(inIdx, 0, annexB.size, ptsUs, flags)
+                if (inputBuf == null) {
+                    availableInputs.removeFirst()
+                    continue
                 }
-            } else {
-                // Drain output first when decoder input queue is momentarily full.
-                drainOutputsLocked(dec)
-                if (!keyframe) {
+                inputBuf.clear()
+                if (inputBuf.capacity() < frame.annexB.size) {
+                    availableInputs.removeFirst()
+                    pendingFrames.removeFirst()
+                    dec.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
+                    pendingFrames.clear()
                     waitingForKeyframe = true
                     requestKeyframeThrottledLocked()
+                    return
                 }
-                return
+                availableInputs.removeFirst()
+                pendingFrames.removeFirst()
+                inputBuf.put(frame.annexB)
+                val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                dec.queueInputBuffer(inIdx, 0, frame.annexB.size, frame.ptsUs, flags)
+                consecutiveFailures = 0
             }
-
-            drainOutputsLocked(dec)
-            consecutiveFailures = 0
         } catch (err: Throwable) {
-            Log.w(TAG, "H.264 decode error: ${err.message}")
-            stopCodecLocked()
-            waitingForKeyframe = true
-            consecutiveFailures += 1
-            if (consecutiveFailures >= 4 && !fallbackNotified) {
-                fallbackNotified = true
-                onFallbackToJpeg(err.message ?: "硬件 H.264 解码异常")
-            } else {
-                requestKeyframeThrottledLocked()
-            }
+            handleCodecErrorLocked(err.message ?: "硬件 H.264 喂帧异常", isConfigureError = false)
         }
     }
 
@@ -251,69 +260,100 @@ internal class H264SurfaceDecoder(
             }
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(1024 * 1024, width * height))
             val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            dec.setCallback(
+                object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                        if (released.get() || mc !== codec) return
+                        availableInputs.addLast(index)
+                        pumpInputsLocked(mc)
+                    }
+
+                    override fun onOutputBufferAvailable(
+                        mc: MediaCodec,
+                        index: Int,
+                        info: MediaCodec.BufferInfo,
+                    ) {
+                        if (released.get() || mc !== codec) return
+                        try {
+                            val render = info.size > 0
+                            mc.releaseOutputBuffer(index, render)
+                            if (render) {
+                                recordRenderedFrameLocked()
+                            }
+                        } catch (err: Throwable) {
+                            Log.w(TAG, "H.264 output release error: ${err.message}")
+                        }
+                    }
+
+                    override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        if (released.get() || mc !== codec) return
+                        handleCodecErrorLocked(e.message ?: "硬件 H.264 解码异常", isConfigureError = false)
+                    }
+
+                    override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                        if (released.get() || mc !== codec) return
+                        val w = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else configuredW
+                        val h = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else configuredH
+                        if (w > 0 && h > 0) {
+                            configuredW = w
+                            configuredH = h
+                        }
+                    }
+                },
+                handler,
+            )
             dec.configure(format, targetSurface, null, 0)
-            dec.start()
-            applySurfaceFrameRateLocked(targetSurface, targetSurfaceFps)
             codec = dec
             configuredW = width
             configuredH = height
             configuredSps = sps
+            applySurfaceFrameRateLocked(targetSurface, targetSurfaceFps)
+            dec.start()
             true
         } catch (err: Throwable) {
             Log.w(TAG, "configure H.264 decoder failed (${width}x${height}): ${err.message}")
-            stopCodecLocked()
-            consecutiveFailures += 1
-            if (consecutiveFailures >= 2 && !fallbackNotified) {
-                fallbackNotified = true
-                onFallbackToJpeg(err.message ?: "设备不支持硬件 H.264 解码")
-            }
+            handleCodecErrorLocked(err.message ?: "设备不支持硬件 H.264 解码", isConfigureError = true)
             false
         }
     }
 
-    private fun drainOutputsLocked(dec: MediaCodec) {
-        var loops = 0
-        while (loops < 8) {
-            loops += 1
-            val outIdx = dec.dequeueOutputBuffer(bufferInfo, 0L)
-            when {
-                outIdx >= 0 -> {
-                    val render = bufferInfo.size > 0
-                    dec.releaseOutputBuffer(outIdx, render)
-                    if (render) {
-                        renderedInWindow += 1
-                        val now = SystemClock.elapsedRealtime()
-                        val elapsed = now - fpsWindowStartMs
-                        if (!firstFrameOnCurrentSurface) {
-                            firstFrameOnCurrentSurface = true
-                            onFrameRendered(configuredW, configuredH, currentFps.coerceAtLeast(1))
-                        } else if (elapsed >= 1000L) {
-                            currentFps = ((renderedInWindow * 1000L) / elapsed).toInt().coerceAtLeast(1)
-                            renderedInWindow = 0
-                            fpsWindowStartMs = now
-                            onFrameRendered(configuredW, configuredH, currentFps)
-                        } else if (currentFps == 0) {
-                            onFrameRendered(configuredW, configuredH, 1)
-                        }
-                    }
-                }
-                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val fmt = dec.outputFormat
-                    val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else configuredW
-                    val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else configuredH
-                    if (w > 0 && h > 0) {
-                        configuredW = w
-                        configuredH = h
-                    }
-                }
-                else -> break
-            }
+    private fun recordRenderedFrameLocked() {
+        renderedInWindow += 1
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - fpsWindowStartMs
+        if (!firstFrameOnCurrentSurface) {
+            firstFrameOnCurrentSurface = true
+            onFrameRendered(configuredW, configuredH, currentFps.coerceAtLeast(1))
+        } else if (elapsed >= 1000L) {
+            currentFps = ((renderedInWindow * 1000L) / elapsed).toInt().coerceAtLeast(1)
+            renderedInWindow = 0
+            fpsWindowStartMs = now
+            onFrameRendered(configuredW, configuredH, currentFps)
+        } else if (currentFps == 0) {
+            onFrameRendered(configuredW, configuredH, 1)
+        }
+    }
+
+    private fun handleCodecErrorLocked(message: String, isConfigureError: Boolean) {
+        Log.w(TAG, "H.264 codec error: $message")
+        stopCodecLocked()
+        waitingForKeyframe = true
+        consecutiveFailures += 1
+        val threshold = if (isConfigureError) 2 else 4
+        if (consecutiveFailures >= threshold && !fallbackNotified) {
+            fallbackNotified = true
+            onFallbackToJpeg(message)
+        } else {
+            requestKeyframeThrottledLocked()
         }
     }
 
     private fun stopCodecLocked() {
         val dec = codec
+        // Clear `codec` before `stop`/`release` so any late async callback sees `mc !== codec`.
         codec = null
+        availableInputs.clear()
+        pendingFrames.clear()
         configuredW = 0
         configuredH = 0
         configuredSps = null

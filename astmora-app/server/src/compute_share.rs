@@ -45,6 +45,10 @@ const SHARE_CLAIM_HEADER: &str = "x-astmora-share-claim";
 const SHARE_CLAIMED_HEADER: &str = "x-astmora-share-claimed";
 const LEGACY_RECORD_ID: &str = "cs_legacy";
 const CATALOG_TTL: Duration = Duration::from_secs(15);
+const CATALOG_LIST_NODES_TIMEOUT: Duration = Duration::from_secs(3);
+const CATALOG_TUNNEL_TIMEOUT: Duration = Duration::from_secs(4);
+const CATALOG_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+const CATALOG_PEER_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_OPEN_IDS: usize = 64;
 const MAX_SHARE_RECORDS: usize = 64;
 const MAX_RECORD_NAME_CHARS: usize = 80;
@@ -1771,6 +1775,10 @@ async fn known_share_node(store: &ConfigStore, mesh: &MeshManager, node_id: &str
         || cached_peers(mesh).iter().any(|peer| peer.node_id == node_id)
 }
 
+fn is_catalog_probe_eligible(node: &NodeSummary) -> bool {
+    node.online && !crate::mesh::is_non_workbench_peer(node)
+}
+
 async fn refresh_catalogs(
     store: &ConfigStore,
     mesh: &MeshManager,
@@ -1786,12 +1794,24 @@ async fn refresh_catalogs(
     if !mesh.has_node().await {
         return cached_peers(mesh);
     }
-    let _ = mesh.list_nodes().await;
-    let nodes = mesh.cached_compute_share_nodes();
+    let _ = tokio::time::timeout(CATALOG_LIST_NODES_TIMEOUT, mesh.list_nodes()).await;
+    let nodes: Vec<NodeSummary> = mesh
+        .cached_compute_share_nodes()
+        .into_iter()
+        .filter(is_catalog_probe_eligible)
+        .collect();
     let fetches = nodes.into_iter().map(|node| {
         let mesh = mesh.clone();
         let store = store.clone();
-        async move { fetch_peer_catalog(&store, &mesh, node).await }
+        async move {
+            tokio::time::timeout(
+                CATALOG_PEER_TOTAL_TIMEOUT,
+                fetch_peer_catalog(&store, &mesh, node),
+            )
+            .await
+            .ok()
+            .flatten()
+        }
     });
     let peers: Vec<CatalogPeer> = join_all(fetches).await.into_iter().flatten().collect();
     mesh.set_compute_catalogs(
@@ -1808,12 +1828,15 @@ async fn fetch_peer_catalog(
     mesh: &MeshManager,
     node: NodeSummary,
 ) -> Option<CatalogPeer> {
-    let tunnel = mesh.open_tunnel(&node.node_id).await.ok()?;
+    let tunnel = tokio::time::timeout(CATALOG_TUNNEL_TIMEOUT, mesh.open_tunnel(&node.node_id))
+        .await
+        .ok()?
+        .ok()?;
     let url = format!(
         "{}/api/mesh/rpc/compute-share/catalog",
         tunnel.local_url.trim_end_matches('/')
     );
-    let mut req = proxy_client().get(url).timeout(Duration::from_secs(8));
+    let mut req = proxy_client().get(url).timeout(CATALOG_HTTP_TIMEOUT);
     let pending = pending_claim_for_owner(store, &node.node_id);
     if let Some(ref token) = pending {
         req = req.header(SHARE_CLAIM_HEADER, token);
@@ -2295,5 +2318,43 @@ mod tests {
         let reloaded = load_store(&store);
         assert_eq!(reloaded.records[0].bound_peers.len(), 1);
         assert_eq!(reloaded.records[0].bound_peers[0].node_id, "peer_old_client");
+    }
+
+    #[test]
+    fn catalog_probe_skips_offline_relay_and_embedded_android_nodes() {
+        let base_node = |online: bool, extra: &[(&str, Value)]| NodeSummary {
+            node_id: "node_test".into(),
+            account_id: "acc_test".into(),
+            name: "test".into(),
+            mesh_ip: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            online,
+            last_seen_at: String::new(),
+            capabilities: astmora_mesh::proto::DeviceCapabilitiesDto {
+                hands: true,
+                full_disk: true,
+                acp_agents: Vec::new(),
+                extra: extra
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            },
+            relation: PeerRelation::MeshGroup,
+            scopes: vec![SCOPE_WORKBENCH.into()],
+            mesh_group_ids: Vec::new(),
+        };
+
+        let online_workbench = base_node(true, &[]);
+        let offline_workbench = base_node(false, &[]);
+        let online_relay = base_node(true, &[("node_flavor", json!("mesh-relay-fwd"))]);
+        let online_embedded_vpn = base_node(true, &[("embedded_android", json!(true))]);
+
+        assert!(is_catalog_probe_eligible(&online_workbench));
+        assert!(!is_catalog_probe_eligible(&offline_workbench));
+        assert!(!is_catalog_probe_eligible(&online_relay));
+        assert!(!is_catalog_probe_eligible(&online_embedded_vpn));
     }
 }

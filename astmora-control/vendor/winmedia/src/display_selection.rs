@@ -57,6 +57,7 @@ pub(crate) fn select_display_mode(
 ) -> Option<usize> {
     let tw = i64::from((target_w & !1).max(64));
     let th = i64::from((target_h & !1).max(64));
+    let target_aspect = (tw as f64) / (th as f64);
     modes
         .iter()
         .enumerate()
@@ -64,13 +65,21 @@ pub(crate) fn select_display_mode(
             *w >= 64 && *h >= 64 && w % 2 == 0 && h % 2 == 0 && *bpp >= 24
         })
         .min_by_key(|(_, (w, h, _, hz))| {
+            let aspect_diff = ((f64::from(*w) / f64::from(*h)) - target_aspect).abs();
+            // Match aspect ratio first (<= 3% = same aspect) so 16:9 requests like 1440x810
+            // stay on 16:9 (1920x1080) instead of switching a monitor to 16:10 (1440x900).
+            let aspect_bucket = if aspect_diff <= 0.03 {
+                0i32
+            } else {
+                (aspect_diff * 100.0).round() as i32
+            };
             let dist = (i64::from(*w) - tw).abs() + (i64::from(*h) - th).abs();
             let hz_penalty = if preferred_hz > 1 && *hz == preferred_hz {
                 0
             } else {
                 1
             };
-            (dist, hz_penalty, std::cmp::Reverse(*hz))
+            (aspect_bucket, dist, hz_penalty, std::cmp::Reverse(*hz))
         })
         .map(|(idx, _)| idx)
 }
@@ -159,6 +168,17 @@ mod tests {
         ];
         assert_eq!(select_display_mode(&modes, 1920, 1080, 60), Some(2));
         assert_eq!(select_display_mode(&modes, 1600, 900, 60), Some(2));
+    }
+
+    #[test]
+    fn select_display_mode_keeps_same_aspect_ratio_over_closer_mismatched_mode() {
+        let modes = vec![
+            (1920, 1080, 32, 60), // 16:9
+            (1440, 900, 32, 60),  // 16:10
+            (1280, 1024, 32, 60), // 5:4
+        ];
+        // Requesting 1440x810 (16:9) must stay on 1920x1080 (16:9), never switch to 1440x900 (16:10).
+        assert_eq!(select_display_mode(&modes, 1440, 810, 60), Some(0));
     }
 
     #[test]

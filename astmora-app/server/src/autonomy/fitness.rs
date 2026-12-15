@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use astmora_core::{domain::SharedSqlite, runtime::Runtime};
+use astmora_core::{
+    domain::{SharedSqlite, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS},
+    runtime::Runtime,
+};
 
 use crate::library::experiences::ExperienceService;
 
@@ -351,8 +354,8 @@ impl GeneStore {
                     .or_else(|| gene.target_scope.strip_prefix("agent:"))
                     .unwrap_or(&gene.target_ref);
                 if !target_agent.trim().is_empty() {
-                    // Prefer surgical clause removal for `add` ops so concurrent human or
-                    // subsequent gene edits to GUIDE.md are never clobbered by a full-file restore.
+                    // Prefer surgical clause removal so concurrent human or subsequent gene edits
+                    // to GUIDE.md are never clobbered by a full-file snapshot restore.
                     let guide_op = snap.get("guide_op").and_then(Value::as_str).unwrap_or("add");
                     let added_clause = snap
                         .get("added_clause")
@@ -360,7 +363,7 @@ impl GeneStore {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            (guide_op == "add")
+                            matches!(guide_op, "add" | "replace")
                                 .then_some(gene.content_markdown.trim())
                                 .filter(|s| !s.is_empty())
                         });
@@ -372,6 +375,43 @@ impl GeneStore {
                                 astmora_core::runtime::GuideClauseOp::Remove {
                                     match_pattern: clause.to_owned(),
                                 },
+                            )?;
+                        }
+                    } else if guide_op == "replace" {
+                        let guide_path = astmora_core::runtime::agent_guide_path(
+                            runtime.workspace_root(),
+                            target_agent,
+                        );
+                        let current_file = std::fs::read_to_string(&guide_path).ok();
+                        let expected_new = snap.get("new_content").and_then(Value::as_str);
+                        let untouched_since = match (&current_file, expected_new) {
+                            (Some(cur), Some(exp)) => cur == exp,
+                            _ => false,
+                        };
+                        if untouched_since {
+                            if let Some(prev) = snap.get("previous_content").and_then(Value::as_str)
+                            {
+                                astmora_core::runtime::restore_guide_snapshot(
+                                    runtime.workspace_root(),
+                                    target_agent,
+                                    prev,
+                                )?;
+                            }
+                        } else if let Some(clause) = added_clause {
+                            let _ = astmora_core::runtime::apply_guide_evolution_op(
+                                runtime.workspace_root(),
+                                target_agent,
+                                astmora_core::runtime::GuideClauseOp::Remove {
+                                    match_pattern: clause.to_owned(),
+                                },
+                            )?;
+                        } else if let Some(prev) =
+                            snap.get("previous_content").and_then(Value::as_str)
+                        {
+                            astmora_core::runtime::restore_guide_snapshot(
+                                runtime.workspace_root(),
+                                target_agent,
+                                prev,
                             )?;
                         }
                     } else if let Some(prev) = snap.get("previous_content").and_then(Value::as_str) {
@@ -441,16 +481,14 @@ impl GeneStore {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let mut stmt = match conn.prepare(
+        let baseline_sql = format!(
             "SELECT metrics_json
              FROM trace_spans
              WHERE agent_id = ?1 AND kind = 'turn'
-               AND session_id NOT LIKE 'mind-%'
-               AND session_id NOT LIKE 'compact-%'
-               AND session_id NOT LIKE 'evolve-%'
-               AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-             ORDER BY id DESC LIMIT 10",
-        ) {
+               AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+             ORDER BY id DESC LIMIT 10"
+        );
+        let mut stmt = match conn.prepare(&baseline_sql) {
             Ok(s) => s,
             Err(_) => {
                 return json!({
@@ -545,16 +583,14 @@ impl GeneStore {
 
             let (window_rows, max_seen_id) = {
                 let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
-                let mut stmt = match conn.prepare(
+                let settle_sql = format!(
                     "SELECT id, metrics_json
                      FROM trace_spans
                      WHERE agent_id = ?1 AND kind = 'turn' AND id > ?2
-                       AND session_id NOT LIKE 'mind-%'
-                       AND session_id NOT LIKE 'compact-%'
-                       AND session_id NOT LIKE 'evolve-%'
-                       AND session_id NOT IN ('review', 'guardian', 'builder', 'coach')
-                     ORDER BY id ASC LIMIT 20",
-                ) {
+                       AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+                     ORDER BY id ASC LIMIT 20"
+                );
+                let mut stmt = match conn.prepare(&settle_sql) {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
@@ -1060,5 +1096,55 @@ mod tests {
             "subsequent edits must NOT be clobbered by rollback: {final_guide}"
         );
         assert!(final_guide.contains("KEEP_REDLINE"));
+
+        // Verify `replace` rollback also preserves subsequent edits when file diverged from `new_content`.
+        let replaced = astmora_core::runtime::apply_guide_evolution_op(
+            &ws,
+            "eng-a",
+            astmora_core::runtime::GuideClauseOp::Replace {
+                match_pattern: "Rule B".to_owned(),
+                new_clause: "**Rule B v2**：Replaced clause".to_owned(),
+            },
+        )
+        .unwrap();
+        let gene_2 = store
+            .create_gene(CreateGeneReq {
+                kind: "guide_clause".into(),
+                target_scope: "agent:eng-a".into(),
+                target_ref: replaced.path.to_string_lossy().into_owned(),
+                title: "Rule B v2".into(),
+                summary: "Replaced clause".into(),
+                content_markdown: "**Rule B v2**：Replaced clause".into(),
+                tags: vec![],
+                source_job_ids: vec![],
+                rollback_snapshot: json!({
+                    "kind": "guide_clause",
+                    "agent_id": "eng-a",
+                    "guide_op": "replace",
+                    "added_clause": "**Rule B v2**：Replaced clause",
+                    "previous_content": replaced.previous_content,
+                    "new_content": replaced.new_content,
+                }),
+            })
+            .unwrap();
+        astmora_core::runtime::apply_guide_evolution_op(
+            &ws,
+            "eng-a",
+            astmora_core::runtime::GuideClauseOp::Add {
+                clause: "**Rule C**：Added after replace".to_owned(),
+            },
+        )
+        .unwrap();
+        store
+            .rollback_gene(&gene_2.gene_id, &runtime, &lib.state().experiences)
+            .unwrap();
+        let after_replace_rb =
+            std::fs::read_to_string(astmora_core::runtime::agent_guide_path(&ws, "eng-a"))
+                .unwrap();
+        assert!(!after_replace_rb.contains("Rule B v2"));
+        assert!(
+            after_replace_rb.contains("Rule C"),
+            "replace rollback must not clobber subsequent edits: {after_replace_rb}"
+        );
     }
 }

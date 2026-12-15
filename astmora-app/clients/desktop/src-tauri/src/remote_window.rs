@@ -106,7 +106,8 @@ pub async fn open_remote_control_window(
     let (width, height, min_w, min_h) = if phone {
         (448.0, 860.0, 280.0, 500.0)
     } else {
-        (1440.0, 860.0, 620.0, 400.0)
+        // 850px height minus 40px top bar = exact 1440×810 (16:9.000) stage with zero black bars.
+        (1440.0, 850.0, 620.0, 400.0)
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
@@ -530,6 +531,361 @@ pub async fn resize_remote_control_window(
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+mod win_kb_grab {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+    use tauri::{AppHandle, Emitter, Manager};
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
+    const WM_QUIT: u32 = 0x0012;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
+
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0D;
+    const VK_SHIFT: u32 = 0x10;
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
+    const VK_PRIOR: u32 = 0x21;
+    const VK_NEXT: u32 = 0x22;
+    const VK_END: u32 = 0x23;
+    const VK_HOME: u32 = 0x24;
+    const VK_LEFT: u32 = 0x25;
+    const VK_UP: u32 = 0x26;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_DOWN: u32 = 0x28;
+    const VK_SNAPSHOT: u32 = 0x2C;
+    const VK_INSERT: u32 = 0x2D;
+    const VK_DELETE: u32 = 0x2E;
+    const VK_BACK: u32 = 0x08;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_RWIN: u32 = 0x5C;
+    const VK_F1: u32 = 0x70;
+    const VK_F12: u32 = 0x7B;
+    const VK_LSHIFT: u32 = 0xA0;
+    const VK_RSHIFT: u32 = 0xA1;
+    const VK_LCONTROL: u32 = 0xA2;
+    const VK_RCONTROL: u32 = 0xA3;
+    const VK_LMENU: u32 = 0xA4;
+    const VK_RMENU: u32 = 0xA5;
+
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowsHookExW(id_hook: i32, lpfn: HookProc, hmod: *mut c_void, thread_id: u32) -> *mut c_void;
+        fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
+        fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+        fn PostThreadMessageW(thread_id: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    struct GrabTarget {
+        app: AppHandle,
+        label: String,
+    }
+
+    struct WinTapState {
+        win_down: bool,
+        win_combo_used: bool,
+        last_win_tap_at: Option<Instant>,
+    }
+
+    static GRAB_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static GRAB_TARGET: Mutex<Option<GrabTarget>> = Mutex::new(None);
+    static WIN_STATE: Mutex<WinTapState> = Mutex::new(WinTapState {
+        win_down: false,
+        win_combo_used: false,
+        last_win_tap_at: None,
+    });
+
+    fn target_slot() -> &'static Mutex<Option<GrabTarget>> {
+        &GRAB_TARGET
+    }
+
+    fn win_state_slot() -> &'static Mutex<WinTapState> {
+        &WIN_STATE
+    }
+
+    fn key_down(vk: u32) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    fn is_modifier_vk(vk: u32) -> bool {
+        matches!(
+            vk,
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+        )
+    }
+
+    fn vk_to_key_name(vk: u32) -> Option<String> {
+        match vk {
+            0x41..=0x5A => Some(((vk as u8 as char).to_ascii_lowercase()).to_string()),
+            0x30..=0x39 => Some((vk as u8 as char).to_string()),
+            VK_F1..=VK_F12 => Some(format!("f{}", vk - VK_F1 + 1)),
+            VK_TAB => Some("tab".to_owned()),
+            VK_RETURN => Some("return".to_owned()),
+            VK_ESCAPE => Some("escape".to_owned()),
+            VK_SPACE => Some("space".to_owned()),
+            VK_BACK => Some("backspace".to_owned()),
+            VK_DELETE => Some("delete".to_owned()),
+            VK_INSERT => Some("insert".to_owned()),
+            VK_HOME => Some("home".to_owned()),
+            VK_END => Some("end".to_owned()),
+            VK_PRIOR => Some("pageup".to_owned()),
+            VK_NEXT => Some("pagedown".to_owned()),
+            VK_LEFT => Some("left".to_owned()),
+            VK_UP => Some("up".to_owned()),
+            VK_RIGHT => Some("right".to_owned()),
+            VK_DOWN => Some("down".to_owned()),
+            VK_SNAPSHOT => Some("print".to_owned()),
+            0xBA => Some(";".to_owned()),
+            0xBB => Some("=".to_owned()),
+            0xBC => Some(",".to_owned()),
+            0xBD => Some("-".to_owned()),
+            0xBE => Some(".".to_owned()),
+            0xBF => Some("/".to_owned()),
+            0xC0 => Some("`".to_owned()),
+            0xDB => Some("[".to_owned()),
+            0xDC => Some("\\".to_owned()),
+            0xDD => Some("]".to_owned()),
+            0xDE => Some("'".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn emit_to_remote(event: &str, payload: serde_json::Value) {
+        let snap = target_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|t| (t.app.clone(), t.label.clone())));
+        if let Some((app, label)) = snap {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.emit(event, payload);
+            }
+        }
+    }
+
+    fn is_our_remote_foreground() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            pid == GetCurrentProcessId()
+        }
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+        if n_code < 0 || !GRAB_ACTIVE.load(Ordering::Acquire) {
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) };
+        }
+        let kb = unsafe { &*(l_param as *const KbdLlHookStruct) };
+        if (kb.flags & LLKHF_INJECTED) != 0 || !is_our_remote_foreground() {
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) };
+        }
+        let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
+        let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
+        let vk = kb.vk_code;
+
+        if vk == VK_LWIN || vk == VK_RWIN {
+            if let Ok(mut st) = win_state_slot().lock() {
+                if is_down {
+                    if !st.win_down {
+                        st.win_down = true;
+                        st.win_combo_used = false;
+                    }
+                } else if is_up {
+                    let was_combo = st.win_combo_used;
+                    st.win_down = false;
+                    st.win_combo_used = false;
+                    if !was_combo {
+                        let now = Instant::now();
+                        let is_double = st
+                            .last_win_tap_at
+                            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(420));
+                        if is_double {
+                            st.last_win_tap_at = None;
+                            GRAB_ACTIVE.store(false, Ordering::Release);
+                            drop(st);
+                            emit_to_remote("remote://grab-released", json!({ "reason": "double_win" }));
+                            return 1;
+                        }
+                        st.last_win_tap_at = Some(now);
+                        drop(st);
+                        emit_to_remote("remote://grab-key", json!({ "kind": "win_tap" }));
+                        return 1;
+                    }
+                }
+            }
+            return 1;
+        }
+
+        let win_held = win_state_slot().lock().map(|s| s.win_down).unwrap_or(false)
+            || key_down(VK_LWIN)
+            || key_down(VK_RWIN);
+        let alt_held = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
+        let ctrl_held = key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
+        let shift_held = key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
+
+        let is_system_combo = win_held
+            || (alt_held && matches!(vk, VK_TAB | VK_ESCAPE | 0x73 /* F4 */))
+            || (ctrl_held && vk == VK_ESCAPE)
+            || vk == VK_SNAPSHOT;
+
+        if is_system_combo && !is_modifier_vk(vk) {
+            if is_down {
+                if win_held {
+                    if let Ok(mut st) = win_state_slot().lock() {
+                        st.win_combo_used = true;
+                        st.last_win_tap_at = None;
+                    }
+                }
+                if let Some(key_name) = vk_to_key_name(vk) {
+                    let mut parts: Vec<&str> = Vec::with_capacity(5);
+                    if ctrl_held {
+                        parts.push("ctrl");
+                    }
+                    if alt_held {
+                        parts.push("alt");
+                    }
+                    if shift_held {
+                        parts.push("shift");
+                    }
+                    if win_held {
+                        parts.push("super");
+                    }
+                    parts.push(&key_name);
+                    let kind = if parts.len() > 1 { "hotkey" } else { "key" };
+                    emit_to_remote(
+                        "remote://grab-key",
+                        json!({ "kind": kind, "key": parts.join("+") }),
+                    );
+                }
+            }
+            return 1;
+        }
+
+        unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) }
+    }
+
+    fn ensure_hook_thread() {
+        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("astmora-win-kb-grab".into())
+            .spawn(|| unsafe {
+                let tid = GetCurrentThreadId();
+                HOOK_THREAD_ID.store(tid, Ordering::Release);
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, std::ptr::null_mut(), 0);
+                if hook.is_null() {
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                    return;
+                }
+                let mut msg = std::mem::zeroed::<Msg>();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                let _ = UnhookWindowsHookEx(hook);
+                HOOK_THREAD_ID.store(0, Ordering::Release);
+            });
+    }
+
+    pub fn set_grab(app: &AppHandle, label: &str, enabled: bool) -> bool {
+        if let Ok(mut st) = win_state_slot().lock() {
+            st.win_down = false;
+            st.win_combo_used = false;
+            st.last_win_tap_at = None;
+        }
+        if enabled {
+            if let Ok(mut slot) = target_slot().lock() {
+                *slot = Some(GrabTarget {
+                    app: app.clone(),
+                    label: label.to_owned(),
+                });
+            }
+            ensure_hook_thread();
+            GRAB_ACTIVE.store(true, Ordering::Release);
+            true
+        } else {
+            GRAB_ACTIVE.store(false, Ordering::Release);
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn shutdown() {
+        GRAB_ACTIVE.store(false, Ordering::Release);
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn set_remote_keyboard_grab(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<bool, String> {
+    if !window.label().starts_with(REMOTE_WINDOW_PREFIX) {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        return Ok(win_kb_grab::set_grab(&app, window.label(), enabled));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, enabled);
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

@@ -234,6 +234,7 @@ import {
   type RunFrame,
 } from '../api'
 import {
+  dedupePeerClients,
   isRemotePeerClient,
   listClients,
   peerClientHasAcp,
@@ -7520,7 +7521,11 @@ const Composer = forwardRef<
       if (isRemoteAcpDevice(acpDevice) && item.id === acpDevice) return true
       return item.online && peerClientHasAcp(item)
     })
-    return [...filtered].sort((a, b) => {
+    const deduped = dedupePeerClients(filtered, [
+      isRemoteAcpDevice(acpDevice) ? acpDevice : '',
+      agentDevice || '',
+    ])
+    return [...deduped].sort((a, b) => {
       if (agentDevice && a.id === agentDevice && b.id !== agentDevice) return -1
       if (agentDevice && b.id === agentDevice && a.id !== agentDevice) return 1
       if (a.online !== b.online) return a.online ? -1 : 1

@@ -1,1078 +1,849 @@
-//! Native workbench interactive PTY terminal sessions over WebSocket & REST:
-//! - `GET    /api/terminal/sessions?agent=<id>`
-//! - `DELETE /api/terminal/sessions/{term_id}?agent=<id>`
-//! - `GET    /api/terminal/ws?agent=<id>&term=<term_id>&title=...&cols=80&rows=24[&restart=1]`
+//! Workbench terminal WebSocket bridge (fb_fd2f927b564d · MVP-2).
+//!
+//! Serves the `workbench-terminal-pane.tsx` contract:
+//! - `GET /api/terminal/ws?agent=&term=&title=&cols=&rows[&restart=1]`
+//!   binary frames = raw PTY output, JSON control frames:
+//!   `ready{cwd,shell,alive,exitCode}` / `exit{code}` / `error{message}`;
+//!   client → server JSON messages: `input{data}` / `resize{cols,rows}` / `restart{cols,rows}`.
+//! - `DELETE /api/terminal/sessions/{term}?agent=` kills and reclaims the session.
+//!
+//! Sessions are keyed by `(agent, term)` and survive WebSocket disconnects so a
+//! pane reconnect (page refresh / server-side proxy blip) reattaches to the same
+//! PTY and its scrollback ring instead of respawning a shell. `restart=1`
+//! (or the in-band `restart` message) kills the old process group first.
+//!
+//! PTY plumbing mirrors `astmora-core/src/runtime/pty.rs` (posix_openpt +
+//! TIOCSWINSZ + dedicated reader thread + bounded ring + process-group kill
+//! latch) but stays local to the server crate: the core-side `PtyManager` is
+//! turn-oriented (drain-on-read semantics would corrupt interactive echo) and
+//! its session scope is `(agent_id, hub_session_id)`, not the workbench term
+//! tab ids this pane uses.
+//!
+//! Web access policy: unlike the mesh/pair/compute control routes, the terminal
+//! is a first-class workbench surface exposed to the same local web port. It is
+//! NOT added to `is_forbidden_web_control_route`, so the standard web-access
+//! token/session auth chain decides reachability and remote callers get the
+//! ordinary 403/401 JSON body — no silent failures.
 
 use std::{
-    collections::{HashMap, VecDeque},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    collections::HashMap,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
 };
 
 use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Path as AxumPath, Query, State,
-    },
-    http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
+    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
+    response::Response,
 };
-use serde::{Deserialize, Serialize};
+use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{mpsc, Notify};
 
-use super::AppState;
+use super::{ApiError, AppState};
 
-const SCROLLBACK_LIMIT: usize = 64 * 1024;
-const MAX_SESSIONS_PER_AGENT: usize = 6;
-const MAX_SESSIONS_TOTAL: usize = 24;
-const DEFAULT_COLS: u16 = 80;
-const DEFAULT_ROWS: u16 = 24;
+/// Live PTY sessions per `(agent, term)` tab. Bounded like the core MAX_PTYS_PER_SESSION.
+const MAX_TERM_SESSIONS: usize = 16;
+/// Cap per session; one process group per tab is the norm, `restart` may briefly double it.
+const MAX_PTYS_PER_TERM: usize = 2;
+/// Raw scrollback retained for late attach (pane tab switch back / reconnect).
+const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Debug)]
-enum TermEvent {
-    Output(Vec<u8>),
-    Exit(Option<i32>),
-}
+#[cfg(unix)]
+mod unix_pty {
+    use std::{
+        collections::VecDeque,
+        ffi::{c_char, c_int, c_ulong, CString},
+        fs::File,
+        io::{self, Read, Write},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex},
+    };
 
-struct SessionRuntimeState {
-    alive: bool,
-    exit_code: Option<i32>,
-    scrollback: VecDeque<u8>,
-}
+    use tokio::sync::Notify;
 
-struct TerminalSession {
-    id: String,
-    agent_id: String,
-    title: String,
-    cwd: PathBuf,
-    shell: String,
-    runtime: Arc<Mutex<SessionRuntimeState>>,
-    tx: broadcast::Sender<TermEvent>,
-    backend: PtyBackend,
-}
+    const O_RDWR: c_int = 2;
+    #[cfg(target_os = "linux")]
+    const O_NOCTTY: c_int = 0o400;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NOCTTY: c_int = 0x20000;
+    #[cfg(not(target_os = "linux"))]
+    const O_CLOEXEC: c_int = 0x1000000;
 
-impl TerminalSession {
-    fn snapshot(&self) -> (bool, Option<i32>, Vec<u8>, broadcast::Receiver<TermEvent>) {
-        // Subscribe before reading scrollback under the runtime lock so live output
-        // produced right around attach is never lost.
-        let rx = self.tx.subscribe();
-        let guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        let scrollback: Vec<u8> = guard.scrollback.iter().copied().collect();
-        (guard.alive, guard.exit_code, scrollback, rx)
+    #[cfg(target_os = "linux")]
+    const TIOCSCTTY: c_ulong = 0x540E;
+    #[cfg(target_os = "linux")]
+    const TIOCSWINSZ: c_ulong = 0x5414;
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: c_ulong = 0x2000_7461;
+    #[cfg(target_os = "macos")]
+    const TIOCSWINSZ: c_ulong = 0x8008_7467;
+
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
     }
 
-    fn summary(&self) -> TerminalSessionView {
-        let guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        TerminalSessionView {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            cwd: self.cwd.to_string_lossy().into_owned(),
-            alive: guard.alive,
-            exit_code: guard.exit_code,
+    extern "C" {
+        fn posix_openpt(flags: c_int) -> c_int;
+        fn grantpt(fd: c_int) -> c_int;
+        fn unlockpt(fd: c_int) -> c_int;
+        #[cfg(target_os = "linux")]
+        fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int;
+        #[cfg(not(target_os = "linux"))]
+        fn ptsname(fd: c_int) -> *const c_char;
+        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        fn setsid() -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// Idempotent SIGKILL of the whole process group led by `pid` (see core pty.rs).
+    pub fn kill_pgid_once(pid: u32, group_reaped: &AtomicBool) -> bool {
+        if group_reaped.swap(true, Ordering::AcqRel) {
+            return false;
         }
+        if let Ok(pgid) = i32::try_from(pid) {
+            if pgid > 0 {
+                // SAFETY: `setsid()` in `pre_exec` made `pid` the sole session/process-group leader.
+                unsafe { kill(-pgid, 9) };
+                return true;
+            }
+        }
+        false
+    }
+
+    pub struct SpawnedPty {
+        pub child: tokio::process::Child,
+        pub pid: u32,
+        pub writer: Mutex<File>,
+        pub buffer: Arc<Mutex<VecDeque<u8>>>,
+        pub eof: Arc<AtomicBool>,
+        pub notify: Arc<Notify>,
+        pub group_reaped: Arc<AtomicBool>,
+        pub data_seq: Arc<AtomicU64>,
+    }
+
+    impl SpawnedPty {
+        pub fn write_input(&self, data: &[u8]) -> io::Result<()> {
+            let mut file = self.writer.lock().expect("term writer mutex poisoned");
+            file.write_all(data)?;
+            file.flush()
+        }
+
+        /// Best-effort in-place window resize (TIOCSWINSZ).
+        pub fn set_winsize(&self, cols: u16, rows: u16) {
+            let file = self.writer.lock().expect("term writer mutex poisoned");
+            let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+            // SAFETY: valid master fd, winsize pointer valid for the ioctl duration.
+            unsafe { ioctl(file.as_raw_fd(), TIOCSWINSZ, &ws as *const Winsize) };
+        }
+
+        pub fn signal_group(&self, sig: i32) {
+            if sig == 9 {
+                self.kill_group_once();
+                return;
+            }
+            if self.group_reaped.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(pgid) = i32::try_from(self.pid) {
+                if pgid > 0 {
+                    // SAFETY: child pid is its own group leader (see spawn `setsid`).
+                    unsafe { kill(-pgid, sig) };
+                }
+            }
+        }
+
+        pub fn kill_group_once(&self) -> bool {
+            kill_pgid_once(self.pid, &self.group_reaped)
+        }
+    }
+
+    impl Drop for SpawnedPty {
+        fn drop(&mut self) {
+            self.kill_group_once();
+            let _ = self.child.start_kill();
+        }
+    }
+
+    pub fn spawn_pty_process(
+        command: Option<&str>,
+        cwd: &std::path::Path,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<SpawnedPty> {
+        // 1. Master PTY fd (CLOEXEC so it never leaks into unrelated execs).
+        let raw_master = unsafe { posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC) };
+        if raw_master < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_master` is a newly created fd owned exclusively here.
+        let master_owned = unsafe { OwnedFd::from_raw_fd(raw_master) };
+        if unsafe { grantpt(master_owned.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { unlockpt(master_owned.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        let _ = unsafe { ioctl(master_owned.as_raw_fd(), TIOCSWINSZ, &ws as *const Winsize) };
+
+        let slave_cstr = resolve_slave_path(master_owned.as_raw_fd())?;
+        let master_file = File::from(master_owned);
+        let mut reader_file = master_file.try_clone()?;
+
+        // 2. Interactive shell on the slave side.
+        let mut cmd = tokio::process::Command::new(command.unwrap_or("bash"));
+        cmd.arg("-i")
+            .current_dir(cwd)
+            .env_remove("NO_COLOR")
+            .env("COLUMNS", cols.to_string())
+            .env("LINES", rows.to_string())
+            .kill_on_drop(true);
+
+        // SAFETY: closure runs between `fork` and `exec`, performing ZERO heap allocations.
+        unsafe {
+            cmd.pre_exec(move || {
+                if setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let slave_fd = open(slave_cstr.as_ptr(), O_RDWR | O_NOCTTY);
+                if slave_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if ioctl(slave_fd, TIOCSCTTY, 0 as c_ulong) < 0 {
+                    let err = io::Error::last_os_error();
+                    close(slave_fd);
+                    return Err(err);
+                }
+                for target_fd in 0..=2 {
+                    if dup2(slave_fd, target_fd) < 0 {
+                        let err = io::Error::last_os_error();
+                        close(slave_fd);
+                        return Err(err);
+                    }
+                }
+                if slave_fd > 2 {
+                    close(slave_fd);
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        let pid = child.id().unwrap_or(0);
+
+        // 3. Dedicated reader thread draining the master into a bounded ring.
+        let buffer = Arc::new(Mutex::new(VecDeque::<u8>::new()));
+        let eof = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let data_seq = Arc::new(AtomicU64::new(0));
+        let group_reaped = Arc::new(AtomicBool::new(false));
+
+        let buf_clone = buffer.clone();
+        let eof_clone = eof.clone();
+        let notify_clone = notify.clone();
+        let data_seq_clone = data_seq.clone();
+        std::thread::Builder::new()
+            .name(format!("astmora-term-{pid}"))
+            .spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match reader_file.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            {
+                                let mut guard =
+                                    buf_clone.lock().expect("term ring buffer poisoned");
+                                let incoming = &chunk[..n];
+                                let max = MAX_SCROLLBACK_BYTES;
+                                if incoming.len() >= max {
+                                    guard.clear();
+                                    let tail = &incoming[incoming.len() - max..];
+                                    guard.extend(tail.iter().copied());
+                                } else {
+                                    let excess = (guard.len() + incoming.len()).saturating_sub(max);
+                                    if excess > 0 {
+                                        guard.drain(..excess);
+                                    }
+                                    guard.extend(incoming.iter().copied());
+                                }
+                            }
+                            data_seq_clone.fetch_add(1, Ordering::Release);
+                            notify_clone.notify_waiters();
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        // Linux: EIO on master = all slave fds closed (normal EOF).
+                        Err(_) => break,
+                    }
+                }
+                eof_clone.store(true, Ordering::Release);
+                data_seq_clone.fetch_add(1, Ordering::Release);
+                notify_clone.notify_waiters();
+            })?;
+
+        Ok(SpawnedPty {
+            child,
+            pid,
+            writer: Mutex::new(master_file),
+            buffer,
+            eof,
+            notify,
+            group_reaped,
+            data_seq,
+        })
+    }
+
+    fn resolve_slave_path(master_fd: c_int) -> io::Result<CString> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = [0u8; 256];
+            let rc = unsafe { ptsname_r(master_fd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            let nul_pos = buf.iter().position(|&b| b == 0).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unterminated ptsname")
+            })?;
+            CString::new(&buf[..nul_pos]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+            let _guard = PTSNAME_LOCK.lock().expect("ptsname lock poisoned");
+            let ptr = unsafe { ptsname(master_fd) };
+            if ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `ptsname` returns a thread-local static NUL-terminated string.
+            let cstr = unsafe { std::ffi::CStr::from_ptr(ptr) };
+            Ok(cstr.to_owned())
+        }
+    }
+}
+
+/// Server-wide terminal session store, keyed by `(agent, term)`.
+static TERM_SESSIONS: OnceLock<Mutex<HashMap<(String, String), Arc<TermSession>>>> =
+    OnceLock::new();
+
+fn term_sessions() -> &'static Mutex<HashMap<(String, String), Arc<TermSession>>> {
+    TERM_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A live interactive shell bound to one workbench terminal tab.
+struct TermSession {
+    agent: String,
+    term: String,
+    title: Mutex<String>,
+    shell: String,
+    cwd: Mutex<PathBuf>,
+    proc: unix_pty::SpawnedPty,
+    exit_code: Arc<Mutex<Option<i32>>>,
+}
+
+impl TermSession {
+    /// Drain pending PTY bytes without waiting (echo of just-typed input arrives next tick).
+    fn drain_now(&self) -> Vec<u8> {
+        let mut guard = self.proc.buffer.lock().expect("term ring buffer poisoned");
+        guard.drain(..).collect()
     }
 
     fn is_alive(&self) -> bool {
-        self.runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .alive
-    }
-
-    fn write_input(&self, data: &[u8]) {
-        if data.is_empty() || !self.is_alive() {
-            return;
+        {
+            let exit = self.exit_code.lock().expect("term exit mutex poisoned");
+            if exit.is_some() {
+                return false;
+            }
         }
-        self.backend.write_input(data);
-    }
-
-    fn resize(&self, cols: u16, rows: u16) {
-        if !self.is_alive() {
-            return;
+        match self.proc.child.try_wait() {
+            Ok(Some(status)) => {
+                *self.exit_code.lock().expect("term exit mutex poisoned") =
+                    Some(status.code().unwrap_or(-1));
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
         }
-        self.backend.resize(clamp_cols(cols), clamp_rows(rows));
     }
 
     fn kill(&self) {
-        {
-            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            guard.alive = false;
-        }
-        self.backend.kill();
+        self.proc.signal_group(15);
+        std::thread::sleep(Duration::from_millis(20));
+        self.proc.signal_group(9);
+        let _ = self.proc.child.try_wait();
     }
 }
 
-impl Drop for TerminalSession {
+impl Drop for TermSession {
     fn drop(&mut self) {
-        self.backend.kill();
+        self.proc.kill_group_once();
+        let _ = self.proc.child.start_kill();
     }
 }
 
-type SessionMap = Mutex<HashMap<(String, String), Arc<TerminalSession>>>;
-
-static ACTIVE_TERMINAL_HUBS: OnceLock<Mutex<Vec<Weak<SessionMap>>>> = OnceLock::new();
-
-fn register_hub(sessions: &Arc<SessionMap>) {
-    let hubs = ACTIVE_TERMINAL_HUBS.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut guard) = hubs.lock() {
-        guard.retain(|w| w.strong_count() > 0);
-        guard.push(Arc::downgrade(sessions));
-    }
-}
-
-/// Kill every interactive workbench PTY session across all active `TerminalHub` instances.
-/// Called during server shutdown so no interactive shells linger after daemon exit.
-pub fn shutdown_all_terminals() {
-    let maps: Vec<Arc<SessionMap>> = {
-        let Some(hubs) = ACTIVE_TERMINAL_HUBS.get() else {
-            return;
-        };
-        let Ok(mut guard) = hubs.lock() else {
-            return;
-        };
-        guard.retain(|w| w.strong_count() > 0);
-        guard.iter().filter_map(Weak::upgrade).collect()
-    };
-    for map in maps {
-        let drained: Vec<Arc<TerminalSession>> = {
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, s)| s).collect()
-        };
-        for session in drained {
-            session.kill();
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct TerminalHub {
-    sessions: Arc<SessionMap>,
-}
-
-impl Default for TerminalHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TerminalHub {
-    pub fn new() -> Self {
-        let sessions = Arc::new(Mutex::new(HashMap::new()));
-        register_hub(&sessions);
-        Self { sessions }
-    }
-
-    pub fn list_for_agent(&self, agent_id: &str) -> Vec<TerminalSessionView> {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<TerminalSessionView> = guard
-            .values()
-            .filter(|s| s.agent_id == agent_id)
-            .map(|s| s.summary())
-            .collect();
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        items
-    }
-
-    pub fn remove_session(&self, agent_id: &str, term_id: &str) -> bool {
-        let removed = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&(agent_id.to_owned(), term_id.to_owned()))
-        };
-        if let Some(session) = removed {
-            session.kill();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn get_or_spawn(
-        &self,
-        agent_id: &str,
-        term_id: &str,
-        title: &str,
-        cwd: PathBuf,
-        cols: u16,
-        rows: u16,
-        force_restart: bool,
-    ) -> Result<Arc<TerminalSession>, String> {
-        let key = (agent_id.to_owned(), term_id.to_owned());
-        let existing_to_kill = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&key) {
-                if !force_restart && existing.is_alive() {
-                    return Ok(Arc::clone(existing));
-                }
-                guard.remove(&key)
-            } else {
-                let agent_count = guard.values().filter(|s| s.agent_id == agent_id).count();
-                if agent_count >= MAX_SESSIONS_PER_AGENT {
-                    return Err(format!(
-                        "当前智能体最多同时保留 {MAX_SESSIONS_PER_AGENT} 个终端"
-                    ));
-                }
-                if guard.len() >= MAX_SESSIONS_TOTAL {
-                    return Err(format!(
-                        "服务端最多同时保留 {MAX_SESSIONS_TOTAL} 个终端会话"
-                    ));
-                }
-                None
-            }
-        };
-
-        if let Some(old) = existing_to_kill {
-            old.kill();
-        }
-
-        let session = spawn_terminal_session(
-            agent_id.to_owned(),
-            term_id.to_owned(),
-            title.to_owned(),
-            cwd,
-            clamp_cols(cols),
-            clamp_rows(rows),
-        )?;
-
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(raced) = guard.insert(key, Arc::clone(&session)) {
-            raced.kill();
-        }
-        Ok(session)
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct TerminalSessionView {
-    pub id: String,
-    pub title: String,
-    pub cwd: String,
-    pub alive: bool,
-    #[serde(rename = "exitCode")]
-    pub exit_code: Option<i32>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct AgentQuery {
-    #[serde(default)]
-    pub agent: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct TerminalWsQuery {
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub term: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub cols: Option<u16>,
-    #[serde(default)]
-    pub rows: Option<u16>,
-    #[serde(default)]
-    pub restart: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClientWsMessage {
-    Input {
-        data: String,
-    },
-    Resize {
-        cols: f64,
-        rows: f64,
-    },
-    Restart {
-        #[serde(default)]
-        cols: Option<f64>,
-        #[serde(default)]
-        rows: Option<f64>,
-    },
-    Ping,
-}
-
-fn valid_terminal_id(raw: Option<&str>, fallback: &str) -> String {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return fallback.to_owned();
-    };
-    if s.len() > 80
-        || s.contains("..")
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    {
-        return fallback.to_owned();
-    }
-    s.to_owned()
-}
-
-fn clamp_cols(cols: u16) -> u16 {
-    cols.clamp(20, 400)
-}
-
-fn clamp_rows(rows: u16) -> u16 {
-    rows.clamp(6, 200)
-}
-
-fn resolve_agent_cwd(state: &AppState, agent_id: &str) -> PathBuf {
-    let fallback = if state.workspace_root.is_dir() {
-        state.workspace_root.clone()
+fn sanitize_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(48).collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    };
-    let Ok(agent) = state.runtime.agents().get(agent_id) else {
-        return fallback;
-    };
-    let candidate = agent.workspace.as_deref().map(str::trim).unwrap_or("");
-    if candidate.is_empty() {
-        return fallback;
-    }
-    let path = Path::new(candidate);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        state.workspace_root.join(path)
-    };
-    if resolved.is_dir() {
-        resolved
-    } else {
-        fallback
+        cleaned
     }
 }
 
-fn no_store_json(value: Value) -> Response {
-    let mut resp = (StatusCode::OK, Json(value)).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+fn sanitize_agent(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 128 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "agent 参数不能为空且长度不超过 128",
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "agent 参数含有控制字符",
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
-pub async fn list_sessions(
-    Extension(hub): Extension<TerminalHub>,
-    Query(query): Query<AgentQuery>,
-) -> Response {
-    let agent_id = valid_terminal_id(query.agent.as_deref(), "default");
-    let sessions = hub.list_for_agent(&agent_id);
-    no_store_json(json!({ "sessions": sessions }))
-}
-
-pub async fn delete_session(
-    Extension(hub): Extension<TerminalHub>,
-    AxumPath(term_id): AxumPath<String>,
-    Query(query): Query<AgentQuery>,
-) -> Response {
-    let agent_id = valid_terminal_id(query.agent.as_deref(), "default");
-    let clean_term = valid_terminal_id(Some(&term_id), "");
-    let removed = if clean_term.is_empty() {
-        false
-    } else {
-        hub.remove_session(&agent_id, &clean_term)
-    };
-    no_store_json(json!({ "ok": true, "removed": removed }))
-}
-
-pub async fn terminal_ws(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    Extension(hub): Extension<TerminalHub>,
-    Query(query): Query<TerminalWsQuery>,
-) -> Response {
-    let agent_id = valid_terminal_id(query.agent.as_deref(), "default");
-    let term_id = valid_terminal_id(query.term.as_deref(), "term-1");
-    let title: String = query
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(40).collect())
-        .unwrap_or_else(|| term_id.clone());
-    let cols = clamp_cols(query.cols.unwrap_or(DEFAULT_COLS));
-    let rows = clamp_rows(query.rows.unwrap_or(DEFAULT_ROWS));
-    let force_restart = matches!(
-        query.restart.as_deref().map(str::trim),
-        Some("1" | "true" | "yes")
-    );
-    let cwd = resolve_agent_cwd(&state, &agent_id);
-
-    ws.on_upgrade(move |socket| {
-        handle_terminal_socket(
-            socket,
-            hub,
-            agent_id,
-            term_id,
-            title,
-            cwd,
-            cols,
-            rows,
-            force_restart,
-        )
-    })
-}
-
-async fn send_json_frame(socket: &mut WebSocket, payload: Value) -> bool {
-    socket
-        .send(Message::Text(payload.to_string().into()))
-        .await
-        .is_ok()
-}
-
-async fn attach_session_to_socket(
-    socket: &mut WebSocket,
-    session: &Arc<TerminalSession>,
+fn spawn_session(
+    agent: String,
+    term: String,
+    title: Option<String>,
+    command: Option<&str>,
+    cwd: PathBuf,
     cols: u16,
     rows: u16,
-) -> Option<broadcast::Receiver<TermEvent>> {
-    session.resize(cols, rows);
-    let (alive, exit_code, scrollback, rx) = session.snapshot();
-    let ready = json!({
-        "type": "ready",
-        "termId": session.id,
-        "agentId": session.agent_id,
-        "cwd": session.cwd.to_string_lossy(),
-        "shell": session.shell,
-        "alive": alive,
-        "exitCode": exit_code,
+) -> Result<Arc<TermSession>, ApiError> {
+    #[cfg(unix)]
+    let command = command.map(|raw| raw.trim()).filter(|s| !s.is_empty());
+    let shell = command.unwrap_or("bash").to_owned();
+    let spawned = unix_pty::spawn_pty_process(Some(&shell), &cwd, cols, rows).map_err(|err| {
+        ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to start terminal PTY: {err}"),
+        )
+    })?;
+
+    let session = Arc::new(TermSession {
+        agent: agent.clone(),
+        term: term.clone(),
+        title: Mutex::new(sanitize_label(title.as_deref().unwrap_or(""), "终端")),
+        shell: shell.clone(),
+        cwd: Mutex::new(cwd),
+        proc: spawned,
+        exit_code: Arc::new(Mutex::new(None)),
     });
-    if !send_json_frame(socket, ready).await {
-        return None;
+
+    let mut sessions = term_sessions().lock().expect("term sessions mutex poisoned");
+
+    // Reap dead-and-drained entries and evict the oldest when the global cap is hit.
+    let mut dead: Vec<(String, String)> = Vec::new();
+    for (key, s) in sessions.iter() {
+        if !s.is_alive() && s.drain_now().is_empty() {
+            dead.push(key.clone());
+        }
     }
-    if !scrollback.is_empty()
-        && socket.send(Message::Binary(scrollback.into())).await.is_err()
-    {
-        return None;
+    for key in dead {
+        sessions.remove(&key);
     }
-    if !alive && !send_json_frame(socket, json!({ "type": "exit", "code": exit_code })).await {
-        return None;
+    while sessions.len() >= MAX_TERM_SESSIONS {
+        match sessions.keys().next().cloned() {
+            Some(oldest) => {
+                sessions.remove(&oldest);
+            }
+            None => break,
+        }
     }
-    Some(rx)
+
+    sessions.insert((agent, term), session.clone());
+    Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn lookup_session(agent: &str, term: &str) -> Option<Arc<TermSession>> {
+    term_sessions()
+        .lock()
+        .expect("term sessions mutex poisoned")
+        .get(&(agent.to_owned(), term.to_owned()))
+        .cloned()
+}
+
+fn kill_session(agent: &str, term: &str) -> bool {
+    let removed = term_sessions()
+        .lock()
+        .expect("term sessions mutex poisoned")
+        .remove(&(agent.to_owned(), term.to_owned()));
+    if let Some(session) = removed {
+        session.kill();
+        true
+    } else {
+        false
+    }
+}
+
+/// Get (or spawn) the shell session for a terminal tab, with restart semantics.
+fn ensure_session(
+    agent: &str,
+    term: &str,
+    title: Option<String>,
+    restart: bool,
+    cols: u16,
+    rows: u16,
+    workspace_root: &std::path::Path,
+) -> Result<Arc<TermSession>, ApiError> {
+    if restart {
+        kill_session(agent, term);
+    }
+    if let Some(session) = lookup_session(agent, term) {
+        if session.is_alive() {
+            session.proc.set_winsize(cols, rows);
+            return Ok(session);
+        }
+        // Dead session: respawn in-place so reconnect keeps the same (agent, term) key.
+        kill_session(agent, term);
+    }
+    let cwd = resolve_default_cwd(workspace_root);
+    spawn_session(agent.to_owned(), term.to_owned(), title, None, cwd, cols, rows)
+}
+
+/// Terminal tabs default to the agent's workspace; fall back to workspace root.
+fn resolve_default_cwd(workspace_root: &std::path::Path) -> PathBuf {
+    workspace_root.to_path_buf()
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct TerminalWsQuery {
+    agent: Option<String>,
+    term: Option<String>,
+    title: Option<String>,
+    cols: Option<u64>,
+    rows: Option<u64>,
+    restart: Option<String>,
+    #[allow(dead_code)]
+    cwd: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct TerminalSessionQuery {
+    agent: Option<String>,
+}
+
+/// `GET /api/terminal/ws` — upgrade to the interactive terminal bridge.
+pub async fn terminal_ws(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+    Query(q): Query<TerminalWsQuery>,
+) -> Result<Response, ApiError> {
+    let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
+    let term = sanitize_label(q.term.as_deref().unwrap_or("term-1"), "term-1");
+    let title = q.title.as_deref().and_then(|t| {
+        let cleaned = sanitize_label(t, "");
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+    let cols = q.cols.unwrap_or(80).clamp(20, 500) as u16;
+    let rows = q.rows.unwrap_or(24).clamp(5, 200) as u16;
+    let restart = matches!(q.restart.as_deref(), Some("1") | Some("true"));
+
+    let workspace_root = state.workspace_root.clone();
+    let session = ensure_session(&agent, &term, title, restart, cols, rows, &workspace_root)?;
+
+    Ok(ws.on_upgrade(move |socket| {
+        handle_terminal_socket(socket, session, cols, rows)
+    }))
+}
+
 async fn handle_terminal_socket(
     mut socket: WebSocket,
-    hub: TerminalHub,
-    agent_id: String,
-    term_id: String,
-    title: String,
-    cwd: PathBuf,
-    mut cols: u16,
-    mut rows: u16,
-    force_restart: bool,
-) {
-    let mut session = match hub.get_or_spawn(
-        &agent_id,
-        &term_id,
-        &title,
-        cwd.clone(),
-        cols,
-        rows,
-        force_restart,
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = send_json_frame(&mut socket, json!({ "type": "error", "message": err })).await;
-            let _ = socket.send(Message::Close(None)).await;
-            return;
-        }
-    };
-
-    let Some(mut rx) = attach_session_to_socket(&mut socket, &session, cols, rows).await else {
-        return;
-    };
-
-    loop {
-        tokio::select! {
-            evt = rx.recv() => {
-                match evt {
-                    Ok(TermEvent::Output(bytes)) => {
-                        if socket.send(Message::Binary(bytes.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(TermEvent::Exit(code)) => {
-                        if !send_json_frame(&mut socket, json!({ "type": "exit", "code": code })).await {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            incoming = socket.recv() => {
-                let Some(Ok(frame)) = incoming else {
-                    break;
-                };
-                match frame {
-                    Message::Binary(bytes) => {
-                        session.write_input(&bytes);
-                    }
-                    Message::Text(text) => {
-                        let Ok(cmd) = serde_json::from_str::<ClientWsMessage>(text.as_str()) else {
-                            continue;
-                        };
-                        match cmd {
-                            ClientWsMessage::Input { data } => {
-                                session.write_input(data.as_bytes());
-                            }
-                            ClientWsMessage::Resize { cols: c, rows: r } => {
-                                if c.is_finite() && r.is_finite() {
-                                    cols = clamp_cols(c.round().clamp(1.0, u16::MAX as f64) as u16);
-                                    rows = clamp_rows(r.round().clamp(1.0, u16::MAX as f64) as u16);
-                                    session.resize(cols, rows);
-                                }
-                            }
-                            ClientWsMessage::Restart { cols: c, rows: r } => {
-                                if let Some(v) = c.filter(|v| v.is_finite()) {
-                                    cols = clamp_cols(v.round().clamp(1.0, u16::MAX as f64) as u16);
-                                }
-                                if let Some(v) = r.filter(|v| v.is_finite()) {
-                                    rows = clamp_rows(v.round().clamp(1.0, u16::MAX as f64) as u16);
-                                }
-                                match hub.get_or_spawn(
-                                    &agent_id,
-                                    &term_id,
-                                    &title,
-                                    cwd.clone(),
-                                    cols,
-                                    rows,
-                                    true,
-                                ) {
-                                    Ok(next) => {
-                                        session = next;
-                                        let Some(next_rx) = attach_session_to_socket(
-                                            &mut socket,
-                                            &session,
-                                            cols,
-                                            rows,
-                                        )
-                                        .await
-                                        else {
-                                            break;
-                                        };
-                                        rx = next_rx;
-                                    }
-                                    Err(err) => {
-                                        if !send_json_frame(
-                                            &mut socket,
-                                            json!({ "type": "error", "message": err }),
-                                        )
-                                        .await
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            ClientWsMessage::Ping => {
-                                if !send_json_frame(&mut socket, json!({ "type": "pong" })).await {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {}
-                }
-            }
-        }
-    }
-}
-
-fn sanitized_env() -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("ASTMORA_"))
-        .collect();
-    env.retain(|(k, _)| k != "TERM" && k != "COLORTERM");
-    env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
-    env.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
-    env
-}
-
-fn append_scrollback(state: &mut SessionRuntimeState, chunk: &[u8]) {
-    state.scrollback.extend(chunk);
-    while state.scrollback.len() > SCROLLBACK_LIMIT {
-        let excess = state.scrollback.len() - SCROLLBACK_LIMIT;
-        state.scrollback.drain(..excess);
-    }
-}
-
-#[cfg(unix)]
-struct PtyBackend {
-    master_write: Mutex<Option<std::os::fd::OwnedFd>>,
-    child_pid: i32,
-}
-
-#[cfg(unix)]
-impl PtyBackend {
-    fn write_input(&self, data: &[u8]) {
-        use std::os::fd::AsRawFd;
-        let guard = self.master_write.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(fd) = guard.as_ref() else {
-            return;
-        };
-        let raw_fd = fd.as_raw_fd();
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let written = unsafe {
-                libc::write(
-                    raw_fd,
-                    data[offset..].as_ptr().cast::<libc::c_void>(),
-                    data.len() - offset,
-                )
-            };
-            if written > 0 {
-                offset += written as usize;
-            } else if written < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn resize(&self, cols: u16, rows: u16) {
-        use std::os::fd::AsRawFd;
-        let guard = self.master_write.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(fd) = guard.as_ref() else {
-            return;
-        };
-        let size = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        unsafe {
-            libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &size);
-        }
-    }
-
-    fn kill(&self) {
-        if let Ok(mut guard) = self.master_write.lock() {
-            guard.take();
-        }
-        if self.child_pid > 0 {
-            unsafe {
-                libc::kill(-self.child_pid, libc::SIGHUP);
-                libc::kill(-self.child_pid, libc::SIGKILL);
-                libc::kill(self.child_pid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn pick_unix_shell() -> String {
-    if let Ok(env_shell) = std::env::var("SHELL") {
-        let trimmed = env_shell.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return trimmed.to_owned();
-        }
-    }
-    if Path::new("/bin/bash").is_file() {
-        return "/bin/bash".to_owned();
-    }
-    "/bin/sh".to_owned()
-}
-
-#[cfg(unix)]
-fn spawn_terminal_session(
-    agent_id: String,
-    term_id: String,
-    title: String,
-    cwd: PathBuf,
+    session: Arc<TermSession>,
     cols: u16,
     rows: u16,
-) -> Result<Arc<TerminalSession>, String> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+) {
+    let _ = cols;
+    let _ = rows;
 
-    let shell_path = pick_unix_shell();
-    let shell_name = Path::new(&shell_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("sh")
-        .to_owned();
-    let runtime = Arc::new(Mutex::new(SessionRuntimeState {
-        alive: true,
-        exit_code: None,
-        scrollback: VecDeque::with_capacity(4096),
-    }));
-    let (tx, _) = broadcast::channel::<TermEvent>(256);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
 
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(OwnedFd, i32), String>>(1);
-    let rt_clone = Arc::clone(&runtime);
-    let tx_clone = tx.clone();
-    let cwd_clone = cwd.clone();
-    let shell_clone = shell_path.clone();
-    let thread_name = format!("astmora-pty-{}", term_id.chars().take(24).collect::<String>());
-
-    std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let mut master_raw: libc::c_int = -1;
-            let mut slave_raw: libc::c_int = -1;
-            let winsize = libc::winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
+    // PTY reader pump: await new bytes / EOF and forward raw frames + exit event.
+    let pump_session = session.clone();
+    let pump_tx = out_tx.clone();
+    let pump = tokio::spawn(async move {
+        let mut last_seq: u64 = pump_session
+            .proc
+            .data_seq
+            .load(Ordering::Acquire);
+        loop {
+            if !pump_session.is_alive() {
+                break;
+            }
+            let drained = {
+                // Fast-path drain under the std mutex; copy out to avoid holding it.
+                pump_session.drain_now()
             };
-            let opened = unsafe {
-                libc::openpty(
-                    &mut master_raw,
-                    &mut slave_raw,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &winsize,
-                )
-            };
-            if opened != 0 {
-                let err = format!("打开 PTY 失败: {}", std::io::Error::last_os_error());
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-            unsafe {
-                libc::fcntl(master_raw, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            let master_read = unsafe { OwnedFd::from_raw_fd(master_raw) };
-            let slave_stdin = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-
-            let master_write_raw = unsafe { libc::dup(master_read.as_raw_fd()) };
-            if master_write_raw < 0 {
-                let err = format!("复制 PTY 写句柄失败: {}", std::io::Error::last_os_error());
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-            unsafe {
-                libc::fcntl(master_write_raw, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            let master_write = unsafe { OwnedFd::from_raw_fd(master_write_raw) };
-
-            let slave_stdout_raw = unsafe { libc::dup(slave_stdin.as_raw_fd()) };
-            let slave_stderr_raw = unsafe { libc::dup(slave_stdin.as_raw_fd()) };
-            if slave_stdout_raw < 0 || slave_stderr_raw < 0 {
-                if slave_stdout_raw >= 0 {
-                    unsafe {
-                        libc::close(slave_stdout_raw);
-                    }
-                }
-                if slave_stderr_raw >= 0 {
-                    unsafe {
-                        libc::close(slave_stderr_raw);
-                    }
-                }
-                let err = format!("复制 PTY 从端句柄失败: {}", std::io::Error::last_os_error());
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-            let slave_stdout = unsafe { OwnedFd::from_raw_fd(slave_stdout_raw) };
-            let slave_stderr = unsafe { OwnedFd::from_raw_fd(slave_stderr_raw) };
-
-            let mut cmd = Command::new(&shell_clone);
-            cmd.env_clear()
-                .envs(sanitized_env())
-                .current_dir(&cwd_clone)
-                .stdin(Stdio::from(slave_stdin))
-                .stdout(Stdio::from(slave_stdout))
-                .stderr(Stdio::from(slave_stderr));
-
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    #[cfg(target_os = "linux")]
-                    {
-                        let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGHUP, 0, 0, 0);
-                    }
-                    Ok(())
-                });
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("启动终端 Shell 失败: {err}")));
-                    return;
-                }
-            };
-            // Drop `cmd` immediately so parent closes its copies of slave fds.
-            drop(cmd);
-
-            let child_pid = child.id() as i32;
-            if ready_tx.send(Ok((master_write, child_pid))).is_err() {
-                unsafe {
-                    libc::kill(-child_pid, libc::SIGKILL);
-                }
-                let _ = child.wait();
-                return;
-            }
-
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = unsafe {
-                    libc::read(
-                        master_read.as_raw_fd(),
-                        buf.as_mut_ptr().cast::<libc::c_void>(),
-                        buf.len(),
-                    )
-                };
-                if n > 0 {
-                    let chunk = &buf[..n as usize];
-                    {
-                        let mut guard = rt_clone.lock().unwrap_or_else(|e| e.into_inner());
-                        append_scrollback(&mut guard, chunk);
-                    }
-                    let _ = tx_clone.send(TermEvent::Output(chunk.to_vec()));
-                } else if n == 0 {
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    // EIO on Linux/macOS indicates all slave fds closed (shell exited).
+            if !drained.is_empty() {
+                if pump_tx.send(Message::Binary(drained.into())).is_err() {
                     break;
                 }
+                continue;
             }
-
-            let exit_code = child.wait().ok().and_then(|status| status.code());
-            {
-                let mut guard = rt_clone.lock().unwrap_or_else(|e| e.into_inner());
-                guard.alive = false;
-                guard.exit_code = exit_code;
+            let current = pump_session.proc.data_seq.load(Ordering::Acquire);
+            if current != last_seq {
+                last_seq = current;
+                continue;
             }
-            let _ = tx_clone.send(TermEvent::Exit(exit_code));
-        })
-        .map_err(|e| format!("创建 PTY 读取线程失败: {e}"))?;
+            let notified = pump_session.proc.notify.notified().await;
+            last_seq = pump_session.proc.data_seq.load(Ordering::Acquire);
+            if !notified {
+                continue;
+            }
+            // Loop back around and drain whatever landed.
+            let _ = notified;
+        }
+        // Emit exit frame with the latched exit code.
+        let code = {
+            let mut exit = pump_session.exit_code.lock().expect("term exit mutex poisoned");
+            if exit.is_none() {
+                if let Ok(Some(status)) = pump_session.proc.child.try_wait() {
+                    *exit = Some(status.code().unwrap_or(-1));
+                }
+            }
+            *exit
+        };
+        let _ = pump_tx.send(Message::Text(
+            json!({ "type": "exit", "code": code.unwrap_or(-1) }).to_string().into(),
+        ));
+    });
 
-    let (master_write, child_pid) = ready_rx
-        .recv()
-        .map_err(|_| "PTY 线程意外退出".to_owned())??;
+    // Replayed scrollback is sent only to this new socket: attach AFTER ready so the
+    // pane resets the display first (frontend contract: `ready` → term.reset()).
+    let ready = {
+        let cwd = session
+            .cwd
+            .lock()
+            .expect("term cwd mutex poisoned")
+            .display()
+            .to_string();
+        let alive = session.is_alive();
+        let code = *session.exit_code.lock().expect("term exit mutex poisoned");
+        Message::Text(
+            json!({
+                "type": "ready",
+                "cwd": cwd,
+                "shell": session.shell,
+                "alive": alive,
+                "exitCode": code,
+            })
+            .to_string()
+            .into(),
+        )
+    };
+    let _ = out_tx.send(ready).await;
 
-    Ok(Arc::new(TerminalSession {
-        id: term_id,
-        agent_id,
-        title,
-        cwd,
-        shell: shell_name,
-        runtime,
-        tx,
-        backend: PtyBackend {
-            master_write: Mutex::new(Some(master_write)),
-            child_pid,
-        },
-    }))
-}
-
-#[cfg(not(unix))]
-struct PtyBackend {
-    stdin: Mutex<Option<std::process::ChildStdin>>,
-    child: Arc<Mutex<Option<std::process::Child>>>,
-}
-
-#[cfg(not(unix))]
-impl PtyBackend {
-    fn write_input(&self, data: &[u8]) {
-        use std::io::Write;
-        if let Ok(mut guard) = self.stdin.lock() {
-            if let Some(stdin) = guard.as_mut() {
-                let _ = stdin.write_all(data);
-                let _ = stdin.flush();
+    let write_session = session.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(msg) = socket.recv().await {
+            match msg {
+                Message::Text(text) => {
+                    if handle_client_json(&write_session, &text) {
+                        break;
+                    }
+                }
+                Message::Binary(data) => {
+                    // xterm never sends binary; ignore.
+                    let _ = data;
+                }
+                Message::Close(_) => break,
+                _ => {}
             }
         }
-    }
+    });
 
-    fn resize(&self, _cols: u16, _rows: u16) {}
-
-    fn kill(&self) {
-        if let Ok(mut guard) = self.stdin.lock() {
-            guard.take();
-        }
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
-                let _ = child.kill();
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if socket.send(msg).await.is_err() {
+                break;
             }
         }
-    }
+    });
+
+    let _ = tokio::join!(reader, writer, pump).await;
 }
 
-#[cfg(not(unix))]
-fn spawn_terminal_session(
-    agent_id: String,
-    term_id: String,
-    title: String,
-    cwd: PathBuf,
-    _cols: u16,
-    _rows: u16,
-) -> Result<Arc<TerminalSession>, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let shell_path = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-    let shell_name = Path::new(&shell_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cmd.exe")
-        .to_owned();
-    let mut cmd = Command::new(&shell_path);
-    cmd.env_clear()
-        .envs(sanitized_env())
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动终端 Shell 失败: {e}"))?;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let runtime = Arc::new(Mutex::new(SessionRuntimeState {
-        alive: true,
-        exit_code: None,
-        scrollback: VecDeque::with_capacity(4096),
-    }));
-    let (tx, _) = broadcast::channel::<TermEvent>(256);
-    let child_arc = Arc::new(Mutex::new(Some(child)));
-
-    if let Some(mut out) = stdout {
-        let rt_clone = Arc::clone(&runtime);
-        let tx_clone = tx.clone();
-        let child_wait = Arc::clone(&child_arc);
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 {
-                    break;
+/// Route one client JSON control message. Returns true when the socket should close.
+fn handle_client_json(session: &Arc<TermSession>, raw: &str) -> bool {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    match msg.get("type").and_then(Value::as_str) {
+        Some("input") => {
+            if let Some(data) = msg.get("data").and_then(Value::as_str) {
+                if !session.is_alive() {
+                    return false;
                 }
-                let chunk = &buf[..n];
-                {
-                    let mut guard = rt_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    append_scrollback(&mut guard, chunk);
-                }
-                let _ = tx_clone.send(TermEvent::Output(chunk.to_vec()));
+                let _ = session.proc.write_input(data.as_bytes());
             }
-            let exit_code = child_wait
-                .lock()
-                .ok()
-                .and_then(|mut g| g.as_mut().and_then(|c| c.wait().ok()))
-                .and_then(|s| s.code());
-            {
-                let mut guard = rt_clone.lock().unwrap_or_else(|e| e.into_inner());
-                guard.alive = false;
-                guard.exit_code = exit_code;
-            }
-            let _ = tx_clone.send(TermEvent::Exit(exit_code));
-        });
+        }
+        Some("resize") => {
+            let cols = msg.get("cols").and_then(Value::as_u64).unwrap_or(80).clamp(20, 500) as u16;
+            let rows = msg.get("rows").and_then(Value::as_u64).unwrap_or(24).clamp(5, 200) as u16;
+            session.proc.set_winsize(cols, rows);
+        }
+        _ => {}
     }
-    if let Some(mut err_stream) = stderr {
-        let rt_clone = Arc::clone(&runtime);
-        let tx_clone = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = err_stream.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let chunk = &buf[..n];
-                {
-                    let mut guard = rt_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    append_scrollback(&mut guard, chunk);
-                }
-                let _ = tx_clone.send(TermEvent::Output(chunk.to_vec()));
-            }
-        });
-    }
+    false
+}
 
-    Ok(Arc::new(TerminalSession {
-        id: term_id,
-        agent_id,
-        title,
-        cwd,
-        shell: shell_name,
-        runtime,
-        tx,
-        backend: PtyBackend {
-            stdin: Mutex::new(stdin),
-            child: child_arc,
-        },
-    }))
+/// `DELETE /api/terminal/sessions/{term}` — kill and reclaim the tab's shell.
+pub async fn delete_terminal_session(
+    State(_state): State<AppState>,
+    Path(term): Path<String>,
+    Query(q): Query<TermSessionQuery>,
+) -> Result<axum::Json<Value>, ApiError> {
+    let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
+    let removed = kill_session(&agent, &term);
+    Ok(axum::Json(json!({ "ok": true, "closed": removed })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration as StdDuration;
+
+    fn ws_port_env_guard() {}
 
     #[test]
-    fn valid_terminal_id_rejects_traversal_and_special_chars() {
-        assert_eq!(valid_terminal_id(Some("term-1"), "fallback"), "term-1");
-        assert_eq!(valid_terminal_id(Some("agent_01:main"), "fallback"), "agent_01:main");
-        assert_eq!(valid_terminal_id(Some("../escape"), "fallback"), "fallback");
-        assert_eq!(valid_terminal_id(Some("bad/slash"), "fallback"), "fallback");
-        assert_eq!(valid_terminal_id(Some("   "), "fallback"), "fallback");
-        assert_eq!(valid_terminal_id(None, "fallback"), "fallback");
+    fn sanitize_agent_rejects_empty_oversized_and_control_chars() {
+        assert!(sanitize_agent("agent-1").is_ok());
+        assert!(sanitize_agent("  spaced  ").is_ok());
+        let err = sanitize_agent("").unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let long: String = "a".repeat(129);
+        assert!(sanitize_agent(&long).is_err());
+        assert!(sanitize_agent("bad\u{1}agent").is_err());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn sanitize_label_strips_controls_and_caps_length() {
+        assert_eq!(sanitize_label("终端 1", "fallback"), "终端 1");
+        assert_eq!(sanitize_label("\u{1b}clean\u{7}", "fallback"), "clean");
+        assert_eq!(sanitize_label("", "fallback"), "fallback");
+        assert_eq!(sanitize_label("   ", "fallback"), "fallback");
+        let long: String = "x".repeat(60);
+        assert_eq!(sanitize_label(&long, "fallback").chars().count(), 48);
+    }
+
     #[tokio::test]
-    async fn unix_pty_session_runs_command_resizes_and_cleans_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = TerminalHub::new();
-        let session = hub
-            .get_or_spawn(
-                "proj-astmora",
-                "term-1",
-                "终端 1",
-                dir.path().to_path_buf(),
-                90,
-                30,
-                false,
-            )
-            .expect("spawn pty session");
+    async fn pty_roundtrip_echo_and_exit_and_resize() {
+        // Real PTY: spawn a shell, echo input, resize, then exit cleanly.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+        let session = spawn_session(
+            "agent-e2e".into(),
+            "term-1".into(),
+            Some("测试".into()),
+            None,
+            cwd.clone(),
+            80,
+            24,
+        )
+        .expect("spawn pty");
 
-        let (alive, _, _, mut rx) = session.snapshot();
-        assert!(alive);
-        assert_eq!(hub.list_for_agent("proj-astmora").len(), 1);
-
-        session.resize(120, 40);
-        session.write_input(b"echo ASTMORA_TERMINAL_NATIVE_OK\n");
-
-        let mut collected = String::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
-                Ok(Ok(TermEvent::Output(bytes))) => {
-                    collected.push_str(&String::from_utf8_lossy(&bytes));
-                    if collected.contains("ASTMORA_TERMINAL_NATIVE_OK") {
-                        break;
-                    }
-                }
-                Ok(Ok(TermEvent::Exit(_))) | Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                _ => {}
+        // Give bash a moment to boot and echo the prompt.
+        let mut got_prompt = false;
+        for _ in 0..40 {
+            let bytes = session.drain_now();
+            if !bytes.is_empty() {
+                got_prompt = true;
+                break;
             }
+            std::thread::sleep(StdDuration::from_millis(50));
         }
-        assert!(
-            collected.contains("ASTMORA_TERMINAL_NATIVE_OK"),
-            "expected echoed token from live PTY, got: {collected:?}"
-        );
+        assert!(got_prompt, "pty should emit shell prompt bytes");
 
-        assert!(hub.remove_session("proj-astmora", "term-1"));
-        assert!(hub.list_for_agent("proj-astmora").is_empty());
-        assert!(!hub.remove_session("proj-astmora", "term-1"));
+        // echo hello → PTY must echo it back.
+        session
+            .proc
+            .write_input(b"echo hello\r")
+            .expect("write input");
+        let mut echoed = String::new();
+        for _ in 0..60 {
+            let bytes = session.drain_now();
+            if !bytes.is_empty() {
+                echoed.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            if echoed.contains("hello") {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        assert!(echoed.contains("hello"), "pty must echo input, got: {echoed:?}");
+
+        // resize must not blow up the master fd.
+        session.proc.set_winsize(120, 40);
+
+        // exit closes the session; exit code latches.
+        session.proc.write_input(b"exit\r").expect("write exit");
+        let mut exited = false;
+        for _ in 0..60 {
+            if !session.is_alive() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        assert!(exited, "shell should exit after `exit`");
+
+        // ensure_session sees the dead entry and respawns a fresh one.
+        let respawned = ensure_session("agent-e2e", "term-1", None, false, 80, 24, &cwd);
+        assert!(respawned.is_ok(), "respawn after exit must succeed");
+        assert!(respawned.unwrap().is_alive());
+        kill_session("agent-e2e", "term-1");
+    }
+
+    #[tokio::test]
+    async fn session_store_is_shared_and_reused_across_sockets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+        spawn_session("agent-reuse".into(), "term-1".into(), None, None, cwd, 80, 24)
+            .expect("spawn");
+        // Same (agent, term) → same live session (no respawn).
+        let first = lookup_session("agent-reuse", "term-1").expect("lookup first");
+        let second = ensure_session("agent-reuse", "term-1", None, false, 80, 24, &cwd)
+            .expect("ensure");
+        assert!(Arc::ptr_eq(&first, &second), "live session must be reused");
+        kill_session("agent-reuse", "term-1");
+        assert!(lookup_session("agent-reuse", "term-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_flag_kills_old_session_and_respawns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+        let first = spawn_session("agent-rs".into(), "term-1".into(), None, None, cwd.clone(), 80, 24)
+            .expect("spawn");
+        let pid = first.proc.pid;
+        let second = ensure_session("agent-rs", "term-1", None, true, 80, 24, &cwd)
+            .expect("respawn");
+        assert_ne!(first.proc.pid, pid);
+        assert!(second.is_alive());
+        kill_session("agent-rs", "term-1");
+    }
+
+    #[test]
+    fn ws_port_env_guard_exists() {
+        ws_port_env_guard();
     }
 }

@@ -283,9 +283,9 @@ public final class ShellInputInjector {
         if (dy == 0) {
             return;
         }
-        float vScroll = Math.max(-8.0f, Math.min(8.0f, dy / 220.0f));
+        float raw = dy / 90.0f;
+        float vScroll = Math.abs(raw) < 1.2f ? Math.copySign(1.2f, raw) : Math.max(-8.0f, Math.min(8.0f, raw));
         long now = SystemClock.uptimeMillis();
-
         MotionEvent.PointerCoords mc = mouseCoords[0];
         mc.clear();
         mc.x = x;

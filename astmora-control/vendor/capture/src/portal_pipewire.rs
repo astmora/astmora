@@ -266,7 +266,8 @@ pub struct PortalPipeWireCapture {
     fps: u32,
     frame_id: u64,
     raw_buf: Vec<u8>,
-    nv12: Vec<u8>,
+    nv12_ring: [Arc<Vec<u8>>; 2],
+    nv12_active: usize,
     width: usize,
     height: usize,
     display_name: String,
@@ -437,6 +438,7 @@ impl PortalPipeWireCapture {
 
         let (init_w, init_h) = size_hint.unwrap_or((1920, 1080));
         let raw_cap = (init_w as usize) * (init_h as usize) * 4;
+        let init_nv12 = (init_w as usize) * (init_h as usize) * 3 / 2;
         let mut cap = Self {
             ctx: pw_ctx,
             dbus_conn: conn,
@@ -445,7 +447,11 @@ impl PortalPipeWireCapture {
             fps: target_fps,
             frame_id: 0,
             raw_buf: vec![0u8; raw_cap.max(4096)],
-            nv12: Vec::new(),
+            nv12_ring: [
+                Arc::new(vec![0u8; init_nv12]),
+                Arc::new(vec![0u8; init_nv12]),
+            ],
+            nv12_active: 0,
             width: init_w as usize,
             height: init_h as usize,
             display_name: display_name
@@ -518,22 +524,24 @@ impl PortalPipeWireCapture {
 
         let stride = stride as usize;
         let slice = &self.raw_buf[..out_len];
+        self.nv12_active ^= 1;
+        let nv12 = Arc::make_mut(&mut self.nv12_ring[self.nv12_active]);
         match fmt {
             MLC_PW_FMT_BGRX => {
-                packed32_to_nv12_bt709(slice, stride, cap_w, cap_h, true, false, &mut self.nv12);
+                packed32_to_nv12_bt709(slice, stride, cap_w, cap_h, true, false, nv12);
             }
             MLC_PW_FMT_RGBX => {
-                packed32_to_nv12_bt709(slice, stride, cap_w, cap_h, false, false, &mut self.nv12);
+                packed32_to_nv12_bt709(slice, stride, cap_w, cap_h, false, false, nv12);
             }
             MLC_PW_FMT_NV12 => {
                 let need = cap_w * cap_h * 3 / 2;
-                if self.nv12.len() != need {
-                    self.nv12.resize(need, 0);
+                if nv12.len() != need {
+                    nv12.resize(need, 0);
                 }
                 for row in 0..cap_h {
                     let src_off = row * stride;
                     let dst_off = row * cap_w;
-                    self.nv12[dst_off..dst_off + cap_w]
+                    nv12[dst_off..dst_off + cap_w]
                         .copy_from_slice(&slice[src_off..src_off + cap_w]);
                 }
                 let src_uv_base = cap_h * stride;
@@ -541,7 +549,7 @@ impl PortalPipeWireCapture {
                 for row in 0..cap_h / 2 {
                     let src_off = src_uv_base + row * stride;
                     let dst_off = dst_uv_base + row * cap_w;
-                    self.nv12[dst_off..dst_off + cap_w]
+                    nv12[dst_off..dst_off + cap_w]
                         .copy_from_slice(&slice[src_off..src_off + cap_w]);
                 }
             }
@@ -562,7 +570,7 @@ impl FrameSource for PortalPipeWireCapture {
         self.frame_id += 1;
         Some((
             GpuFrame::CpuNv12(CpuNv12 {
-                data: Arc::new(self.nv12.clone()),
+                data: Arc::clone(&self.nv12_ring[self.nv12_active]),
                 width: self.width as u16,
                 height: self.height as u16,
             }),

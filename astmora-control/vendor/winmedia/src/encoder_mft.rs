@@ -392,13 +392,12 @@ unsafe fn set_codec_params(
     let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
     let max_br = bitrate.saturating_add(bitrate / 4).min(250_000_000);
     let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_br));
-    // Tight low-latency VBV buffer (~125ms) sized up to 8 MB so 20-50 Mbps 2K/4K desktop text
-    // stays razor-sharp without rate-control overshoot bursts or lookahead latency.
-    let vbv_bytes = (bitrate / 8).clamp(65_536, 8_000_000);
+    // Tight low-latency VBV buffer (~125ms in bytes = bitrate_bps / 8 / 8 = bitrate / 64)
+    // sized up to 1.5 MB so desktop scene changes stay crisp without WAN/Relay overshoot bursts.
+    let vbv_bytes = (bitrate / 64).clamp(65_536, 1_500_000);
     let _ = codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
-    // Balanced quality/speed preset (35 -> crisp ClearType desktop text on Intel QSV / NVENC /
-    // AMF while staying well within 16ms 60fps frame budget).
-    let qvs = if bitrate >= 12_000_000 { 35u32 } else { 20u32 };
+    // Minimum-latency QualityVsSpeed (0 = fastest for HW encoders; 15 for SW fallback).
+    let qvs = if is_hw { 0u32 } else { 15u32 };
     let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
     if video_codec == VideoCodec::H264 {
         let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(is_hw));
@@ -410,9 +409,9 @@ unsafe fn set_codec_params(
             .clamp(2, 8) as u32;
         let _ = codec.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(threads));
     }
-    // 2-second GOP gives browser MSE/WebCodecs frequent zero-cost keyframe sync points
-    // and rapid loss recovery without hurting desktop bandwidth.
-    let gop = fps.saturating_mul(2).max(30);
+    // 10-second GOP matches Linux VAAPI: recovery already uses explicit force_idr on loss/seek,
+    // avoiding unnecessary periodic 100KB IDR bandwidth spikes every 2 seconds on WAN links.
+    let gop = fps.saturating_mul(10).max(120);
     let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop));
 }
 
@@ -574,9 +573,10 @@ unsafe fn try_open_transform(
         _ => "Baseline",
     };
     eprintln!(
-        "[encode] MFT 就绪: {name} | {} | codec={} | async={is_async} | d3d11={d3d11_hardware} | profile={prof_label} | qvs=0 | gop={} | {w}x{h}@{fps} | {} Mbps",
+        "[encode] MFT 就绪: {name} | {} | codec={} | async={is_async} | d3d11={d3d11_hardware} | profile={prof_label} | qvs={} | gop={} | {w}x{h}@{fps} | {} Mbps",
         if is_hw { "HW" } else { "SW" },
         video_codec.as_str(),
+        if is_hw { 0 } else { 15 },
         fps.saturating_mul(2).max(30),
         bitrate / 1_000_000,
     );

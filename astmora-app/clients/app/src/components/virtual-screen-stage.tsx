@@ -34,7 +34,7 @@ import {
   type DesktopDisplayInfo,
   type ControlScreenAsset,
 } from '@/lib/virtual-screen-store'
-import { localWebsocketUrl, websocketUrl } from '@/server-base'
+import { localWebsocketUrl, setRemoteKeyboardGrab, websocketUrl } from '@/server-base'
 
 export type VirtualScreenMeta = {
   assetId: string
@@ -59,6 +59,8 @@ export type VirtualScreenStats = {
   fps: number
   kbps: number
   backend: 'webcodecs' | 'mse' | 'jpeg' | 'none'
+  rttMs?: number
+  path?: 'local' | 'direct' | 'relay'
 }
 
 export type VirtualScreenStageHandle = {
@@ -105,7 +107,73 @@ function mouseButtonName(button: number): 'left' | 'right' | 'middle' {
   return 'left'
 }
 
-function mapDesktopKeyName(key: string): string | null {
+function mapCodeToDesktopKey(code?: string): string | null {
+  if (!code) return null
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase()
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5)
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code
+  switch (code) {
+    case 'Enter':
+    case 'NumpadEnter':
+      return 'Return'
+    case 'Backspace':
+      return 'BackSpace'
+    case 'Escape':
+      return 'Escape'
+    case 'Tab':
+      return 'Tab'
+    case 'Delete':
+      return 'Delete'
+    case 'Insert':
+      return 'Insert'
+    case 'Home':
+      return 'Home'
+    case 'End':
+      return 'End'
+    case 'PageUp':
+      return 'Prior'
+    case 'PageDown':
+      return 'Next'
+    case 'ArrowUp':
+      return 'Up'
+    case 'ArrowDown':
+      return 'Down'
+    case 'ArrowLeft':
+      return 'Left'
+    case 'ArrowRight':
+      return 'Right'
+    case 'Space':
+      return 'space'
+    case 'PrintScreen':
+      return 'print'
+    case 'Minus':
+      return '-'
+    case 'Equal':
+      return '='
+    case 'BracketLeft':
+      return '['
+    case 'BracketRight':
+      return ']'
+    case 'Backslash':
+      return '\\'
+    case 'Semicolon':
+      return ';'
+    case 'Quote':
+      return "'"
+    case 'Comma':
+      return ','
+    case 'Period':
+      return '.'
+    case 'Slash':
+      return '/'
+    case 'Backquote':
+      return '`'
+    default:
+      return null
+  }
+}
+
+function mapDesktopKeyName(key: string, code?: string): string | null {
   switch (key) {
     case 'Enter':
       return 'Return'
@@ -135,33 +203,71 @@ function mapDesktopKeyName(key: string): string | null {
       return 'Left'
     case 'ArrowRight':
       return 'Right'
+    case 'PrintScreen':
+      return 'print'
     case ' ':
       return 'space'
     default:
       if (/^F([1-9]|1[0-2])$/.test(key)) return key
       if (key.length === 1) return key.toLowerCase()
-      return null
+      return mapCodeToDesktopKey(code)
   }
+}
+
+function getBrowserKeyboardLockApi(): {
+  lock?: (keys?: string[]) => Promise<void>
+  unlock?: () => void
+} | null {
+  if (typeof navigator === 'undefined' || !('keyboard' in navigator)) return null
+  const kb = Reflect.get(navigator, 'keyboard')
+  if (!kb || typeof kb !== 'object') return null
+  const lock = Reflect.get(kb, 'lock')
+  const unlock = Reflect.get(kb, 'unlock')
+  return {
+    lock: typeof lock === 'function' ? lock.bind(kb) : undefined,
+    unlock: typeof unlock === 'function' ? unlock.bind(kb) : undefined,
+  }
+}
+
+function getTauriEventListen():
+  | ((
+      ev: string,
+      cb: (e: { payload?: Record<string, unknown> }) => void,
+    ) => Promise<() => void>)
+  | null {
+  if (typeof window === 'undefined' || !('__TAURI__' in window)) return null
+  const tauri = Reflect.get(window, '__TAURI__')
+  if (!tauri || typeof tauri !== 'object') return null
+  const eventMod = Reflect.get(tauri, 'event')
+  if (!eventMod || typeof eventMod !== 'object') return null
+  const listen = Reflect.get(eventMod, 'listen')
+  return typeof listen === 'function' ? listen.bind(eventMod) : null
 }
 
 function readLocalDisplayTarget(
   stageEl?: HTMLElement | null,
 ): { width: number; height: number; scalePercent: number } | null {
-  if (typeof window === 'undefined' || !window.screen) return null
+  if (typeof window === 'undefined') return null
   const dpr =
     Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
       ? window.devicePixelRatio
       : 1
-  // Prefer the actual remote-control stage viewport dimensions (like RDP Dynamic Display Resize)
-  // so 1440×860 / 1920×1080 windows render crisp 1:1 pixels with zero blurry downscaling.
+  // Prefer the exact remote-control stage viewport dimensions (like RDP Dynamic Display Resize)
+  // so any browser tab, maximized window, or tiled pane gets crisp 1:1 pixels with zero black bars.
   const rect = stageEl?.getBoundingClientRect()
-  const cssW = rect && rect.width >= 640 ? rect.width : window.screen.width
-  const cssH = rect && rect.height >= 420 ? rect.height : window.screen.height
+  const cssW =
+    rect && rect.width >= 400
+      ? rect.width
+      : Math.max(640, window.innerWidth || window.screen?.width || 1920)
+  const cssH =
+    rect && rect.height >= 300
+      ? rect.height
+      : Math.max(480, (window.innerHeight ? window.innerHeight - 40 : 0) || window.screen?.height || 1080)
   const rawW = Math.round(cssW * dpr)
   const rawH = Math.round(cssH * dpr)
   if (rawW < 640 || rawH < 480) return null
-  const width = Math.min(3840, Math.max(960, rawW & ~1))
-  const height = Math.min(2160, Math.max(600, rawH & ~1))
+  const width = Math.min(3840, Math.max(640, rawW & ~1))
+  const height = Math.min(2160, Math.max(480, rawH & ~1))
   const scalePercent = Math.min(300, Math.max(100, Math.round(dpr * 100)))
   return { width, height, scalePercent }
 }
@@ -186,6 +292,11 @@ export const VirtualScreenStage = forwardRef<
     sharpen?: boolean
     autoBitrate?: boolean
     decoderPreference?: H264DecoderPreference
+    localCursorMode?: boolean
+    invertScroll?: boolean
+    keyboardGrabActive?: boolean
+    onKeyboardGrabRelease?: () => void
+    onKeyboardGrabReacquire?: () => void
     onMetaChange?: (meta: VirtualScreenMeta | null) => void
     onControlChange?: (control: DesktopControlState | null, displays?: DesktopDisplayInfo[]) => void
     onVirtualSessionsChange?: (sessions: AndroidVirtualSession[]) => void
@@ -212,6 +323,11 @@ export const VirtualScreenStage = forwardRef<
     sharpen = true,
     autoBitrate = true,
     decoderPreference = 'auto',
+    localCursorMode = false,
+    invertScroll = false,
+    keyboardGrabActive = false,
+    onKeyboardGrabRelease,
+    onKeyboardGrabReacquire,
     onMetaChange,
     onControlChange,
     onVirtualSessionsChange,
@@ -239,6 +355,14 @@ export const VirtualScreenStage = forwardRef<
   const longPressTimerRef = useRef<number | null>(null)
   const lastTapRef = useRef<{ at: number; x: number; y: number }>({ at: 0, x: 0, y: 0 })
   const lastMoveSentRef = useRef<{ at: number; x: number; y: number }>({ at: 0, x: -1, y: -1 })
+  const pendingMoveRef = useRef<{
+    x: number
+    y: number
+    isPhoneTouch: boolean
+    displayId: number
+    display?: string
+  } | null>(null)
+  const moveFlushTimerRef = useRef<number | null>(null)
   const lastWheelAtRef = useRef(0)
   const rippleSeqRef = useRef(1)
 
@@ -251,6 +375,8 @@ export const VirtualScreenStage = forwardRef<
   const [errorCode, setErrorCode] = useState('')
   const [inputError, setInputError] = useState('')
   const [reconnectSeq, setReconnectSeq] = useState(0)
+  const activeDisplayIsVirtualRef = useRef(false)
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
   const [yieldedToOtherWindow, setYieldedToOtherWindow] = useState(false)
   const [hostCursorHidden, setHostCursorHidden] = useState(false)
   const [remoteCursorShape, setRemoteCursorShape] = useState<string>('default')
@@ -382,6 +508,9 @@ export const VirtualScreenStage = forwardRef<
     forceJpegFallback,
     audioEnabled,
     autoBitrate,
+    localCursorMode,
+    invertScroll,
+    keyboardGrabActive,
   })
   latestPropsRef.current = {
     assetName: asset.name,
@@ -398,6 +527,9 @@ export const VirtualScreenStage = forwardRef<
     forceJpegFallback,
     audioEnabled,
     autoBitrate,
+    localCursorMode,
+    invertScroll,
+    keyboardGrabActive,
   }
 
   const callbacksRef = useRef({
@@ -407,6 +539,8 @@ export const VirtualScreenStage = forwardRef<
     onStatusChange,
     onStatsChange,
     onNotice,
+    onKeyboardGrabRelease,
+    onKeyboardGrabReacquire,
   })
   callbacksRef.current = {
     onMetaChange,
@@ -415,6 +549,8 @@ export const VirtualScreenStage = forwardRef<
     onStatusChange,
     onStatsChange,
     onNotice,
+    onKeyboardGrabRelease,
+    onKeyboardGrabReacquire,
   }
 
   const updateStatus = useCallback((next: VirtualScreenStatus, msg = '') => {
@@ -503,6 +639,13 @@ export const VirtualScreenStage = forwardRef<
       },
       capturePngFile: async () => {
         const safeName = asset.name.replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'screen'
+        const player = h264PlayerRef.current
+        if (player && player.getActiveBackend() !== 'none') {
+          const blob = await player.capturePngBlob()
+          if (blob) {
+            return new File([blob], `virtual-screen-${safeName}-${Date.now()}.png`, { type: 'image/png' })
+          }
+        }
         const video = videoRef.current
         if (
           h264PlayerRef.current?.getActiveBackend() === 'mse' &&
@@ -552,7 +695,7 @@ export const VirtualScreenStage = forwardRef<
   // matching, or switching Android displayIds so decoder & display mode state reset cleanly.
   const desktopDisplayKey = isPhone
     ? `d${displayId}`
-    : `${display || 'auto'}|${matchLocalResolution && !compact ? 'match' : 'native'}`
+    : `${display || 'auto'}|${matchLocalResolution && !compact ? 'match' : 'native'}|${localCursorMode ? 'localcur' : 'remotecur'}`
 
   // Live WebSocket stream lifecycle (reuses single socket across fps/quality/bitrate changes).
   useEffect(() => {
@@ -581,8 +724,13 @@ export const VirtualScreenStage = forwardRef<
     } else if (initial.display && initial.display !== 'auto') {
       params.set('display', initial.display)
     }
+    const initPlatform = (initial.assetPlatform || '').trim().toLowerCase()
+    // On Windows physical monitors, avoid blindly sending arbitrary window sizes (e.g. 1440×810)
+    // on connect which can downgrade a crisp 1920×1080 monitor to 16:10 1440×900 with black bars.
+    // Linux Wayland (`set_custom_mode`) and Windows virtual displays sync exact viewport 1:1.
+    const allowInitialAutoResize = initPlatform !== 'windows'
     const localTarget =
-      !initial.isPhone && !initial.compact && initial.matchLocalResolution
+      !initial.isPhone && !initial.compact && initial.matchLocalResolution && allowInitialAutoResize
         ? readLocalDisplayTarget(stageRef.current)
         : null
     const maxEdge = initial.compact
@@ -596,8 +744,9 @@ export const VirtualScreenStage = forwardRef<
     params.set('quality', String(initial.quality))
     params.set('fps', String(initialFps))
     if (!initial.isPhone) {
-      // Request 0ms single-cursor mode (host omits captured cursor & emits live CSS cursor shapes).
-      params.set('hide_cursor', 'true')
+      // Default to host-rendered native cursor + local `cursor: none` so Windows hosts whose
+      // WGC/DWM software cursor cannot be suppressed never produce two cursors on screen.
+      params.set('hide_cursor', initial.localCursorMode ? 'true' : 'false')
     }
     if (localTarget) {
       params.set('target_width', String(localTarget.width))
@@ -619,6 +768,17 @@ export const VirtualScreenStage = forwardRef<
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws
 
+    const initDisplay = initial.isPhone ? '' : initial.display || 'auto'
+    const initDisplayId = initial.isPhone ? initial.displayId : 0
+    const initFps = initialFps
+    const initMaxEdge = maxEdge
+    const initQuality = initial.quality
+    const initBitrateKbps =
+      preferH264 && typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0
+        ? Math.round(initial.bitrateMbps * 1000)
+        : 0
+    const initAudio = Boolean(initial.audioEnabled)
+
     let statsFrames = 0
     let statsBytes = 0
     let statsBackend: 'webcodecs' | 'mse' | 'jpeg' | 'none' = 'none'
@@ -628,10 +788,12 @@ export const VirtualScreenStage = forwardRef<
     let lastDecodedH = 0
     let abrIdrSignals = 0
     let abrCalmSecs = 0
-    let abrActiveKbps =
-      typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0
-        ? Math.round(initial.bitrateMbps * 1000)
-        : 8000
+    let abrActiveKbps = initBitrateKbps > 0 ? initBitrateKbps : 8000
+    let measuredRttMs: number | undefined
+    let baselineRttMs = 0
+    let transportPath: 'local' | 'direct' | 'relay' | undefined
+    let pendingPingSentAt = 0
+    let lastPongAt = 0
     const statsTimer = window.setInterval(() => {
       if (disposed) return
       const now = performance.now()
@@ -645,42 +807,74 @@ export const VirtualScreenStage = forwardRef<
         fps: measuredFps,
         kbps: measuredKbps,
         backend: statsBackend,
+        rttMs: measuredRttMs,
+        path: transportPath,
       })
 
-      // Adaptive Bitrate (ABR): smoothly step down on congestion/IDR-reset bursts and ramp back
-      // up once link stabilizes, bounded strictly within [3 Mbps, user ceiling].
+      if (ws.readyState === WebSocket.OPEN && (pendingPingSentAt === 0 || now - pendingPingSentAt > 3000)) {
+        pendingPingSentAt = now
+        ws.send(JSON.stringify({ type: 'ping', t: now }))
+      }
+
+      // RTT + path-aware Adaptive Bitrate (ABR): soft-cap Relay to 8 Mbps, step down quickly on
+      // RTT inflation or IDR bursts, and ramp smoothly once RTT stabilizes near baseline.
       const curP = latestPropsRef.current
       if (
         preferH264 &&
-        !curP.isPhone &&
         curP.autoBitrate &&
         isLiveReported &&
         ws.readyState === WebSocket.OPEN &&
         statsBackend !== 'jpeg'
       ) {
-        const ceilingKbps =
+        const userCeilingKbps =
           typeof curP.bitrateMbps === 'number' && curP.bitrateMbps > 0
             ? Math.round(curP.bitrateMbps * 1000)
-            : 8000
-        const minKbps = Math.min(3000, ceilingKbps)
+            : curP.isPhone
+              ? 8000
+              : 12000
+        const effectiveCeilingKbps =
+          transportPath === 'relay' ? Math.min(userCeilingKbps, 8000) : userCeilingKbps
+        const minKbps = Math.min(2000, effectiveCeilingKbps)
+        if (abrActiveKbps > effectiveCeilingKbps) {
+          abrCalmSecs = 0
+          abrActiveKbps = effectiveCeilingKbps
+          ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
+          abrIdrSignals = 0
+          return
+        }
+        const rttSpiked =
+          measuredRttMs !== undefined &&
+          baselineRttMs > 0 &&
+          measuredRttMs > Math.max(baselineRttMs * 1.65 + 25, 85)
+        const rttCalmForIdle =
+          transportPath === 'local' ||
+          (measuredRttMs !== undefined && baselineRttMs > 0 && measuredRttMs <= baselineRttMs + 15)
         const congested =
-          abrIdrSignals >= 2 || (measuredKbps > 2200 && measuredFps > 0 && measuredFps < 14)
+          abrIdrSignals >= 2 ||
+          rttSpiked ||
+          (!rttCalmForIdle && measuredKbps > 2200 && measuredFps > 0 && measuredFps < 14)
         abrIdrSignals = 0
         if (congested) {
           abrCalmSecs = 0
-          const nextKbps = Math.max(minKbps, Math.round(abrActiveKbps * 0.75))
+          const nextKbps = Math.max(minKbps, Math.round(abrActiveKbps * 0.72))
           if (nextKbps < abrActiveKbps - 250) {
             abrActiveKbps = nextKbps
             ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
           }
         } else {
-          abrCalmSecs += 1
-          if (abrCalmSecs >= 6 && abrActiveKbps < ceilingKbps) {
+          const rttCalm =
+            measuredRttMs === undefined ||
+            baselineRttMs === 0 ||
+            measuredRttMs <= baselineRttMs + 18
+          abrCalmSecs = rttCalm ? abrCalmSecs + 1 : 0
+          if (abrCalmSecs >= 5 && abrActiveKbps < effectiveCeilingKbps) {
             abrCalmSecs = 0
-            abrActiveKbps = Math.min(ceilingKbps, Math.round(abrActiveKbps * 1.18))
+            abrActiveKbps = Math.min(effectiveCeilingKbps, Math.round(abrActiveKbps * 1.15))
             ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
           }
         }
+      } else {
+        abrIdrSignals = 0
       }
     }, 1000)
 
@@ -878,6 +1072,8 @@ export const VirtualScreenStage = forwardRef<
       if (disposed) return
       retryCountRef.current = 0
       const cur = latestPropsRef.current
+      const curDisplay = cur.isPhone ? '' : cur.display || 'auto'
+      const curDisplayId = cur.isPhone ? cur.displayId : 0
       const openFps = resolveEffectiveControlFps(cur.fps, preferH264)
       const openMaxEdge = cur.compact
         ? 960
@@ -886,22 +1082,34 @@ export const VirtualScreenStage = forwardRef<
             ? 1920
             : 3840
           : 1440
-      ws.send(
-        JSON.stringify({
-          type: 'config',
-          ...(cur.isPhone ? { display_id: cur.displayId } : { display: cur.display || 'auto' }),
-          max_edge: openMaxEdge,
-          quality: cur.quality,
-          fps: openFps,
-          ...(preferH264 && typeof cur.bitrateMbps === 'number' && cur.bitrateMbps > 0
-            ? { bitrate_kbps: Math.round(cur.bitrateMbps * 1000) }
-            : {}),
-        }),
-      )
-      if (cur.audioEnabled) {
-        ws.send(JSON.stringify({ type: 'audio', enabled: true }))
+      const openBitrateKbps =
+        preferH264 && typeof cur.bitrateMbps === 'number' && cur.bitrateMbps > 0
+          ? Math.round(cur.bitrateMbps * 1000)
+          : 0
+      // Only send `config` when props changed between WS dial and open; query string already
+      // configures the initial stream cleanly without triggering a duplicate startup IDR burst.
+      if (
+        curDisplay !== initDisplay ||
+        curDisplayId !== initDisplayId ||
+        openFps !== initFps ||
+        openMaxEdge !== initMaxEdge ||
+        cur.quality !== initQuality ||
+        openBitrateKbps !== initBitrateKbps
+      ) {
+        ws.send(
+          JSON.stringify({
+            type: 'config',
+            ...(cur.isPhone ? { display_id: cur.displayId } : { display: cur.display || 'auto' }),
+            max_edge: openMaxEdge,
+            quality: cur.quality,
+            fps: openFps,
+            ...(openBitrateKbps > 0 ? { bitrate_kbps: openBitrateKbps } : {}),
+          }),
+        )
       }
-      requestKeyframe()
+      if (Boolean(cur.audioEnabled) !== initAudio) {
+        ws.send(JSON.stringify({ type: 'audio', enabled: Boolean(cur.audioEnabled) }))
+      }
     }
 
     ws.onmessage = (event) => {
@@ -914,6 +1122,9 @@ export const VirtualScreenStage = forwardRef<
       try {
         const msg = JSON.parse(event.data) as {
           type?: string
+          t?: number
+          path?: 'local' | 'direct' | 'relay'
+          rtt_ms?: number
           assetId?: string
           name?: string
           kind?: string
@@ -935,6 +1146,38 @@ export const VirtualScreenStage = forwardRef<
           message?: string
           code?: string
           fatal?: boolean
+        }
+        if (msg.type === 'pong') {
+          pendingPingSentAt = 0
+          lastPongAt = performance.now()
+          if (typeof msg.t === 'number' && Number.isFinite(msg.t)) {
+            const sample = Math.max(0, Math.round(lastPongAt - msg.t))
+            measuredRttMs =
+              measuredRttMs === undefined ? sample : Math.round(measuredRttMs * 0.65 + sample * 0.35)
+            const eff = Math.max(1, sample)
+            baselineRttMs =
+              baselineRttMs === 0 ? eff : Math.min(baselineRttMs * 0.995 + eff * 0.005, eff)
+          }
+          return
+        }
+        if (msg.type === 'transport') {
+          if (msg.path === 'local' || msg.path === 'direct' || msg.path === 'relay') {
+            transportPath = msg.path
+          }
+          const pongStale = lastPongAt === 0 || performance.now() - lastPongAt > 3000
+          if (
+            (measuredRttMs === undefined || pongStale) &&
+            typeof msg.rtt_ms === 'number' &&
+            Number.isFinite(msg.rtt_ms)
+          ) {
+            const sample = Math.max(0, Math.round(msg.rtt_ms))
+            measuredRttMs =
+              measuredRttMs === undefined ? sample : Math.round(measuredRttMs * 0.65 + sample * 0.35)
+            const eff = Math.max(1, sample)
+            baselineRttMs =
+              baselineRttMs === 0 ? eff : Math.min(baselineRttMs * 0.995 + eff * 0.005, eff)
+          }
+          return
         }
         if (msg.type === 'approval_pending') {
           const pendingText = msg.message || '已向对方发送跨组远程控制请求，等待对方点击确认授权…'
@@ -986,7 +1229,7 @@ export const VirtualScreenStage = forwardRef<
             displayId: typeof msg.displayId === 'number' ? msg.displayId : null,
             source: msg.source || '',
           }
-          setHostCursorHidden(Boolean(msg.cursorHidden))
+          setHostCursorHidden(Boolean(latestPropsRef.current.localCursorMode && msg.cursorHidden))
           setMeta((prev) => {
             const merged: VirtualScreenMeta = {
               ...nextMeta,
@@ -997,11 +1240,23 @@ export const VirtualScreenStage = forwardRef<
             return merged
           })
         } else if (msg.type === 'cursor' && typeof msg.shape === 'string') {
-          setHostCursorHidden(true)
-          setRemoteCursorShape(msg.shape || 'default')
+          if (latestPropsRef.current.localCursorMode) {
+            setHostCursorHidden(true)
+            setRemoteCursorShape(msg.shape || 'default')
+          }
         } else if (msg.type === 'ai_gesture' && msg.gesture) {
           aiGestureRef.current?.pushGesture(msg.gesture)
         } else if (msg.type === 'control') {
+          if (Array.isArray(msg.displays)) {
+            const selDisp = latestPropsRef.current.display
+            const activeDisp =
+              (selDisp && selDisp !== 'auto'
+                ? msg.displays.find((d) => d.name.toLowerCase() === selDisp.toLowerCase())
+                : undefined) ??
+              msg.displays.find((d) => d.primary) ??
+              msg.displays[0]
+            activeDisplayIsVirtualRef.current = Boolean(activeDisp?.is_virtual)
+          }
           callbacksRef.current.onControlChange?.(
             msg.controlState ?? null,
             Array.isArray(msg.displays) ? msg.displays : undefined,
@@ -1129,8 +1384,26 @@ export const VirtualScreenStage = forwardRef<
     yieldedToOtherWindow,
   ])
 
+  // Track live stage container dimensions so tiny residual aspect mismatches (e.g. 40px header
+  // bar on a fixed 1080p physical monitor or 16px-aligned phone streams) auto-fill cleanly.
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const measure = () => {
+      const r = el.getBoundingClientRect()
+      const w = Math.round(r.width)
+      const h = Math.round(r.height)
+      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
   // Dynamic window-level 1:1 display resolution matching (like RDP Dynamic Display Resize):
-  // when resizing/maximizing the desktop remote window, debounce 500ms and align host pixels 1:1.
+  // syncs right after going live and on any resize/maximize so host pixels match viewport 1:1.
   useEffect(() => {
     if (isPhone || compact || !active || !matchLocalResolution || status !== 'live') return
     const el = stageRef.current
@@ -1138,7 +1411,8 @@ export const VirtualScreenStage = forwardRef<
     let timer: number | null = null
     let lastSentW = meta?.screenWidth || 0
     let lastSentH = meta?.screenHeight || 0
-    const ro = new ResizeObserver(() => {
+    const platform = (meta?.platform || asset.host_platform || '').trim().toLowerCase()
+    const scheduleSync = (delayMs: number) => {
       if (timer !== null) window.clearTimeout(timer)
       timer = window.setTimeout(() => {
         timer = null
@@ -1146,7 +1420,18 @@ export const VirtualScreenStage = forwardRef<
         if (!ws || ws.readyState !== WebSocket.OPEN) return
         const target = readLocalDisplayTarget(el)
         if (!target) return
-        if (Math.abs(target.width - lastSentW) < 48 && Math.abs(target.height - lastSentH) < 48) {
+        // On Windows physical monitors, never downgrade a crisp higher-res display to a smaller
+        // arbitrary window size (which forces mismatched 16:10/4:3 modes and black borders).
+        if (
+          platform === 'windows' &&
+          !activeDisplayIsVirtualRef.current &&
+          lastSentW > 0 &&
+          lastSentH > 0 &&
+          (target.width <= lastSentW + 64 && target.height <= lastSentH + 64)
+        ) {
+          return
+        }
+        if (Math.abs(target.width - lastSentW) < 16 && Math.abs(target.height - lastSentH) < 16) {
           return
         }
         lastSentW = target.width
@@ -1159,14 +1444,16 @@ export const VirtualScreenStage = forwardRef<
             scale_percent: target.scalePercent,
           }),
         )
-      }, 500)
-    })
+      }, delayMs)
+    }
+    scheduleSync(180)
+    const ro = new ResizeObserver(() => scheduleSync(420))
     ro.observe(el)
     return () => {
       ro.disconnect()
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [active, compact, isPhone, matchLocalResolution, meta?.screenHeight, meta?.screenWidth, status])
+  }, [active, asset.host_platform, compact, isPhone, matchLocalResolution, meta?.platform, meta?.screenHeight, meta?.screenWidth, status])
 
   // Live-update GPU CAS text sharpening without tearing down the stream.
   useEffect(() => {
@@ -1214,6 +1501,20 @@ export const VirtualScreenStage = forwardRef<
 
   const screenWidth = meta?.screenWidth || (isPhone ? 1080 : 1920)
   const screenHeight = meta?.screenHeight || (isPhone ? 2400 : 1080)
+  const mediaWidth = meta?.imageWidth || screenWidth
+  const mediaHeight = meta?.imageHeight || screenHeight
+  // Eliminate thin residual black bars (<= 8% aspect mismatch, e.g. 40px top bar on a fixed
+  // 1080p physical monitor or 16px-aligned mobile video) by snapping contain -> fill while
+  // keeping 100% pixel-accurate pointer mapping; large mismatches still preserve aspect ratio.
+  const effectiveFitMode: VirtualScreenFitMode =
+    fitMode === 'contain' &&
+    stageSize.w > 0 &&
+    stageSize.h > 0 &&
+    mediaWidth > 0 &&
+    mediaHeight > 0 &&
+    Math.abs(stageSize.w / stageSize.h / (mediaWidth / mediaHeight) - 1) <= 0.08
+      ? 'stretch'
+      : fitMode
   const effectivePlatform = (meta?.platform || asset.host_platform || '').trim().toLowerCase()
   const useRealtimeMouse =
     !isPhone && (effectivePlatform === 'windows' || effectivePlatform === 'linux')
@@ -1234,10 +1535,10 @@ export const VirtualScreenStage = forwardRef<
         target.getBoundingClientRect(),
         screenWidth,
         screenHeight,
-        fitMode,
+        effectiveFitMode,
       )
     },
-    [fitMode, screenHeight, screenWidth, useMseVideo],
+    [effectiveFitMode, screenHeight, screenWidth, useMseVideo],
   )
 
   const clearLongPressTimer = useCallback(() => {
@@ -1247,15 +1548,61 @@ export const VirtualScreenStage = forwardRef<
     }
   }, [])
 
-  useEffect(() => clearLongPressTimer, [clearLongPressTimer])
+  const clearMoveTimer = useCallback(() => {
+    if (moveFlushTimerRef.current !== null) {
+      window.clearTimeout(moveFlushTimerRef.current)
+      moveFlushTimerRef.current = null
+    }
+    pendingMoveRef.current = null
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      clearLongPressTimer()
+      clearMoveTimer()
+    }
+  }, [clearLongPressTimer, clearMoveTimer])
+
+  const emitMovePoint = useCallback(
+    (x: number, y: number, isPhoneTouch: boolean, dispId: number, dispName?: string) => {
+      if (x === lastMoveSentRef.current.x && y === lastMoveSentRef.current.y) return
+      lastMoveSentRef.current = { at: performance.now(), x, y }
+      if (isPhoneTouch) {
+        sendWsJson({
+          type: 'input',
+          payload: {
+            operation: 'touch_move',
+            x,
+            y,
+            ...(dispId > 0 ? { displayId: dispId } : {}),
+          },
+        })
+      } else {
+        sendWsJson({
+          type: 'input',
+          payload: {
+            kind: 'mouse',
+            action: 'move',
+            x,
+            y,
+            ...(dispName ? { display: dispName } : {}),
+          },
+        })
+      }
+    },
+    [sendWsJson],
+  )
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLElement>) => {
+    clearMoveTimer()
     h264PlayerRef.current?.ensurePlaying()
     setAutoplayBlocked(false)
     if (!interactive) return
     e.currentTarget.focus({ preventScroll: true })
+    if (!isPhone && status === 'live' && !keyboardGrabActive) {
+      callbacksRef.current.onKeyboardGrabReacquire?.()
+    }
     const isTouch = e.pointerType === 'touch'
-
     if (isTouch && !isPhone) {
       activeTouchesRef.current.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY })
       if (activeTouchesRef.current.size >= 2) {
@@ -1424,45 +1771,67 @@ export const VirtualScreenStage = forwardRef<
     }
     const down = pointerDownRef.current
     if (down?.sentRealtimePhoneTouch) {
-      const now = performance.now()
-      if (now - lastMoveSentRef.current.at < 16) return
       const pt = resolveMediaPoint(e.clientX, e.clientY)
       if (!pt) return
-      if (pt.x === lastMoveSentRef.current.x && pt.y === lastMoveSentRef.current.y) return
-      lastMoveSentRef.current = { at: now, x: pt.x, y: pt.y }
-      sendWsJson({
-        type: 'input',
-        payload: {
-          operation: 'touch_move',
+      const now = performance.now()
+      const elapsed = now - lastMoveSentRef.current.at
+      if (elapsed < 8) {
+        pendingMoveRef.current = {
           x: pt.x,
           y: pt.y,
-          ...(displayId > 0 ? { displayId } : {}),
-        },
-      })
+          isPhoneTouch: true,
+          displayId,
+          display: activeDisplayName,
+        }
+        if (moveFlushTimerRef.current === null) {
+          moveFlushTimerRef.current = window.setTimeout(() => {
+            moveFlushTimerRef.current = null
+            const pend = pendingMoveRef.current
+            pendingMoveRef.current = null
+            if (pend) {
+              emitMovePoint(pend.x, pend.y, pend.isPhoneTouch, pend.displayId, pend.display)
+            }
+          }, Math.max(1, 8 - elapsed))
+        }
+        return
+      }
+      pendingMoveRef.current = null
+      emitMovePoint(pt.x, pt.y, true, displayId, activeDisplayName)
       return
     }
     if (!useRealtimeMouse) return
-    const now = performance.now()
-    // 125Hz mouse tracking for crisp RDP-like drag & pointer responsiveness.
-    if (now - lastMoveSentRef.current.at < 8) return
     const pt = resolveMediaPoint(e.clientX, e.clientY)
     if (!pt) return
-    if (pt.x === lastMoveSentRef.current.x && pt.y === lastMoveSentRef.current.y) return
-    lastMoveSentRef.current = { at: now, x: pt.x, y: pt.y }
-    sendWsJson({
-      type: 'input',
-      payload: {
-        kind: 'mouse',
-        action: 'move',
+    const now = performance.now()
+    const elapsed = now - lastMoveSentRef.current.at
+    // 125Hz mouse tracking with trailing flush so rapid cursor stops always land at final pixel.
+    if (elapsed < 8) {
+      pendingMoveRef.current = {
         x: pt.x,
         y: pt.y,
-        ...(activeDisplayName ? { display: activeDisplayName } : {}),
-      },
-    })
+        isPhoneTouch: false,
+        displayId,
+        display: activeDisplayName,
+      }
+      if (moveFlushTimerRef.current === null) {
+        moveFlushTimerRef.current = window.setTimeout(() => {
+          moveFlushTimerRef.current = null
+          const pend = pendingMoveRef.current
+          pendingMoveRef.current = null
+          if (pend) {
+            emitMovePoint(pend.x, pend.y, pend.isPhoneTouch, pend.displayId, pend.display)
+          }
+        }, Math.max(1, 8 - elapsed))
+      }
+      return
+    }
+    pendingMoveRef.current = null
+    emitMovePoint(pt.x, pt.y, false, displayId, activeDisplayName)
   }
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLElement>) => {
     clearLongPressTimer()
+    clearMoveTimer()
     if (e.pointerType === 'touch') {
       activeTouchesRef.current.delete(e.pointerId)
       if (activeTouchesRef.current.size < 2) {
@@ -1487,6 +1856,13 @@ export const VirtualScreenStage = forwardRef<
     if (down.sentRealtimePhoneTouch) {
       const pt = endPt ?? down.pt
       if (pt) {
+        // Flush final moved point before touch_up so rapid swipes/flings keep accurate exit velocity.
+        if (
+          Math.abs(pt.x - lastMoveSentRef.current.x) > 2 ||
+          Math.abs(pt.y - lastMoveSentRef.current.y) > 2
+        ) {
+          emitMovePoint(pt.x, pt.y, true, displayId, activeDisplayName)
+        }
         sendWsJson({
           type: 'input',
           payload: {
@@ -1629,6 +2005,7 @@ export const VirtualScreenStage = forwardRef<
 
   const handleWheel = (e: ReactWheelEvent<HTMLElement>) => {
     if (!interactive) return
+    e.preventDefault()
     if (Math.abs(e.deltaY) < 4) return
     const now = Date.now()
     const supportsRealtimePhoneShellInput =
@@ -1652,28 +2029,35 @@ export const VirtualScreenStage = forwardRef<
             },
           })
         } else {
+          const phoneWheelSign = invertScroll ? -1 : 1
           sendWsJson({
             type: 'input',
             payload: {
               operation: 'wheel',
               x: pt.x,
               y: pt.y,
-              dy: Math.round(-e.deltaY),
+              dy: Math.round(-e.deltaY * phoneWheelSign),
               ...(displayId > 0 ? { displayId } : {}),
             },
           })
         }
       } else {
+        const downDir = invertScroll ? 'up' : 'down'
+        const upDir = invertScroll ? 'down' : 'up'
         sendWsJson({
           type: 'input',
           payload: {
             operation: 'scroll',
-            direction: e.deltaY > 0 ? 'down' : 'up',
+            direction: e.deltaY > 0 ? downDir : upDir,
             ...(displayId > 0 ? { displayId } : {}),
           },
         })
       }
     } else {
+      const rawLines =
+        e.deltaMode === 1 ? e.deltaY : e.deltaMode === 2 ? e.deltaY * 6 : e.deltaY / 40
+      const mag = Math.max(1, Math.min(6, Math.round(Math.abs(rawLines) || 1)))
+      const dirSign = invertScroll ? -1 : 1
       sendWsJson({
         type: 'input',
         payload: {
@@ -1682,16 +2066,224 @@ export const VirtualScreenStage = forwardRef<
           x: pt.x,
           y: pt.y,
           // Host desktop backends treat positive `dy` as scroll-down and negative `dy` as scroll-up.
-          dy: e.deltaY > 0 ? 3 : -3,
+          dy: (e.deltaY > 0 ? mag : -mag) * dirSign,
           ...(activeDisplayName ? { display: activeDisplayName } : {}),
         },
       })
     }
   }
 
+  // Keyboard grab lifecycle: engages W3C Keyboard Lock (in browser fullscreen) + native Windows
+  // WH_KEYBOARD_LL hook (in Tauri desktop) so Win+shortcuts / Alt+Tab / Ctrl+W go straight to the
+  // remote host, and releases cleanly on double-tap Win, blur, or exit.
+  useEffect(() => {
+    const engage = Boolean(keyboardGrabActive && interactive && active && !isPhone && status === 'live')
+    const navKb = getBrowserKeyboardLockApi()
+    if (engage) {
+      const mediaEl = useMseVideo ? videoRef.current : canvasRef.current
+      mediaEl?.focus({ preventScroll: true })
+      if (document.fullscreenElement && navKb?.lock) {
+        void navKb.lock().catch(() => {})
+      }
+      void setRemoteKeyboardGrab(true)
+    } else {
+      try {
+        navKb?.unlock?.()
+      } catch {
+        // ignore
+      }
+      void setRemoteKeyboardGrab(false)
+    }
+    return () => {
+      try {
+        navKb?.unlock?.()
+      } catch {
+        // ignore
+      }
+      void setRemoteKeyboardGrab(false)
+    }
+  }, [active, interactive, isPhone, keyboardGrabActive, status, useMseVideo])
+
+  // Unified desktop keyboard + Win-shortcut + double-tap-Win release handler (keeps focus intact
+  // in fullscreen and receives native Windows WH_KEYBOARD_LL grabbed hotkeys from Tauri).
+  useEffect(() => {
+    if (!active || !interactive || isPhone || status !== 'live') return
+    let winDown = false
+    let winComboUsed = false
+    let lastWinTapAt = 0
+    let singleWinTimer: number | null = null
+
+    const clearSingleWinTimer = () => {
+      if (singleWinTimer !== null) {
+        window.clearTimeout(singleWinTimer)
+        singleWinTimer = null
+      }
+    }
+
+    const scheduleStandaloneWinTap = () => {
+      clearSingleWinTimer()
+      singleWinTimer = window.setTimeout(() => {
+        singleWinTimer = null
+        sendWsJson({
+          type: 'input',
+          payload: { kind: 'key', key: 'super' },
+        })
+      }, 230)
+    }
+
+    const isEditableTarget = (el: EventTarget | null): boolean => {
+      const node = el instanceof HTMLElement ? el : null
+      return Boolean(
+        node &&
+          (node.tagName === 'INPUT' ||
+            node.tagName === 'TEXTAREA' ||
+            node.tagName === 'SELECT' ||
+            node.isContentEditable),
+      )
+    }
+
+    const shouldCaptureKeyboard = (target: EventTarget | null): boolean => {
+      if (isEditableTarget(target)) return false
+      if (latestPropsRef.current.keyboardGrabActive || document.fullscreenElement) return true
+      const ae = document.activeElement
+      return (
+        ae === canvasRef.current ||
+        ae === videoRef.current ||
+        ae === stageRef.current ||
+        ae === document.body
+      )
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!shouldCaptureKeyboard(e.target)) return
+      if (e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight') {
+        e.preventDefault()
+        if (!e.repeat) {
+          winDown = true
+          winComboUsed = false
+          // Cancel a pending single-Win tap as soon as the 2nd press of a double-tap begins.
+          if (latestPropsRef.current.keyboardGrabActive && performance.now() - lastWinTapAt <= 420) {
+            clearSingleWinTimer()
+          }
+        }
+        return
+      }
+      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt') {
+        if (latestPropsRef.current.keyboardGrabActive) e.preventDefault()
+        return
+      }
+      e.preventDefault()
+      const metaHeld = e.metaKey || winDown
+      if (metaHeld) {
+        winComboUsed = true
+        lastWinTapAt = 0
+        clearSingleWinTimer()
+      }
+      const hasModifier = e.ctrlKey || e.altKey || metaHeld
+      if (!hasModifier && e.key.length === 1) {
+        sendWsJson({
+          type: 'input',
+          payload: { kind: 'text', text: e.key, submit: false },
+        })
+        return
+      }
+      const mapped = mapDesktopKeyName(e.key, e.code)
+      if (!mapped) return
+      const parts: string[] = []
+      if (e.ctrlKey) parts.push('ctrl')
+      if (e.altKey) parts.push('alt')
+      if (e.shiftKey && (hasModifier || mapped.length > 1)) parts.push('shift')
+      if (metaHeld) parts.push('super')
+      parts.push(mapped)
+      sendWsJson({
+        type: 'input',
+        payload: {
+          kind: parts.length > 1 ? 'hotkey' : 'key',
+          key: parts.join('+'),
+        },
+      })
+    }
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight') {
+        if (!shouldCaptureKeyboard(e.target) && !winDown) return
+        e.preventDefault()
+        const wasCombo = winComboUsed
+        winDown = false
+        winComboUsed = false
+        if (!wasCombo) {
+          const now = performance.now()
+          if (latestPropsRef.current.keyboardGrabActive && now - lastWinTapAt <= 420) {
+            lastWinTapAt = 0
+            clearSingleWinTimer()
+            callbacksRef.current.onKeyboardGrabRelease?.()
+            return
+          }
+          lastWinTapAt = now
+          scheduleStandaloneWinTap()
+        }
+      }
+    }
+
+    const onWindowBlur = () => {
+      winDown = false
+      winComboUsed = false
+      clearSingleWinTimer()
+    }
+
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keyup', onKeyUp, true)
+    window.addEventListener('blur', onWindowBlur)
+
+    // Listen for native Windows WH_KEYBOARD_LL grabbed Win/Alt+Tab events from Tauri shell.
+    const tauriListen = getTauriEventListen()
+    let cancelled = false
+    const unlisteners: Array<() => void> = []
+    if (tauriListen) {
+      void tauriListen('remote://grab-key', (ev) => {
+        if (cancelled) return
+        const p = ev.payload ?? {}
+        const kind = typeof p.kind === 'string' ? p.kind : ''
+        if (kind === 'win_tap') {
+          scheduleStandaloneWinTap()
+          return
+        }
+        const key = typeof p.key === 'string' ? p.key : ''
+        if (key) {
+          clearSingleWinTimer()
+          sendWsJson({
+            type: 'input',
+            payload: { kind: kind === 'hotkey' ? 'hotkey' : 'key', key },
+          })
+        }
+      }).then((fn) => {
+        if (cancelled) fn()
+        else unlisteners.push(fn)
+      })
+      void tauriListen('remote://grab-released', () => {
+        if (cancelled) return
+        clearSingleWinTimer()
+        lastWinTapAt = 0
+        callbacksRef.current.onKeyboardGrabRelease?.()
+      }).then((fn) => {
+        if (cancelled) fn()
+        else unlisteners.push(fn)
+      })
+    }
+
+    return () => {
+      cancelled = true
+      clearSingleWinTimer()
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('keyup', onKeyUp, true)
+      window.removeEventListener('blur', onWindowBlur)
+      for (const fn of unlisteners) fn()
+    }
+  }, [active, interactive, isPhone, sendWsJson, status])
+
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
-    if (!interactive) return
-    const target = e.target as HTMLElement | null
+    if (!interactive || !isPhone) return
+    const target = e.target instanceof HTMLElement ? e.target : null
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
       return
     }
@@ -1699,60 +2291,36 @@ export const VirtualScreenStage = forwardRef<
       return
     }
     e.preventDefault()
-
-    if (isPhone) {
-      if (e.key === 'Escape') {
-        sendWsJson({ type: 'input', payload: { operation: 'key', key: 'back' } })
-      } else if (e.key === 'Enter') {
-        sendWsJson({ type: 'input', payload: { operation: 'key', key: 'enter' } })
-      } else if (e.key === 'Backspace') {
-        sendWsJson({ type: 'input', payload: { operation: 'key', key: 'del' } })
-      } else if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
-        sendWsJson({ type: 'input', payload: { operation: 'type', text: e.key, submit: false } })
-      }
-      return
+    if (e.key === 'Escape') {
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'back' } })
+    } else if (e.key === 'Enter') {
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'enter' } })
+    } else if (e.key === 'Backspace') {
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'del' } })
+    } else if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
+      sendWsJson({ type: 'input', payload: { operation: 'type', text: e.key, submit: false } })
     }
-
-    const mapped = mapDesktopKeyName(e.key)
-    const hasModifier = e.ctrlKey || e.altKey || e.metaKey
-    if (!hasModifier && e.key.length === 1) {
-      sendWsJson({
-        type: 'input',
-        payload: { kind: 'text', text: e.key, submit: false },
-      })
-      return
-    }
-    if (!mapped) return
-    const parts: string[] = []
-    if (e.ctrlKey) parts.push('ctrl')
-    if (e.altKey) parts.push('alt')
-    if (e.shiftKey && mapped.length === 1) parts.push('shift')
-    if (e.metaKey) parts.push('super')
-    parts.push(mapped)
-    sendWsJson({
-      type: 'input',
-      payload: {
-        kind: parts.length > 1 ? 'hotkey' : 'key',
-        key: parts.join('+'),
-      },
-    })
   }
 
   const fitClass =
-    fitMode === 'cover'
+    effectiveFitMode === 'cover'
       ? 'object-cover'
-      : fitMode === 'stretch'
+      : effectiveFitMode === 'stretch'
         ? 'object-fill'
         : 'object-contain'
-  // Always fill the stage container so 1080p/1440p streams upscale smoothly on 2K/4K monitors
   // under object-contain instead of shrinking to a small centered box with wide margins.
   const mediaSizeClass = 'h-full w-full will-change-transform'
-  // When the host omits its captured cursor (`hostCursorHidden === true`), render the 0ms native
-  // OS hardware cursor synced to the exact remote cursor shape (arrow/I-beam/hand/resize) for
-  // single-cursor zero-lag responsiveness. On older hosts that bake the cursor into video frames,
-  // keep `cursor-none` so there is never a double cursor.
-  const useLocalSyncedCursor = interactive && !isPhone && status === 'live' && hostCursorHidden
-  const mediaStyle = useLocalSyncedCursor ? { cursor: remoteCursorShape } : undefined
+  // Default (`localCursorMode=false`): host renders its true native OS cursor and viewer hides
+  // the local OS cursor (`cursor: none` on stage + media) so two cursors can NEVER appear.
+  // Optional `localCursorMode=true`: only renders local synced cursor when host confirmed hidden.
+  const useLocalSyncedCursor =
+    interactive && !isPhone && status === 'live' && localCursorMode && hostCursorHidden
+  const hideLocalCursor = interactive && !isPhone && status === 'live' && !useLocalSyncedCursor
+  const mediaStyle = useLocalSyncedCursor
+    ? { cursor: remoteCursorShape }
+    : hideLocalCursor
+      ? { cursor: 'none' }
+      : undefined
   const mediaCursorClass = interactive
     ? isPhone
       ? 'cursor-pointer touch-none'
@@ -1767,7 +2335,10 @@ export const VirtualScreenStage = forwardRef<
     <div
       ref={stageRef}
       onContextMenu={(e) => e.preventDefault()}
+      style={hideLocalCursor ? { cursor: 'none' } : undefined}
       className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none ${
+        hideLocalCursor ? 'cursor-none ' : ''
+      }${
         fillContainer
           ? status === 'live'
             ? 'h-full w-full bg-transparent'
@@ -1813,9 +2384,8 @@ export const VirtualScreenStage = forwardRef<
         getMediaEl={() => (useMseVideo ? videoRef.current : canvasRef.current)}
         screenWidth={screenWidth}
         screenHeight={screenHeight}
-        fitMode={fitMode}
+        fitMode={effectiveFitMode}
       />
-
       {ripples.map((r) => (
         <span
           key={r.id}

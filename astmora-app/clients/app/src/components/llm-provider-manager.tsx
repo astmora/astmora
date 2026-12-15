@@ -1,3 +1,4 @@
+import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -1078,23 +1079,19 @@ export function LlmProviderManager() {
               </label>
               <label className="space-y-1 text-xs">
                 <span className="text-muted-foreground">所属渠道</span>
-                <select
-                  value={routeProviderId}
-                  onChange={(e) => {
-                    const nextPid = e.target.value
-                    setRouteProviderId(nextPid)
-                    const picked = providers.find((p) => p.id === nextPid)
-                    if (picked) setRouteProtocol(picked.defaultProtocol)
-                  }}
-                  className="h-8 w-full rounded-md border border-border-accent bg-background px-2 text-xs text-foreground"
-                  required
-                >
-                  {providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id}
-                    </option>
-                  ))}
-                </select>
+                <Select value={routeProviderId}
+                onChange={(e) => {
+                  const nextPid = e.target.value
+                  setRouteProviderId(nextPid)
+                  const picked = providers.find((p) => p.id === nextPid)
+                  if (picked) setRouteProtocol(picked.defaultProtocol)
+                }}
+                className="h-8 w-full rounded-md border border-border-accent bg-background px-2 text-xs text-foreground"
+                required>{providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.id}
+                  </option>
+                ))}</Select>
               </label>
             </div>
 

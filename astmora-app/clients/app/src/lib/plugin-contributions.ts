@@ -42,6 +42,7 @@ export type PluginContributionRecordLike = {
         id: string
         title: string
         icon?: string
+        ui_module?: string
         html_entry?: string
         url?: string
         bridge_scopes?: string[]
@@ -71,6 +72,7 @@ export type PluginContributionRecordLike = {
     enabled: boolean
     nav_entry?: {
       url?: string
+      ui_module?: string
       html_entry?: string
       open_mode?: string
     }
@@ -110,6 +112,7 @@ export type ResolvedPluginWorkbenchPanel = {
   panelId: string
   title: string
   icon: string
+  uiModule?: string
   htmlEntry?: string
   url?: string
   bridgeScopes: string[]
@@ -279,7 +282,7 @@ export function collectPluginWorkbenchPanels(
     const list = rec.manifest.contributes?.workbench_panels ?? []
     for (const panel of list) {
       if (!panel.id || !panel.title) continue
-      if (!panel.html_entry && !panel.url) continue
+      if (!panel.ui_module && !panel.html_entry && !panel.url) continue
       const tabId = makeWorkbenchPluginTabId(rec.manifest.id, panel.id)
       if (seen.has(tabId)) continue
       seen.add(tabId)
@@ -291,6 +294,7 @@ export function collectPluginWorkbenchPanels(
         panelId: panel.id,
         title: panel.title,
         icon: panel.icon || rec.manifest.icon || 'puzzle',
+        uiModule: panel.ui_module,
         htmlEntry: panel.html_entry,
         url: panel.url,
         bridgeScopes: panel.bridge_scopes ?? ['storage'],
