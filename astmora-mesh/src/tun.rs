@@ -239,18 +239,33 @@ impl FdTunDevice {
         let copy_len = bytes.len().min(libc::IFNAMSIZ - 1);
         req.ifr_name[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
-        let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(libc::EPERM)
-            {
-                return Err(TunError::PermissionDenied(format!(
-                    "创建虚拟网卡 {if_name} 权限不足，请使用 root 运行或执行 sudo setcap cap_net_admin+ep（{err}）"
-                )));
+        // `TUNSETIFF` returns EBUSY while the interface already exists and is still attached to
+        // another fd. `astmora0` is persistent, so it outlives the fd that created it, and
+        // switching between the mesh-only router and the exit stack can race the previous
+        // owner's teardown. Retry briefly instead of failing the whole transition.
+        const ATTACH_ATTEMPTS: u32 = 20;
+        const ATTACH_BACKOFF: Duration = Duration::from_millis(25);
+        let mut attempt = 1;
+        let ret = loop {
+            let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
+            if ret >= 0 {
+                break ret;
             }
-            return Err(TunError::Io(err));
-        }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EBUSY) || attempt >= ATTACH_ATTEMPTS {
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(libc::EPERM)
+                {
+                    return Err(TunError::PermissionDenied(format!(
+                        "创建虚拟网卡 {if_name} 权限不足，请使用 root 运行或执行 sudo setcap cap_net_admin+ep（{err}）"
+                    )));
+                }
+                return Err(TunError::Io(err));
+            }
+            attempt += 1;
+            std::thread::sleep(ATTACH_BACKOFF);
+        };
+        let _ = ret;
         // Mark the TUN interface persistent and owned by our effective UID so restarting or
         // upgrading `astmora-server` never destroys `astmora0`, never drops kernel routes, and
         // allows seamless re-attach without disconnecting active SSH/TCP sessions!
@@ -2848,11 +2863,36 @@ impl MeshTunHandle {
             task.abort();
             let _ = task.await;
         }
+        await_detached_tasks_released(&self.shared).await;
         info!(
             interface = %self.shared.interface_name,
             mesh_ip = %self.shared.self_ip,
             "astmora-mesh L3 TUN router stopped"
         );
+    }
+}
+
+/// Waits until `shared` is referenced only by its owning handle.
+///
+/// `get_or_spawn_peer_slot` and `spawn_connection_readers` spawn detached tasks that each clone
+/// `Arc<RouterShared>`. They observe `stop_tx` and exit on their own, but `shutdown` does not
+/// join them. Until every one is gone, `RouterShared.tun` keeps the TUN fd open, so a later
+/// `TUNSETIFF` on the same interface fails with EBUSY. Draining here lets the fd close as soon
+/// as the caller drops the handle.
+async fn await_detached_tasks_released(shared: &Arc<RouterShared>) {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    const POLL_INTERVAL: Duration = Duration::from_millis(5);
+    let started = Instant::now();
+    while Arc::strong_count(shared) > 1 {
+        if started.elapsed() >= DEADLINE {
+            warn!(
+                interface = %shared.interface_name,
+                outstanding = Arc::strong_count(shared) - 1,
+                "TUN router shutdown timed out waiting for detached tasks to release the TUN fd"
+            );
+            return;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
