@@ -4377,11 +4377,21 @@ impl MeshManager {
         let node = self.node.write().await.take();
         self.network.shutdown_all().await;
         for entry in tunnels {
-            entry.tunnel.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), entry.tunnel.shutdown()).await;
         }
         if let Some(node) = node {
             match Arc::try_unwrap(node) {
-                Ok(owned) => owned.shutdown().await,
+                Ok(owned) => {
+                    // iroh endpoint close drains live QUIC connections for up to 60s; run it in
+                    // the background so HTTP drain / restart timing never blocks on it.
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            owned.shutdown(),
+                        )
+                        .await;
+                    });
+                }
                 Err(shared) => shared.raw_endpoint().close().await,
             }
         }
