@@ -125,7 +125,9 @@ mod unix_pty {
     }
 
     pub struct SpawnedPty {
-        pub child: tokio::process::Child,
+        /// Interior-mutable so `try_wait` / `start_kill` stay reachable through the
+        /// `Arc<TermSession>` that `is_alive` / `kill` / the pump task only ever see.
+        pub child: Mutex<tokio::process::Child>,
         pub pid: u32,
         pub writer: Mutex<File>,
         pub buffer: Arc<Mutex<VecDeque<u8>>>,
@@ -174,7 +176,11 @@ mod unix_pty {
     impl Drop for SpawnedPty {
         fn drop(&mut self) {
             self.kill_group_once();
-            let _ = self.child.start_kill();
+            let _ = self
+                .child
+                .lock()
+                .expect("term child mutex poisoned")
+                .start_kill();
         }
     }
 
@@ -269,7 +275,7 @@ mod unix_pty {
                                 let mut guard =
                                     buf_clone.lock().expect("term ring buffer poisoned");
                                 let incoming = &chunk[..n];
-                                let max = MAX_SCROLLBACK_BYTES;
+                                let max = super::MAX_SCROLLBACK_BYTES;
                                 if incoming.len() >= max {
                                     guard.clear();
                                     let tail = &incoming[incoming.len() - max..];
@@ -296,7 +302,7 @@ mod unix_pty {
             })?;
 
         Ok(SpawnedPty {
-            child,
+            child: Mutex::new(child),
             pid,
             writer: Mutex::new(master_file),
             buffer,
@@ -368,7 +374,13 @@ impl TermSession {
                 return false;
             }
         }
-        match self.proc.child.try_wait() {
+        match self
+            .proc
+            .child
+            .lock()
+            .expect("term child mutex poisoned")
+            .try_wait()
+        {
             Ok(Some(status)) => {
                 *self.exit_code.lock().expect("term exit mutex poisoned") =
                     Some(status.code().unwrap_or(-1));
@@ -383,23 +395,35 @@ impl TermSession {
         self.proc.signal_group(15);
         std::thread::sleep(Duration::from_millis(20));
         self.proc.signal_group(9);
-        let _ = self.proc.child.try_wait();
+        let _ = self
+            .proc
+            .child
+            .lock()
+            .expect("term child mutex poisoned")
+            .try_wait();
     }
 }
 
 impl Drop for TermSession {
     fn drop(&mut self) {
         self.proc.kill_group_once();
-        let _ = self.proc.child.start_kill();
+        let _ = self
+            .proc
+            .child
+            .lock()
+            .expect("term child mutex poisoned")
+            .start_kill();
     }
 }
 
 fn sanitize_label(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(48).collect();
+    // Whitespace-only input is not a usable tab title; fall back instead of rendering a blank.
+    let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         fallback.to_owned()
     } else {
-        cleaned
+        cleaned.to_owned()
     }
 }
 
@@ -604,23 +628,34 @@ async fn handle_terminal_socket(
                 last_seq = current;
                 continue;
             }
-            let notified = pump_session.proc.notify.notified().await;
-            last_seq = pump_session.proc.data_seq.load(Ordering::Acquire);
-            if !notified {
-                continue;
-            }
-            // Loop back around and drain whatever landed.
-            let _ = notified;
+            // Nothing new: block until the PTY reader thread signals bytes or EOF, then loop
+            // back around and drain whatever landed.
+            pump_session.proc.notify.notified().await;
         }
         // Emit exit frame with the latched exit code.
+        // Latch the exit code. `is_alive` acquires `child` then `exit_code`, so never hold
+        // `exit_code` across `child` here or the two paths can deadlock.
         let code = {
-            let mut exit = pump_session.exit_code.lock().expect("term exit mutex poisoned");
-            if exit.is_none() {
-                if let Ok(Some(status)) = pump_session.proc.child.try_wait() {
-                    *exit = Some(status.code().unwrap_or(-1));
+            let latched = *pump_session.exit_code.lock().expect("term exit mutex poisoned");
+            if latched.is_some() {
+                latched
+            } else {
+                let waited = pump_session
+                    .proc
+                    .child
+                    .lock()
+                    .expect("term child mutex poisoned")
+                    .try_wait();
+                match waited {
+                    Ok(Some(status)) => {
+                        let code = status.code().unwrap_or(-1);
+                        *pump_session.exit_code.lock().expect("term exit mutex poisoned") =
+                            Some(code);
+                        Some(code)
+                    }
+                    _ => None,
                 }
             }
-            *exit
         };
         let _ = pump_tx.send(Message::Text(
             json!({ "type": "exit", "code": code.unwrap_or(-1) }).to_string().into(),
@@ -650,36 +685,41 @@ async fn handle_terminal_socket(
             .into(),
         )
     };
-    let _ = out_tx.send(ready).await;
+    let _ = out_tx.send(ready);
+
+    // The read and write halves run in separate tasks, so split the socket instead of
+    // moving it into one of them and leaving the other without it.
+    let (mut socket_tx, mut socket_rx) = socket.split();
 
     let write_session = session.clone();
     let reader = tokio::spawn(async move {
-        while let Some(msg) = socket.recv().await {
+        while let Some(msg) = socket_rx.next().await {
             match msg {
-                Message::Text(text) => {
+                Ok(Message::Text(text)) => {
                     if handle_client_json(&write_session, &text) {
                         break;
                     }
                 }
-                Message::Binary(data) => {
+                Ok(Message::Binary(data)) => {
                     // xterm never sends binary; ignore.
                     let _ = data;
                 }
-                Message::Close(_) => break,
-                _ => {}
+                Ok(Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
     });
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if socket.send(msg).await.is_err() {
+            if socket_tx.send(msg).await.is_err() {
                 break;
             }
         }
     });
 
-    let _ = tokio::join!(reader, writer, pump).await;
+    let _ = tokio::join!(reader, writer, pump);
 }
 
 /// Route one client JSON control message. Returns true when the socket should close.
@@ -710,17 +750,86 @@ fn handle_client_json(session: &Arc<TermSession>, raw: &str) -> bool {
 pub async fn delete_terminal_session(
     State(_state): State<AppState>,
     Path(term): Path<String>,
-    Query(q): Query<TermSessionQuery>,
+    Query(q): Query<TerminalSessionQuery>,
 ) -> Result<axum::Json<Value>, ApiError> {
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let removed = kill_session(&agent, &term);
     Ok(axum::Json(json!({ "ok": true, "closed": removed })))
 }
 
+/// One live session as consumed by `workbench-terminal-pane.tsx`
+/// (`RemoteTerminalSession` in `src/lib/workbench-terminal.ts`).
+#[derive(serde::Serialize)]
+pub struct TerminalSessionView {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub alive: bool,
+    #[serde(rename = "exitCode")]
+    pub exit_code: Option<i32>,
+}
+
+/// `GET /api/terminal/sessions` — sessions still alive for one agent, so a pane that
+/// reconnects (refresh / server-side proxy blip) reattaches to the existing PTY and its
+/// scrollback ring instead of respawning a shell.
+pub async fn list_sessions(
+    Query(q): Query<TerminalSessionQuery>,
+) -> Result<axum::Json<Value>, ApiError> {
+    let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
+    let sessions: Vec<TerminalSessionView> = {
+        let guard = term_sessions().lock().expect("term sessions mutex poisoned");
+        guard
+            .iter()
+            .filter(|((a, _), _)| a == &agent)
+            .map(|((_, term), s)| TerminalSessionView {
+                id: term.clone(),
+                title: s.title.lock().expect("term title mutex poisoned").clone(),
+                cwd: s
+                    .cwd
+                    .lock()
+                    .expect("term cwd mutex poisoned")
+                    .display()
+                    .to_string(),
+                alive: s.is_alive(),
+                exit_code: *s.exit_code.lock().expect("term exit mutex poisoned"),
+            })
+            .collect()
+    };
+    Ok(axum::Json(json!({ "sessions": sessions })))
+}
+
+/// Kill every interactive workbench PTY session across all agents. Called during server
+/// shutdown so no interactive shells linger after daemon exit.
+pub fn shutdown_all_terminals() {
+    let drained: Vec<Arc<TermSession>> = {
+        let mut guard = term_sessions().lock().expect("term sessions mutex poisoned");
+        guard.drain().map(|(_, s)| s).collect()
+    };
+    for session in drained {
+        session.kill();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration as StdDuration;
+
+    /// `ApiError` intentionally has no `Debug` impl (so nothing sensitive reaches logs),
+    /// which makes `Result<T, ApiError>` impossible to `expect` / `unwrap` directly.
+    /// This shim gives the tests an `expect`-style helper without adding `Debug`.
+    trait ExpectApiError<T> {
+        fn expect_api(self, what: &str) -> T;
+    }
+
+    impl<T> ExpectApiError<T> for Result<T, ApiError> {
+        fn expect_api(self, what: &str) -> T {
+            match self {
+                Ok(v) => v,
+                Err(e) => panic!("{what}: ApiError {} {}", e.status, e.message),
+            }
+        }
+    }
 
     fn ws_port_env_guard() {}
 
@@ -759,7 +868,7 @@ mod tests {
             80,
             24,
         )
-        .expect("spawn pty");
+        .expect_api("spawn pty");
 
         // Give bash a moment to boot and echo the prompt.
         let mut got_prompt = false;
@@ -809,7 +918,7 @@ mod tests {
         // ensure_session sees the dead entry and respawns a fresh one.
         let respawned = ensure_session("agent-e2e", "term-1", None, false, 80, 24, &cwd);
         assert!(respawned.is_ok(), "respawn after exit must succeed");
-        assert!(respawned.unwrap().is_alive());
+        assert!(respawned.expect_api("respawn").is_alive());
         kill_session("agent-e2e", "term-1");
     }
 
@@ -817,12 +926,12 @@ mod tests {
     async fn session_store_is_shared_and_reused_across_sockets() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path().to_path_buf();
-        spawn_session("agent-reuse".into(), "term-1".into(), None, None, cwd, 80, 24)
-            .expect("spawn");
+        spawn_session("agent-reuse".into(), "term-1".into(), None, None, cwd.clone(), 80, 24)
+            .expect_api("spawn");
         // Same (agent, term) → same live session (no respawn).
         let first = lookup_session("agent-reuse", "term-1").expect("lookup first");
         let second = ensure_session("agent-reuse", "term-1", None, false, 80, 24, &cwd)
-            .expect("ensure");
+            .expect_api("ensure");
         assert!(Arc::ptr_eq(&first, &second), "live session must be reused");
         kill_session("agent-reuse", "term-1");
         assert!(lookup_session("agent-reuse", "term-1").is_none());
@@ -833,11 +942,11 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path().to_path_buf();
         let first = spawn_session("agent-rs".into(), "term-1".into(), None, None, cwd.clone(), 80, 24)
-            .expect("spawn");
+            .expect_api("spawn");
         let pid = first.proc.pid;
         let second = ensure_session("agent-rs", "term-1", None, true, 80, 24, &cwd)
-            .expect("respawn");
-        assert_ne!(first.proc.pid, pid);
+            .expect_api("respawn");
+        assert_ne!(second.proc.pid, pid, "restart must spawn a fresh process group");
         assert!(second.is_alive());
         kill_session("agent-rs", "term-1");
     }

@@ -419,7 +419,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     );
     let plugin_data_store = crate::plugins::PluginDataStore::new(state.shared_db.clone())
         .expect("initialize plugin_kv store");
-    let terminal_hub = terminal::TerminalHub::new();
     let hub_control = crate::hub_control::HubControlService::new(
         state.shared_db.clone(),
         state.runtime.clone(),
@@ -1399,7 +1398,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/terminal/sessions", get(terminal::list_sessions))
         .route(
             "/api/terminal/sessions/{term_id}",
-            delete(terminal::delete_session),
+            delete(terminal::delete_terminal_session),
         )
         .route("/api/terminal/ws", get(terminal::terminal_ws))
         // Agent & Session routes (hot files)
@@ -1696,7 +1695,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .nest("/api/apps", apps_engine.router())
         .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
         .layer(Extension(browser_mgr))
-        .layer(Extension(terminal_hub))
         .layer(Extension(state.bus.clone()))
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
