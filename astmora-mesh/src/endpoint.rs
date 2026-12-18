@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, RwLock},
@@ -11,7 +11,7 @@ use std::{
 use base64::Engine as _;
 use chrono::Utc;
 use iroh::{
-    endpoint::{presets, BindOpts, Connection, QuicTransportConfig, VarInt},
+    endpoint::{presets, BindOpts, Connection, MtuDiscoveryConfig, QuicTransportConfig, VarInt},
     Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
 };
 use iroh_base::{EndpointAddr, EndpointId};
@@ -36,7 +36,7 @@ use crate::{
     discovery::HubAddressLookup,
     hub_client::{HubClient, HubClientError},
     identity::DeviceKeypair,
-    net_filter::{OverlayAwarePathSelector, OverlayFilter},
+    net_filter::{filter_publish_addrs, publish_addr_allowlist_from_env, OverlayAwarePathSelector, OverlayFilter},
     proto::{DeviceCapabilitiesDto, NodeAddrResponse, UpdateEndpointAddrRequest},
     stun,
     tunnel::{LoopbackTunnel, TunnelReconnectFn, WorkbenchStreamHandler},
@@ -114,6 +114,12 @@ pub struct MeshNodeConfig {
     pub force_relay_only: bool,
     pub max_xfer_bytes: u64,
     pub xfer_dest_dir: PathBuf,
+    /// When set, only these local IP addresses are announced to the Hub as direct transport
+    /// paths; every other discovered address is withheld. `None` announces them all.
+    ///
+    /// Defaults to [`publish_addr_allowlist_from_env`] (i.e. `ASTMORA_MESH_PUBLISH_ADDRS`).
+    /// See [`crate::net_filter::filter_publish_addrs`] for why a node may need this.
+    pub publish_addr_allowlist: Option<Vec<IpAddr>>,
 }
 
 impl MeshNodeConfig {
@@ -127,6 +133,7 @@ impl MeshNodeConfig {
             force_relay_only: false,
             max_xfer_bytes: DEFAULT_MAX_XFER_BYTES,
             xfer_dest_dir,
+            publish_addr_allowlist: publish_addr_allowlist_from_env(),
         }
     }
 }
@@ -142,16 +149,62 @@ pub struct MeshNode {
     known_relays: Arc<RwLock<HashSet<RelayUrl>>>,
     overlay_filter: Arc<OverlayFilter>,
     force_relay_only: bool,
+    /// Addresses this node is allowed to announce to the Hub (see `MeshNodeConfig`).
+    publish_addr_allowlist: Option<Arc<Vec<IpAddr>>>,
     workbench_handler: Arc<RwLock<Option<WorkbenchStreamHandler>>>,
     control_handler: Arc<RwLock<Option<ControlStreamHandler>>>,
     forward_handler: Arc<RwLock<Option<ForwardStreamHandler>>>,
     tun_handler: Arc<RwLock<Option<TunConnectionHandler>>>,
     group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
-    active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
+    active_conns: Arc<RwLock<HashMap<EndpointId, Vec<PooledConn>>>>,
+    /// Connections that were dropped from the reusable pool but are still alive: they may still
+    /// be multiplexing live Exit flows, so they are never force-closed on retirement.
+    ///
+    /// They are tracked here instead of being forgotten, because a forgotten connection could
+    /// silently outlive a peer revocation — `sync_authorizations_and_kick` only closes what it
+    /// can still see.
+    retired_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     fwd_connect_locks: Arc<RwLock<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>>,
     stop_tx: watch::Sender<bool>,
     accept_task: tokio::task::JoinHandle<()>,
+}
+
+/// A pooled QUIC connection together with the time this node established it.
+///
+/// The creation time belongs to the CONNECTION, not to the peer: the pool decision ("is this
+/// pooled connection still worth reusing, or should it be re-dialed?") is made about one
+/// specific connection, so its age must be that connection's age. A single per-peer "last dial"
+/// timestamp cannot answer that — a peer can hold several pooled connections at once (this
+/// node's outbound one plus the peer's inbound one), and only the most recent dial was ever
+/// recorded, so a fresh inbound connection inherited the age of an unrelated old outbound one.
+#[derive(Clone)]
+struct PooledConn {
+    conn: Connection,
+    /// When the connection was established (dialed by this node, or accepted from the peer).
+    born: Instant,
+}
+
+impl PooledConn {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            born: Instant::now(),
+        }
+    }
+
+    /// Age of this connection.
+    fn age(&self) -> Duration {
+        self.born.elapsed()
+    }
+}
+
+impl std::ops::Deref for PooledConn {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
 }
 
 fn decode_qad_cert_der(raw: &str) -> Option<CertificateDer<'static>> {
@@ -338,6 +391,11 @@ impl MeshNode {
 
         let relay_map = RelayMap::from_iter(relay_configs);
 
+        // The visible relay set is shared with the address lookup: a Hub address answer may only
+        // name a relay from this set, so a compromised or buggy Hub cannot point a lookup at an
+        // arbitrary third-party relay.
+        let known_relays = Arc::new(RwLock::new(known_relay_urls));
+
         let hub_signing_key: Option<EndpointId> = hub_info_opt
             .as_ref()
             .and_then(|info| info.hub_signing_key.as_deref())
@@ -376,11 +434,16 @@ impl MeshNode {
                 relay_url.clone(),
                 caps_arc.clone(),
                 overlay_filter.clone(),
+                known_relays.clone(),
             );
             let mut bbr3 = Bbr3Config::default();
-            // Generous initial window (~76 KB) so cross-border high-BDP links ramp up quickly
-            // and BBRv3 sustains throughput under moderate ISP UDP packet loss where Cubic collapses.
-            bbr3.initial_window(64 * 1200);
+            // Very generous initial window (~461 KB) so cross-border high-BDP links sustain
+            // throughput under 3-10% international UDP packet loss where a ~76 KB window starves
+            // the pipe between loss events (BDP at 160ms RTT ~ 26 KB per Mbit/s).
+            bbr3.initial_window(384 * 1200);
+            // Path MTU discovery searches up to the Ethernet-sized upper bound.
+            let mut mtu_discovery = MtuDiscoveryConfig::default();
+            mtu_discovery.upper_bound(QUIC_PATH_MTU_MAX);
             let mut transport = QuicTransportConfig::builder()
                 .congestion_controller_factory(Arc::new(bbr3))
                 .keep_alive_interval(Duration::from_secs(5))
@@ -390,9 +453,17 @@ impl MeshNode {
                 .send_window(32 * 1024 * 1024)
                 .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
                 .datagram_send_buffer_size(4 * 1024 * 1024)
-                .initial_mtu(1200)
-                .min_mtu(1200)
-                .mtu_discovery_config(None);
+                .initial_mtu(QUIC_PATH_MTU_FLOOR)
+                .min_mtu(QUIC_PATH_MTU_FLOOR)
+                // Path MTU discovery (RFC 8899) keeps the QUIC path MTU in sync with the real
+                // network instead of pinning it at the 1200-byte floor. The mesh TUN advertises
+                // `ASTMORA_MESH_TUN_MTU` (1380), which only fits into a single QUIC datagram
+                // once the path MTU has grown to ~1420 bytes; without discovery every full-MSS
+                // TCP segment (1201..1380 bytes) had to fall back to the framed uni-stream,
+                // which serializes all packets of a peer behind QUIC loss recovery.
+                // `initial_mtu`/`min_mtu` stay at the 1200-byte guaranteed floor, so a path that
+                // cannot carry more keeps working exactly as before.
+                .mtu_discovery_config(Some(mtu_discovery));
             #[cfg(windows)]
             {
                 // Windows UDP GSO (`UDP_SEND_MSG_SIZE`) can silently drop or stall multi-packet
@@ -402,6 +473,14 @@ impl MeshNode {
             if let Ok(idle) = Duration::from_secs(60).try_into() {
                 transport = transport.max_idle_timeout(Some(idle));
             }
+            debug!(
+                mtu_floor = QUIC_PATH_MTU_FLOOR,
+                mtu_max = QUIC_PATH_MTU_MAX,
+                datagram_payload_floor = max_datagram_payload(QUIC_PATH_MTU_FLOOR),
+                datagram_payload_max = max_datagram_payload(QUIC_PATH_MTU_MAX),
+                tun_mtu = crate::proto::ASTMORA_MESH_TUN_MTU,
+                "mesh QUIC transport MTU configuration"
+            );
             let mut builder = Endpoint::builder(presets::Minimal)
                 .secret_key(config.identity.secret_key.clone())
                 .transport_config(transport.build())
@@ -545,8 +624,11 @@ impl MeshNode {
         let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await;
 
         let addr_now = endpoint.addr();
-        let filtered_direct_addrs =
-            overlay_filter.filter_socket_addrs(addr_now.ip_addrs().copied());
+        let publish_addr_allowlist = config.publish_addr_allowlist.clone().map(Arc::new);
+        let filtered_direct_addrs = filter_publish_addrs(
+            overlay_filter.filter_socket_addrs(addr_now.ip_addrs().copied()),
+            publish_addr_allowlist.as_deref().map(|v| v.as_slice()),
+        );
         let initial_publish = UpdateEndpointAddrRequest {
             relay_url: addr_now
                 .relay_urls()
@@ -574,11 +656,12 @@ impl MeshNode {
             Arc::new(RwLock::new(None));
         let group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>> =
             Arc::new(RwLock::new(None));
-        let active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>> =
+        let active_conns: Arc<RwLock<HashMap<EndpointId, Vec<PooledConn>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let retired_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let known_relays = Arc::new(RwLock::new(known_relay_urls));
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let accept_task = tokio::spawn(run_accept_loop(
@@ -596,9 +679,11 @@ impl MeshNode {
             tun_handler.clone(),
             group_voice_handler.clone(),
             active_conns.clone(),
+            retired_conns.clone(),
             ticket_control_conns.clone(),
             config.xfer_dest_dir.clone(),
             config.max_xfer_bytes,
+            publish_addr_allowlist.clone(),
             stop_rx.clone(),
         ));
         let _ = stop_rx.borrow();
@@ -614,12 +699,14 @@ impl MeshNode {
             known_relays,
             overlay_filter,
             force_relay_only: config.force_relay_only,
+            publish_addr_allowlist,
             workbench_handler,
             control_handler,
             forward_handler,
             tun_handler,
             group_voice_handler,
             active_conns,
+            retired_conns,
             ticket_control_conns,
             fwd_connect_locks: Arc::new(RwLock::new(HashMap::new())),
             stop_tx,
@@ -737,6 +824,46 @@ impl MeshNode {
         self.connect(peer, ALPN_TUN).await
     }
 
+    /// Drops `conn` from the pooled connection list WITHOUT closing it: it may still be
+    /// multiplexing live Exit flows, and quinn keeps a connection alive until its last stream
+    /// (and last handle) is dropped, closing it implicitly at that point.
+    ///
+    /// The handle is parked in `retired_conns` instead of being forgotten, so a later peer
+    /// revocation can still close the connection.
+    fn retire_forward_conn(&self, peer: EndpointId, conn: &Connection) {
+        let dead_id = conn.stable_id();
+        let mut retired: Option<Connection> = None;
+        {
+            let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = guard.get_mut(&peer) {
+                list.retain(|c| {
+                    let keep = c.stable_id() != dead_id && c.close_reason().is_none();
+                    if !keep && c.stable_id() == dead_id {
+                        retired = Some(c.conn.clone());
+                    }
+                    keep
+                });
+            }
+        }
+        if let Some(conn) = retired {
+            self.park_retired_conn(peer, conn);
+        }
+    }
+
+    /// Parks a retired-but-alive connection so it stays tracked (and therefore revocable)
+    /// without being handed out for new flows. Closed connections are pruned on the way in.
+    fn park_retired_conn(&self, peer: EndpointId, conn: Connection) {
+        if conn.close_reason().is_some() {
+            return;
+        }
+        let mut guard = self.retired_conns.write().unwrap_or_else(|e| e.into_inner());
+        let list = guard.entry(peer).or_default();
+        list.retain(|c| c.close_reason().is_none());
+        if !list.iter().any(|c| c.stable_id() == conn.stable_id()) {
+            list.push(conn);
+        }
+    }
+
     /// Returns a live pooled `/astmora/fwd/1` QUIC connection to `peer`, establishing one with
     /// per-peer singleflight deduplication so bursts of concurrent Exit/Jump flows (e.g. YouTube
     /// video segments, thumbnails, and DNS queries) multiplex over a single warmed-up BBRv3 P2P
@@ -753,29 +880,23 @@ impl MeshNode {
         let find_usable = || -> Option<Connection> {
             let guard = self.active_conns.read().unwrap_or_else(|e| e.into_inner());
             let list = guard.get(&peer)?;
-            let direct_other = !self.force_relay_only
-                && list.iter().any(|c| {
-                    c.close_reason().is_none()
-                        && matches!(observe_selected_path(c), PathKind::Direct(_))
-                });
-            // Prefer an already-Direct ALPN_FWD connection first.
-            if let Some(c) = list.iter().rev().find(|c| {
-                c.close_reason().is_none()
-                    && c.alpn() == ALPN_FWD
-                    && matches!(observe_selected_path(c), PathKind::Direct(_))
-            }) {
-                return Some(c.clone());
+            // Every entry carries its OWN age: the decision is made about one specific
+            // connection, so a fresh inbound connection is never mistaken for an old outbound
+            // one (and vice versa).
+            let entries: Vec<FwdPoolEntry> = list
+                .iter()
+                .map(|c| FwdPoolEntry {
+                    is_fwd: c.alpn() == ALPN_FWD,
+                    alive: c.close_reason().is_none(),
+                    direct: c.close_reason().is_none()
+                        && matches!(observe_selected_path(c), PathKind::Direct(_)),
+                    age: c.age(),
+                })
+                .collect();
+            match select_fwd_pool(&entries, self.force_relay_only) {
+                FwdPoolChoice::Reuse(idx) => Some(list[idx].conn.clone()),
+                FwdPoolChoice::Redial => None,
             }
-            // Otherwise reuse an alive ALPN_FWD connection unless another connection to the same
-            // peer is already Direct (meaning this one is stuck on Relay and worth re-dialing).
-            if !direct_other {
-                return list
-                    .iter()
-                    .rev()
-                    .find(|c| c.close_reason().is_none() && c.alpn() == ALPN_FWD)
-                    .cloned();
-            }
-            None
         };
 
         if let Some(conn) = find_usable() {
@@ -799,27 +920,27 @@ impl MeshNode {
             return Ok(conn);
         }
 
-        // Evict any stale Relay-stuck ALPN_FWD connection before establishing a fresh one.
-        let stale: Vec<Connection> = {
-            let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = guard.get_mut(&peer) {
-                let mut evicted = Vec::new();
-                list.retain(|c| {
-                    if c.close_reason().is_some() || c.alpn() == ALPN_FWD {
-                        evicted.push(c.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                evicted
-            } else {
-                Vec::new()
+        // Retire stale pooled ALPN_FWD connections before establishing a fresh one. Retired
+        // connections are only dropped from the pool and NEVER force-closed: they may still be
+        // multiplexing live Exit flows, and dropping the pool's handle leaves them alive until
+        // their last stream ends, at which point quinn closes them implicitly.
+        // They are parked in `retired_conns` so a peer revocation can still close them.
+        {
+            let mut retired: Vec<Connection> = Vec::new();
+            {
+                let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(list) = guard.get_mut(&peer) {
+                    list.retain(|c| {
+                        let keep = !should_retire_from_fwd_pool(c.alpn(), c.close_reason().is_some());
+                        if !keep {
+                            retired.push(c.conn.clone());
+                        }
+                        keep
+                    });
+                }
             }
-        };
-        for old in stale {
-            if old.close_reason().is_none() {
-                old.close(0u32.into(), b"forward pool refresh");
+            for conn in retired {
+                self.park_retired_conn(peer, conn);
             }
         }
 
@@ -860,7 +981,7 @@ impl MeshNode {
             for conns in guard.values_mut() {
                 conns.retain(|c| {
                     if c.close_reason().is_some() || c.alpn() == ALPN_FWD {
-                        evicted.push(c.clone());
+                        evicted.push(c.conn.clone());
                         false
                     } else {
                         true
@@ -884,28 +1005,26 @@ impl MeshNode {
         peer: EndpointId,
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), MeshError> {
         let conn = self.get_or_connect_forward_conn(peer).await?;
-        match tokio::time::timeout(Duration::from_secs(3), conn.open_bi()).await {
+        match tokio::time::timeout(FWD_OPEN_BI_TIMEOUT, conn.open_bi()).await {
             Ok(Ok(pair)) => return Ok(pair),
             Ok(Err(err)) => {
-                debug!(%peer, %err, "pooled ALPN_FWD open_bi failed; evicting stale conn and retrying once");
+                debug!(%peer, %err, "pooled ALPN_FWD open_bi failed; retiring conn and retrying once");
             }
             Err(_) => {
-                warn!(%peer, "pooled ALPN_FWD open_bi timed out; evicting stale conn and retrying once");
+                warn!(%peer, "pooled ALPN_FWD open_bi timed out; retiring conn and retrying once");
             }
         }
-        conn.close(0u32.into(), b"forward stream stale");
-        let dead_id = conn.stable_id();
-        {
-            let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = guard.get_mut(&peer) {
-                list.retain(|c| c.stable_id() != dead_id && c.close_reason().is_none());
-            }
-        }
+        // Retire instead of closing: other Exit flows may still be multiplexed on this connection.
+        self.retire_forward_conn(peer, &conn);
         let fresh = self.get_or_connect_forward_conn(peer).await?;
-        fresh
-            .open_bi()
-            .await
-            .map_err(|e| MeshError::Stream(e.to_string()))
+        match tokio::time::timeout(FWD_OPEN_BI_TIMEOUT, fresh.open_bi()).await {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(err)) => Err(MeshError::Stream(err.to_string())),
+            Err(_) => Err(MeshError::Stream(format!(
+                "open_bi timed out after {:?}",
+                FWD_OPEN_BI_TIMEOUT
+            ))),
+        }
     }
 
     pub fn set_capabilities(&self, caps: DeviceCapabilitiesDto) {
@@ -922,6 +1041,7 @@ impl MeshNode {
             &self.capabilities,
             &self.relay_url,
             &self.overlay_filter,
+            self.publish_addr_allowlist.as_deref().map(|v| v.as_slice()),
         )
         .await
     }
@@ -930,7 +1050,13 @@ impl MeshNode {
     /// connections whose remote peer is no longer permitted (or all connections if this node
     /// itself has been revoked).
     pub async fn sync_authorizations(&self) -> Result<(), MeshError> {
-        sync_authorizations_and_kick(&self.hub, &self.authorizer, &self.active_conns).await
+        sync_authorizations_and_kick(
+            &self.hub,
+            &self.authorizer,
+            &self.active_conns,
+            &self.retired_conns,
+        )
+        .await
     }
 
     pub fn disconnect_peer(&self, peer: EndpointId) {
@@ -940,7 +1066,14 @@ impl MeshNode {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&peer)
             .unwrap_or_default();
-        for conn in conns {
+        // Retired connections belong to the peer as well and must not outlive the disconnect.
+        let retired = self
+            .retired_conns
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer)
+            .unwrap_or_default();
+        for conn in conns.into_iter().map(|c| c.conn).chain(retired) {
             conn.close(403u32.into(), b"disconnected");
         }
     }
@@ -980,7 +1113,7 @@ impl MeshNode {
         let mut guard = self.active_conns.write().unwrap_or_else(|e| e.into_inner());
         let list = guard.entry(peer).or_default();
         list.retain(|c| c.close_reason().is_none());
-        list.push(conn);
+        list.push(PooledConn::new(conn));
     }
 
     pub async fn ping(&self, peer: EndpointId) -> Result<PingReport, MeshError> {
@@ -1066,7 +1199,7 @@ impl MeshNode {
                     let mut guard = active_conns.write().unwrap_or_else(|e| e.into_inner());
                     let list = guard.entry(peer).or_default();
                     list.retain(|c| c.close_reason().is_none());
-                    list.push(fresh.clone());
+                    list.push(PooledConn::new(fresh.clone()));
                 }
                 Ok(fresh)
             })
@@ -1136,7 +1269,7 @@ impl MeshNode {
                 && matches!(observe_selected_path(&conn), PathKind::Relay(_));
             if !stuck_on_relay {
                 match tokio::time::timeout(Duration::from_millis(1500), conn.open_bi()).await {
-                    Ok(Ok((send, recv))) => return Ok((send, recv, conn)),
+                    Ok(Ok((send, recv))) => return Ok((send, recv, conn.conn)),
                     Ok(Err(err)) => {
                         debug!(%peer, %err, "cached ALPN_CONTROL open_bi failed; evicting stale conn");
                     }
@@ -1322,6 +1455,132 @@ fn describe_path(kind: &PathKind) -> String {
     }
 }
 
+/// How long a pooled ALPN_FWD connection is reused before being re-dialed when another
+/// connection to the same peer is already Direct but this one is still stuck on Relay.
+const FWD_REDIAL_MIN_AGE: Duration = Duration::from_secs(5);
+/// Deadline for a single `open_bi()` on a pooled ALPN_FWD connection.
+const FWD_OPEN_BI_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FwdPoolDecision {
+    /// Hand out an already-Direct ALPN_FWD connection.
+    UseDirect,
+    /// Hand out the newest alive ALPN_FWD connection as-is.
+    ReuseNewest,
+    /// Retire pooled ALPN_FWD connections and dial a fresh one.
+    Redial,
+}
+
+/// Pure pool decision for `get_or_connect_forward_conn`.
+///
+/// * `direct_other`: another connection to the same peer (ping/control/workbench/xfer/inbound)
+///   is already on a Direct path.
+/// * `has_direct_fwd`: an alive ALPN_FWD connection is itself on a Direct path.
+/// * `newest_fwd_age`: age of the newest alive ALPN_FWD connection, `None` when none exists.
+///   An unknown age is passed as `Duration::MAX` (treated as stale).
+fn decide_fwd_pool_action(
+    direct_other: bool,
+    has_direct_fwd: bool,
+    newest_fwd_age: Option<Duration>,
+) -> FwdPoolDecision {
+    if has_direct_fwd {
+        return FwdPoolDecision::UseDirect;
+    }
+    let Some(age) = newest_fwd_age else {
+        return FwdPoolDecision::Redial;
+    };
+    // Without a Direct path elsewhere there is nothing better to dial for, and a connection
+    // dialed moments ago may still be mid hole-punching, so re-dialing per stream would only
+    // churn the pool.
+    if !direct_other || age < FWD_REDIAL_MIN_AGE {
+        FwdPoolDecision::ReuseNewest
+    } else {
+        FwdPoolDecision::Redial
+    }
+}
+
+/// The QUIC path MTU floor: every IP path is guaranteed to carry a 1200-byte UDP payload
+/// (RFC 9000), so this is the safe starting and minimum MTU.
+const QUIC_PATH_MTU_FLOOR: u16 = 1200;
+/// The upper bound of the path MTU discovery: an Ethernet MTU of 1500 minus the IPv6 and UDP
+/// headers, i.e. the largest UDP payload a direct path can typically carry.
+const QUIC_PATH_MTU_MAX: u16 = 1452;
+
+/// Bytes a QUIC 1-RTT packet spends outside the DATAGRAM payload: the short header, the packet
+/// number, the AEAD tag and the DATAGRAM frame bound. Mirrors quinn-proto's accounting
+/// (`path_mtu - predict_1rtt_overhead() - Datagram::SIZE_BOUND`).
+const QUIC_DATAGRAM_OVERHEAD: usize = 1 /* flags */ + 4 /* packet number */ + 16 /* AEAD tag */ + 17 /* DATAGRAM frame */;
+
+/// The largest IP packet that still fits into a single QUIC datagram on a path with `path_mtu`.
+///
+/// Packets above this budget cannot ride the datagram fast path and are framed onto the
+/// per-peer uni-stream instead.
+fn max_datagram_payload(path_mtu: u16) -> usize {
+    (path_mtu as usize).saturating_sub(QUIC_DATAGRAM_OVERHEAD)
+}
+
+/// Pool-maintenance eviction predicate: `true` means "drop the pool's handle". Retired
+/// connections are never force-closed, because they may still carry live streams.
+fn should_retire_from_fwd_pool(alpn: &[u8], already_closed: bool) -> bool {
+    already_closed || alpn == ALPN_FWD
+}
+
+/// One pooled connection, reduced to what the pool decision needs.
+#[derive(Debug, Clone, Copy)]
+struct FwdPoolEntry {
+    /// The connection speaks `ALPN_FWD`.
+    is_fwd: bool,
+    /// The connection is still open.
+    alive: bool,
+    /// The connection currently runs on a Direct path.
+    direct: bool,
+    /// Age of THIS connection.
+    age: Duration,
+}
+
+/// Which pooled connection to reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FwdPoolChoice {
+    /// Reuse the pooled connection at this index.
+    Reuse(usize),
+    /// Dial a fresh connection.
+    Redial,
+}
+
+/// Pure pool selection for one peer.
+///
+/// Every entry carries its own age, because the decision is made about ONE specific
+/// connection. A peer-level "last dial" timestamp cannot answer that: a peer can hold several
+/// pooled connections at once (this node's outbound one plus the peer's inbound one), and only
+/// the most recent dial was ever recorded — so a fresh inbound connection inherited the age of
+/// an unrelated old outbound one and was retired instead of being reused.
+fn select_fwd_pool(conns: &[FwdPoolEntry], force_relay_only: bool) -> FwdPoolChoice {
+    // Prefer an already-Direct ALPN_FWD connection.
+    if let Some(idx) = conns
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| e.alive && e.is_fwd && e.direct)
+        .map(|(i, _)| i)
+    {
+        return FwdPoolChoice::Reuse(idx);
+    }
+    // Otherwise the newest alive ALPN_FWD connection, judged by its own age.
+    let Some((idx, entry)) = conns
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| e.alive && e.is_fwd)
+    else {
+        return FwdPoolChoice::Redial;
+    };
+    let direct_other = !force_relay_only && conns.iter().any(|e| e.alive && e.direct);
+    match decide_fwd_pool_action(direct_other, false, Some(entry.age)) {
+        FwdPoolDecision::UseDirect | FwdPoolDecision::ReuseNewest => FwdPoolChoice::Reuse(idx),
+        FwdPoolDecision::Redial => FwdPoolChoice::Redial,
+    }
+}
+
 const KEEPALIVE_INTERVAL_SECS: u64 = 90;
 
 async fn publish_endpoint_addr(
@@ -1330,6 +1589,7 @@ async fn publish_endpoint_addr(
     capabilities: &RwLock<DeviceCapabilitiesDto>,
     default_relay: &RelayUrl,
     overlay_filter: &OverlayFilter,
+    publish_addr_allowlist: Option<&[IpAddr]>,
 ) -> Result<(), MeshError> {
     overlay_filter.refresh().await;
     let addr = endpoint.addr();
@@ -1337,6 +1597,15 @@ async fn publish_endpoint_addr(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let direct_addrs = filter_publish_addrs(
+        overlay_filter.filter_socket_addrs(addr.ip_addrs().copied()),
+        publish_addr_allowlist,
+    );
+    if publish_addr_allowlist.is_some() && direct_addrs.is_empty() {
+        warn!(
+            "publish address allowlist matched none of the discovered addresses; announcing relay-only"
+        );
+    }
     let req = UpdateEndpointAddrRequest {
         relay_url: addr
             .relay_urls()
@@ -1344,45 +1613,127 @@ async fn publish_endpoint_addr(
             .cloned()
             .unwrap_or_else(|| default_relay.clone())
             .to_string(),
-        direct_addrs: overlay_filter.filter_socket_addrs(addr.ip_addrs().copied()),
+        direct_addrs,
         capabilities: Some(caps),
     };
     hub.publish_addr(&req).await?;
     Ok(())
 }
 
+/// How a failed Hub authorization sync must be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthSyncFailure {
+    /// Hub explicitly stated this device has been revoked: drop every cached peer entry.
+    ExplicitRevocation,
+    /// Ambiguous failure (401 clock skew / Hub restart / key rotation / rate limit / transport):
+    /// keep the last-known-good table and do not kick any peer.
+    KeepLastKnownGood,
+}
+
+/// Classifies a failed `MeshAuthorizer::sync_from_hub`.
+///
+/// `astmora-hub` answers `403 "device has been revoked"` only for an explicitly revoked device
+/// (`authenticate_device_signature`); every other 401/403 on `/api/v1/nodes` and
+/// `/api/v1/peers/grants` is an authentication/transport failure that says nothing about peers.
+fn classify_auth_sync_error(err: &HubClientError) -> AuthSyncFailure {
+    match err {
+        HubClientError::Api { status, message }
+            if *status == reqwest::StatusCode::FORBIDDEN
+                && message.to_ascii_lowercase().contains("revoked") =>
+        {
+            AuthSyncFailure::ExplicitRevocation
+        }
+        _ => AuthSyncFailure::KeepLastKnownGood,
+    }
+}
+
+/// Removes the connections of every peer that is no longer authorized and returns them so the
+/// caller can close them.
+///
+/// Both the reusable pool and the retired list are consulted: a retired connection that is no
+/// longer tracked would silently outlive the revocation, because nothing else would ever close
+/// it.
+fn collect_revoked_conns(
+    is_allowed: impl Fn(&EndpointId) -> bool,
+    active: &mut HashMap<EndpointId, Vec<PooledConn>>,
+    retired: &mut HashMap<EndpointId, Vec<Connection>>,
+) -> Vec<Connection> {
+    let mut to_close: Vec<Connection> = Vec::new();
+
+    // The pool and the retired list hold different wrapper types, so each map is walked with
+    // its own accessor instead of being iterated as a homogeneous array.
+    let mut revoked_ids: Vec<EndpointId> = Vec::new();
+    for (peer_id, conns) in active.iter() {
+        if !is_allowed(peer_id) {
+            revoked_ids.push(*peer_id);
+            to_close.extend(conns.iter().map(|c| c.conn.clone()));
+        }
+    }
+    for peer_id in revoked_ids {
+        active.remove(&peer_id);
+    }
+
+    let mut revoked_ids: Vec<EndpointId> = Vec::new();
+    for (peer_id, conns) in retired.iter() {
+        if !is_allowed(peer_id) {
+            revoked_ids.push(*peer_id);
+            to_close.extend(conns.iter().cloned());
+        }
+    }
+    for peer_id in revoked_ids {
+        retired.remove(&peer_id);
+    }
+    to_close
+}
+
 async fn sync_authorizations_and_kick(
     hub: &HubClient,
     authorizer: &MeshAuthorizer,
-    active_conns: &RwLock<HashMap<EndpointId, Vec<Connection>>>,
+    active_conns: &RwLock<HashMap<EndpointId, Vec<PooledConn>>>,
+    retired_conns: &RwLock<HashMap<EndpointId, Vec<Connection>>>,
 ) -> Result<(), MeshError> {
     let sync_res = authorizer.sync_from_hub(hub).await;
-    if let Err(HubClientError::Api { status, .. }) = &sync_res {
-        if matches!(
-            *status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
-        ) {
-            authorizer.clear();
-        }
-    }
-    let mut to_close: Vec<Connection> = Vec::new();
-    {
-        let mut guard = active_conns.write().unwrap_or_else(|e| e.into_inner());
-        let mut revoked_ids: Vec<EndpointId> = Vec::new();
-        for (peer_id, conns) in guard.iter() {
-            if !authorizer.is_peer_allowed(&peer_id.to_string()) {
-                revoked_ids.push(*peer_id);
-                to_close.extend(conns.iter().cloned());
+    // A successful sync already replaced the table with Hub truth, so peers missing from it are
+    // explicit revocations. A failed sync leaves the last-known-good table untouched.
+    let sync_err = match sync_res {
+        Ok(()) => None,
+        Err(err) => match classify_auth_sync_error(&err) {
+            AuthSyncFailure::ExplicitRevocation => {
+                warn!("hub reported this device as revoked; clearing cached mesh authorizations");
+                authorizer.clear();
+                Some(err)
             }
+            AuthSyncFailure::KeepLastKnownGood => {
+                warn!(
+                    %err,
+                    "hub authorization sync failed without an explicit revocation; keeping last-known-good peer table (stale) and skipping peer kicks"
+                );
+                return Err(err.into());
+            }
+        },
+    };
+    let to_close = {
+        let mut active = active_conns.write().unwrap_or_else(|e| e.into_inner());
+        let mut retired = retired_conns.write().unwrap_or_else(|e| e.into_inner());
+        let to_close = collect_revoked_conns(
+            |peer_id| authorizer.is_peer_allowed(&peer_id.to_string()),
+            &mut active,
+            &mut retired,
+        );
+        // Drop the handles of connections that already ended on their own, so the retired list
+        // cannot grow without bound.
+        for conns in retired.values_mut() {
+            conns.retain(|c| c.close_reason().is_none());
         }
-        for peer_id in revoked_ids {
-            guard.remove(&peer_id);
-        }
-    }
+        retired.retain(|_, conns| !conns.is_empty());
+        to_close
+    };
     for conn in to_close {
         conn.close(403u32.into(), b"peer revoked");
     }
-    sync_res?;
+    if let Some(err) = sync_err {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1459,36 +1810,69 @@ async fn run_accept_loop(
     forward_handler: Arc<RwLock<Option<ForwardStreamHandler>>>,
     tun_handler: Arc<RwLock<Option<TunConnectionHandler>>>,
     group_voice_handler: Arc<RwLock<Option<GroupVoiceConnectionHandler>>>,
-    active_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
+    active_conns: Arc<RwLock<HashMap<EndpointId, Vec<PooledConn>>>>,
+    retired_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     ticket_control_conns: Arc<RwLock<HashMap<EndpointId, Vec<Connection>>>>,
     xfer_dest_dir: PathBuf,
     max_xfer_bytes: u64,
+    publish_addr_allowlist: Option<Arc<Vec<IpAddr>>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut keepalive = interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
-    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Initial publish already happened during `MeshNode::start_with_session`;
-    // consume the immediate first tick so the next heartbeat fires at +90s.
-    keepalive.tick().await;
+    // Hub keepalive (publish + auth sync + relay map sync) runs in its own task: every Hub call
+    // can block for up to 15 s, and running them inline stalled `endpoint.accept()` for most of
+    // each 90 s tick, delaying inbound Exit flows from peers. One task with sequential awaits
+    // keeps runs ordered and non-overlapping.
+    let keepalive_task = tokio::spawn({
+        let endpoint = endpoint.clone();
+        let hub = hub.clone();
+        let authorizer = authorizer.clone();
+        let capabilities = capabilities.clone();
+        let default_relay = default_relay.clone();
+        let known_relays = known_relays.clone();
+        let overlay_filter = overlay_filter.clone();
+        let publish_addr_allowlist = publish_addr_allowlist.clone();
+        let active_conns = active_conns.clone();
+        let mut stop_rx = stop_rx.clone();
+        async move {
+            let mut keepalive = interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+            keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Initial publish already happened during `MeshNode::start_with_session`;
+            // consume the immediate first tick so the next heartbeat fires at +90s.
+            keepalive.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        if let Err(err) = publish_endpoint_addr(&endpoint, &hub, &capabilities, &default_relay, &overlay_filter, publish_addr_allowlist.as_deref().map(|v| v.as_slice())).await {
+                            debug!(%err, "mesh periodic addr keepalive failed");
+                        }
+                        if let Err(err) =
+                            sync_authorizations_and_kick(&hub, &authorizer, &active_conns, &retired_conns)
+                                .await
+                        {
+                            debug!(%err, "mesh periodic auth sync failed");
+                        }
+                        if !pinned_relay {
+                            if let Err(err) = sync_relays_from_hub(&endpoint, &hub, &default_relay, &known_relays).await {
+                                debug!(%err, "mesh periodic relay map sync failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     break;
-                }
-            }
-            _ = keepalive.tick() => {
-                if let Err(err) = publish_endpoint_addr(&endpoint, &hub, &capabilities, &default_relay, &overlay_filter).await {
-                    debug!(%err, "mesh periodic addr keepalive failed");
-                }
-                if let Err(err) = sync_authorizations_and_kick(&hub, &authorizer, &active_conns).await {
-                    debug!(%err, "mesh periodic auth sync failed");
-                }
-                if !pinned_relay {
-                    if let Err(err) = sync_relays_from_hub(&endpoint, &hub, &default_relay, &known_relays).await {
-                        debug!(%err, "mesh periodic relay map sync failed");
-                    }
                 }
             }
             incoming = endpoint.accept() => {
@@ -1568,15 +1952,17 @@ async fn run_accept_loop(
                     };
 
                     {
-                        let target_map = if is_ticket_conn {
-                            &ticket_conns_c
+                        if is_ticket_conn {
+                            let mut guard = ticket_conns_c.write().unwrap_or_else(|e| e.into_inner());
+                            let entry = guard.entry(remote_id).or_default();
+                            entry.retain(|c| c.close_reason().is_none());
+                            entry.push(conn.clone());
                         } else {
-                            &conns_c
-                        };
-                        let mut guard = target_map.write().unwrap_or_else(|e| e.into_inner());
-                        let entry = guard.entry(remote_id).or_default();
-                        entry.retain(|c| c.close_reason().is_none());
-                        entry.push(conn.clone());
+                            let mut guard = conns_c.write().unwrap_or_else(|e| e.into_inner());
+                            let entry = guard.entry(remote_id).or_default();
+                            entry.retain(|c| c.close_reason().is_none());
+                            entry.push(PooledConn::new(conn.clone()));
+                        }
                     }
 
                     handle_connection(
@@ -1595,6 +1981,8 @@ async fn run_accept_loop(
             }
         }
     }
+
+    keepalive_task.abort();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1743,5 +2131,243 @@ async fn probe_relay_tcp_rtt(raw_url: &str) -> Duration {
     {
         Ok(Ok(_stream)) => started.elapsed(),
         _ => Duration::from_secs(60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::proto::ASTMORA_MESH_TUN_MTU;
+
+    #[test]
+    fn mesh_tun_mtu_fits_into_one_datagram_once_the_path_mtu_is_discovered() {
+        // With the 1200-byte floor only ~1160 bytes fit into a single QUIC datagram, so a
+        // full-MSS TUN packet has to use the framed uni-stream fallback.
+        assert!(max_datagram_payload(QUIC_PATH_MTU_FLOOR) < ASTMORA_MESH_TUN_MTU as usize);
+        // After the path MTU discovery the path carries up to 1452 bytes, and the whole TUN MTU
+        // fits into a single datagram again.
+        assert!(max_datagram_payload(QUIC_PATH_MTU_MAX) >= ASTMORA_MESH_TUN_MTU as usize);
+        // The floor must never drop below the size the TUN needs for a minimal packet.
+        assert!(max_datagram_payload(QUIC_PATH_MTU_FLOOR) >= 576);
+    }
+
+    #[test]
+    fn direct_fwd_connection_is_preferred_over_redial() {
+        assert_eq!(
+            decide_fwd_pool_action(true, true, Some(Duration::from_secs(600))),
+            FwdPoolDecision::UseDirect
+        );
+        assert_eq!(
+            decide_fwd_pool_action(false, true, Some(Duration::from_secs(1))),
+            FwdPoolDecision::UseDirect
+        );
+    }
+
+    #[test]
+    fn pooled_fwd_connection_is_reused_when_no_direct_path_exists_elsewhere() {
+        // No other connection to this peer is Direct, so re-dialing cannot upgrade anything.
+        assert_eq!(
+            decide_fwd_pool_action(false, false, Some(Duration::from_secs(600))),
+            FwdPoolDecision::ReuseNewest
+        );
+    }
+
+    #[test]
+    fn fresh_relay_stuck_fwd_connection_is_reused_instead_of_redialed_per_stream() {
+        // Another connection is Direct but this pooled one was dialed moments ago: reuse it so a
+        // 20-flow page load does not tear down and re-dial on every stream.
+        assert_eq!(
+            decide_fwd_pool_action(true, false, Some(Duration::from_millis(500))),
+            FwdPoolDecision::ReuseNewest
+        );
+        assert_eq!(
+            decide_fwd_pool_action(
+                true,
+                false,
+                Some(FWD_REDIAL_MIN_AGE - Duration::from_millis(1))
+            ),
+            FwdPoolDecision::ReuseNewest
+        );
+    }
+
+    #[test]
+    fn stale_relay_stuck_fwd_connection_is_redialed() {
+        assert_eq!(
+            decide_fwd_pool_action(true, false, Some(FWD_REDIAL_MIN_AGE)),
+            FwdPoolDecision::Redial
+        );
+        assert_eq!(
+            decide_fwd_pool_action(true, false, Some(Duration::from_secs(42))),
+            FwdPoolDecision::Redial
+        );
+        // Unknown age (pooled connection this node never dialed) is treated as stale.
+        assert_eq!(
+            decide_fwd_pool_action(true, false, Some(Duration::MAX)),
+            FwdPoolDecision::Redial
+        );
+    }
+
+    #[test]
+    fn missing_pooled_fwd_connection_is_redialed() {
+        assert_eq!(
+            decide_fwd_pool_action(true, false, None),
+            FwdPoolDecision::Redial
+        );
+        assert_eq!(
+            decide_fwd_pool_action(false, false, None),
+            FwdPoolDecision::Redial
+        );
+    }
+
+    fn fwd_entry(is_fwd: bool, alive: bool, direct: bool, age: Duration) -> FwdPoolEntry {
+        FwdPoolEntry {
+            is_fwd,
+            alive,
+            direct,
+            age,
+        }
+    }
+
+    #[test]
+    fn pool_selection_uses_the_age_of_the_evaluated_connection() {
+        // The peer holds an old outbound ALPN_FWD connection (index 0) and a FRESH inbound one
+        // (index 1). Another connection to the peer is Direct. The fresh inbound connection must
+        // be reused: with a peer-level "last dial" clock it would have inherited the age of the
+        // old outbound connection and been retired instead.
+        let conns = vec![
+            fwd_entry(true, true, false, Duration::from_secs(600)),
+            fwd_entry(true, true, false, Duration::from_millis(200)),
+            fwd_entry(false, true, true, Duration::from_secs(600)),
+        ];
+        assert_eq!(select_fwd_pool(&conns, false), FwdPoolChoice::Reuse(1));
+
+        // Without the fresh inbound connection the old one IS stale and must be re-dialed.
+        let stale_only = vec![
+            fwd_entry(true, true, false, Duration::from_secs(600)),
+            fwd_entry(false, true, true, Duration::from_secs(600)),
+        ];
+        assert_eq!(select_fwd_pool(&stale_only, false), FwdPoolChoice::Redial);
+    }
+
+    #[test]
+    fn pool_selection_prefers_a_direct_fwd_connection_and_skips_dead_ones() {
+        let conns = vec![
+            fwd_entry(true, false, true, Duration::from_secs(1)), // closed
+            fwd_entry(true, true, true, Duration::from_secs(1)),
+            fwd_entry(true, true, false, Duration::from_secs(1)),
+        ];
+        assert_eq!(select_fwd_pool(&conns, false), FwdPoolChoice::Reuse(1));
+
+        // No ALPN_FWD connection at all -> re-dial.
+        let only_other = vec![fwd_entry(false, true, true, Duration::from_secs(1))];
+        assert_eq!(select_fwd_pool(&only_other, false), FwdPoolChoice::Redial);
+    }
+
+    #[test]
+    fn pool_selection_keeps_a_relay_stuck_connection_when_nothing_else_is_direct() {
+        let conns = vec![fwd_entry(true, true, false, Duration::from_secs(600))];
+        assert_eq!(select_fwd_pool(&conns, false), FwdPoolChoice::Reuse(0));
+        // `force_relay_only` means "no direct path exists", so re-dialing cannot help either.
+        assert_eq!(select_fwd_pool(&conns, true), FwdPoolChoice::Reuse(0));
+    }
+
+    #[test]
+    fn revocation_clears_pooled_and_retired_connections() {
+        // A retired connection is no longer handed out for new flows, but it is still alive and
+        // may still be multiplexing Exit traffic. It must therefore be closed together with the
+        // pooled ones when its peer is revoked — an untracked connection would outlive the
+        // revocation and keep serving the revoked peer.
+        let revoked = crate::identity::DeviceKeypair::generate("peer-revoked").node_id();
+        let allowed = crate::identity::DeviceKeypair::generate("peer-allowed").node_id();
+
+        let mut active: HashMap<EndpointId, Vec<PooledConn>> = HashMap::new();
+        let mut retired: HashMap<EndpointId, Vec<Connection>> = HashMap::new();
+        for peer in [revoked, allowed] {
+            active.insert(peer, Vec::new());
+            retired.insert(peer, Vec::new());
+        }
+
+        let to_close = collect_revoked_conns(
+            |peer_id| *peer_id != revoked,
+            &mut active,
+            &mut retired,
+        );
+
+        assert!(to_close.is_empty(), "no live connection handles in this test");
+        assert!(
+            !active.contains_key(&revoked),
+            "the pooled connections of a revoked peer must be dropped"
+        );
+        assert!(
+            !retired.contains_key(&revoked),
+            "the retired connections of a revoked peer must be dropped too"
+        );
+        assert!(active.contains_key(&allowed), "allowed peers keep their pool");
+        assert!(retired.contains_key(&allowed), "allowed peers keep their retired list");
+    }
+
+    #[test]
+    fn fwd_pool_maintenance_retires_only_fwd_and_already_closed_connections() {
+        // Pool maintenance drops the handle (quinn closes implicitly once the last stream ends);
+        // it must never force-close a connection that may still carry live Exit flows.
+        assert!(should_retire_from_fwd_pool(ALPN_FWD, false));
+        assert!(should_retire_from_fwd_pool(ALPN_FWD, true));
+        assert!(should_retire_from_fwd_pool(ALPN_PING, true));
+        assert!(!should_retire_from_fwd_pool(ALPN_PING, false));
+        assert!(!should_retire_from_fwd_pool(ALPN_CONTROL, false));
+        assert!(!should_retire_from_fwd_pool(ALPN_WORKBENCH, false));
+    }
+
+    #[test]
+    fn ambiguous_hub_auth_failures_keep_last_known_good_table() {
+        let cases = [
+            HubClientError::Api {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                message: "request timestamp outside allowed ±60s window".into(),
+            },
+            HubClientError::Api {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                message: "replayed request nonce".into(),
+            },
+            HubClientError::Api {
+                status: reqwest::StatusCode::FORBIDDEN,
+                message: "rate limit exceeded".into(),
+            },
+            HubClientError::Api {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                message: "too many requests".into(),
+            },
+            HubClientError::InvalidUrl("bad hub url".into()),
+        ];
+        for err in &cases {
+            assert_eq!(
+                classify_auth_sync_error(err),
+                AuthSyncFailure::KeepLastKnownGood,
+                "must not clear the authorizer for {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_hub_revocation_clears_authorizer() {
+        let err = HubClientError::Api {
+            status: reqwest::StatusCode::FORBIDDEN,
+            message: "device has been revoked".into(),
+        };
+        assert_eq!(
+            classify_auth_sync_error(&err),
+            AuthSyncFailure::ExplicitRevocation
+        );
+
+        // Only 403 + an explicit revocation message counts; a 401 mentioning revocation does not.
+        let unauthorized = HubClientError::Api {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            message: "device has been revoked".into(),
+        };
+        assert_eq!(
+            classify_auth_sync_error(&unauthorized),
+            AuthSyncFailure::KeepLastKnownGood
+        );
     }
 }

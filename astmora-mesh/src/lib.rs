@@ -84,15 +84,16 @@ pub use net_filter::{is_overlay_interface_name, OverlayAwarePathSelector, Overla
 pub use tun::FdTunDevice;
 #[cfg(all(feature = "endpoint", target_os = "linux"))]
 pub use tun::{
-    detect_is_android_linux, has_linux_cap_net_admin, LinuxExitRoutingGuard,
-    LinuxExitRoutingOptions,
+    detect_is_android_linux, has_linux_cap_net_admin, sweep_stale_linux_exit_rules,
+    LinuxExitRoutingGuard, LinuxExitRoutingOptions,
 };
 #[cfg(all(feature = "endpoint", target_os = "windows"))]
 pub use tun::{is_windows_elevated, WindowsExitRoutingGuard, WindowsExitRoutingOptions};
 #[cfg(feature = "endpoint")]
 pub use tun::{
-    destroy_persistent_tun, memory_tun_pair, open_system_tun, MemoryTun, MeshTunHandle,
-    MeshTunRouter, TunDevice, TunError, TunStatusSnapshot, LINUX_EXIT_BYPASS_SOCKET_MARK,
+    destroy_persistent_tun, memory_tun_pair, open_system_tun, open_system_tun_async, MemoryTun,
+    MeshTunHandle, MeshTunRouter, TunDevice, TunError, TunStatusSnapshot,
+    LINUX_EXIT_BYPASS_SOCKET_MARK,
 };
 #[cfg(feature = "endpoint")]
 pub use tunnel::{
