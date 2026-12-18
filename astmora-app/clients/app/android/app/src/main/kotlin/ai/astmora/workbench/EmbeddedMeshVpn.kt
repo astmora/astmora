@@ -209,6 +209,9 @@ class AstmoraVpnService : VpnService() {
         // (`1.1.1.1` / `8.8.8.8`) never silently bypass our anti-pollution Split-DNS resolver.
         private const val VIRTUAL_VPN_DNS_IP = "198.18.0.2"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 1_500L
+        private const val PREFS_NAME = "astmora_mesh_vpn"
+        private const val PREF_MESH_IP = "mesh_ip"
+        private const val PREF_MTU = "mtu"
 
         private val _stateFlow = MutableStateFlow(AstmoraVpnState())
         internal val stateFlow: StateFlow<AstmoraVpnState> = _stateFlow.asStateFlow()
@@ -280,6 +283,9 @@ class AstmoraVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** Serializes tunnel (re)starts so two overlapping requests cannot fight over the TUN fd. */
+    private val startMutex = Mutex()
+
     @Volatile
     private var underlyingNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -336,6 +342,7 @@ class AstmoraVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 unregisterUnderlyingNetworkMonitor()
+                clearPersistedTunnelParams()
                 serviceScope.launch {
                     val res = EmbeddedMeshEngine.detachTun()
                     _stateFlow.value = AstmoraVpnState(running = false)
@@ -352,36 +359,102 @@ class AstmoraVpnService : VpnService() {
             ACTION_START -> {
                 val meshIp = intent.getStringExtra(EXTRA_MESH_IP).orEmpty().trim()
                 val mtu = intent.getIntExtra(EXTRA_MTU, 1380).coerceIn(576, 1500)
-                promoteToForeground(meshIp)
-                serviceScope.launch {
-                    val result = startVpnTunnel(meshIp, mtu)
-                    result.fold(
-                        onSuccess = { snap ->
-                            _stateFlow.value = AstmoraVpnState(
-                                running = snap.running,
-                                meshIp = snap.meshIp.ifBlank { meshIp },
-                                lastError = "",
-                            )
-                            pendingStart?.complete(Result.success(snap))
-                            pendingStart = null
-                        },
-                        onFailure = { err ->
-                            val msg = err.message ?: "开启 Android VPN 失败"
-                            Log.w(TAG, "startVpnTunnel failed: $msg", err)
-                            _stateFlow.value = AstmoraVpnState(running = false, lastError = msg)
-                            pendingStart?.complete(Result.failure(err))
-                            pendingStart = null
-                            withContext(Dispatchers.Main) {
-                                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                                stopSelf()
-                            }
-                        },
-                    )
+                launchTunnelStart(meshIp, mtu)
+                return START_STICKY
+            }
+
+            else -> {
+                // A sticky restart delivers a NULL intent: the system killed the process and
+                // wants the service back. The mesh IP / MTU only ever travelled in the intent,
+                // so without the persisted copy the restart did nothing while the UI kept
+                // reporting "running" for a tunnel that no longer existed.
+                val persisted = readPersistedTunnelParams()
+                if (persisted == null) {
+                    Log.w(TAG, "sticky restart without persisted tunnel parameters; stopping")
+                    _stateFlow.value = AstmoraVpnState(running = false)
+                    serviceScope.launch {
+                        withContext(Dispatchers.Main) {
+                            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                            stopSelf()
+                        }
+                    }
+                    return START_NOT_STICKY
                 }
+                val (meshIp, mtu) = persisted
+                Log.i(TAG, "sticky restart; rebuilding the mesh tunnel for $meshIp")
+                launchTunnelStart(meshIp, mtu)
                 return START_STICKY
             }
         }
-        return START_NOT_STICKY
+    }
+
+    /**
+     * Starts (or restarts) the mesh tunnel.
+     *
+     * Serialized through [startMutex]: two overlapping starts would otherwise both detach the
+     * previous TUN handle and race on `establish()`, and the loser of that race tore down the
+     * winner's interface while reporting "启动失败".
+     */
+    private fun launchTunnelStart(meshIp: String, mtu: Int) {
+        promoteToForeground(meshIp)
+        serviceScope.launch {
+            val result = startMutex.withLock { startVpnTunnel(meshIp, mtu) }
+            result.fold(
+                onSuccess = { snap ->
+                    _stateFlow.value = AstmoraVpnState(
+                        running = snap.running,
+                        meshIp = snap.meshIp.ifBlank { meshIp },
+                        lastError = "",
+                    )
+                    persistTunnelParams(meshIp, mtu)
+                    pendingStart?.complete(Result.success(snap))
+                    pendingStart = null
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "开启 Android VPN 失败"
+                    Log.w(TAG, "startVpnTunnel failed: $msg", err)
+                    _stateFlow.value = AstmoraVpnState(running = false, lastError = msg)
+                    pendingStart?.complete(Result.failure(err))
+                    pendingStart = null
+                    withContext(Dispatchers.Main) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelf()
+                    }
+                },
+            )
+        }
+    }
+
+    /**
+     * Stores the parameters needed to rebuild the tunnel after the process is killed, so a
+     * sticky restart can restore it.
+     */
+    private fun persistTunnelParams(meshIp: String, mtu: Int) {
+        runCatching {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(PREF_MESH_IP, meshIp)
+                .putInt(PREF_MTU, mtu)
+                .apply()
+        }.onFailure { err ->
+            Log.w(TAG, "failed to persist tunnel parameters: ${err.message}")
+        }
+    }
+
+    private fun readPersistedTunnelParams(): Pair<String, Int>? {
+        val prefs = runCatching { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }.getOrNull()
+            ?: return null
+        val ip = prefs.getString(PREF_MESH_IP, null)?.trim().orEmpty()
+        if (ip.isEmpty()) return null
+        return ip to prefs.getInt(PREF_MTU, 1380).coerceIn(576, 1500)
+    }
+
+    private fun clearPersistedTunnelParams() {
+        runCatching {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().apply()
+        }.onFailure { err ->
+            Log.w(TAG, "failed to clear persisted tunnel parameters: ${err.message}")
+        }
     }
 
     private suspend fun startVpnTunnel(meshIp: String, mtu: Int): Result<MeshTunStatusData> {
@@ -396,6 +469,12 @@ class AstmoraVpnService : VpnService() {
             .setSession("Astmora Mesh ($meshIp)")
             .addAddress(meshIp, 24)
             .addRoute("0.0.0.0", 0)
+            // Capture IPv6 too: the exit carries IPv4 only, so without this an app's IPv6 traffic
+            // bypasses the VPN and goes straight to the carrier. With the route in place the native
+            // stack answers ICMPv6 Port Unreachable and apps fall back to IPv4 immediately.
+            // The ULA address is required for the kernel to accept an IPv6 default route on tun0.
+            .addAddress("fd00:a57:4d6f:7261::1", 128)
+            .addRoute("::", 0)
             .addDnsServer(VIRTUAL_VPN_DNS_IP)
             .setMtu(mtu)
         // Exclude Astmora itself so iroh QUIC/Hub traffic and direct China/LAN bypass sockets
@@ -476,6 +555,7 @@ class AstmoraVpnService : VpnService() {
     override fun onRevoke() {
         Log.i(TAG, "Android system revoked AstmoraVpnService")
         unregisterUnderlyingNetworkMonitor()
+        clearPersistedTunnelParams()
         serviceScope.launch {
             EmbeddedMeshEngine.detachTun()
             _stateFlow.value = AstmoraVpnState(running = false)
@@ -489,6 +569,7 @@ class AstmoraVpnService : VpnService() {
 
     override fun onDestroy() {
         unregisterUnderlyingNetworkMonitor()
+        clearPersistedTunnelParams()
         EmbeddedMeshEngine.detachTun()
         _stateFlow.value = AstmoraVpnState(running = false)
         serviceScope.cancel()

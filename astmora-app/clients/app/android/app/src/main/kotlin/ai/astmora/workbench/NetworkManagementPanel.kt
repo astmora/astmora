@@ -1154,6 +1154,11 @@ internal fun NetworkManagementPanel(
                                         append("已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组 ${tun.peerCount} 台")
                                         if (exitLabel != null) {
                                             append(" · 出口 $exitLabel")
+                                        } else {
+                                            // Same failure mode as the Root row: with no effective
+                                            // exit node the tunnel rejects foreign traffic, so the
+                                            // user has to be told instead of silently losing 外网.
+                                            append(" · 没有生效的出口节点，外网已阻断")
                                         }
                                         if (exitTraffic != null) {
                                             append(" · 活跃 ${exitTraffic.activeConnections} · ↑${formatNetworkBytes(exitTraffic.bytesTx)} / ↓${formatNetworkBytes(exitTraffic.bytesRx)}")
@@ -1238,7 +1243,14 @@ internal fun NetworkManagementPanel(
                     val tunExitTraffic = networkStatus?.tunExitTraffic
                     NetworkToggleRow(
                         title = "Root 透明出口接管（免占 VPN 槽位）",
-                        subtitle = if (tunExitActive) {
+                        subtitle = if (tunExitActive && networkStatus?.effectiveExitNodeId.isNullOrBlank()) {
+                            val reason = networkStatus?.lastError?.takeIf { it.isNotBlank() }
+                            if (reason != null) {
+                                "透明出口已开启，但没有生效的出口节点，外网已阻断：$reason"
+                            } else {
+                                "透明出口已开启，但没有生效的出口节点，外网已阻断（国内与局域网仍直连）"
+                            }
+                        } else if (tunExitActive) {
                             "已接管手机 App 外网流量（智能分流 + 防污染 DNS）· 活跃 ${tunExitTraffic?.activeConnections ?: 0} · ↑${formatNetworkBytes(tunExitTraffic?.bytesTx ?: 0)} / ↓${formatNetworkBytes(tunExitTraffic?.bytesRx ?: 0)}"
                         } else {
                             "不占 Android VPN 槽位，通过 Root 策略路由自动接管浏览器/App 外网流量走出口节点（国内与局域网直连）"

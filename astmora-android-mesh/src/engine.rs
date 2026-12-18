@@ -241,6 +241,10 @@ struct EngineRuntime {
     network: PersistedNetworkState,
     status: String,
     last_error: String,
+    /// Custom direct-bypass lines that could not be parsed and were dropped when the
+    /// persisted config was loaded; surfaced so a rule the user believes is active is
+    /// never silently ignored.
+    bypass_rule_errors: Vec<String>,
     node: Option<Arc<MeshNode>>,
     #[cfg(unix)]
     tun: Option<VpnStackHandle>,
@@ -300,16 +304,22 @@ impl AndroidMeshEngine {
             .unwrap_or_default();
 
         let policy = build_forward_policy(&network.exit);
+        // Parse leniently: one unsupported legacy line must drop only that line, never the
+        // whole DIRECT policy (the previous behaviour silently reset it to the default,
+        // re-routing the user's excluded traffic through the Exit Node).
+        let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
+            network.exit.bypass_lan,
+            network.exit.bypass_china_ips,
+            &network.exit.exclude_routes,
+        );
+        for err in &bypass_rule_errors {
+            warn!("自定义直连排除规则无效，已忽略该行：{err}");
+        }
         let router = ExitProxyRouter {
             exit_peer: None,
             peer_names: HashMap::new(),
             subnet_routes: Vec::new(),
-            bypass: ExitBypassPolicy::from_lines(
-                network.exit.bypass_lan,
-                network.exit.bypass_china_ips,
-                &network.exit.exclude_routes,
-            )
-            .unwrap_or_default(),
+            bypass,
         };
 
         Ok(Arc::new(Self {
@@ -320,6 +330,7 @@ impl AndroidMeshEngine {
                 network,
                 status: "disabled".to_owned(),
                 last_error: String::new(),
+                bypass_rule_errors,
                 node: None,
                 tun: None,
                 tun_interface_name: ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned(),
@@ -1279,12 +1290,18 @@ impl AndroidMeshEngine {
             &exit_candidates,
         );
 
-        let bypass = ExitBypassPolicy::from_lines(
+        let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
             net_cfg.bypass_lan,
             net_cfg.bypass_china_ips,
             &net_cfg.exclude_routes,
-        )
-        .unwrap_or_default();
+        );
+        for err in &bypass_rule_errors {
+            warn!("自定义直连排除规则无效，已忽略该行：{err}");
+        }
+        {
+            let mut g = self.runtime.write().await;
+            g.bypass_rule_errors = bypass_rule_errors;
+        }
 
         let effective_ep = effective.as_ref().map(|(_, _, ep)| *ep);
         if let Ok(mut router) = self.exit_router.write() {
@@ -1573,6 +1590,7 @@ impl AndroidMeshEngine {
             "available_exit_nodes": candidates,
             "active_subnet_routes": active_routes,
             "jump_rules": jump_rules,
+            "bypass_rule_errors": g.bypass_rule_errors,
             "last_error": g.exit_proxy_error,
         })
     }
