@@ -293,6 +293,7 @@ async fn web_workbench_first_boot_default_env_switch_and_reboot_semantics() {
             allow_lan: None,
             require_token: None,
             access_token: None,
+            session_ttl_secs: None,
             regenerate_token: false,
         })
         .await

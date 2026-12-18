@@ -226,6 +226,7 @@ fn dummy_tool_ctx(workspace_root: PathBuf) -> ToolContext {
         session_kind: SessionKind::Main,
         base_cwd: workspace_root.clone(),
         workspace_root,
+        origin_device: None,
     }
 }
 
@@ -2054,6 +2055,7 @@ async fn group_nickname_update_and_multi_sender_search_e2e() {
                 session_kind: SessionKind::Main,
                 base_cwd: PathBuf::from("."),
                 workspace_root: PathBuf::from("."),
+                origin_device: None,
             },
             "group_search_messages",
             &json!({
@@ -2279,6 +2281,7 @@ async fn group_subscriptions_silent_skip_and_loop_fuses_e2e() {
                 session_kind: SessionKind::Main,
                 base_cwd: PathBuf::from("."),
                 workspace_root: PathBuf::from("."),
+                origin_device: None,
             },
             "group_skip_reply",
             &json!({"reason": "已了解"}),

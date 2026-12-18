@@ -208,6 +208,7 @@ async fn browser_native_bridge_policy_takeover_and_security_matrix() {
         session_kind: SessionKind::Main,
         workspace_root: ws.clone(),
         base_cwd: ws,
+        origin_device: None,
     };
 
     // 2a. `state` returns native bridge tabs and `backend.mode == "native"`.
@@ -518,6 +519,7 @@ async fn browser_per_agent_http_and_tool_isolation() {
         session_kind: SessionKind::Main,
         workspace_root: ws.clone(),
         base_cwd: ws.clone(),
+        origin_device: None,
     };
     let peo_ctx = ToolContext {
         agent: peo_agent,
@@ -525,6 +527,7 @@ async fn browser_per_agent_http_and_tool_isolation() {
         session_kind: SessionKind::Main,
         workspace_root: ws.clone(),
         base_cwd: ws,
+        origin_device: None,
     };
 
     let dev_tool_state: Value = serde_json::from_str(

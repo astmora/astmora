@@ -720,6 +720,7 @@ async fn embedded_library_kb_graph_media_memory_vault_jsonl_and_reindex_e2e() {
         session_kind: SessionKind::Main,
         workspace_root: tmp.path().to_path_buf(),
         base_cwd: tmp.path().to_path_buf(),
+        origin_device: None,
     };
     let write_out = runtime
         .extensions()
@@ -1157,6 +1158,7 @@ async fn runtime_unified_memory_experience_and_split_brain_e2e() {
         session_kind: SessionKind::Main,
         base_cwd: ws.clone(),
         workspace_root: ws.clone(),
+        origin_device: None,
     };
     let hook_out = runtime
         .extensions()
@@ -1765,6 +1767,7 @@ async fn self_evolving_experience_memory_bridge_and_fork_recall_e2e() {
         session_kind: SessionKind::Review,
         base_cwd: ws.clone(),
         workspace_root: ws.clone(),
+        origin_device: None,
     };
     let mut rule_ids = Vec::new();
     for idx in 1..=5 {
