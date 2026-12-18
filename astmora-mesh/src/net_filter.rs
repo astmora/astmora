@@ -12,7 +12,10 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 
@@ -20,7 +23,7 @@ use ipnet::{IpNet, Ipv4Net};
 use iroh::endpoint::transports::{
     AddrKind, FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// Well-known overlay subnets always excluded even on hosts that do not run those TUN
 /// interfaces locally (protects against QUIC-over-TUN routing loops and double-encapsulation):
@@ -140,6 +143,17 @@ fn is_linux_tun_device(_name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct OverlayFilter {
     excluded_nets: Arc<RwLock<Vec<IpNet>>>,
+    /// Caller-supplied subnets from [`OverlayFilter::new_static`]; kept across `refresh()`.
+    static_extra_nets: Vec<IpNet>,
+    /// Whether the host's effective default route leaves through one of the excluded
+    /// overlay / TUN interfaces.
+    ///
+    /// A TUN-mode proxy (Xray / Clash / sing-box) installs `default dev <tun> metric 1`, so
+    /// every foreign destination is sourced from the TUN address. Refusing direct QUIC paths
+    /// by their local address would then reject *every* direct path — while the relay
+    /// fallback uses the very same socket and the very same route, so no isolation is gained
+    /// and the mesh is only pushed onto a slow relay.
+    default_egress_is_overlay: Arc<AtomicBool>,
 }
 
 impl Default for OverlayFilter {
@@ -152,13 +166,25 @@ impl OverlayFilter {
     /// Creates a filter pre-populated with well-known overlay subnets plus `extra_nets`.
     pub fn new_static(extra_nets: Vec<IpNet>) -> Self {
         let mut nets = well_known_overlay_nets();
-        for net in extra_nets {
-            if !nets.contains(&net) {
-                nets.push(net);
+        for net in &extra_nets {
+            if !nets.contains(net) {
+                nets.push(*net);
             }
         }
         Self {
             excluded_nets: Arc::new(RwLock::new(nets)),
+            static_extra_nets: extra_nets,
+            default_egress_is_overlay: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Test-only constructor with a fixed state (no host inspection).
+    #[cfg(test)]
+    fn new_for_test(excluded_nets: Vec<IpNet>, default_egress_is_overlay: bool) -> Self {
+        Self {
+            excluded_nets: Arc::new(RwLock::new(excluded_nets)),
+            static_extra_nets: Vec::new(),
+            default_egress_is_overlay: Arc::new(AtomicBool::new(default_egress_is_overlay)),
         }
     }
 
@@ -170,13 +196,33 @@ impl OverlayFilter {
     }
 
     /// Re-scans local host network interfaces and updates the excluded overlay subnet set.
+    /// Subnets passed to [`OverlayFilter::new_static`] are kept: they are part of the contract, not
+    /// a one-shot seed, and dropping them after a refresh silently re-enables overlay paths.
     pub async fn refresh(&self) {
         let state = netwatch::interfaces::State::new().await;
-        let nets = collect_overlay_nets_from_state(&state);
+        let mut nets = collect_overlay_nets_from_state(&state);
+        for net in &self.static_extra_nets {
+            if !nets.contains(net) {
+                nets.push(*net);
+            }
+        }
         *self
             .excluded_nets
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = nets;
+            .unwrap_or_else(|e| e.into_inner()) = nets.clone();
+        self.default_egress_is_overlay.store(
+            default_egress_is_overlay(&state, &nets),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns `true` when the host's effective default route leaves through a detected
+    /// overlay / TUN interface (e.g. a TUN-mode proxy installed `default dev xray0 metric 1`).
+    ///
+    /// In that situation a direct QUIC path's local address always falls inside the overlay
+    /// subnet, so refusing paths by their local address would reject every direct path.
+    pub fn default_egress_is_overlay(&self) -> bool {
+        self.default_egress_is_overlay.load(Ordering::Relaxed)
     }
 
     /// Returns a snapshot of all currently excluded subnets (for diagnostics / tests).
@@ -208,6 +254,60 @@ impl OverlayFilter {
     }
 }
 
+/// Environment variable holding a comma-separated list of IPs that may be announced to the Hub.
+pub const PUBLISH_ADDRS_ENV: &str = "ASTMORA_MESH_PUBLISH_ADDRS";
+
+/// Restricts the addresses a node announces to the Hub to an explicit allowlist.
+///
+/// A node normally announces every address it discovered: the public STUN address plus the
+/// private addresses of its own interfaces. Private addresses are only routable for peers that
+/// share that exact network — and the same private range is routinely reused by unrelated
+/// networks (a cloud VPC, a VPN tunnel, a container bridge). A peer dialing such an announced
+/// address then reaches a *different* host, and the "direct path" fails after a full handshake
+/// timeout even though the Hub advertised it as a working path to this node.
+///
+/// The allowlist states exactly which addresses peers may use. Matching is by IP only: the
+/// transport port belongs to the node's own QUIC socket and is not part of the operator's
+/// decision.
+pub fn filter_publish_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    allowlist: Option<&[IpAddr]>,
+) -> Vec<SocketAddr> {
+    let Some(allowlist) = allowlist else {
+        return addrs.into_iter().collect();
+    };
+    addrs
+        .into_iter()
+        .filter(|addr| allowlist.iter().any(|ip| *ip == addr.ip()))
+        .collect()
+}
+
+/// Reads [`PUBLISH_ADDRS_ENV`] and parses it into a publish allowlist.
+///
+/// The variable holds a comma-separated list of IP addresses. When it is set but contains no
+/// usable address the result is an *empty* allowlist (announce nothing) rather than "announce
+/// everything": a typo must not silently re-publish the addresses the operator wanted hidden.
+/// An empty value is treated as "no allowlist configured".
+pub fn publish_addr_allowlist_from_env() -> Option<Vec<IpAddr>> {
+    let raw = std::env::var(PUBLISH_ADDRS_ENV).ok()?;
+    let parsed: Vec<IpAddr> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| match s.parse::<IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(err) => {
+                warn!("{PUBLISH_ADDRS_ENV}: ignoring invalid IP address {s:?}: {err}");
+                None
+            }
+        })
+        .collect();
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
 fn collect_overlay_nets_from_state(state: &netwatch::interfaces::State) -> Vec<IpNet> {
     let mut nets = well_known_overlay_nets();
     for iface in state.interfaces.values() {
@@ -230,6 +330,91 @@ fn collect_overlay_nets_from_state(state: &netwatch::interfaces::State) -> Vec<I
         }
     }
     nets
+}
+
+/// Detects whether the host's effective default route leaves through an excluded overlay / TUN.
+///
+/// When it does, the overlay is the host's only egress: every foreign destination is sourced
+/// from the overlay address, and no alternative route exists.
+fn default_egress_is_overlay(state: &netwatch::interfaces::State, excluded: &[IpNet]) -> bool {
+    let Some(name) = effective_default_route_interface(state) else {
+        return false;
+    };
+    if is_overlay_interface_name(&name) || is_linux_tun_device(&name) {
+        return true;
+    }
+    // A renamed TUN still carries an overlay address: check the interface's own addresses.
+    let Some(iface) = state.interfaces.get(&name) else {
+        return false;
+    };
+    iface.addrs().any(|raw| {
+        let addr: IpAddr = match raw {
+            netwatch::interfaces::IpNet::V4(v4) => IpAddr::V4(v4.addr()),
+            netwatch::interfaces::IpNet::V6 { net, .. } => IpAddr::V6(net.addr()),
+        };
+        !addr.is_loopback() && excluded.iter().any(|net| net.contains(&addr))
+    })
+}
+
+/// The interface that carries the host's effective default route.
+fn effective_default_route_interface(state: &netwatch::interfaces::State) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = linux_default_route_interface() {
+        return Some(name);
+    }
+    state.default_route_interface.clone()
+}
+
+/// Reads the effective default route interface from `/proc/net/route`.
+///
+/// The kernel picks the default route with the lowest metric, so the metric decides which
+/// interface really carries the host's egress: a TUN-mode proxy installs `default dev <tun>
+/// metric 1`, which beats the physical NIC's `metric 100`.
+#[cfg(target_os = "linux")]
+fn linux_default_route_interface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    default_route_interface_from_proc(&content)
+}
+
+/// Parses `/proc/net/route` and returns the interface of the effective default route.
+#[cfg(any(target_os = "linux", test))]
+fn default_route_interface_from_proc(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(iface) = fields.next() else {
+            continue;
+        };
+        let Some(destination) = fields.next() else {
+            continue;
+        };
+        let Some(_gateway) = fields.next() else {
+            continue;
+        };
+        let Some(_flags) = fields.next() else {
+            continue;
+        };
+        let Some(_refcnt) = fields.next() else {
+            continue;
+        };
+        let Some(_use) = fields.next() else {
+            continue;
+        };
+        let metric = fields
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let Some(mask) = fields.next() else {
+            continue;
+        };
+        if destination != "00000000" || mask != "00000000" {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_metric, _)| metric < *best_metric) {
+            best = Some((metric, iface.to_owned()));
+        }
+    }
+    best.map(|(_, iface)| iface)
 }
 
 /// How much IPv6 direct paths are preferred over IPv4 direct paths (matches iroh default).
@@ -260,11 +445,32 @@ impl OverlayAwarePathSelector {
     fn is_excluded_path(&self, path: &FourTuple) -> bool {
         match path {
             FourTuple::Ip { remote, local } => {
-                self.filter.is_excluded_ip(remote.ip())
-                    || local.is_some_and(|l| self.filter.is_excluded_ip(l))
+                self.ip_path_is_overlay_traversal(*remote, *local)
             }
             FourTuple::Relay { .. } | FourTuple::Custom { .. } => false,
         }
+    }
+
+    /// Whether a direct IP path has to be refused because it would traverse a local overlay.
+    ///
+    /// A peer address inside an overlay is always refused: the mesh must not tunnel through
+    /// another VPN / overlay network. The path's *local* address only proves that the path
+    /// traverses a local overlay while the host still has another, non-overlay egress to
+    /// choose from.
+    ///
+    /// When the overlay *is* the system's default route (a TUN-mode proxy such as Xray / Clash
+    /// / sing-box installs `default dev <tun> metric 1`), every foreign destination is sourced
+    /// from the overlay address, so refusing those paths would reject every direct path — while
+    /// the relay fallback uses the very same socket and the very same route. No isolation is
+    /// gained, and the mesh is only pushed onto a slow relay.
+    fn ip_path_is_overlay_traversal(&self, remote: SocketAddr, local: Option<IpAddr>) -> bool {
+        if self.filter.is_excluded_ip(remote.ip()) {
+            return true;
+        }
+        if self.filter.default_egress_is_overlay() {
+            return false;
+        }
+        local.is_some_and(|l| self.filter.is_excluded_ip(l))
     }
 
     fn sort_key(path: &FourTuple, rtt: Duration) -> (TransportTier, i128) {
@@ -330,6 +536,69 @@ impl PathSelector for OverlayAwarePathSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_default_egress_keeps_direct_paths_usable() {
+        // A TUN-mode proxy owns the default route, so every direct path is sourced from the
+        // overlay address. Refusing those paths would reject all of them while the relay
+        // fallback uses the same socket and the same route.
+        let filter = OverlayFilter::new_for_test(
+            vec![
+                "172.31.254.0/30".parse::<IpNet>().unwrap(),
+                "10.0.0.0/24".parse::<IpNet>().unwrap(),
+            ],
+            true,
+        );
+        let selector = OverlayAwarePathSelector::new(Arc::new(filter));
+        assert!(
+            !selector.ip_path_is_overlay_traversal(
+                "198.104.117.214:16993".parse::<SocketAddr>().unwrap(),
+                Some("172.31.254.1".parse::<IpAddr>().unwrap()),
+            ),
+            "a direct path through the only egress must stay usable"
+        );
+        // A peer that lives inside the overlay is still refused: the mesh must not tunnel
+        // through another VPN / overlay network.
+        assert!(selector.ip_path_is_overlay_traversal(
+            "10.0.0.2:16993".parse::<SocketAddr>().unwrap(),
+            Some("172.31.254.1".parse::<IpAddr>().unwrap()),
+        ));
+    }
+
+    #[test]
+    fn overlay_local_address_is_refused_when_a_physical_egress_exists() {
+        let filter = OverlayFilter::new_for_test(
+            vec!["172.31.254.0/30".parse::<IpNet>().unwrap()],
+            false,
+        );
+        let selector = OverlayAwarePathSelector::new(Arc::new(filter));
+        assert!(selector.ip_path_is_overlay_traversal(
+            "198.104.117.214:16993".parse::<SocketAddr>().unwrap(),
+            Some("172.31.254.1".parse::<IpAddr>().unwrap()),
+        ));
+        // A physical local address is never an overlay traversal.
+        assert!(!selector.ip_path_is_overlay_traversal(
+            "198.104.117.214:16993".parse::<SocketAddr>().unwrap(),
+            Some("192.168.31.110".parse::<IpAddr>().unwrap()),
+        ));
+    }
+
+    #[test]
+    fn default_route_interface_follows_the_lowest_metric() {
+        // Mirrors a host with a TUN-mode proxy: the TUN wins the default route by metric.
+        let proc_net_route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+xray0\t00000000\t00000000\t0001\t0\t0\t1\t00000000\t0\t0\t0\n\
+br0\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+enp6s0\t0002A8C0\t00000000\t0001\t0\t0\t50\t00F0FFFF\t0\t0\t0\n";
+        assert_eq!(
+            default_route_interface_from_proc(proc_net_route).as_deref(),
+            Some("xray0"),
+            "the lowest-metric default route carries the host egress"
+        );
+        // Without a default route there is no egress interface at all.
+        assert_eq!(default_route_interface_from_proc("Iface\tDestination\n"), None);
+    }
 
     #[test]
     fn overlay_interface_names_are_identified_without_false_positives() {
@@ -446,4 +715,62 @@ mod tests {
         };
         assert!(!selector.is_excluded_path(&public_direct));
     }
+    #[test]
+    fn publish_allowlist_keeps_only_listed_addresses() {
+        // A node on a cloud VPC announces its VPC-internal address next to the public one.
+        // That private address is unreachable for every peer outside the VPC — and inside the
+        // operator's own VPN it may even point at a completely different host.
+        let addrs = vec![
+            "10.0.0.2:16993".parse::<SocketAddr>().unwrap(),
+            "198.104.117.214:16993".parse::<SocketAddr>().unwrap(),
+        ];
+        let allowlist = vec!["198.104.117.214".parse::<IpAddr>().unwrap()];
+        let kept = filter_publish_addrs(addrs, Some(&allowlist));
+        assert_eq!(kept, vec!["198.104.117.214:16993".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn publish_allowlist_absent_keeps_every_address() {
+        let addrs = vec![
+            "10.0.0.2:16993".parse::<SocketAddr>().unwrap(),
+            "198.104.117.214:16993".parse::<SocketAddr>().unwrap(),
+        ];
+        let kept = filter_publish_addrs(addrs.clone(), None);
+        assert_eq!(kept, addrs);
+    }
+
+    #[test]
+    fn publish_allowlist_empty_announces_no_address() {
+        // An allowlist that matches nothing must not fall back to "announce everything":
+        // a typo in the configured list must not re-publish the hidden addresses.
+        let addrs = vec!["198.104.117.214:16993".parse::<SocketAddr>().unwrap()];
+        assert!(filter_publish_addrs(addrs, Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn publish_allowlist_from_env_behaviour() {
+        // One test for the whole env contract: the variable is process-global, so splitting
+        // these cases into separate tests would let them race on the same variable.
+        std::env::set_var(PUBLISH_ADDRS_ENV, "198.104.117.214, 72.249.200.130");
+        assert_eq!(
+            publish_addr_allowlist_from_env().expect("allowlist"),
+            vec![
+                "198.104.117.214".parse::<IpAddr>().unwrap(),
+                "72.249.200.130".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        std::env::set_var(PUBLISH_ADDRS_ENV, "198.104.117.214,not-an-ip");
+        assert_eq!(
+            publish_addr_allowlist_from_env().expect("allowlist"),
+            vec!["198.104.117.214".parse::<IpAddr>().unwrap()]
+        );
+
+        // An unset value means "no allowlist"; a blank value is treated the same way.
+        std::env::set_var(PUBLISH_ADDRS_ENV, "   ");
+        assert!(publish_addr_allowlist_from_env().is_none());
+        std::env::remove_var(PUBLISH_ADDRS_ENV);
+        assert!(publish_addr_allowlist_from_env().is_none());
+    }
+
 }

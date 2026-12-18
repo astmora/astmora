@@ -37,7 +37,27 @@ use crate::{
 
 const MAX_TUN_PACKET_BYTES: usize = 4096;
 const PEER_TX_QUEUE_DEPTH: usize = 1024;
-const PEER_DIAL_COOLDOWN: Duration = Duration::from_secs(2);
+/// Base backoff after a failed peer dial. It doubles per consecutive failure (up to
+/// `PEER_DIAL_BACKOFF_MAX`) and is jittered, so a hub outage does not turn into a request
+/// storm: without this, every routed peer retried on its own fixed 2 s timer, i.e. up to
+/// `N / 2` hub requests per second.
+const PEER_DIAL_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Upper bound for the per-peer exponential backoff.
+const PEER_DIAL_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Global pause applied to EVERY peer after a dial failure.
+///
+/// A dial needs the Hub to resolve the peer's addresses, so one Hub outage makes every peer's
+/// dial fail. Without a shared pause each peer would keep hammering the Hub independently.
+/// While this is set, no peer dials at all; the first peer that gets through clears it again.
+const HUB_DIAL_PAUSE: Duration = Duration::from_secs(5);
+/// A probe that never reported back (the dialing task died) must not keep the breaker stuck, so
+/// a probe older than this is considered dead and may be replaced.
+const HUB_DIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for a single peer dial, so a stalled Hub cannot pin the TX worker forever.
+const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for opening / writing the fallback uni-stream to a peer, so a stalled peer can
+/// never block the per-peer TX worker (and with it TUN shutdown) forever.
+const PEER_UNI_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum TunError {
@@ -236,15 +256,25 @@ impl FdTunDevice {
             _pad: [0u8; 22],
         };
         let bytes = if_name.as_bytes();
-        let copy_len = bytes.len().min(libc::IFNAMSIZ - 1);
+        // Reject over-long names instead of truncating: two distinct names that truncate to the
+        // same IFNAMSIZ buffer would silently alias one interface.
+        if bytes.len() >= libc::IFNAMSIZ {
+            return Err(TunError::Other(format!(
+                "虚拟网卡接口名过长（最多 {} 字节，不含结尾 NUL）：{}",
+                libc::IFNAMSIZ - 1,
+                if_name
+            )));
+        }
+        let copy_len = bytes.len();
         req.ifr_name[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
         // `TUNSETIFF` returns EBUSY while the interface already exists and is still attached to
         // another fd. `astmora0` is persistent, so it outlives the fd that created it, and
         // switching between the mesh-only router and the exit stack can race the previous
-        // owner's teardown. Retry briefly instead of failing the whole transition.
-        const ATTACH_ATTEMPTS: u32 = 20;
-        const ATTACH_BACKOFF: Duration = Duration::from_millis(25);
+        // owner's teardown (which waits for its detached tasks). Retry for ~2 s instead of
+        // failing the whole transition.
+        const ATTACH_ATTEMPTS: u32 = 40;
+        const ATTACH_BACKOFF: Duration = Duration::from_millis(50);
         let mut attempt = 1;
         let ret = loop {
             let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
@@ -312,6 +342,7 @@ pub fn destroy_persistent_tun(if_name: &str, self_ip: Option<Ipv4Addr>, prefix_l
     }
 
     let clean = if_name.trim();
+    let mut destroyed = false;
     if !clean.is_empty() && clean.len() < libc::IFNAMSIZ {
         if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
@@ -328,20 +359,35 @@ pub fn destroy_persistent_tun(if_name: &str, self_ip: Option<Ipv4Addr>, prefix_l
             req.ifr_name[..n].copy_from_slice(&bytes[..n]);
             unsafe {
                 if libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) == 0 {
-                    let _ = libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int);
+                    // Fails with EBUSY while another process still holds the device open.
+                    destroyed = libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int)
+                        == 0;
                 }
             }
         }
     }
-    if let Some(ip) = self_ip {
-        if let Ok(overlay) = ipnet::Ipv4Net::new(ip, prefix_len) {
-            let _ = netlink_ipv4_policy_rule(
-                false,
-                overlay.trunc().network(),
-                prefix_len,
-                LINUX_TUN_POLICY_RULE_PRIO,
-            );
+    let still_present = std::ffi::CString::new(clean)
+        .ok()
+        .is_some_and(|c_name| unsafe { libc::if_nametoindex(c_name.as_ptr()) != 0 });
+    // Only drop the mesh policy rule once the device is really gone: removing it while `astmora0`
+    // still exists (e.g. the destroy failed with EBUSY) would send the whole mesh subnet back to
+    // the main table, where it has no route.
+    if destroyed || !still_present {
+        if let Some(ip) = self_ip {
+            if let Ok(overlay) = ipnet::Ipv4Net::new(ip, prefix_len) {
+                let _ = netlink_ipv4_policy_rule(
+                    false,
+                    overlay.trunc().network(),
+                    prefix_len,
+                    LINUX_TUN_POLICY_RULE_PRIO,
+                );
+            }
         }
+    } else {
+        tracing::warn!(
+            interface = %clean,
+            "persistent TUN is still in use; keeping the mesh policy rule"
+        );
     }
 }
 
@@ -698,10 +744,30 @@ fn netlink_ipv4_policy_rule(
         return Err(std::io::Error::last_os_error());
     }
 
+    let rcv_timeo = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&rcv_timeo as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
     let mut reply = [0u8; 256];
     let n = unsafe { libc::recv(sock, reply.as_mut_ptr().cast(), reply.len(), 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     if n < 20 {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "netlink reply too short",
+        ));
     }
     let msg_type = u16::from_ne_bytes([reply[4], reply[5]]);
     if msg_type == libc::NLMSG_ERROR as u16 {
@@ -799,7 +865,9 @@ const LINUX_EXIT_RULE_IROH_SPORT_BASE_PRIO: u32 = 5012;
 #[cfg(target_os = "linux")]
 const LINUX_EXIT_RULE_UNDERLAY_BASE_PRIO: u32 = 5020;
 #[cfg(target_os = "linux")]
-const LINUX_EXIT_RULE_DNS_UDP_PRIO: u32 = 5100;
+// DNS capture sits AFTER the bypass-CIDR rules (5130..5169) so queries to LAN / link-local
+// resolvers stay on the physical NIC; only DNS to non-bypassed resolvers enters `astmora0`.
+const LINUX_EXIT_RULE_DNS_UDP_PRIO: u32 = 5170;
 #[cfg(target_os = "linux")]
 const LINUX_EXIT_RULE_REMOTE_SUBNET_BASE_PRIO: u32 = 5110;
 #[cfg(target_os = "linux")]
@@ -1184,8 +1252,14 @@ fn build_linux_exit_rule_specs_with_options(
 fn build_linux_exit_ipv6_rule_specs(
     opts: &LinuxExitRoutingOptions,
     is_root: bool,
+    host_has_ipv4_default: bool,
 ) -> Vec<NetlinkRuleSpec> {
-    if !is_root {
+    // Non-root desktop: there is no UID isolation, so a v6 catch-all also hits `astmora`'s own
+    // underlay sockets. Install it only when the host still has an IPv4 default route (an
+    // IPv6-only host would otherwise lose the Hub and every connection), exempt iroh's bound UDP
+    // source ports, and do NOT capture v6 DNS: blocked v6 DNS fast-fails so resolvers retry over
+    // IPv4, where the v4 DNS rule captures it into Split-DNS.
+    if !is_root && !host_has_ipv4_default {
         return Vec::new();
     }
     const RT_TABLE_MAIN: u8 = 254;
@@ -1199,6 +1273,7 @@ fn build_linux_exit_ipv6_rule_specs(
     const FRA_FWMASK: u16 = 16;
     const FRA_UID_RANGE: u16 = 20;
     const FRA_IP_PROTO: u16 = 22;
+    const FRA_SPORT_RANGE: u16 = 23;
     const FRA_DPORT_RANGE: u16 = 24;
 
     let fam = libc::AF_INET6 as u8;
@@ -1243,8 +1318,9 @@ fn build_linux_exit_ipv6_rule_specs(
         });
     }
 
-    // 3. prio 5100: Intercept IPv6 UDP/53 DNS into table 200 -> `astmora0` Split-DNS.
-    {
+    // 3. prio 5170: Intercept IPv6 UDP/53 DNS into table 200 -> `astmora0` Split-DNS (root only;
+    //    in non-root mode v6 DNS is left to fast-fail so resolvers retry over IPv4).
+    if is_root {
         let mut attrs = Vec::new();
         nl_append_rta(
             &mut attrs,
@@ -1263,6 +1339,38 @@ fn build_linux_exit_ipv6_rule_specs(
             action: FR_ACT_TO_TBL,
             attrs,
         });
+    }
+
+    // 3b. prio 5012..5019 (non-root): exempt iroh's bound UDP QUIC source ports so the Mesh
+    //     underlay never loops back into `astmora0`.
+    if !is_root {
+        let mut ports: Vec<u16> = Vec::new();
+        for &p in &opts.iroh_udp_local_ports {
+            if p != 0 && !ports.contains(&p) {
+                ports.push(p);
+                if ports.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        for (idx, port) in ports.into_iter().enumerate() {
+            let prio = LINUX_EXIT_RULE_IROH_SPORT_BASE_PRIO + idx as u32;
+            let mut attrs = Vec::new();
+            nl_append_rta(&mut attrs, FRA_PRIORITY, &prio.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_IP_PROTO, &[17u8]);
+            let mut sport = [0u8; 4];
+            sport[0..2].copy_from_slice(&port.to_ne_bytes());
+            sport[2..4].copy_from_slice(&port.to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_SPORT_RANGE, &sport);
+            nl_append_rta(&mut attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+            rules.push(NetlinkRuleSpec {
+                family: fam,
+                dst_len: 0,
+                table: 0,
+                action: FR_ACT_GOTO,
+                attrs,
+            });
+        }
     }
 
     // 4. prio 5130..5131: Keep IPv6 link-local (fe80::/10) and multicast (ff00::/8) untouched.
@@ -1287,8 +1395,10 @@ fn build_linux_exit_ipv6_rule_specs(
 
     // 5. prio 5180: Fast-fail app IPv6 connections with ENETUNREACH so apps immediately use IPv4
     //    via `astmora0` instead of leaking or hanging on GFW-blocked IPv6.
-    //    On Android start at UID 2000 (shell + all apps >= 10000), preserving root(0), system(1000),
-    //    clatd(1029) for 464XLAT IPv6-only carriers, dns(1051), and network_stack(1073).
+    //    Root: On Android start at UID 2000 (shell + all apps >= 10000), preserving root(0),
+    //    system(1000), clatd(1029) for 464XLAT IPv6-only carriers, dns(1051), and
+    //    network_stack(1073); on Linux root start at UID 1000. Non-root has no UID isolation, so
+    //    the catch-all applies to every v6 socket (iroh's own ports are exempted at 5012..5019).
     {
         let start_uid: u32 = if opts.is_android { 2000 } else { 1000 };
         let mut attrs = Vec::new();
@@ -1297,10 +1407,12 @@ fn build_linux_exit_ipv6_rule_specs(
             FRA_PRIORITY,
             &LINUX_EXIT_RULE_CATCH_ALL_PRIO.to_ne_bytes(),
         );
-        let mut uid_range = [0u8; 8];
-        uid_range[0..4].copy_from_slice(&start_uid.to_ne_bytes());
-        uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
-        nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        if is_root {
+            let mut uid_range = [0u8; 8];
+            uid_range[0..4].copy_from_slice(&start_uid.to_ne_bytes());
+            uid_range[4..8].copy_from_slice(&(u32::MAX - 1).to_ne_bytes());
+            nl_append_rta(&mut attrs, FRA_UID_RANGE, &uid_range);
+        }
         rules.push(NetlinkRuleSpec {
             family: fam,
             dst_len: 0,
@@ -1376,10 +1488,32 @@ fn netlink_send_raw(msg: &[u8], add: bool) -> Result<(), std::io::Error> {
         return Err(std::io::Error::last_os_error());
     }
 
+    // Never block forever on a missing kernel ACK: a 3 s receive timeout turns a hang into an error
+    // so the caller can roll back instead of stalling TUN setup indefinitely.
+    let rcv_timeo = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&rcv_timeo as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
     let mut reply = [0u8; 256];
     let n = unsafe { libc::recv(sock, reply.as_mut_ptr().cast(), reply.len(), 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     if n < 20 {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "netlink reply too short",
+        ));
     }
     let msg_type = u16::from_ne_bytes([reply[4], reply[5]]);
     if msg_type == libc::NLMSG_ERROR as u16 {
@@ -1393,6 +1527,270 @@ fn netlink_send_raw(msg: &[u8], add: bool) -> Result<(), std::io::Error> {
         return Err(std::io::Error::from_raw_os_error(-code));
     }
     Ok(())
+}
+
+/// Builds an `RTM_DELRULE` request.
+///
+/// The kernel matches a delete against the rules whose *specified* attributes are all equal to
+/// the ones in the request; attributes left out are wildcards, while `action` and `table` (from
+/// the `fib_rule_hdr`) are always compared. That is what lets the sweep below delete only the
+/// rules Astmora installed without touching anything the host owns.
+#[cfg(target_os = "linux")]
+fn build_netlink_del_rule_msg(
+    family: u8,
+    table: u8,
+    action: u8,
+    attrs: &[u8],
+) -> Vec<u8> {
+    const RTM_DELRULE: u16 = 33;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_ACK: u16 = 0x0004;
+
+    let total_len = (16 + 12 + attrs.len()) as u32;
+    let mut buf = Vec::with_capacity(total_len as usize);
+    buf.extend_from_slice(&total_len.to_ne_bytes());
+    buf.extend_from_slice(&RTM_DELRULE.to_ne_bytes());
+    buf.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+    buf.extend_from_slice(&1u32.to_ne_bytes()); // seq
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // pid
+    // fib_rule_hdr
+    buf.push(family);
+    buf.push(0); // dst_len
+    buf.push(0); // src_len
+    buf.push(0); // tos
+    buf.push(table);
+    buf.push(0); // res1
+    buf.push(0); // res2
+    buf.push(action);
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // flags
+    buf.extend_from_slice(attrs);
+    buf
+}
+
+/// Issues one `RTM_DELRULE` and reports whether a rule was actually removed.
+///
+/// `Ok(true)` – a matching rule was deleted. `Ok(false)` – nothing matched (already gone).
+/// `Err(_)` – the kernel rejected the request for a different reason.
+#[cfg(target_os = "linux")]
+fn netlink_try_delete_rule(msg: &[u8]) -> Result<bool, std::io::Error> {
+    const RTM_DELRULE: u16 = 33;
+
+    let sock = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM, libc::NETLINK_ROUTE) };
+    if sock < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct NlGuard(libc::c_int);
+    impl Drop for NlGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _guard = NlGuard(sock);
+
+    let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    if unsafe {
+        libc::bind(
+            sock,
+            (&local as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    let sent = unsafe {
+        libc::sendto(
+            sock,
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&kernel as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let rcv_timeo = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&rcv_timeo as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    let mut reply = [0u8; 256];
+    let n = unsafe { libc::recv(sock, reply.as_mut_ptr().cast(), reply.len(), 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n < 20 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "netlink reply too short",
+        ));
+    }
+    let msg_type = u16::from_ne_bytes([reply[4], reply[5]]);
+    if msg_type == libc::NLMSG_ERROR as u16 {
+        let code = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+        if code == 0 {
+            return Ok(true);
+        }
+        // ENOENT / ESRCH: nothing matched any more. EINVAL: a `goto` whose target rule is
+        // already gone — also "nothing left to delete".
+        if code == -libc::ENOENT || code == -libc::ESRCH || code == -libc::EINVAL {
+            return Ok(false);
+        }
+        return Err(std::io::Error::from_raw_os_error(-code));
+    }
+    if msg_type == RTM_DELRULE {
+        return Ok(true);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "unexpected netlink reply for RTM_DELRULE",
+    ))
+}
+
+/// Removes every policy rule that Astmora's transparent exit installed, and nothing else.
+///
+/// Call this before installing a fresh rule set, and whenever the exit stack cannot be
+/// brought up: a hard crash (SIGKILL / OOM) leaves the rules and the `table 200` default route
+/// behind on the persistent TUN, and with no reader on `astmora0` every captured packet is
+/// dropped, so the host stays black-holed until something removes them.
+///
+/// The rules are matched by the signature Astmora itself installs, never by bare priority:
+/// every rule we create either targets `table 200`, jumps to our anchor priority, *is* the
+/// anchor (unique fwmark), or is the IPv6 fast-fail rule (unique action + priority). A host
+/// rule that merely happens to sit inside `5010..=5200` is therefore never removed.
+#[cfg(target_os = "linux")]
+pub fn sweep_stale_linux_exit_rules() {
+    const RT_TABLE_MAIN: u8 = 254;
+    const FR_ACT_TO_TBL: u8 = 1;
+    const FR_ACT_GOTO: u8 = 2;
+    const FR_ACT_UNREACHABLE: u8 = 6;
+    const FRA_PRIORITY: u16 = 6;
+    const FRA_GOTO: u16 = 4;
+    const FRA_FWMARK: u16 = 10;
+    const FRA_FWMASK: u16 = 16;
+
+    // Safety valve: the sweep loops until the kernel reports "nothing matched", but never
+    // more than this many deletions per signature.
+    const MAX_DELETES_PER_SIGNATURE: usize = 128;
+
+    /// Deletes every rule matching one signature, until the kernel says there is no match.
+    fn sweep_signature(
+        family: u8,
+        table: u8,
+        action: u8,
+        attrs: &[u8],
+        label: &'static str,
+    ) {
+        let msg = build_netlink_del_rule_msg(family, table, action, attrs);
+        for _ in 0..MAX_DELETES_PER_SIGNATURE {
+            match netlink_try_delete_rule(&msg) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => {
+                    debug!(%err, family, label, "stale exit rule sweep failed");
+                    return;
+                }
+            }
+        }
+        debug!(family, label, "stale exit rule sweep hit its per-signature safety limit");
+    }
+
+    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+        // 1. Rules that steer traffic into the exit route table (DNS capture, remote advertised
+        //    subnets, the IPv4 catch-all).
+        sweep_signature(
+            family,
+            LINUX_EXIT_ROUTE_TABLE,
+            FR_ACT_TO_TBL,
+            &[],
+            "exit route table",
+        );
+
+        // 2. Rules that jump past the exit into the anchor priority (bypass-mark socket, the
+        //    underlay exemptions, the LAN / multicast bypasses).
+        let mut goto_attrs = Vec::with_capacity(8);
+        nl_append_rta(
+            &mut goto_attrs,
+            FRA_GOTO,
+            &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes(),
+        );
+        sweep_signature(family, 0, FR_ACT_GOTO, &goto_attrs, "anchor goto");
+
+        // 3. The anchor itself: the only rule carrying our unique fwmark.
+        let mut anchor_attrs = Vec::with_capacity(24);
+        nl_append_rta(
+            &mut anchor_attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes(),
+        );
+        nl_append_rta(
+            &mut anchor_attrs,
+            FRA_FWMARK,
+            &LINUX_EXIT_ANCHOR_MARK.to_ne_bytes(),
+        );
+        nl_append_rta(
+            &mut anchor_attrs,
+            FRA_FWMASK,
+            &u32::MAX.to_ne_bytes(),
+        );
+        sweep_signature(
+            family,
+            RT_TABLE_MAIN,
+            FR_ACT_TO_TBL,
+            &anchor_attrs,
+            "anchor",
+        );
+
+        // 4. The IPv6 fast-fail rule (FR_ACT_UNREACHABLE): it carries neither table nor goto, so
+        //    it is pinned by its action plus the catch-all priority.
+        let mut unreachable_attrs = Vec::with_capacity(8);
+        nl_append_rta(
+            &mut unreachable_attrs,
+            FRA_PRIORITY,
+            &LINUX_EXIT_RULE_CATCH_ALL_PRIO.to_ne_bytes(),
+        );
+        sweep_signature(
+            family,
+            0,
+            FR_ACT_UNREACHABLE,
+            &unreachable_attrs,
+            "ipv6 fast fail",
+        );
+    }
+}
+
+/// True when the host still has an IPv4 default route in the main table (`/proc/net/route`).
+#[cfg(target_os = "linux")]
+fn host_has_ipv4_default_route() -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return false;
+    };
+    text.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        fields.len() >= 8
+            && fields[1] == "00000000"
+            && fields[7] == "00000000"
+            && u32::from_str_radix(fields[3], 16).is_ok_and(|flags| flags & 0x1 != 0)
+    })
 }
 
 /// RAII guard for Linux / Android Root transparent exit policy routing (`table 200` +
@@ -1455,6 +1853,17 @@ impl LinuxExitRoutingGuard {
                 "找不到虚拟网卡接口 `{if_name}`（if_nametoindex=0）"
             )));
         }
+        // A zero bypass mark would turn the prio-5010 rule into `fwmark 0x0/0x200000`, which matches
+        // every packet and silently disables the whole exit while reporting success.
+        if opts.bypass_mark == 0 || opts.bypass_mark & !LINUX_EXIT_BYPASS_MARK_MASK != 0 {
+            return Err(TunError::Other(format!(
+                "无效的旁路套接字标记 0x{:x}：必须非零且只能使用 0x{:x} 这一位",
+                opts.bypass_mark, LINUX_EXIT_BYPASS_MARK_MASK
+            )));
+        }
+        // Remove anything a previous (possibly crashed) run left in our priority range so stale
+        // rules can never outlive the option set they were built for.
+        sweep_stale_linux_exit_rules();
 
         // Disable strict reverse-path filtering on the TUN interface when privileged so `smoltcp`
         // replies are never dropped as martians. Linux computes `max(all/rp_filter, <if>/rp_filter)`,
@@ -1507,7 +1916,8 @@ impl LinuxExitRoutingGuard {
         // user-app IPv6 connections fast-fail cleanly onto IPv4 instead of leaking past `astmora0`.
         let mut ipv6_installed: Vec<NetlinkRuleSpec> = Vec::new();
         let mut ipv6_route_installed = false;
-        let v6_specs = build_linux_exit_ipv6_rule_specs(opts, is_root);
+        let v6_specs =
+            build_linux_exit_ipv6_rule_specs(opts, is_root, host_has_ipv4_default_route());
         if !v6_specs.is_empty() {
             let v6_disable_path =
                 format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", if_name.trim());
@@ -1644,9 +2054,12 @@ pub fn configure_linux_tun(
             let mtu_str = mtu.to_string();
             let cidr = format!("{vip}/{prefix_len}");
             let overlay_str = overlay.to_string();
-            let _ = std::process::Command::new(ip_bin)
-                .args(["-4", "addr", "flush", "dev", if_name, "scope", "global"])
-                .output();
+            // NO `addr flush` here: flushing the global scope also drops the connected route
+            // 10.123.45.0/24 from the main table, so a failure of any later command would leave
+            // the interface address-less with no mesh route at all (every mesh packet black-holed)
+            // — and even on success there is a window without the mesh route, which breaks the
+            // very live sessions the persistent-TUN work is meant to protect. `addr replace` is
+            // idempotent and keeps the address (and its route) in place.
             run(&["link", "set", "dev", if_name, "mtu", &mtu_str, "up"])?;
             run(&["addr", "replace", &cidr, "dev", if_name])?;
             run(&["route", "replace", &overlay_str, "dev", if_name])?;
@@ -2570,6 +2983,25 @@ impl Drop for WindowsExitRoutingGuard {
     }
 }
 
+/// Async wrapper around [`open_system_tun`].
+///
+/// Opening the interface is blocking by nature — ioctl, the `ip` CLI fallback and the EBUSY
+/// retry sleep all block — so it must not run on a tokio worker thread. The whole sequence runs
+/// on the blocking pool instead, which keeps the async runtime responsive while the TUN is
+/// (re-)attached.
+#[cfg(feature = "endpoint")]
+pub async fn open_system_tun_async(
+    if_name: &str,
+    vip: Ipv4Addr,
+    prefix_len: u8,
+    mtu: u16,
+) -> Result<Arc<dyn TunDevice>, TunError> {
+    let if_name = if_name.to_owned();
+    tokio::task::spawn_blocking(move || open_system_tun(&if_name, vip, prefix_len, mtu))
+        .await
+        .map_err(|err| TunError::Other(format!("TUN open task failed: {err}")))?
+}
+
 /// Opens and configures the native OS TUN interface (`astmora0` / `100.88.0.x/16`) on Linux or Windows.
 pub fn open_system_tun(
     if_name: &str,
@@ -2641,7 +3073,121 @@ impl Default for TunCounters {
 struct PeerLinkSlot {
     conn: Mutex<Option<PeerLiveConn>>,
     tx_queue: mpsc::Sender<Vec<u8>>,
-    last_dial_fail: Mutex<Option<Instant>>,
+    /// The instant before which no dial to this peer may be attempted (exponential backoff).
+    next_dial_at: Mutex<Option<Instant>>,
+    /// Consecutive dial failures for this peer, used to grow the exponential backoff.
+    dial_failures: Mutex<u32>,
+    /// Signals the per-peer TX worker to exit when the peer is evicted from the routing table.
+    evict_tx: watch::Sender<bool>,
+}
+
+/// State of the shared Hub dial circuit breaker.
+///
+/// A peer dial needs the Hub to resolve the peer's addresses, so one Hub outage makes every
+/// peer's dial fail at the same time. Without a shared breaker each peer retries on its own
+/// timer, which turns a Hub outage into a request storm (`N` peers / `cooldown` per second).
+#[derive(Debug, Default, PartialEq, Eq)]
+enum HubDialBreakerState {
+    /// No failure seen: every peer may dial in parallel (normal, healthy path).
+    #[default]
+    Closed,
+    /// A dial failed: no peer may dial before `until`.
+    Open { until: Instant },
+    /// Exactly one peer is probing the Hub; no other peer may dial until the probe resolves.
+    Probing { started: Instant },
+}
+
+/// Shared circuit breaker for Hub-dependent peer dials.
+#[derive(Debug, Default)]
+struct HubDialBreaker {
+    state: HubDialBreakerState,
+}
+
+impl HubDialBreaker {
+    /// Reserves the right to perform a Hub-dependent dial.
+    ///
+    /// Returns `true` when the caller may dial. In the healthy state (`Closed`) every peer may
+    /// dial in parallel; after a failure the breaker opens and only a single probe is allowed
+    /// once the pause expired, so a Hub outage costs one request per `HUB_DIAL_PAUSE` instead
+    /// of one per peer.
+    fn try_start_dial(&mut self, now: Instant) -> bool {
+        match self.state {
+            HubDialBreakerState::Closed => true,
+            HubDialBreakerState::Open { until } => {
+                if now < until {
+                    return false;
+                }
+                self.state = HubDialBreakerState::Probing { started: now };
+                true
+            }
+            HubDialBreakerState::Probing { started } => {
+                if now.saturating_duration_since(started) < HUB_DIAL_PROBE_TIMEOUT {
+                    return false;
+                }
+                // The probe never reported back (dead task): take the slot over.
+                self.state = HubDialBreakerState::Probing { started: now };
+                true
+            }
+        }
+    }
+
+    /// A dial succeeded: the Hub is reachable, so the breaker closes again.
+    fn on_success(&mut self) {
+        self.state = HubDialBreakerState::Closed;
+    }
+
+    /// A dial failed: open the breaker for `HUB_DIAL_PAUSE`.
+    fn on_failure(&mut self, now: Instant) {
+        self.state = HubDialBreakerState::Open {
+            until: now + HUB_DIAL_PAUSE,
+        };
+    }
+}
+
+/// Exponential backoff for a peer whose dial just failed: `BASE * 2^(failures - 1)`, capped at
+/// `PEER_DIAL_BACKOFF_MAX`.
+fn peer_dial_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    PEER_DIAL_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(PEER_DIAL_BACKOFF_MAX)
+}
+
+/// Spreads retries of peers that failed together over time, so they do not retry in lockstep.
+fn jitter_backoff(base: Duration, salt: u64) -> Duration {
+    let mut x = salt ^ jitter_nonce();
+    // SplitMix64 finalizer.
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    // 70% .. 130% of the nominal backoff.
+    let pct = 70u64 + (x % 61);
+    base.mul_f64(pct as f64 / 100.0)
+}
+
+/// Cheap, dependency-free entropy for the jitter: wall-clock nanoseconds mixed with a
+/// per-process counter, so two peers failing in the same millisecond still differ.
+fn jitter_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Stable per-peer salt for the backoff jitter.
+fn peer_jitter_salt(peer_id: &EndpointId) -> u64 {
+    let bytes = peer_id.as_bytes();
+    let mut acc = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        acc ^= u64::from(*b);
+        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    acc
 }
 
 struct PeerLiveConn {
@@ -2659,6 +3205,9 @@ struct RouterShared {
     peers: Mutex<HashMap<EndpointId, Arc<PeerLinkSlot>>>,
     counters: TunCounters,
     stop_tx: watch::Sender<bool>,
+    last_error: std::sync::Mutex<Option<String>>,
+    /// Shared circuit breaker for Hub-dependent peer dials.
+    hub_dial_breaker: Mutex<HubDialBreaker>,
 }
 
 /// Handle to a running `MeshTunRouter`. Dropping or calling `shutdown()` tears down the TUN interface.
@@ -2691,6 +3240,8 @@ impl MeshTunRouter {
             peers: Mutex::new(HashMap::new()),
             counters: TunCounters::default(),
             stop_tx,
+            last_error: std::sync::Mutex::new(None),
+            hub_dial_breaker: Mutex::new(HubDialBreaker::default()),
         });
 
         // Register inbound `ALPN_TUN` connection handler on `MeshNode`.
@@ -2726,7 +3277,7 @@ impl MeshTunRouter {
         }
     }
 
-    /// Convenience helper: opens native OS TUN (`astmora0` / `<self_ip>/16`, MTU 1380) and starts routing.
+    /// Convenience helper: opens native OS TUN (`astmora0` / `<self_ip>/24`, MTU 1380) and starts routing.
     pub fn start_system(
         node: Arc<MeshNode>,
         self_ip: Ipv4Addr,
@@ -2739,6 +3290,26 @@ impl MeshTunRouter {
             ASTMORA_MESH_TUN_PREFIX_LEN,
             ASTMORA_MESH_TUN_MTU,
         )?;
+        Ok(Self::start(node, tun, self_ip, if_name))
+    }
+
+    /// Async variant of [`MeshTunRouter::start_system`].
+    ///
+    /// The TUN open (ioctl + `ip` CLI + EBUSY retry) is blocking, so it runs on the blocking
+    /// pool instead of on a tokio worker thread.
+    pub async fn start_system_async(
+        node: Arc<MeshNode>,
+        self_ip: Ipv4Addr,
+        interface_name: impl Into<String>,
+    ) -> Result<MeshTunHandle, TunError> {
+        let if_name = interface_name.into();
+        let tun = open_system_tun_async(
+            &if_name,
+            self_ip,
+            ASTMORA_MESH_TUN_PREFIX_LEN,
+            ASTMORA_MESH_TUN_MTU,
+        )
+        .await?;
         Ok(Self::start(node, tun, self_ip, if_name))
     }
 
@@ -2814,6 +3385,8 @@ impl MeshTunHandle {
                 .collect()
         };
         for slot in removed {
+            // Stop the per-peer TX worker; otherwise it idles forever holding `Arc<RouterShared>`.
+            let _ = slot.evict_tx.send(true);
             if let Some(live) = slot.conn.lock().await.take() {
                 live.conn.close(403u32.into(), b"peer removed from tun table");
             }
@@ -2841,7 +3414,12 @@ impl MeshTunHandle {
             rx_packets: self.shared.counters.rx_packets.load(Ordering::Relaxed),
             tx_bytes: self.shared.counters.tx_bytes.load(Ordering::Relaxed),
             rx_bytes: self.shared.counters.rx_bytes.load(Ordering::Relaxed),
-            last_error: None,
+            last_error: self
+                .shared
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -2922,6 +3500,52 @@ fn parse_ipv4_endpoints(pkt: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     Some((src, dst))
 }
 
+/// ICMP Destination Unreachable (type 3, code 1: host unreachable) quoting the original IPv4
+/// header + the first 8 bytes of its payload, so a connection to an unassigned mesh IP fails fast
+/// instead of hanging until the client's own SYN timeout.
+fn build_ipv4_icmp_host_unreachable(src: Ipv4Addr, dst: Ipv4Addr, orig: &[u8]) -> Vec<u8> {
+    let quote_len = orig.len().min(28);
+    let total_len = (20 + 8 + quote_len) as u16;
+    let mut pkt = vec![0u8; total_len as usize];
+    pkt[0] = 0x45; // IPv4, IHL = 5
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 1; // ICMP
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+
+    let mut sum: u32 = pkt[..20]
+        .chunks_exact(2)
+        .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+        .sum();
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let hdr_cksum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&hdr_cksum.to_be_bytes());
+
+    pkt[20] = 3; // Destination Unreachable
+    pkt[21] = 1; // Host Unreachable
+    pkt[28..].copy_from_slice(&orig[..quote_len]);
+
+    let mut sum: u32 = 0;
+    let body = &pkt[20..];
+    let mut i = 0;
+    while i + 1 < body.len() {
+        sum += u32::from(u16::from_be_bytes([body[i], body[i + 1]]));
+        i += 2;
+    }
+    if i < body.len() {
+        sum += u32::from(body[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let icmp_cksum = !(sum as u16);
+    pkt[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
+    pkt
+}
+
 async fn get_or_spawn_peer_slot(
     shared: &Arc<RouterShared>,
     peer_id: EndpointId,
@@ -2931,10 +3555,13 @@ async fn get_or_spawn_peer_slot(
         return slot.clone();
     }
     let (tx_queue, rx_queue) = mpsc::channel(PEER_TX_QUEUE_DEPTH);
+    let (evict_tx, evict_rx) = watch::channel(false);
     let slot = Arc::new(PeerLinkSlot {
         conn: Mutex::new(None),
         tx_queue,
-        last_dial_fail: Mutex::new(None),
+        next_dial_at: Mutex::new(None),
+        dial_failures: Mutex::new(0),
+        evict_tx,
     });
     peers.insert(peer_id, slot.clone());
     drop(peers);
@@ -2943,7 +3570,7 @@ async fn get_or_spawn_peer_slot(
     let slot_c = slot.clone();
     let stop_rx = shared.stop_tx.subscribe();
     tokio::spawn(async move {
-        run_peer_tx_worker(shared_c, peer_id, slot_c, rx_queue, stop_rx).await;
+        run_peer_tx_worker(shared_c, peer_id, slot_c, rx_queue, stop_rx, evict_rx).await;
     });
     slot
 }
@@ -2975,7 +3602,8 @@ fn spawn_connection_readers(
     remote_peer: EndpointId,
     conn: Connection,
 ) {
-    // 1. QUIC unreliable datagram reader (fast path for <= ~1150B packets).
+    // 1. QUIC unreliable datagram reader (fast path for every packet that fits into one
+    //    datagram; on a direct path the MTU discovery raises the budget to the full TUN MTU).
     let shared_dg = shared.clone();
     let conn_dg = conn.clone();
     let mut stop_dg = shared.stop_tx.subscribe();
@@ -3002,7 +3630,9 @@ fn spawn_connection_readers(
         }
     });
 
-    // 2. QUIC uni-stream framed reader (fallback for > max_datagram_size packets, e.g. full 1380B TCP segments).
+    // 2. QUIC uni-stream framed reader (fallback for packets above `max_datagram_size`, e.g. a
+    //    full 1380B TCP segment before the path MTU discovery has converged, or on a relay path
+    //    whose MTU is fixed).
     let shared_uni = shared.clone();
     let mut stop_uni = shared.stop_tx.subscribe();
     tokio::spawn(async move {
@@ -3115,6 +3745,14 @@ async fn run_tun_outbound_loop(shared: Arc<RouterShared>, mut stop_rx: watch::Re
                     Err(TunError::Closed) => break,
                     Err(err) => {
                         warn!(%err, "TUN read_packet failed; exiting outbound router loop");
+                        // Report the failure: without this the handle keeps answering `running: true`
+                        // with no reader on the device, so the UI shows a healthy TUN while every
+                        // packet is dropped.
+                        *shared
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(format!("TUN read failed: {err}"));
+                        let _ = shared.stop_tx.send(true);
                         break;
                     }
                 }
@@ -3133,6 +3771,13 @@ async fn run_tun_outbound_loop(shared: Arc<RouterShared>, mut stop_rx: watch::Re
             routes.ip_to_peer.get(&dst_ip).copied()
         };
         let Some(peer_id) = target_peer else {
+            // Unassigned mesh IP: answer ICMP Host Unreachable so the connection fails fast instead
+            // of hanging until the client's own SYN timeout. (Multicast / broadcast / self-addressed
+            // packets were already filtered above.)
+            let icmp = build_ipv4_icmp_host_unreachable(shared.self_ip, src_ip, pkt);
+            if let Err(err) = shared.tun.write_packet(&icmp).await {
+                debug!(%err, "failed to write ICMP host unreachable to TUN");
+            }
             continue;
         };
         let slot = get_or_spawn_peer_slot(&shared, peer_id).await;
@@ -3142,17 +3787,46 @@ async fn run_tun_outbound_loop(shared: Arc<RouterShared>, mut stop_rx: watch::Re
     }
 }
 
+/// Records a failed peer dial: grows the per-peer backoff and opens the shared Hub breaker.
+async fn note_peer_dial_failure(
+    shared: &Arc<RouterShared>,
+    slot: &Arc<PeerLinkSlot>,
+    peer_id: EndpointId,
+) {
+    let failures = {
+        let mut guard = slot.dial_failures.lock().await;
+        *guard = guard.saturating_add(1);
+        *guard
+    };
+    let backoff = jitter_backoff(peer_dial_backoff(failures), peer_jitter_salt(&peer_id));
+    *slot.next_dial_at.lock().await = Some(Instant::now() + backoff);
+    shared.hub_dial_breaker.lock().await.on_failure(Instant::now());
+    debug!(
+        %peer_id,
+        failures,
+        backoff_ms = backoff.as_millis() as u64,
+        "peer dial failed; backing off"
+    );
+}
+
 async fn run_peer_tx_worker(
     shared: Arc<RouterShared>,
     peer_id: EndpointId,
     slot: Arc<PeerLinkSlot>,
     mut rx_queue: mpsc::Receiver<Vec<u8>>,
     mut stop_rx: watch::Receiver<bool>,
+    mut evict_rx: watch::Receiver<bool>,
 ) {
     loop {
         let pkt = tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            changed = evict_rx.changed() => {
+                if changed.is_err() || *evict_rx.borrow() {
                     break;
                 }
                 continue;
@@ -3180,10 +3854,12 @@ async fn run_peer_tx_worker(
             }
         };
         if needs_dial {
+            // 1. Per-peer exponential backoff: the longer the dial keeps failing, the longer
+            //    this peer waits before it tries again.
             {
-                let last_fail = slot.last_dial_fail.lock().await;
-                if let Some(ts) = *last_fail {
-                    if ts.elapsed() < PEER_DIAL_COOLDOWN {
+                let next_at = slot.next_dial_at.lock().await;
+                if let Some(at) = *next_at {
+                    if Instant::now() < at {
                         continue;
                     }
                 }
@@ -3191,7 +3867,17 @@ async fn run_peer_tx_worker(
             let Some(node) = shared.node.upgrade() else {
                 break;
             };
-            match tokio::time::timeout(Duration::from_secs(5), node.connect_tun(peer_id)).await {
+            // 2. Shared Hub breaker: after one dial failed the Hub is considered suspect, so
+            //    only a single peer probes it per `HUB_DIAL_PAUSE` instead of every peer
+            //    hammering the Hub on its own timer.
+            let now = Instant::now();
+            {
+                let mut breaker = shared.hub_dial_breaker.lock().await;
+                if !breaker.try_start_dial(now) {
+                    continue;
+                }
+            }
+            match tokio::time::timeout(PEER_DIAL_TIMEOUT, node.connect_tun(peer_id)).await {
                 Ok(Ok(conn)) => {
                     {
                         let mut guard = slot.conn.lock().await;
@@ -3200,72 +3886,102 @@ async fn run_peer_tx_worker(
                             uni_send: None,
                         });
                     }
-                    *slot.last_dial_fail.lock().await = None;
+                    *slot.dial_failures.lock().await = 0;
+                    *slot.next_dial_at.lock().await = None;
+                    shared.hub_dial_breaker.lock().await.on_success();
                     spawn_connection_readers(shared.clone(), peer_id, conn);
                 }
                 Ok(Err(err)) => {
                     debug!(%peer_id, %err, "ALPN_TUN connect failed");
-                    *slot.last_dial_fail.lock().await = Some(Instant::now());
+                    note_peer_dial_failure(&shared, &slot, peer_id).await;
                     continue;
                 }
                 Err(_) => {
                     debug!(%peer_id, "ALPN_TUN connect timed out");
-                    *slot.last_dial_fail.lock().await = Some(Instant::now());
+                    note_peer_dial_failure(&shared, &slot, peer_id).await;
                     continue;
                 }
             }
         }
 
         // Send via QUIC datagram if it fits within `max_datagram_size()`, otherwise framed uni-stream.
-        let send_ok = {
+        // The slot mutex is NEVER held across an await: `shutdown()` and `update_peers()` take the
+        // same lock, and a stalled peer (QUIC flow control) would otherwise pin the TUN fd forever.
+        enum SendPlan {
+            Done(bool),
+            Uni(Connection, Option<SendStream>),
+            NoConn,
+        }
+        let plan = {
             let mut guard = slot.conn.lock().await;
-            if let Some(live) = guard.as_mut() {
-                let can_dgram = live
-                    .conn
-                    .max_datagram_size()
-                    .is_some_and(|max_sz| pkt.len() <= max_sz);
-                let sent_dgram = if can_dgram {
-                    live.conn.send_datagram(Bytes::copy_from_slice(&pkt)).is_ok()
-                } else {
-                    false
+            match guard.as_mut() {
+                Some(live) if live.conn.close_reason().is_none() => {
+                    let can_dgram = live
+                        .conn
+                        .max_datagram_size()
+                        .is_some_and(|max_sz| pkt.len() <= max_sz);
+                    if can_dgram {
+                        SendPlan::Done(
+                            live.conn
+                                .send_datagram(Bytes::copy_from_slice(&pkt))
+                                .is_ok(),
+                        )
+                    } else {
+                        // Take the persistent uni-stream out; it is put back after the write.
+                        SendPlan::Uni(live.conn.clone(), live.uni_send.take())
+                    }
+                }
+                _ => {
+                    *guard = None;
+                    SendPlan::NoConn
+                }
+            }
+        };
+        let send_ok = match plan {
+            SendPlan::Done(ok) => ok,
+            SendPlan::NoConn => false,
+            SendPlan::Uni(conn, existing) => {
+                let mut stream = match existing {
+                    Some(s) => Some(s),
+                    None => match tokio::time::timeout(PEER_UNI_TIMEOUT, conn.open_uni()).await {
+                        Ok(Ok(s)) => Some(s),
+                        Ok(Err(err)) => {
+                            debug!(%peer_id, %err, "ALPN_TUN open_uni failed");
+                            None
+                        }
+                        Err(_) => {
+                            debug!(%peer_id, "ALPN_TUN open_uni timed out");
+                            None
+                        }
+                    },
                 };
-                if sent_dgram {
-                    true
-                } else {
-                    // Fallback to persistent length-prefixed uni-stream `[u16 BE len][pkt]`.
-                    if live.uni_send.is_none() {
-                        match live.conn.open_uni().await {
-                            Ok(s) => live.uni_send = Some(s),
-                            Err(err) => {
-                                debug!(%peer_id, %err, "ALPN_TUN open_uni failed");
+                let mut ok = false;
+                if let Some(s) = stream.as_mut() {
+                    let mut framed = Vec::with_capacity(2 + pkt.len());
+                    framed.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&pkt);
+                    ok = tokio::time::timeout(PEER_UNI_TIMEOUT, s.write_all(&framed))
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                }
+                // Put the stream back only if this is still the same live connection.
+                let mut guard = slot.conn.lock().await;
+                match guard.as_mut() {
+                    Some(live) if live.conn.stable_id() == conn.stable_id() => {
+                        if ok {
+                            live.uni_send = stream;
+                        } else {
+                            live.uni_send = None;
+                            if live.conn.close_reason().is_some() {
                                 *guard = None;
                             }
                         }
                     }
-                    if let Some(live) = guard.as_mut() {
-                        if let Some(stream) = live.uni_send.as_mut() {
-                            let mut framed = Vec::with_capacity(2 + pkt.len());
-                            framed.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
-                            framed.extend_from_slice(&pkt);
-                            let res = stream.write_all(&framed).await;
-                            if res.is_ok() {
-                                true
-                            } else {
-                                live.uni_send = None;
-                                if live.conn.close_reason().is_some() {
-                                    *guard = None;
-                                }
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+                    _ => {
+                        // Connection was replaced or removed while we were writing; drop the stream.
                     }
                 }
-            } else {
-                false
+                ok
             }
         };
 
@@ -3283,6 +3999,118 @@ async fn run_peer_tx_worker(
 mod tests {
     use super::*;
 
+    /// Installs one rule through the production path.
+    #[cfg(target_os = "linux")]
+    fn install_rule(spec: &NetlinkRuleSpec) -> bool {
+        netlink_send_raw(&spec.to_msg(true), true).is_ok()
+    }
+
+    /// Current policy rules, rendered like `ip rule show`.
+    #[cfg(target_os = "linux")]
+    fn ip_rule_show() -> String {
+        std::process::Command::new("ip")
+            .arg("rule")
+            .arg("show")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .unwrap_or_default()
+    }
+
+    /// The stale-rule sweep must remove exactly the rules Astmora installs and leave every
+    /// other host rule alone.
+    ///
+    /// Needs `CAP_NET_ADMIN`; run it inside a throw-away namespace:
+    /// `unshare -Urn cargo test --lib -- --ignored sweep_removes_only_astmora_rules`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN; run under `unshare -Urn`"]
+    fn sweep_removes_only_astmora_rules() {
+        const FRA_PRIORITY: u16 = 6;
+        const FRA_GOTO: u16 = 4;
+        const FRA_FWMARK: u16 = 10;
+        const FRA_FWMASK: u16 = 16;
+        const FR_ACT_TO_TBL: u8 = 1;
+        const FR_ACT_GOTO: u8 = 2;
+        const RT_TABLE_MAIN: u8 = 254;
+
+        fn prio(p: u32) -> Vec<u8> {
+            let mut a = Vec::with_capacity(8);
+            nl_append_rta(&mut a, FRA_PRIORITY, &p.to_ne_bytes());
+            a
+        }
+
+        // 1. A rule that steers traffic into the exit route table.
+        let table_attrs = prio(5100);
+        assert!(install_rule(&NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
+            dst_len: 0,
+            table: LINUX_EXIT_ROUTE_TABLE,
+            action: FR_ACT_TO_TBL,
+            attrs: table_attrs.clone(),
+        }));
+        // 2. A rule that jumps to our anchor priority.
+        let mut goto_attrs = prio(5150);
+        nl_append_rta(&mut goto_attrs, FRA_GOTO, &LINUX_EXIT_ANCHOR_PRIO.to_ne_bytes());
+        assert!(install_rule(&NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
+            dst_len: 0,
+            table: 0,
+            action: FR_ACT_GOTO,
+            attrs: goto_attrs.clone(),
+        }));
+        // 3. The anchor itself.
+        let mut anchor_attrs = prio(LINUX_EXIT_ANCHOR_PRIO);
+        nl_append_rta(
+            &mut anchor_attrs,
+            FRA_FWMARK,
+            &LINUX_EXIT_ANCHOR_MARK.to_ne_bytes(),
+        );
+        nl_append_rta(&mut anchor_attrs, FRA_FWMASK, &u32::MAX.to_ne_bytes());
+        assert!(install_rule(&NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
+            dst_len: 0,
+            table: RT_TABLE_MAIN,
+            action: FR_ACT_TO_TBL,
+            attrs: anchor_attrs.clone(),
+        }));
+        // 4. A host rule that merely sits in our priority range: it must survive.
+        let host_attrs = prio(5160);
+        assert!(install_rule(&NetlinkRuleSpec {
+            family: libc::AF_INET as u8,
+            dst_len: 0,
+            table: 100,
+            action: FR_ACT_TO_TBL,
+            attrs: host_attrs.clone(),
+        }));
+
+        let before = ip_rule_show();
+        assert!(
+            before.contains("5100:") && before.contains("5150:") && before.contains("5160:"),
+            "setup failed, rules:\n{before}"
+        );
+
+        sweep_stale_linux_exit_rules();
+
+        let after = ip_rule_show();
+        assert!(
+            !after.contains("5100:"),
+            "the table-200 rule must be gone:\n{after}"
+        );
+        assert!(
+            !after.contains("5150:"),
+            "the goto rule must be gone:\n{after}"
+        );
+        assert!(
+            !after.contains(&format!("{}:", LINUX_EXIT_ANCHOR_PRIO)),
+            "the anchor must be gone:\n{after}"
+        );
+        assert!(
+            after.contains("5160:"),
+            "the host's own rule must survive the sweep:\n{after}"
+        );
+    }
+
     fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
         let total_len = (20 + payload.len()) as u16;
         let mut pkt = vec![0u8; total_len as usize];
@@ -3294,6 +4122,32 @@ mod tests {
         pkt[16..20].copy_from_slice(&dst.octets());
         pkt[20..].copy_from_slice(payload);
         pkt
+    }
+
+    #[test]
+    fn icmp_host_unreachable_quotes_original_and_has_valid_checksums() {
+        let src: Ipv4Addr = "10.123.45.1".parse().unwrap();
+        let dst: Ipv4Addr = "10.123.45.9".parse().unwrap();
+        let orig = build_ipv4_packet(src, dst, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let icmp = build_ipv4_icmp_host_unreachable(src, dst, &orig);
+        assert_eq!(icmp[0] >> 4, 4);
+        assert_eq!(icmp[9], 1); // ICMP
+        assert_eq!(icmp[20], 3); // Destination Unreachable
+        assert_eq!(icmp[21], 1); // Host Unreachable
+        assert_eq!(&icmp[12..16], &src.octets());
+        assert_eq!(&icmp[16..20], &dst.octets());
+        assert_eq!(&icmp[28..], &orig[..28]);
+
+        for range in [&icmp[..20], &icmp[20..]] {
+            let mut sum: u32 = range
+                .chunks_exact(2)
+                .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+                .sum();
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            assert_eq!(sum, 0xFFFF, "checksum must verify");
+        }
     }
 
     #[test]
@@ -3459,6 +4313,59 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn rule_priority(spec: &NetlinkRuleSpec) -> u32 {
+        let mut pos = 0usize;
+        while pos + 4 <= spec.attrs.len() {
+            let rta_len = u16::from_ne_bytes([spec.attrs[pos], spec.attrs[pos + 1]]) as usize;
+            let rta_type = u16::from_ne_bytes([spec.attrs[pos + 2], spec.attrs[pos + 3]]);
+            if rta_len < 4 || pos + rta_len > spec.attrs.len() {
+                break;
+            }
+            if rta_type == 6 && rta_len >= 8 {
+                return u32::from_ne_bytes([
+                    spec.attrs[pos + 4],
+                    spec.attrs[pos + 5],
+                    spec.attrs[pos + 6],
+                    spec.attrs[pos + 7],
+                ]);
+            }
+            pos += (rta_len + 3) & !3;
+        }
+        panic!("rule has no FRA_PRIORITY attribute");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_capture_rule_is_evaluated_after_lan_bypass_cidrs() {
+        let opts = LinuxExitRoutingOptions {
+            local_bypass_cidrs: vec!["192.168.31.0/24".parse::<crate::bypass::Ipv4Cidr>().unwrap()],
+            bypass_lan: true,
+            bypass_mark: LINUX_EXIT_BYPASS_SOCKET_MARK,
+            ..Default::default()
+        };
+        let specs = build_linux_exit_rule_specs_with_options(&opts, false);
+        let dns = specs
+            .iter()
+            .find(|s| {
+                s.table == LINUX_EXIT_ROUTE_TABLE
+                    && s.dst_len == 0
+                    && rule_priority(s) == LINUX_EXIT_RULE_DNS_UDP_PRIO
+            })
+            .expect("DNS capture rule present");
+        let highest_bypass = specs
+            .iter()
+            .filter(|s| s.action == 2)
+            .map(rule_priority)
+            .max()
+            .unwrap();
+        assert!(
+            rule_priority(dns) > highest_bypass,
+            "DNS capture must be evaluated after every bypass rule so LAN resolvers stay direct"
+        );
+        assert!(rule_priority(dns) < LINUX_EXIT_RULE_CATCH_ALL_PRIO);
+    }
+
     #[test]
     fn android_chroot_detection_handles_missing_build_prop_and_env() {
         assert!(!detect_is_android_from_signals(
@@ -3494,8 +4401,17 @@ mod tests {
             is_android: true,
             ..Default::default()
         };
-        assert!(build_linux_exit_ipv6_rule_specs(&opts, false).is_empty());
-        let specs = build_linux_exit_ipv6_rule_specs(&opts, true);
+        // Non-root on an IPv6-only host (no IPv4 default route): nothing, or the host would lose
+        // the Hub and every connection.
+        assert!(build_linux_exit_ipv6_rule_specs(&opts, false, false).is_empty());
+        // Non-root with IPv4 connectivity: fast-fail catch-all without DNS capture and without a
+        // UID range (there is no UID isolation in non-root mode).
+        let non_root = build_linux_exit_ipv6_rule_specs(&opts, false, true);
+        assert!(non_root
+            .iter()
+            .all(|s| s.table != LINUX_EXIT_ROUTE_TABLE));
+        assert_eq!(non_root.last().unwrap().action, 6); // FR_ACT_UNREACHABLE
+        let specs = build_linux_exit_ipv6_rule_specs(&opts, true, true);
         // anchor + bypass_mark + UDP/53 + fe80::/10 + ff00::/8 + unreachable uidrange
         assert_eq!(specs.len(), 6);
         assert_eq!(specs[0].family, libc::AF_INET6 as u8);
@@ -3506,5 +4422,80 @@ mod tests {
             assert_eq!(msg.len() % 4, 0);
             assert_eq!(msg[16], libc::AF_INET6 as u8);
         }
+    }
+
+    #[test]
+    fn peer_dial_backoff_grows_exponentially_and_is_capped() {
+        assert_eq!(peer_dial_backoff(0), PEER_DIAL_BACKOFF_BASE);
+        assert_eq!(peer_dial_backoff(1), PEER_DIAL_BACKOFF_BASE);
+        assert_eq!(peer_dial_backoff(2), PEER_DIAL_BACKOFF_BASE * 2);
+        assert_eq!(peer_dial_backoff(3), PEER_DIAL_BACKOFF_BASE * 4);
+        assert_eq!(peer_dial_backoff(4), PEER_DIAL_BACKOFF_BASE * 8);
+        assert_eq!(peer_dial_backoff(5), PEER_DIAL_BACKOFF_BASE * 16);
+        // Capped, and never panics on absurd failure counts.
+        assert_eq!(peer_dial_backoff(6), PEER_DIAL_BACKOFF_MAX);
+        assert_eq!(peer_dial_backoff(7), PEER_DIAL_BACKOFF_MAX);
+        assert_eq!(peer_dial_backoff(64), PEER_DIAL_BACKOFF_MAX);
+        assert_eq!(peer_dial_backoff(u32::MAX), PEER_DIAL_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_bounds_and_spreads_retries() {
+        let base = PEER_DIAL_BACKOFF_BASE;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..64u64 {
+            let d = jitter_backoff(base, i);
+            assert!(
+                d >= base.mul_f64(0.70) && d <= base.mul_f64(1.30),
+                "jitter out of bounds: {d:?}"
+            );
+            seen.insert(d.as_millis());
+        }
+        // Different peers must not all get the same delay, otherwise they retry in lockstep.
+        assert!(
+            seen.len() > 32,
+            "jitter is not spreading peers: {} distinct values",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn hub_dial_breaker_limits_parallel_probes_after_a_failure() {
+        let now = Instant::now();
+        let mut breaker = HubDialBreaker::default();
+
+        // Healthy path: every peer may dial in parallel.
+        assert!(breaker.try_start_dial(now));
+        assert!(breaker.try_start_dial(now));
+
+        // One dial failed -> the breaker opens and blocks everyone.
+        breaker.on_failure(now);
+        assert!(!breaker.try_start_dial(now));
+        assert!(!breaker.try_start_dial(now + HUB_DIAL_PAUSE / 2));
+
+        // After the pause exactly ONE peer may probe the Hub again.
+        let after = now + HUB_DIAL_PAUSE;
+        assert!(breaker.try_start_dial(after));
+        assert!(
+            !breaker.try_start_dial(after),
+            "only one probe may run while the breaker is open"
+        );
+
+        // A successful probe closes the breaker: parallel dials are allowed again.
+        breaker.on_success();
+        assert!(breaker.try_start_dial(after));
+        assert!(breaker.try_start_dial(after));
+    }
+
+    #[test]
+    fn hub_dial_breaker_reclaims_a_dead_probe_slot() {
+        let now = Instant::now();
+        let mut breaker = HubDialBreaker::default();
+        breaker.on_failure(now);
+        let after = now + HUB_DIAL_PAUSE;
+        assert!(breaker.try_start_dial(after));
+        // The probe never reported back: after the probe timeout another peer may take over.
+        assert!(!breaker.try_start_dial(after + HUB_DIAL_PROBE_TIMEOUT / 2));
+        assert!(breaker.try_start_dial(after + HUB_DIAL_PROBE_TIMEOUT));
     }
 }
