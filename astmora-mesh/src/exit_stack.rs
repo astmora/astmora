@@ -27,9 +27,9 @@ use std::{
 
 use crate::{
     await_forward_response, bypass::domain_matches_suffix, is_force_exit_domain, memory_tun_pair,
-    open_forward_stream_pipelined, proto::is_astmora_mesh_ip, EndpointId, ExitProxyRouter,
-    ForwardPurpose, MeshNode, MeshTunHandle, MeshTunRouter, TrafficCounters, TunDevice, TunError,
-    TunStatusSnapshot, ASTMORA_MESH_TUN_MTU,
+    open_forward_stream_pipelined, proto::is_astmora_mesh_ip, EndpointId, ExitBypassPolicy,
+    ExitProxyRouter, ForwardPurpose, MeshNode, MeshTunHandle, MeshTunRouter, TrafficCounters,
+    TunDevice, TunError, TunStatusSnapshot, ASTMORA_MESH_TUN_MTU,
 };
 #[cfg(unix)]
 use crate::FdTunDevice;
@@ -55,7 +55,23 @@ const TCP_SOCK_RX_BUF_SIZE: usize = 131072;
 const TCP_SOCK_TX_BUF_SIZE: usize = 262144;
 const TCP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_CONCURRENT_DNS_TASKS: usize = 64;
+/// Concurrent DNS-over-exit queries. Capped separately from the overall DNS permits so a dead or
+/// slow exit node can never starve domestic (`223.5.5.5`) resolution.
+const MAX_CONCURRENT_EXIT_DNS_TASKS: usize = 24;
+/// Outer deadline for one whole DNS query. Without it a single unreachable exit pins a permit for
+/// up to ~40 s (2 servers x 4 x 5 s stages) and the whole device loses DNS.
+const DNS_QUERY_DEADLINE: Duration = Duration::from_secs(6);
+/// Bounded wait for a DNS permit; on saturation the caller answers SERVFAIL instead of dropping.
+const DNS_PERMIT_WAIT: Duration = Duration::from_millis(250);
 const MAX_CONCURRENT_TCP_FLOWS: usize = 192;
+/// A flow is only evicted to make room for a new one once it has outlived its own idle timeout.
+///
+/// The floor is deliberately the flow's natural lifetime and not something shorter: an SSH
+/// session with no keystrokes, a long-poll or a keep-alive connection is "idle" long before it
+/// is dead, and resetting it would break a session the user is still using. Flows past this
+/// point are reaped by the idle sweeper anyway, so the eviction is only a backstop for the
+/// moment between the table filling up and the next sweep.
+const TCP_FLOW_EVICT_MIN_IDLE: Duration = TCP_FLOW_IDLE_TIMEOUT;
 
 /// Virtual non-routable DNS server IP (RFC 2544 benchmarking block, adjacent to `smoltcp` virtual
 /// gateway `198.18.0.1`) configured on Android `VpnService.Builder.addDnsServer(...)`.
@@ -243,6 +259,7 @@ struct StackShared {
     inflight_dns: Arc<std::sync::Mutex<HashMap<(String, u16), Arc<Notify>>>>,
     peer_ips: Arc<StdRwLock<HashMap<EndpointId, Ipv4Addr>>>,
     dns_sem: Arc<Semaphore>,
+    dns_exit_sem: Arc<Semaphore>,
     bypass_socket_mark: Option<u32>,
     traffic_counters: Option<Arc<TrafficCounters>>,
 }
@@ -357,6 +374,7 @@ pub fn start_exit_stack_with_tun(
         inflight_dns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         peer_ips: Arc::clone(&peer_ips),
         dns_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS)),
+        dns_exit_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_EXIT_DNS_TASKS)),
         bypass_socket_mark: bypass_mark,
         traffic_counters: options.traffic_counters,
     };
@@ -452,23 +470,34 @@ pub fn start_exit_stack_with_tun(
                     let pkt = &buf[..n];
                     let version = pkt[0] >> 4;
                     if version == 6 {
+                        if n < 40 {
+                            continue;
+                        }
+                        let mut src_bytes = [0u8; 16];
+                        let mut dst_bytes = [0u8; 16];
+                        src_bytes.copy_from_slice(&pkt[8..24]);
+                        dst_bytes.copy_from_slice(&pkt[24..40]);
+                        let src_ip6 = Ipv6Addr::from(src_bytes);
+                        let dst_ip6 = Ipv6Addr::from(dst_bytes);
+                        let next_hdr = pkt[6];
                         // Intercept IPv6 UDP/53 DNS queries (e.g. cellular 5G/4G IPv6-only DNS in
                         // Root transparent mode) through our anti-pollution Split-DNS resolver.
-                        if n >= 48 && pkt[6] == 17 {
+                        if next_hdr == 17 && n >= 48 {
                             let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                             let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                             if dst_port == 53 {
-                                let mut src_bytes = [0u8; 16];
-                                let mut dst_bytes = [0u8; 16];
-                                src_bytes.copy_from_slice(&pkt[8..24]);
-                                dst_bytes.copy_from_slice(&pkt[24..40]);
-                                let src_ip6 = Ipv6Addr::from(src_bytes);
-                                let dst_ip6 = Ipv6Addr::from(dst_bytes);
                                 let dns_payload = pkt[48..].to_vec();
                                 let shared_c = shared_rx.clone();
                                 let tx_c = tun_tx_rx.clone();
                                 tokio::spawn(async move {
-                                    let Ok(_permit) = shared_c.dns_sem.try_acquire() else {
+                                    let Some(_permit) = acquire_dns_permit(&shared_c).await else {
+                                        let _ = tx_c.try_send(build_ipv6_udp_packet(
+                                            dst_ip6,
+                                            dst_port,
+                                            src_ip6,
+                                            src_port,
+                                            &build_dns_servfail(&dns_payload),
+                                        ));
                                         return;
                                     };
                                     if let Some(reply_dns) =
@@ -484,7 +513,18 @@ pub fn start_exit_stack_with_tun(
                                         let _ = tx_c.try_send(reply_pkt);
                                     }
                                 });
+                                continue;
                             }
+                        }
+                        // Everything else: IPv6 is not carried through the exit, so fail fast with
+                        // ICMPv6 Destination Unreachable (port) instead of silently dropping. A
+                        // silent drop makes apps hang on a blocked IPv6 path; an immediate
+                        // `ECONNREFUSED` makes them fall back to IPv4 through the exit at once.
+                        // Never answer ICMPv6 itself (NDP / error loops) or multicast.
+                        if next_hdr != 58 && should_fast_fail_ipv6(dst_ip6) {
+                            let reply =
+                                build_ipv6_icmp_port_unreachable(dst_ip6, src_ip6, pkt, safe_mtu as usize);
+                            let _ = tun_tx_rx.try_send(reply);
                         }
                         continue;
                     }
@@ -521,7 +561,14 @@ pub fn start_exit_stack_with_tun(
                             let shared_c = shared_rx.clone();
                             let tx_c = tun_tx_rx.clone();
                             tokio::spawn(async move {
-                                let Ok(_permit) = shared_c.dns_sem.try_acquire() else {
+                                let Some(_permit) = acquire_dns_permit(&shared_c).await else {
+                                    let _ = tx_c.try_send(build_ipv4_udp_packet(
+                                        dst_ip,
+                                        dst_port,
+                                        src_ip,
+                                        src_port,
+                                        &build_dns_servfail(&dns_payload),
+                                    ));
                                     return;
                                 };
                                 if let Some(reply_dns) =
@@ -537,6 +584,13 @@ pub fn start_exit_stack_with_tun(
                                     let _ = tx_c.try_send(reply_pkt);
                                 }
                             });
+                        } else if is_remote_advertised_subnet(&shared_rx, dst_ip) {
+                            // Remote advertised LAN subnets are reachable only through the
+                            // advertising peer, and the forward protocol carries TCP only. Fail fast
+                            // with ICMP Port Unreachable so apps fall back to TCP (routed via Jump)
+                            // instead of being sent to the local gateway as "LAN bypass".
+                            let icmp_pkt = build_icmp_port_unreachable(dst_ip, src_ip, pkt);
+                            let _ = tun_tx_rx.try_send(icmp_pkt);
                         } else if should_bypass_udp(&shared_rx, dst_ip) {
                             let payload = pkt[ihl + 8..].to_vec();
                             let _ = udp_nat_tx.try_send(DirectUdpPacket {
@@ -584,17 +638,45 @@ struct DirectUdpPacket {
 }
 
 fn should_bypass_udp(shared: &StackShared, dst_ip: Ipv4Addr) -> bool {
+    // Multicast / broadcast / unspecified are link-local by definition: they can never be
+    // routed through an Exit Node, and dropping them would break local discovery (mDNS,
+    // SMB, printer discovery) inside the transparent-exit takeover.
     if dst_ip.is_multicast() || dst_ip.is_broadcast() || dst_ip.is_unspecified() {
-        return false;
+        return true;
     }
     let router = shared
         .exit_router
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    if router.exit_peer.is_none() {
-        return true;
-    }
+    // No usable exit must not fail-open foreign UDP onto the physical NIC.
+    // Domestic / LAN bypass still goes direct; everything else is dropped
+    // (UDP/443 additionally gets ICMP port-unreachable so browsers fall back to TCP).
     router.bypass.should_bypass_ipv4(dst_ip)
+}
+
+/// True when `dst_ip` belongs to a LAN subnet advertised by a remote mesh peer (SD-WAN / Jump).
+fn is_remote_advertised_subnet(shared: &StackShared, dst_ip: Ipv4Addr) -> bool {
+    let router = shared
+        .exit_router
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if router.local_bypass_beats_remote_subnet(dst_ip) {
+        return false;
+    }
+    router
+        .subnet_routes
+        .iter()
+        .any(|(cidr, _)| cidr.contains(dst_ip))
+}
+
+/// Bounded wait for one of the overall DNS permits. Saturation is reported to the caller, which
+/// answers SERVFAIL (fail fast) instead of silently dropping the query and costing the client a
+/// full 5 s resolver timeout.
+async fn acquire_dns_permit(shared: &StackShared) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match tokio::time::timeout(DNS_PERMIT_WAIT, shared.dns_sem.acquire()).await {
+        Ok(Ok(permit)) => Some(permit),
+        _ => None,
+    }
 }
 
 async fn run_direct_udp_nat(
@@ -921,8 +1003,32 @@ fn ingest_tcp_packet(
     };
 
     if is_syn && !flows.contains_key(&key) {
-        if flows.len() >= MAX_CONCURRENT_TCP_FLOWS {
-            evict_oldest_idle_flow(sockets, flows);
+        if flows.len() >= MAX_CONCURRENT_TCP_FLOWS
+            && !evict_oldest_idle_flow(sockets, flows, TCP_FLOW_EVICT_MIN_IDLE)
+        {
+            // Every existing flow is still active: refuse this SYN with RST instead of resetting a
+            // live connection (an idle-but-open SSH session, long-poll or paused download must
+            // survive a burst of new connections).
+            if (tcp_flags & 0x04) == 0 {
+                let client_seq =
+                    u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+                let client_ack =
+                    u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
+                let tcp_hdr_len = (((pkt[ihl + 12] >> 4) as usize) * 4).max(20);
+                let payload_len = pkt.len().saturating_sub(ihl + tcp_hdr_len) as u32;
+                let rst = build_ipv4_tcp_rst(
+                    dst_ip,
+                    dst_port,
+                    src_ip,
+                    src_port,
+                    client_seq,
+                    client_ack,
+                    tcp_flags,
+                    payload_len,
+                );
+                let _ = device.tx_sink.try_send(rst);
+            }
+            return;
         }
         let mut sock = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; TCP_SOCK_RX_BUF_SIZE]),
@@ -1109,24 +1215,36 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
     }
 }
 
+/// Evicts the least-recently-active flow, but only when it has been idle for at least
+/// `min_idle` (i.e. it has outlived its own idle timeout). Returns `false` when no flow
+/// qualifies, so the caller can refuse the new SYN instead of resetting a connection that is
+/// still alive.
 fn evict_oldest_idle_flow(
     sockets: &mut SocketSet<'static>,
     flows: &mut HashMap<TcpFlowKey, TcpFlowEntry>,
-) {
-    if let Some((oldest_key, _)) = flows
+    min_idle: Duration,
+) -> bool {
+    let now = Instant::now();
+    let victim = flows
         .iter()
         .min_by_key(|(_, entry)| entry.last_active)
-        .map(|(k, v)| (*k, v.last_active))
-    {
-        if let Some(flow) = flows.remove(&oldest_key) {
-            sockets.get_mut::<TcpSocket>(flow.handle).abort();
-            sockets.remove(flow.handle);
-        }
+        .filter(|(_, entry)| now.saturating_duration_since(entry.last_active) >= min_idle)
+        .map(|(key, _)| *key);
+    let Some(oldest_key) = victim else {
+        return false;
+    };
+    if let Some(flow) = flows.remove(&oldest_key) {
+        sockets.get_mut::<TcpSocket>(flow.handle).abort();
+        sockets.remove(flow.handle);
     }
+    true
 }
 
 enum TcpRouteDecision {
     Direct,
+    /// Close the flow. Used when transparent exit is up but no exit node is
+    /// effective, so foreign traffic must not leak onto the physical NIC.
+    Reject,
     MeshPeer {
         peer: EndpointId,
         host: String,
@@ -1143,41 +1261,63 @@ fn decide_tcp_route(
         .exit_router
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    decide_tcp_route_with_router(&router, dst_ip, snooped_domain)
+}
 
-    // 1. Remote advertised LAN subnets always go via Jump to the advertising peer.
+fn decide_tcp_route_with_router(
+    router: &ExitProxyRouter,
+    dst_ip: Ipv4Addr,
+    snooped_domain: Option<&str>,
+) -> TcpRouteDecision {
+    // 1. Remote advertised LAN subnets go via Jump to the advertising peer — unless a more
+    //    specific LOCAL bypass rule covers the destination (longest-prefix match), in which
+    //    case the local rule wins.
     for (cidr, peer) in &router.subnet_routes {
-        if cidr.contains(dst_ip) {
-            return TcpRouteDecision::MeshPeer {
-                peer: *peer,
-                host: dst_ip.to_string(),
-                purpose: ForwardPurpose::Jump,
-            };
+        if !cidr.contains(dst_ip) {
+            continue;
         }
+        if router.local_bypass_beats_remote_subnet(dst_ip) {
+            break;
+        }
+        return TcpRouteDecision::MeshPeer {
+            peer: *peer,
+            host: dst_ip.to_string(),
+            purpose: ForwardPurpose::Jump,
+        };
     }
 
-    let Some(exit_peer) = router.exit_peer else {
-        return TcpRouteDecision::Direct;
-    };
-
-    // 2. Check domain-based rules first if we snooped the DNS or TLS SNI hostname.
+    // 2. Domain rules from snooped DNS or TLS SNI. Force-exit names never fall
+    //    open onto the physical NIC when the exit node is missing.
     if let Some(dom) = snooped_domain {
         let dom_lc = dom.trim().trim_end_matches('.').to_ascii_lowercase();
         if !dom_lc.is_empty() {
             if is_force_exit_domain(&dom_lc) {
-                return TcpRouteDecision::MeshPeer {
-                    peer: exit_peer,
-                    host: dom_lc,
-                    purpose: ForwardPurpose::Exit,
+                return match router.exit_peer {
+                    Some(peer) => TcpRouteDecision::MeshPeer {
+                        peer,
+                        host: dom_lc,
+                        purpose: ForwardPurpose::Exit,
+                    },
+                    None => TcpRouteDecision::Reject,
                 };
             }
-            if domain_matches_suffix(&dom_lc, &router.bypass.exclude_domains) {
-                return TcpRouteDecision::Direct;
-            }
-            if router.bypass.bypass_china_ips && is_domestic_cn_domain(&dom_lc) {
+            if domain_matches_suffix(&dom_lc, &router.bypass.exclude_domains)
+                || (router.bypass.bypass_china_ips && is_domestic_cn_domain(&dom_lc))
+            {
                 return TcpRouteDecision::Direct;
             }
         }
     }
+
+    let Some(exit_peer) = router.exit_peer else {
+        // Same policy as the mixed proxy: domestic / LAN bypass stays direct,
+        // everything else is rejected instead of leaking out the ISP.
+        return if router.bypass.should_bypass_ipv4(dst_ip) {
+            TcpRouteDecision::Direct
+        } else {
+            TcpRouteDecision::Reject
+        };
+    };
 
     // 3. IP-based bypass rules (LAN, custom exclude CIDRs, China GeoIP).
     if router.bypass.should_bypass_ipv4(dst_ip) {
@@ -1326,6 +1466,10 @@ async fn run_tcp_upstream_relay(
     let decision = decide_tcp_route(&shared, dst_ip, snooped.as_deref());
 
     match decision {
+        TcpRouteDecision::Reject => {
+            let _ = from_upstream_tx.send(Vec::new()).await;
+            wake.notify_one();
+        }
         TcpRouteDecision::Direct => {
             let Ok(Ok(stream)) = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -1484,7 +1628,22 @@ async fn run_tcp_upstream_relay(
 // Anti-Pollution Split DNS Resolver (UDP Direct CN + TCP-over-Exit Global)
 // ============================================================================
 
+/// Outer deadline + fail-fast wrapper around [`handle_dns_query_inner`]. Every failure that is a
+/// deliberate fail-closed decision (no exit node, exit unreachable, follower timeout) is answered
+/// with SERVFAIL so resolvers fail fast and negative-cache locally, instead of receiving nothing
+/// and waiting a full 5 s timeout per lookup.
 async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>> {
+    match tokio::time::timeout(DNS_QUERY_DEADLINE, handle_dns_query_inner(shared, query)).await {
+        Ok(Some(resp)) => Some(resp),
+        Ok(None) => Some(build_dns_servfail(query)),
+        Err(_) => {
+            debug!("dns query exceeded outer deadline; answering SERVFAIL");
+            Some(build_dns_servfail(query))
+        }
+    }
+}
+
+async fn handle_dns_query_inner(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
     }
@@ -1548,7 +1707,10 @@ async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>>
             }
             return Some(cached);
         }
-        // Leader failed or timed out without caching; fall through and resolve independently.
+        // Leader failed or timed out without caching. Do NOT resolve independently: when the exit
+        // is dead, every follower would repeat the same slow lookup and multiply the load. Answer
+        // SERVFAIL (via the wrapper) so the client fails fast and retries.
+        return None;
     }
     struct InflightDnsGuard {
         map: Arc<std::sync::Mutex<HashMap<(String, u16), Arc<Notify>>>>,
@@ -1603,7 +1765,7 @@ async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>>
 
     let (response, resolved_ips) = if let Some(peer) = exit_peer {
         if force_exit || (!bypass.bypass_china_ips && !explicit_direct_domain) {
-            let r = query_dns_via_exit_with_fallback(&shared.node, peer, query).await?;
+            let r = query_dns_via_exit_capped(shared, peer, query).await?;
             let ips = extract_dns_a_records(&r);
             (r, ips)
         } else {
@@ -1624,16 +1786,25 @@ async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>>
             match accepted_domestic {
                 Some(pair) => pair,
                 None => {
-                    let r = query_dns_via_exit_with_fallback(&shared.node, peer, query).await?;
+                    let r = query_dns_via_exit_capped(shared, peer, query).await?;
                     let ips = extract_dns_a_records(&r);
                     (r, ips)
                 }
             }
         }
     } else {
-        let r = query_dns_udp_domestic(query, false, shared.bypass_socket_mark).await?;
-        let ips = extract_dns_a_records(&r);
-        (r, ips)
+        match dns_without_exit(
+            shared,
+            query,
+            force_exit,
+            explicit_direct_domain,
+            &bypass,
+        )
+        .await
+        {
+            Some(pair) => pair,
+            None => return None,
+        }
     };
 
     // 5. Cache valid responses (NEVER cache SERVFAIL/REFUSED) + snoop returned IPv4 A records ->
@@ -1659,6 +1830,33 @@ fn dns_response_cache_ttl(resp: &[u8]) -> Option<Duration> {
         0 => Some(DNS_CACHE_TTL),          // NOERROR
         3 => Some(DNS_NXDOMAIN_CACHE_TTL), // NXDOMAIN (short TTL)
         _ => None,                         // SERVFAIL / REFUSED / FORMERR: never cache
+    }
+}
+
+/// DNS while no exit node is effective. Force-exit names (Google, etc.) get no
+/// answer, so they cannot be resolved by the ISP and then connected directly.
+/// Domestic names and China-IP answers still resolve locally.
+async fn dns_without_exit(
+    shared: &StackShared,
+    query: &[u8],
+    force_exit: bool,
+    explicit_direct_domain: bool,
+    bypass: &ExitBypassPolicy,
+) -> Option<(Vec<u8>, Vec<Ipv4Addr>)> {
+    if force_exit || (!explicit_direct_domain && !bypass.bypass_china_ips) {
+        return None;
+    }
+    if explicit_direct_domain {
+        let response = query_dns_udp_domestic(query, false, shared.bypass_socket_mark).await?;
+        let ips = extract_dns_a_records(&response);
+        return Some((response, ips));
+    }
+    let domestic = query_dns_udp_domestic(query, true, shared.bypass_socket_mark).await?;
+    let ips = extract_dns_a_records(&domestic);
+    if !ips.is_empty() && ips.iter().all(|ip| bypass.accepts_domestic_dns_ipv4(*ip)) {
+        Some((domestic, ips))
+    } else {
+        None
     }
 }
 
@@ -1692,6 +1890,17 @@ async fn query_dns_via_exit_with_fallback(
         Some(r) => Some(r),
         None => query_dns_tcp_via_exit(node, exit_peer, EXIT_TCP_DNS_FALLBACK, query).await,
     }
+}
+
+/// Exit-DNS with its own concurrency cap. When the cap is hit the query fails fast (`None` ->
+/// SERVFAIL at the wrapper) instead of queueing behind a dead exit and starving domestic lookups.
+async fn query_dns_via_exit_capped(
+    shared: &StackShared,
+    exit_peer: EndpointId,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let _permit = shared.dns_exit_sem.try_acquire().ok()?;
+    query_dns_via_exit_with_fallback(&shared.node, exit_peer, query).await
 }
 
 async fn query_dns_udp_direct(
@@ -1901,6 +2110,14 @@ fn build_dns_empty_noerror(query: &[u8]) -> Vec<u8> {
         out[9] = 0;
         out[10] = 0;
         out[11] = 0;
+    }
+    out
+}
+
+fn build_dns_servfail(query: &[u8]) -> Vec<u8> {
+    let mut out = build_dns_empty_noerror(query);
+    if out.len() >= 12 {
+        out[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
     }
     out
 }
@@ -2224,9 +2441,147 @@ fn build_ipv6_udp_packet(
     pkt
 }
 
+/// Global unicast destinations are the only ones worth failing fast for: link-local, multicast,
+/// loopback and ULA traffic must never receive a synthesized ICMPv6 error (NDP, mDNS, LAN).
+fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (ip.segments()[0] & 0xfe00) == 0xfc00)
+}
+
+/// True when an IPv6 destination must be answered with an ICMPv6 error instead of being dropped
+/// silently.
+///
+/// The Exit carries IPv4 only, so an IPv6 socket has to fail fast (`ECONNREFUSED`) rather than
+/// hang until its own timeout. ULA (`fc00::/7`) counts as well: the Android VPN route captures
+/// it (the kernel's own link-local / multicast exclusions do not apply to a VpnService), and a
+/// silently dropped ULA connect leaves the app hanging. Multicast is excluded — answering it
+/// would loop the error back into the tunnel — and so are link-local, loopback and unspecified.
+fn should_fast_fail_ipv6(dst: Ipv6Addr) -> bool {
+    if dst.is_multicast() || dst.is_unspecified() || dst.is_loopback() {
+        return false;
+    }
+    is_global_unicast_ipv6(dst) || (dst.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// ICMPv6 Destination Unreachable / Port Unreachable (type 1, code 4) quoting `orig`. A blocked
+/// IPv6 connect then fails immediately (`ECONNREFUSED`) and the app falls back to IPv4 through the
+/// exit instead of hanging until its own timeout.
+fn build_ipv6_icmp_port_unreachable(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    orig: &[u8],
+    mtu: usize,
+) -> Vec<u8> {
+    // RFC 4443 §2.4(c): an ICMPv6 error message must fit into the minimum IPv6 MTU (1280 B),
+    // not into the (larger) TUN MTU — otherwise the error itself would be too big for a real
+    // IPv6 link. The quoted part is trimmed accordingly.
+    const IPV6_MIN_MTU: usize = 1280;
+    let quote_len = orig
+        .len()
+        .min(mtu.min(IPV6_MIN_MTU).saturating_sub(48));
+    let icmp_len = (8 + quote_len) as u16;
+    let mut pkt = vec![0u8; 40 + icmp_len as usize];
+
+    // IPv6 fixed header
+    pkt[0] = 0x60; // version 6
+    pkt[4..6].copy_from_slice(&icmp_len.to_be_bytes());
+    pkt[6] = 58; // Next Header = ICMPv6
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+
+    // ICMPv6 header + quoted original packet
+    pkt[40] = 1; // Type: Destination Unreachable
+    pkt[41] = 4; // Code: Port Unreachable
+    pkt[48..].copy_from_slice(&orig[..quote_len]);
+
+    // Checksum over the IPv6 pseudo-header + ICMPv6 message
+    let mut sum: u32 = 0;
+    for chunk in src_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    for chunk in dst_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    sum += u32::from(icmp_len);
+    sum += 58u32;
+    let icmp_slice = &pkt[40..];
+    let mut i = 0;
+    while i + 1 < icmp_slice.len() {
+        sum += u32::from(u16::from_be_bytes([icmp_slice[i], icmp_slice[i + 1]]));
+        i += 2;
+    }
+    if i < icmp_slice.len() {
+        sum += u32::from(icmp_slice[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let cksum = !(sum as u16);
+    pkt[42..44].copy_from_slice(&cksum.to_be_bytes());
+    pkt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_router(with_exit: bool, bypass_lan: bool, bypass_china: bool) -> ExitProxyRouter {
+        let mut router = ExitProxyRouter {
+            bypass: ExitBypassPolicy::from_lines(bypass_lan, bypass_china, &[]).unwrap(),
+            ..ExitProxyRouter::default()
+        };
+        if with_exit {
+            router.exit_peer = Some(crate::SecretKey::from_bytes(&[7u8; 32]).public());
+        }
+        router
+    }
+
+    #[test]
+    fn missing_exit_rejects_foreign_tcp_and_keeps_china_direct() {
+        let router = test_router(false, true, true);
+        let google = Ipv4Addr::new(142, 250, 1, 100);
+        let cloudflare = Ipv4Addr::new(1, 1, 1, 1);
+        let china_dns = Ipv4Addr::new(223, 5, 5, 5);
+        let lan = Ipv4Addr::new(192, 168, 1, 5);
+
+        assert!(matches!(
+            decide_tcp_route_with_router(&router, google, Some("www.google.com")),
+            TcpRouteDecision::Reject
+        ));
+        assert!(matches!(
+            decide_tcp_route_with_router(&router, cloudflare, None),
+            TcpRouteDecision::Reject
+        ));
+        assert!(matches!(
+            decide_tcp_route_with_router(&router, cloudflare, Some("www.baidu.com")),
+            TcpRouteDecision::Direct
+        ));
+        assert!(matches!(
+            decide_tcp_route_with_router(&router, china_dns, None),
+            TcpRouteDecision::Direct
+        ));
+        assert!(matches!(
+            decide_tcp_route_with_router(&router, lan, None),
+            TcpRouteDecision::Direct
+        ));
+    }
+
+    #[test]
+    fn present_exit_sends_google_to_the_exit_node() {
+        let router = test_router(true, true, true);
+        assert!(matches!(
+            decide_tcp_route_with_router(
+                &router,
+                Ipv4Addr::new(142, 250, 1, 100),
+                Some("www.google.com")
+            ),
+            TcpRouteDecision::MeshPeer { .. }
+        ));
+    }
 
     #[test]
     fn dns_question_and_a_response_roundtrip() {
@@ -2259,6 +2614,83 @@ mod tests {
 
         let non_http = b"SSH-2.0-OpenSSH_9.0\r\n";
         assert_eq!(extract_http_host(non_http), None);
+    }
+
+    #[test]
+    fn dns_servfail_response_keeps_question_and_is_never_cached() {
+        let mut q = Vec::new();
+        q.extend_from_slice(&[0x12, 0x34]); // tx id
+        q.extend_from_slice(&[0x01, 0x00]); // flags
+        q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // qd=1, an/ns/ar=0
+        q.extend_from_slice(b"\x03www\x06google\x03com\x00");
+        q.extend_from_slice(&[0, 1, 0, 1]); // QTYPE A, QCLASS IN
+        let resp = build_dns_servfail(&q);
+        assert_eq!(&resp[0..2], &[0x12, 0x34]);
+        assert_eq!(resp[2] & 0x80, 0x80); // QR
+        assert_eq!(resp[3] & 0x0F, 2); // SERVFAIL
+        assert_eq!(dns_response_cache_ttl(&resp), None);
+    }
+
+    #[test]
+    fn ipv6_icmp_port_unreachable_has_valid_checksum() {
+        let src: Ipv6Addr = "2409:815b:392c:5b74::1".parse().unwrap();
+        let dst: Ipv6Addr = "2409:8057:2000::8".parse().unwrap();
+        let orig = vec![0x60u8; 60];
+        let pkt = build_ipv6_icmp_port_unreachable(src, dst, &orig, 1380);
+        assert_eq!(pkt[0] >> 4, 6);
+        assert_eq!(pkt[6], 58); // ICMPv6
+        assert_eq!(pkt[40], 1); // Destination Unreachable
+        assert_eq!(pkt[41], 4); // Port Unreachable
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]) as usize, pkt.len() - 40);
+
+        // Pseudo-header + ICMPv6 body (checksum field included) must fold to 0xFFFF.
+        let mut sum: u32 = 0;
+        for chunk in src.octets().chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        for chunk in dst.octets().chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        sum += (pkt.len() - 40) as u32;
+        sum += 58;
+        let body = &pkt[40..];
+        let mut i = 0;
+        while i + 1 < body.len() {
+            sum += u32::from(u16::from_be_bytes([body[i], body[i + 1]]));
+            i += 2;
+        }
+        if i < body.len() {
+            sum += u32::from(body[i]) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        assert_eq!(sum, 0xFFFF);
+
+        // Oversized originals are truncated so the reply never exceeds the TUN MTU.
+        let big = vec![0x60u8; 2000];
+        let small = build_ipv6_icmp_port_unreachable(src, dst, &big, 1280);
+        assert_eq!(small.len(), 1280);
+    }
+
+    #[test]
+    fn only_global_unicast_ipv6_gets_a_fast_fail() {
+        assert!(is_global_unicast_ipv6("2409:8057:2000::8".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00::1".parse().unwrap()));
+
+        // The fast-fail set is wider: global unicast plus ULA (the Android VPN route captures
+        // ULA, and a silently dropped connect would hang the app).
+        assert!(should_fast_fail_ipv6("2409:8057:2000::8".parse().unwrap()));
+        assert!(should_fast_fail_ipv6("fd00::1".parse().unwrap()));
+        assert!(should_fast_fail_ipv6("fd00:a57:4d6f:7261::1".parse().unwrap()));
+        // Multicast, link-local, loopback and unspecified must never be answered.
+        assert!(!should_fast_fail_ipv6("ff02::fb".parse().unwrap()));
+        assert!(!should_fast_fail_ipv6("fe80::1".parse().unwrap()));
+        assert!(!should_fast_fail_ipv6("::1".parse().unwrap()));
+        assert!(!should_fast_fail_ipv6("::".parse().unwrap()));
     }
 
     #[test]

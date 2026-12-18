@@ -1,6 +1,7 @@
 use std::{
     io::SeekFrom,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -16,6 +17,8 @@ use crate::proto::hex_lower;
 
 pub const DEFAULT_XFER_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+/// A stalled sender must not pin the stream and its `.part` file forever.
+const XFER_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum XferError {
@@ -135,6 +138,40 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T, Xfe
         .await
         .map_err(|e| XferError::Framing(e.to_string()))?;
     serde_json::from_slice(&payload).map_err(|e| XferError::Framing(e.to_string()))
+}
+
+/// Bounds a single chunk read so a sender that stops writing cannot pin the stream forever.
+async fn read_chunk_within<F, E>(fut: F, deadline: Duration) -> Result<Option<usize>, XferError>
+where
+    F: std::future::Future<Output = Result<Option<usize>, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(err)) => Err(XferError::Framing(err.to_string())),
+        Err(_) => Err(XferError::Framing(format!(
+            "chunk read timed out after {deadline:?}"
+        ))),
+    }
+}
+
+/// Whether `path` already exists (including a dangling symlink, which `metadata` would miss).
+async fn destination_exists(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path).await.is_ok()
+}
+
+/// Moves a verified `.part` into place without ever clobbering an existing destination. The check
+/// is repeated here because a file may appear while the transfer is running; on refusal the `.part`
+/// is kept for a later resume.
+async fn finalize_received_file(part_path: &Path, final_path: &Path) -> Result<(), XferError> {
+    if destination_exists(final_path).await {
+        return Err(XferError::Rejected(format!(
+            "destination file already exists: {}",
+            final_path.display()
+        )));
+    }
+    tokio::fs::rename(part_path, final_path).await?;
+    Ok(())
 }
 
 pub async fn send_file_stream(
@@ -265,6 +302,23 @@ pub async fn accept_file_stream(
     let part_path: PathBuf = dest_dir.join(format!("{transfer_id}.part"));
     let final_path: PathBuf = dest_dir.join(&file_name);
 
+    // Never silently overwrite an existing file with a sender-chosen name: reject before doing
+    // any transfer work.
+    if destination_exists(&final_path).await {
+        let reason = format!("destination file already exists: {}", final_path.display());
+        let _ = write_frame(
+            &mut send,
+            &XferAccept {
+                accepted: false,
+                resume_offset: 0,
+                reason: Some(reason.clone()),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return Err(XferError::Rejected(reason));
+    }
+
     let mut resume_offset = match tokio::fs::metadata(&part_path).await {
         Ok(meta) if meta.len() <= offer.total_size => meta.len(),
         Ok(_) => {
@@ -299,10 +353,7 @@ pub async fn accept_file_stream(
     let mut buf = vec![0u8; DEFAULT_XFER_CHUNK_SIZE];
     while remaining > 0 {
         let to_read = (remaining as usize).min(buf.len());
-        let n = recv
-            .read(&mut buf[..to_read])
-            .await
-            .map_err(|e| XferError::Framing(e.to_string()))?;
+        let n = read_chunk_within(recv.read(&mut buf[..to_read]), XFER_CHUNK_READ_TIMEOUT).await?;
         match n {
             Some(0) | None => break,
             Some(read_len) => {
@@ -353,7 +404,23 @@ pub async fn accept_file_stream(
         });
     }
 
-    tokio::fs::rename(&part_path, &final_path).await?;
+    if let Err(err) = finalize_received_file(&part_path, &final_path).await {
+        let err_msg = err.to_string();
+        let _ = write_frame(
+            &mut send,
+            &XferComplete {
+                ok: false,
+                bytes_received: actual_size,
+                resumed_from: resume_offset,
+                sha256: actual_sha256,
+                final_path: None,
+                error: Some(err_msg),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return Err(err);
+    }
     let complete = XferComplete {
         ok: true,
         bytes_received: actual_size,
@@ -381,5 +448,49 @@ mod tests {
 
         assert_eq!(sanitize_transfer_id("xfer-01_a").unwrap(), "xfer-01_a");
         assert!(sanitize_transfer_id("../bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn receiver_refuses_to_overwrite_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let final_path = dir.path().join("report.pdf");
+        let part_path = dir.path().join("xfer-01.part");
+        tokio::fs::write(&final_path, b"existing").await.unwrap();
+        tokio::fs::write(&part_path, b"incoming").await.unwrap();
+
+        assert!(destination_exists(&final_path).await);
+        let err = finalize_received_file(&part_path, &final_path)
+            .await
+            .expect_err("an existing destination must never be clobbered");
+        assert!(matches!(err, XferError::Rejected(_)), "unexpected: {err}");
+        // Existing file untouched, `.part` preserved for a later resume.
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"existing");
+        assert!(destination_exists(&part_path).await);
+
+        // A free destination is moved into place.
+        let free_final = dir.path().join("other.pdf");
+        finalize_received_file(&part_path, &free_final)
+            .await
+            .expect("free destination must be finalized");
+        assert_eq!(tokio::fs::read(&free_final).await.unwrap(), b"incoming");
+        assert!(!destination_exists(&part_path).await);
+    }
+
+    #[tokio::test]
+    async fn stalled_chunk_read_times_out() {
+        let stalled = std::future::pending::<Result<Option<usize>, std::io::Error>>();
+        let err = read_chunk_within(stalled, Duration::from_millis(50))
+            .await
+            .expect_err("a chunk that never arrives must time out");
+        assert!(err.to_string().contains("timed out"), "unexpected: {err}");
+        assert_eq!(XFER_CHUNK_READ_TIMEOUT, Duration::from_secs(30));
+
+        let ok = read_chunk_within(
+            std::future::ready(Ok::<_, std::io::Error>(Some(7usize))),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("a ready chunk must pass");
+        assert_eq!(ok, Some(7));
     }
 }

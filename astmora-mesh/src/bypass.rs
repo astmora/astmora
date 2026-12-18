@@ -247,20 +247,64 @@ pub fn is_geoip_cn_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 pub fn is_routable_public_ipv4(ip: Ipv4Addr) -> bool {
+    implicit_reserved_prefix_len(ip).is_none()
+}
+
+/// Prefix length of the implicit reserved / LAN range that covers `ip`, if any.
+///
+/// The values mirror the ranges that "not routable public IPv4" used to spell out, but they
+/// carry the prefix length so they can take part in a longest-prefix comparison against a
+/// remote peer's advertised subnet.
+fn implicit_reserved_prefix_len(ip: Ipv4Addr) -> Option<u8> {
     let [a, b, c, _] = ip.octets();
-    !(ip.is_unspecified()
-        || a == 0
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && (c == 0 || c == 2))
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 240)
+    if ip.is_unspecified() {
+        return Some(8); // 0.0.0.0/8
+    }
+    if a == 0 {
+        return Some(8); // 0.0.0.0/8
+    }
+    if ip.is_loopback() {
+        return Some(8); // 127.0.0.0/8
+    }
+    if ip.is_private() {
+        if a == 10 {
+            return Some(8); // 10.0.0.0/8
+        }
+        if a == 172 && (16..=31).contains(&b) {
+            return Some(12); // 172.16.0.0/12
+        }
+        if a == 192 && b == 168 {
+            return Some(16); // 192.168.0.0/16
+        }
+    }
+    if ip.is_link_local() {
+        return Some(16); // 169.254.0.0/16
+    }
+    if ip.is_multicast() {
+        return Some(4); // 224.0.0.0/4
+    }
+    if ip.is_broadcast() {
+        return Some(4); // 255.255.255.255
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return Some(10); // 100.64.0.0/10
+    }
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return Some(24); // 192.0.0.0/24 / 192.0.2.0/24
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return Some(15); // 198.18.0.0/15
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return Some(24); // 198.51.100.0/24
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return Some(24); // 203.0.113.0/24
+    }
+    if a >= 240 {
+        return Some(4); // 240.0.0.0/4
+    }
+    None
 }
 
 pub fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -354,12 +398,137 @@ impl Default for ExitBypassPolicy {
     }
 }
 
+/// One parsed bypass rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BypassRule {
+    Cidr(Ipv4Cidr),
+    Domain(String),
+}
+
+/// Parses a single bypass line. `Ok(None)` means "blank line or comment".
+///
+/// Shared by the strict parser (used when the user saves a rule, so they get immediate
+/// feedback on a bad line) and the lenient parser (used when loading a persisted config,
+/// so one legacy rule cannot discard the whole policy).
+fn parse_bypass_line(idx: usize, raw: &str) -> Result<Option<BypassRule>, String> {
+    let line = raw.trim();
+    if line.is_empty()
+        || line.starts_with('#')
+        || line.starts_with("//")
+        || line.starts_with(';')
+    {
+        return Ok(None);
+    }
+    let clean = line.trim_matches(|c| c == '"' || c == '\'');
+    let lower = clean.to_ascii_lowercase();
+
+    if let Some(rest) = lower
+        .strip_prefix("domain-suffix,")
+        .or_else(|| lower.strip_prefix("domain,"))
+    {
+        let mut parts = rest.split(',');
+        let dom = parts.next().unwrap_or("").trim().trim_matches('.');
+        let outbound = parts.next().unwrap_or("direct").trim();
+        if !outbound.is_empty() && outbound != "direct" {
+            return Err(format!("第 {} 行仅支持 DIRECT 规则：{}", idx + 1, clean));
+        }
+        if dom.is_empty() {
+            return Err(format!("第 {} 行域名规则为空", idx + 1));
+        }
+        return Ok(Some(BypassRule::Domain(dom.to_owned())));
+    }
+    if let Some(rest) = lower.strip_prefix("domain:") {
+        let dom = rest.trim().trim_matches('.');
+        if dom.is_empty() {
+            return Err(format!("第 {} 行域名规则为空", idx + 1));
+        }
+        return Ok(Some(BypassRule::Domain(dom.to_owned())));
+    }
+    if lower.starts_with("ip-cidr6,") {
+        return Err(format!(
+            "第 {} 行暂不支持 IPv6 CIDR 规则（出口与分流仅处理 IPv4）：{}",
+            idx + 1,
+            clean
+        ));
+    }
+    if let Some(rest) = lower.strip_prefix("ip-cidr,") {
+        let mut parts = rest.split(',');
+        let cidr_s = parts.next().unwrap_or("").trim();
+        let outbound = parts.next().unwrap_or("direct").trim();
+        if !outbound.is_empty() && outbound != "direct" {
+            return Err(format!("第 {} 行仅支持 DIRECT 规则：{}", idx + 1, clean));
+        }
+        let with_pfx = if cidr_s.contains('/') {
+            cidr_s.to_owned()
+        } else {
+            format!("{cidr_s}/32")
+        };
+        let cidr: Ipv4Cidr = with_pfx
+            .parse()
+            .map_err(|e| format!("第 {} 行：{e}", idx + 1))?;
+        if cidr.prefix_len < 2 {
+            return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
+        }
+        return Ok(Some(BypassRule::Cidr(cidr)));
+    }
+    if let Some(rest) = lower.strip_prefix("ip:") {
+        let ip_s = rest.trim();
+        let with_pfx = if ip_s.contains('/') {
+            ip_s.to_owned()
+        } else {
+            format!("{ip_s}/32")
+        };
+        let cidr: Ipv4Cidr = with_pfx
+            .parse()
+            .map_err(|e| format!("第 {} 行：{e}", idx + 1))?;
+        if cidr.prefix_len < 2 {
+            return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
+        }
+        return Ok(Some(BypassRule::Cidr(cidr)));
+    }
+
+    // Anything else that still carries a comma is a Clash/Mihomo rule type we do not
+    // implement (DOMAIN-KEYWORD, GEOIP, PROCESS-NAME, MATCH, RULE-SET, ...). Storing it as
+    // a "domain suffix" would silently create a rule that can never match.
+    if lower.contains(',') {
+        return Err(format!(
+            "第 {} 行不支持的规则类型（仅支持 DOMAIN / DOMAIN-SUFFIX / IP-CIDR / IP / 纯域名或 CIDR）：{}",
+            idx + 1,
+            clean
+        ));
+    }
+
+    // Try bare IPv4 / CIDR first; otherwise treat as domain suffix.
+    let maybe_cidr = if lower.contains('/') {
+        lower.parse::<Ipv4Cidr>().ok()
+    } else {
+        lower
+            .parse::<Ipv4Addr>()
+            .ok()
+            .and_then(|ip| Ipv4Cidr::new(ip, 32).ok())
+    };
+    if let Some(cidr) = maybe_cidr {
+        if cidr.prefix_len < 2 {
+            return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
+        }
+        return Ok(Some(BypassRule::Cidr(cidr)));
+    }
+    let dom = lower.trim_matches('.');
+    if dom.is_empty() || dom.chars().any(|c| c.is_whitespace() || c == '/') {
+        return Err(format!("第 {} 行规则格式无效：{}", idx + 1, clean));
+    }
+    Ok(Some(BypassRule::Domain(dom.to_owned())))
+}
+
 impl ExitBypassPolicy {
     /// Parses mixed CIDR + domain-suffix bypass lines:
     /// - Bare CIDR / IP: `203.0.114.0/24`, `198.51.100.5`
     /// - Clash syntax: `IP-CIDR,203.0.114.0/24,DIRECT`, `DOMAIN-SUFFIX,qq.com,DIRECT`, `DOMAIN,a.com,DIRECT`
     /// - V2Ray syntax: `ip:198.51.100.5`, `domain:corp.example.com`
     /// - Bare domain suffix: `.corp.internal`, `example.cn`
+    ///
+    /// Strict: the first invalid line fails the whole set. Use this when the user is editing
+    /// rules so they get told exactly which line is wrong.
     pub fn from_lines(
         bypass_lan: bool,
         bypass_china_ips: bool,
@@ -369,105 +538,79 @@ impl ExitBypassPolicy {
         let mut exclude_domains = Vec::new();
 
         for (idx, raw) in lines.iter().enumerate() {
-            let line = raw.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with("//")
-                || line.starts_with(';')
-            {
-                continue;
-            }
-            let clean = line.trim_matches(|c| c == '"' || c == '\'');
-            let lower = clean.to_ascii_lowercase();
-
-            if let Some(rest) = lower
-                .strip_prefix("domain-suffix,")
-                .or_else(|| lower.strip_prefix("domain,"))
-            {
-                let mut parts = rest.split(',');
-                let dom = parts.next().unwrap_or("").trim().trim_matches('.');
-                let outbound = parts.next().unwrap_or("direct").trim();
-                if !outbound.is_empty() && outbound != "direct" {
-                    return Err(format!("第 {} 行仅支持 DIRECT 规则：{}", idx + 1, clean));
-                }
-                if dom.is_empty() {
-                    return Err(format!("第 {} 行域名规则为空", idx + 1));
-                }
-                exclude_domains.push(dom.to_owned());
-                continue;
-            }
-            if let Some(rest) = lower.strip_prefix("domain:") {
-                let dom = rest.trim().trim_matches('.');
-                if dom.is_empty() {
-                    return Err(format!("第 {} 行域名规则为空", idx + 1));
-                }
-                exclude_domains.push(dom.to_owned());
-                continue;
-            }
-            if let Some(rest) = lower
-                .strip_prefix("ip-cidr,")
-                .or_else(|| lower.strip_prefix("ip-cidr6,"))
-            {
-                let mut parts = rest.split(',');
-                let cidr_s = parts.next().unwrap_or("").trim();
-                let outbound = parts.next().unwrap_or("direct").trim();
-                if !outbound.is_empty() && outbound != "direct" {
-                    return Err(format!("第 {} 行仅支持 DIRECT 规则：{}", idx + 1, clean));
-                }
-                let with_pfx = if cidr_s.contains('/') {
-                    cidr_s.to_owned()
-                } else {
-                    format!("{cidr_s}/32")
-                };
-                let cidr: Ipv4Cidr = with_pfx
-                    .parse()
-                    .map_err(|e| format!("第 {} 行：{e}", idx + 1))?;
-                if cidr.prefix_len < 2 {
-                    return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
-                }
-                exclude_cidrs.push(cidr);
-                continue;
-            }
-            if let Some(rest) = lower.strip_prefix("ip:") {
-                let ip_s = rest.trim();
-                let with_pfx = if ip_s.contains('/') {
-                    ip_s.to_owned()
-                } else {
-                    format!("{ip_s}/32")
-                };
-                let cidr: Ipv4Cidr = with_pfx
-                    .parse()
-                    .map_err(|e| format!("第 {} 行：{e}", idx + 1))?;
-                if cidr.prefix_len < 2 {
-                    return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
-                }
-                exclude_cidrs.push(cidr);
-                continue;
-            }
-
-            // Try bare IPv4 / CIDR first; otherwise treat as domain suffix.
-            let maybe_cidr = if lower.contains('/') {
-                lower.parse::<Ipv4Cidr>().ok()
-            } else {
-                lower
-                    .parse::<Ipv4Addr>()
-                    .ok()
-                    .and_then(|ip| Ipv4Cidr::new(ip, 32).ok())
-            };
-            if let Some(cidr) = maybe_cidr {
-                if cidr.prefix_len < 2 {
-                    return Err(format!("第 {} 行不允许 /0 或 /1 过宽网段", idx + 1));
-                }
-                exclude_cidrs.push(cidr);
-            } else {
-                let dom = lower.trim_matches('.');
-                if dom.is_empty() || dom.chars().any(|c| c.is_whitespace() || c == '/') {
-                    return Err(format!("第 {} 行规则格式无效：{}", idx + 1, clean));
-                }
-                exclude_domains.push(dom.to_owned());
+            match parse_bypass_line(idx, raw)? {
+                Some(BypassRule::Cidr(cidr)) => exclude_cidrs.push(cidr),
+                Some(BypassRule::Domain(dom)) => exclude_domains.push(dom),
+                None => {}
             }
         }
 
+        Self::assemble(bypass_lan, bypass_china_ips, exclude_cidrs, exclude_domains)
+    }
+
+    /// Load-path parser: keeps every rule that parses and reports the ones that do not.
+    ///
+    /// A single unsupported legacy Clash rule (e.g. `GEOIP,CN,DIRECT`, which older Astmora
+    /// builds accepted and persisted as an inert "domain suffix") must never discard the
+    /// whole DIRECT policy: falling back to the default policy silently re-routes the
+    /// user's excluded traffic through the Exit Node. Invalid lines are dropped and
+    /// returned so the caller can surface them instead of swallowing them.
+    pub fn from_lines_lenient(
+        bypass_lan: bool,
+        bypass_china_ips: bool,
+        lines: &[String],
+    ) -> (Self, Vec<String>) {
+        let mut exclude_cidrs = Vec::new();
+        let mut exclude_domains = Vec::new();
+        let mut errors = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            match parse_bypass_line(idx, raw) {
+                Ok(Some(BypassRule::Cidr(cidr))) => exclude_cidrs.push(cidr),
+                Ok(Some(BypassRule::Domain(dom))) => exclude_domains.push(dom),
+                Ok(None) => {}
+                Err(msg) => errors.push(msg),
+            }
+        }
+
+        exclude_cidrs.sort_unstable();
+        exclude_cidrs.dedup();
+        exclude_domains.sort_unstable();
+        exclude_domains.dedup();
+
+        // Cap the rule count by dropping the excess instead of discarding the whole policy.
+        let total = exclude_cidrs.len() + exclude_domains.len();
+        if total > MAX_EXCLUDE_RULES {
+            errors.push(format!(
+                "自定义直连排除规则共 {total} 条，超过 {MAX_EXCLUDE_RULES} 条上限，超出的规则已忽略"
+            ));
+            let mut budget = MAX_EXCLUDE_RULES;
+            if exclude_cidrs.len() > budget {
+                exclude_cidrs.truncate(budget);
+                budget = 0;
+            } else {
+                budget -= exclude_cidrs.len();
+            }
+            exclude_domains.truncate(budget);
+        }
+
+        (
+            Self {
+                bypass_lan,
+                bypass_china_ips,
+                exclude_cidrs,
+                exclude_domains,
+            },
+            errors,
+        )
+    }
+
+    fn assemble(
+        bypass_lan: bool,
+        bypass_china_ips: bool,
+        mut exclude_cidrs: Vec<Ipv4Cidr>,
+        mut exclude_domains: Vec<String>,
+    ) -> Result<Self, String> {
         exclude_cidrs.sort_unstable();
         exclude_cidrs.dedup();
         exclude_domains.sort_unstable();
@@ -492,6 +635,26 @@ impl ExitBypassPolicy {
             return true;
         }
         self.bypass_china_ips && is_routable_public_ipv4(ip) && is_geoip_cn_ipv4(ip)
+    }
+
+    /// Prefix length of the most specific LOCAL bypass rule covering `ip`, if any.
+    ///
+    /// The implicit LAN ranges count with their real prefix length, so a locally excluded
+    /// `192.168.1.0/24` is more specific than a remote peer's advertised `192.168.0.0/16` and
+    /// therefore wins the longest-prefix comparison.
+    pub fn local_bypass_prefix_len(&self, ip: Ipv4Addr) -> Option<u8> {
+        let mut best: Option<u8> = None;
+        for r in &self.exclude_cidrs {
+            if r.contains(ip) {
+                best = Some(best.map_or(r.prefix_len, |b: u8| b.max(r.prefix_len)));
+            }
+        }
+        if self.bypass_lan {
+            if let Some(len) = implicit_reserved_prefix_len(ip) {
+                best = Some(best.map_or(len, |b: u8| b.max(len)));
+            }
+        }
+        best
     }
 
     pub fn accepts_domestic_dns_ipv4(&self, ip: Ipv4Addr) -> bool {
@@ -544,11 +707,14 @@ impl ExitBypassPolicy {
         if self.bypass_lan && is_local_domain(&lower) {
             return true;
         }
-        if domain_matches_suffix(&lower, &self.exclude_domains) {
-            return true;
-        }
+        // The anti-poisoning list wins over user exclude rules: these names must always resolve and
+        // connect through the Exit Node, otherwise a poisoned local answer can hijack them onto
+        // Direct even though the user never intended to expose them to the local ISP.
         if is_force_exit_domain(&lower) {
             return false;
+        }
+        if domain_matches_suffix(&lower, &self.exclude_domains) {
+            return true;
         }
         if self.bypass_china_ips && (lower == "cn" || lower.ends_with(".cn")) {
             return true;
@@ -634,5 +800,69 @@ mod tests {
         assert!(parse_advertise_subnets(&["127.0.0.0/8".into()]).is_err());
         assert!(parse_advertise_subnets(&["100.64.0.0/10".into()]).is_err());
         assert!(parse_advertise_subnets(&["0.0.0.0/1".into()]).is_err());
+    }
+
+    #[test]
+    fn strict_parser_rejects_unsupported_clash_rule_types() {
+        // Saving must tell the user exactly which line is wrong.
+        assert!(ExitBypassPolicy::from_lines(
+            true,
+            true,
+            &["GEOIP,CN,DIRECT".into()]
+        )
+        .is_err());
+        assert!(ExitBypassPolicy::from_lines(
+            true,
+            true,
+            &["DOMAIN-SUFFIX,corp.example.com,DIRECT".into(), "MATCH,DIRECT".into()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn lenient_parser_keeps_valid_rules_and_reports_invalid_ones() {
+        // A legacy `GEOIP,CN,DIRECT` line (accepted and persisted by older builds) must not
+        // discard the rest of the DIRECT policy: the valid rules stay and the bad line is
+        // reported instead of being swallowed.
+        let (policy, errors) = ExitBypassPolicy::from_lines_lenient(
+            true,
+            true,
+            &[
+                "DOMAIN-SUFFIX,corp.example.com,DIRECT".into(),
+                "GEOIP,CN,DIRECT".into(),
+                "IP-CIDR,203.0.114.0/24,DIRECT".into(),
+                "ip:198.51.101.5".into(),
+            ],
+        );
+
+        assert_eq!(errors.len(), 1, "the unsupported rule must be reported: {errors:?}");
+        assert!(errors[0].contains("GEOIP,CN,DIRECT"));
+
+        // The surviving rules are still in force.
+        assert!(domain_matches_suffix("git.corp.example.com", &policy.exclude_domains));
+        assert!(policy.should_bypass_ipv4("203.0.114.42".parse().unwrap()));
+        assert!(policy.should_bypass_ipv4("198.51.101.5".parse().unwrap()));
+        // ...and the rule that was dropped is not silently applied as a domain suffix.
+        assert!(!domain_matches_suffix("geoip,cn,direct", &policy.exclude_domains));
+    }
+
+    #[test]
+    fn lenient_parser_truncates_instead_of_dropping_the_whole_policy() {
+        let mut lines: Vec<String> = (0..MAX_EXCLUDE_RULES + 10)
+            .map(|i| format!("host{i}.example.com"))
+            .collect();
+        lines.push("GEOIP,CN,DIRECT".into());
+        let (policy, errors) = ExitBypassPolicy::from_lines_lenient(true, true, &lines);
+
+        assert_eq!(
+            policy.exclude_cidrs.len() + policy.exclude_domains.len(),
+            MAX_EXCLUDE_RULES
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("上限")),
+            "the cap must be reported: {errors:?}"
+        );
+        // The valid rules survive the truncation.
+        assert!(domain_matches_suffix("host0.example.com", &policy.exclude_domains));
     }
 }

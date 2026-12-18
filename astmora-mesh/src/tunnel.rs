@@ -4,6 +4,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -16,6 +17,13 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::alpn::PeerAuthInfo;
+use crate::forward::{
+    is_transient_accept_error, ACCEPT_RETRY_BACKOFF_MAX, ACCEPT_RETRY_BACKOFF_MIN,
+};
+
+/// Hard deadline for opening a QUIC bi-stream: without it, an exhausted peer stream limit pins the
+/// task and its already-accepted TCP socket forever.
+const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Combined `AsyncRead + AsyncWrite` adapter over a QUIC `(SendStream, RecvStream)` pair,
 /// suitable for embedding into `hyper` / `tokio_util` HTTP+WebSocket servers directly in-process.
@@ -151,39 +159,48 @@ impl LoopbackTunnel {
         let reconnect_lock = Arc::new(Mutex::new(()));
 
         let task = tokio::spawn(async move {
+            let mut backoff = ACCEPT_RETRY_BACKOFF_MIN;
             loop {
-                tokio::select! {
+                // Keep the `match` outside the `select!`: awaiting inside a branch would hold the
+                // (non-`Send`) select output across an await point.
+                let accepted = tokio::select! {
                     changed = stop_rx.changed() => {
                         if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
+                        continue;
                     }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((tcp, _peer)) => {
-                                let conn_slot_c = conn_slot.clone();
-                                let reconnect_c = reconnect.clone();
-                                let reconnect_lock_c = reconnect_lock.clone();
-                                tokio::spawn(async move {
-                                    let Some((quic_send, quic_recv)) = open_bi_with_reconnect(
-                                        &conn_slot_c,
-                                        reconnect_c.as_ref(),
-                                        &reconnect_lock_c,
-                                    )
-                                    .await
-                                    else {
-                                        return;
-                                    };
-                                    if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
-                                        debug!("loopback tunnel stream ended: {err}");
-                                    }
-                                });
+                    accepted = listener.accept() => accepted,
+                };
+                match accepted {
+                    Ok((tcp, _peer)) => {
+                        backoff = ACCEPT_RETRY_BACKOFF_MIN;
+                        let conn_slot_c = conn_slot.clone();
+                        let reconnect_c = reconnect.clone();
+                        let reconnect_lock_c = reconnect_lock.clone();
+                        tokio::spawn(async move {
+                            let Some((quic_send, quic_recv)) = open_bi_with_reconnect(
+                                &conn_slot_c,
+                                reconnect_c.as_ref(),
+                                &reconnect_lock_c,
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
+                                debug!("loopback tunnel stream ended: {err}");
                             }
-                            Err(err) => {
-                                warn!("loopback tunnel accept failed: {err}");
-                                break;
-                            }
+                        });
+                    }
+                    Err(err) => {
+                        if !is_transient_accept_error(&err) {
+                            warn!("loopback tunnel accept failed: {err}");
+                            break;
                         }
+                        warn!("loopback tunnel accept failed (transient, retrying): {err}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(ACCEPT_RETRY_BACKOFF_MAX);
                     }
                 }
             }
@@ -235,6 +252,16 @@ impl Drop for LoopbackTunnel {
     }
 }
 
+/// Opens a bi-stream under [`OPEN_BI_TIMEOUT`]. `Connection::open_bi` only allocates the stream
+/// once it returns `Ready`, so cancelling the pending future leaks nothing.
+async fn open_bi_within(conn: &Connection) -> Result<(SendStream, RecvStream), String> {
+    match tokio::time::timeout(OPEN_BI_TIMEOUT, conn.open_bi()).await {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(format!("open bi-stream failed: {err}")),
+        Err(_) => Err(format!("open bi-stream timed out after {OPEN_BI_TIMEOUT:?}")),
+    }
+}
+
 async fn open_bi_with_reconnect(
     conn_slot: &RwLock<Connection>,
     reconnect: Option<&TunnelReconnectFn>,
@@ -243,7 +270,7 @@ async fn open_bi_with_reconnect(
     let cur = conn_slot.read().await.clone();
     let failed_id = cur.stable_id();
     if cur.close_reason().is_none() {
-        match cur.open_bi().await {
+        match open_bi_within(&cur).await {
             Ok(pair) => return Some(pair),
             Err(err) => {
                 debug!("workbench bi-stream open failed on existing QUIC conn: {err}");
@@ -255,7 +282,7 @@ async fn open_bi_with_reconnect(
     let _guard = reconnect_lock.lock().await;
     let latest = conn_slot.read().await.clone();
     if latest.stable_id() != failed_id && latest.close_reason().is_none() {
-        if let Ok(pair) = latest.open_bi().await {
+        if let Ok(pair) = open_bi_within(&latest).await {
             return Some(pair);
         }
     }
@@ -267,7 +294,7 @@ async fn open_bi_with_reconnect(
                 "loopback workbench tunnel self-healed QUIC connection"
             );
             *conn_slot.write().await = fresh.clone();
-            match fresh.open_bi().await {
+            match open_bi_within(&fresh).await {
                 Ok(pair) => Some(pair),
                 Err(err) => {
                     debug!("failed to open workbench bi-stream after QUIC reconnect: {err}");
