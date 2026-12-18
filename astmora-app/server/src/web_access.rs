@@ -1823,6 +1823,10 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
         // does not reject browser sessions on the Web Access port.
         req.extensions_mut()
             .remove::<axum::extract::ConnectInfo<SocketAddr>>();
+        // Stripping ConnectInfo would make the forwarded request indistinguishable from an
+        // in-process call, so loopback-only endpoints would accept a browser session. Mark it
+        // instead: `is_true_local_request` rejects anything the Web Access gateway forwarded.
+        req.extensions_mut().insert(crate::mesh::ForwardedWebAccessRequest);
         let mut resp = match state.api_router.clone().oneshot(req).await {
             Ok(resp) => resp,
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),

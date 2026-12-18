@@ -960,11 +960,17 @@ pub struct MeshNetworkProbeBody {
     pub purpose: astmora_mesh::ForwardPurpose,
 }
 
+/// Loopback-only guard for the six `/api/mesh/network/*` admin routes.
+///
+/// This only rejected requests carrying [`MeshPeerContext`], which left exit-node / subnet-router
+/// / jump-rule configuration readable and writable by ANY host that could reach the management
+/// port (LAN hosts, or a Mesh peer hitting the port directly). It now matches every other Mesh
+/// admin route: loopback + no `MeshPeerContext`.
 fn ensure_local_network_admin(req: &Request) -> Result<(), ApiError> {
-    if req.extensions().get::<MeshPeerContext>().is_some() {
+    if !is_true_local_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "禁止通过远程 Mesh 隧道修改本机网络管理配置",
+            "仅允许本机客户端访问 Mesh 网络管理接口（出口节点 / 子网路由 / 跳板端口）",
         ));
     }
     Ok(())
@@ -1817,13 +1823,66 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::path::PathBuf;
 
+    use axum::extract::ConnectInfo;
     use axum::routing::get;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 
     use super::*;
+
+    #[test]
+    fn network_admin_guard_is_loopback_only() {
+        fn request_with(insert: impl FnOnce(&mut axum::http::Extensions)) -> Request {
+            let mut req = axum::http::Request::builder()
+                .uri("/api/mesh/network/status")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            insert(req.extensions_mut());
+            req
+        }
+
+        // A LAN host reaching the management port must be rejected.
+        let lan = request_with(|ext| {
+            ext.insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 51234))));
+        });
+        let err = ensure_local_network_admin(&lan).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(err.message.contains("仅允许本机客户端"), "{}", err.message);
+
+        // Loopback is allowed.
+        let local = request_with(|ext| {
+            ext.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 51234))));
+        });
+        assert!(ensure_local_network_admin(&local).is_ok());
+
+        // An in-process Mesh tunnel request is rejected even without a ConnectInfo.
+        let peer = request_with(|ext| {
+            ext.insert(MeshPeerContext {
+                remote_node_id: "peer-node".to_owned(),
+                account_id: "acct".to_owned(),
+                is_same_account: true,
+                is_same_mesh_group: false,
+                scopes: Vec::new(),
+            });
+        });
+        assert_eq!(
+            ensure_local_network_admin(&peer).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+
+        // A request forwarded by the Web Access gateway had its ConnectInfo stripped, so it
+        // looks in-process — it must still be rejected.
+        let web_forwarded = request_with(|ext| {
+            ext.insert(crate::mesh::ForwardedWebAccessRequest);
+        });
+        assert_eq!(
+            ensure_local_network_admin(&web_forwarded).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+    }
 
     type WsClient = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,

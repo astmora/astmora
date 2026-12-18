@@ -25,7 +25,7 @@ use astmora_mesh::{
         NodeSummary, PairInviteMode, PeerGrantView, PeerRelation, RegisterDeviceRequest,
         SignedControlTicket, UpdateMeshGroupRequest,
     },
-    open_system_tun, start_exit_stack_with_tun, Connection, ControlStreamHandler, EndpointId,
+    open_system_tun_async, start_exit_stack_with_tun, Connection, ControlStreamHandler, EndpointId,
     ExitStackHandle, ExitStackOptions, GroupVoiceConnectionHandler, HubClient, LoopbackTunnel,
     MeshNode, MeshNodeConfig, MeshPairUri, MeshTunHandle, MeshTunRouter, PingReport, QuicBiIo,
     RecvStream, SendStream, TunStatusSnapshot, Url, WorkbenchStreamHandler,
@@ -327,13 +327,28 @@ impl MeshPeerContext {
     }
 }
 
+/// Marker injected into Axum request extensions by the Web Access gateway when it forwards a
+/// browser request into the API router.
+///
+/// The gateway strips `ConnectInfo` on purpose (so a browser session is not rejected by the
+/// daemon's remote-device-token auth). Without this marker the forwarded request would look
+/// exactly like an in-process call to [`is_true_local_request`] and would be accepted by the
+/// loopback-only administrative endpoints even though it came from a browser.
+#[derive(Clone, Debug)]
+pub struct ForwardedWebAccessRequest;
+
 /// Shared security check for loopback-only administrative actions (pairing, device revocation,
 /// web-access gate, local desktop discovery, Mesh Hub login/grants).
 ///
 /// Any request carrying [`MeshPeerContext`] is strictly rejected even though it runs in-process
-/// without a remote TCP socket address.
+/// without a remote TCP socket address. The same holds for a request the Web Access gateway
+/// forwarded (see [`ForwardedWebAccessRequest`]): its `ConnectInfo` was stripped, so it must not
+/// be mistaken for a local call.
 pub fn is_true_local_request(extensions: &Extensions) -> bool {
     if extensions.get::<MeshPeerContext>().is_some() {
+        return false;
+    }
+    if extensions.get::<ForwardedWebAccessRequest>().is_some() {
         return false;
     }
     match extensions.get::<ConnectInfo<SocketAddr>>() {
@@ -1240,6 +1255,11 @@ enum ActiveTunHandle {
         stack: ExitStackHandle,
         #[cfg(target_os = "linux")]
         routing_guard: Option<LinuxExitRoutingGuard>,
+        /// True when the Netlink policy rules could not be (re-)installed. The rules are gone
+        /// while this is set, so the host's traffic would silently escape the exit: the next
+        /// reconcile must retry the install instead of treating "no guard" as "not wanted".
+        #[cfg(target_os = "linux")]
+        routing_install_failed: bool,
     },
 }
 
@@ -1291,6 +1311,7 @@ impl ActiveTunHandle {
                 stack,
                 #[cfg(target_os = "linux")]
                 mut routing_guard,
+                ..
             } => {
                 // Tear down Linux Netlink policy rules BEFORE closing TUN so traffic restores cleanly.
                 #[cfg(target_os = "linux")]
@@ -1310,6 +1331,12 @@ pub struct MeshManager {
     /// `close_tunnel` or other concurrent in-memory operations. Never nest the two locks.
     node: Arc<tokio::sync::RwLock<Option<Arc<MeshNode>>>>,
     tun: Arc<Mutex<Option<ActiveTunHandle>>>,
+    /// Fingerprint (`Debug` of [`LinuxExitRoutingOptions`]) of the Netlink policy-rule set currently
+    /// installed for transparent exit. `refresh_exit_routing_rules` re-applies the rules when a
+    /// routing-relevant option changes after a reconcile (e.g. remote advertised subnets learned
+    /// after the early boot-time TUN start).
+    #[cfg(target_os = "linux")]
+    applied_exit_routing: Arc<StdMutex<Option<String>>>,
     /// Set when a persisted transparent-exit start failed at boot (typically a missing
     /// `CAP_NET_ADMIN` right after a binary upgrade). Suppresses exit for THIS process only so
     /// Mesh-only TUN can still come up, while keeping the persisted user intent — fixing the
@@ -1381,6 +1408,14 @@ impl MeshManager {
         home: PathBuf,
         capabilities: DeviceCapabilitiesDto,
     ) -> Self {
+        // A previous run that was killed hard (SIGKILL / OOM) leaves the transparent-exit policy
+        // rules and the `table 200` default route behind on the persistent `astmora0`. With no
+        // reader on the device every captured packet is dropped, so the host stays black-holed
+        // until the rules are removed — even when this run never manages to connect to the Hub.
+        // Install / Mesh-only start re-apply their own rules afterwards.
+        #[cfg(target_os = "linux")]
+        astmora_mesh::sweep_stale_linux_exit_rules();
+
         let identity = load_or_create_at(&home).unwrap_or_else(|err| {
             tracing::warn!(%err, home = %home.display(), "failed to load device.key; using ephemeral keypair");
             DeviceKeypair::generate("astmora-host")
@@ -1424,6 +1459,8 @@ impl MeshManager {
             })),
             node: Arc::new(tokio::sync::RwLock::new(None)),
             tun: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            applied_exit_routing: Arc::new(StdMutex::new(None)),
             exit_suppressed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             store,
             home,
@@ -1606,6 +1643,115 @@ impl MeshManager {
         if let Some(handle) = self.tun.lock().await.take() {
             handle.shutdown().await;
         }
+        #[cfg(target_os = "linux")]
+        {
+            *self
+                .applied_exit_routing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Re-applies the Linux transparent-exit Netlink policy rules when a routing-relevant option
+    /// changed since `start_tun_internal` installed them: remote advertised subnets, local bypass
+    /// CIDRs, underlay bypass IPs, or iroh's bound UDP local ports.
+    ///
+    /// Without this the rules were installed exactly once — inside `start_tun_internal` — and the
+    /// boot order starts the TUN before the first reconcile, when `active_remote_subnets()` is
+    /// still empty. Remote SD-WAN subnets then stayed swallowed by the local LAN bypass rules
+    /// forever, because `reconcile` only hot-updates the in-process router.
+    #[cfg(target_os = "linux")]
+    async fn refresh_exit_routing_rules(&self) {
+        // Cheap pre-check first so Mesh-only TUN hosts never pay for underlay DNS resolution.
+        // A failed install counts as "active": the rules are gone and the host's traffic would
+        // silently escape the exit, so the install has to be retried.
+        let exit_active = {
+            let tun = self.tun.lock().await;
+            match tun.as_ref() {
+                Some(ActiveTunHandle::ExitStack {
+                    routing_guard,
+                    routing_install_failed,
+                    ..
+                }) => routing_guard.is_some() || *routing_install_failed,
+                _ => false,
+            }
+        };
+        if !exit_active {
+            return;
+        }
+        let Some(node) = self.node.read().await.clone() else {
+            return;
+        };
+        // Build the fresh option set BEFORE taking the TUN lock (underlay DNS may block).
+        let local_cidrs = self.network.local_physical_cidrs();
+        let opts = self
+            .build_linux_exit_routing_options(&node, &local_cidrs)
+            .await;
+        let fingerprint = format!("{opts:?}");
+        let if_name = {
+            let guard = self.inner.lock().await;
+            guard
+                .persisted
+                .tun_name
+                .clone()
+                .unwrap_or_else(|| ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned())
+        };
+
+        let mut reinstall_error: Option<String> = None;
+        {
+            let mut tun_guard = self.tun.lock().await;
+            let Some(ActiveTunHandle::ExitStack {
+                routing_guard,
+                routing_install_failed,
+                ..
+            }) = tun_guard.as_mut()
+            else {
+                return;
+            };
+            if routing_guard.is_none() && !*routing_install_failed {
+                // The transparent routing was never installed on purpose (not enabled, or the
+                // host lacks the privileges): there is nothing to re-apply.
+                return;
+            }
+            let mut applied = self
+                .applied_exit_routing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if applied.as_deref() == Some(fingerprint.as_str()) {
+                // Nothing routing-relevant changed: never restart anything on a status poll.
+                return;
+            }
+            tracing::info!(
+                interface = %if_name,
+                remote_subnets = opts.remote_subnet_cidrs.len(),
+                "re-applying Linux transparent exit Netlink routing rules after routing options changed"
+            );
+            // Rules are installed with `NLM_F_EXCL`, so the previous set must be removed first.
+            if let Some(mut old) = routing_guard.take() {
+                old.teardown();
+            }
+            match LinuxExitRoutingGuard::install_with_options(&if_name, &opts) {
+                Ok(guard) => {
+                    *routing_guard = Some(guard);
+                    *routing_install_failed = false;
+                    *applied = Some(fingerprint);
+                }
+                Err(err) => {
+                    // Keep the fingerprint cleared so the next reconcile retries the install,
+                    // and remember the failure so the retry is not skipped by the "no guard"
+                    // early return above.
+                    *applied = None;
+                    *routing_install_failed = true;
+                    reinstall_error = Some(err.to_string());
+                }
+            }
+        }
+        if let Some(err) = reinstall_error {
+            tracing::warn!(%err, "failed to re-apply Linux transparent exit routing rules");
+            self.inner.lock().await.tun_exit_last_error = Some(err);
+        } else {
+            self.inner.lock().await.tun_exit_last_error = None;
+        }
     }
 
     async fn sync_tun_peers_from_nodes(&self, nodes: &[NodeSummary]) {
@@ -1783,12 +1929,16 @@ impl MeshManager {
         let want_tun_exit =
             self.network.tun_exit_enabled() && !self.exit_suppressed.load(Ordering::Relaxed);
         let active_handle = if want_tun_exit {
-            let real_tun = match open_system_tun(
+            // The open sequence blocks (ioctl + `ip` CLI + EBUSY retry): keep it off the
+            // tokio worker threads.
+            let real_tun = match open_system_tun_async(
                 &if_name,
                 self_ip,
                 ASTMORA_MESH_TUN_PREFIX_LEN,
                 ASTMORA_MESH_TUN_MTU,
-            ) {
+            )
+            .await
+            {
                 Ok(t) => t,
                 Err(err) => {
                     let msg = err.to_string();
@@ -1834,10 +1984,16 @@ impl MeshManager {
                     .await;
                 match LinuxExitRoutingGuard::install_with_options(&if_name, &routing_opts) {
                     Ok(routing_guard) => {
+                        *self
+                            .applied_exit_routing
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("{routing_opts:?}"));
                         self.inner.lock().await.tun_exit_last_error = None;
                         ActiveTunHandle::ExitStack {
                             stack,
                             routing_guard: Some(routing_guard),
+                            routing_install_failed: false,
                         }
                     }
                     Err(err) => {
@@ -1863,7 +2019,12 @@ impl MeshManager {
                 return Err(msg);
             }
         } else {
-            let handle = match MeshTunRouter::start_system(node, self_ip, if_name.clone()) {
+            // Not running the transparent exit (Mesh-only TUN, or the exit was suppressed after a
+            // failed install): remove any policy rules a previous run left behind, otherwise they
+            // keep capturing the host's IPv4 traffic into a reader-less `astmora0`.
+            #[cfg(target_os = "linux")]
+            astmora_mesh::sweep_stale_linux_exit_rules();
+            let handle = match MeshTunRouter::start_system_async(node, self_ip, if_name.clone()).await {
                 Ok(h) => h,
                 Err(err) => {
                     let msg = err.to_string();
@@ -2344,6 +2505,44 @@ impl MeshManager {
                                 let _ = this.start_tun_internal().await;
                             }
                         }
+                    }
+                }
+            });
+        }
+
+        // iroh can rebind its UDP sockets (network change, path migration). The sport exemption
+        // rules of the transparent-exit policy are a snapshot: until they are refreshed the
+        // Mesh's own QUIC traffic is captured into `astmora0` and the underlay collapses.
+        // Reconcile runs every 30 s; this watcher closes the gap to ~5 s.
+        #[cfg(target_os = "linux")]
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let mut last: Option<Vec<u16>> = None;
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    let Some(node) = this.node.read().await.clone() else {
+                        last = None;
+                        continue;
+                    };
+                    let mut ports: Vec<u16> = node
+                        .raw_endpoint()
+                        .bound_sockets()
+                        .iter()
+                        .map(|addr| addr.port())
+                        .filter(|port| *port != 0)
+                        .collect();
+                    ports.sort_unstable();
+                    ports.dedup();
+                    if last.as_ref() == Some(&ports) {
+                        continue;
+                    }
+                    let had_previous = last.is_some();
+                    last = Some(ports);
+                    if had_previous {
+                        this.refresh_exit_routing_rules().await;
                     }
                 }
             });
@@ -2964,6 +3163,10 @@ impl MeshManager {
             loop {
                 ticker.tick().await;
                 if let Ok(nodes) = manager.list_nodes().await {
+                    // Keep exit / subnet routing in sync with the refreshed node list (health
+                    // flips, newly advertised subnets, nodes going offline) without another Hub
+                    // round-trip.
+                    let _ = manager.reconcile_network_with_nodes(&nodes).await;
                     let self_id = manager.self_node_id_cached();
                     for node in nodes {
                         let allowed = node.node_id != self_id
@@ -4468,6 +4671,10 @@ impl MeshManager {
             .network
             .reconcile(mesh_ready, dial, &self_node_id, nodes)
             .await;
+        // Re-apply the Linux Netlink policy rules when this reconcile changed a routing-relevant
+        // option (remote advertised subnets, local bypass CIDRs, underlay IPs, iroh UDP ports).
+        #[cfg(target_os = "linux")]
+        self.refresh_exit_routing_rules().await;
         if exit_changed {
             // Flush Split-DNS cache whenever the effective exit node changes (e.g. boot
             // `None -> Some(exit)`, health failover, or recovery) so stale/poisoned answers
@@ -4540,6 +4747,15 @@ impl MeshManager {
         }
 
         let self_node_id = self.node_id().await;
+        if let Some(Some(ref raw_id)) = patch.exit_node_id {
+            let clean = raw_id.trim();
+            if !clean.is_empty() {
+                let nodes = self.load_fresh_or_cached_nodes().await;
+                // Hub ids are lowercase hex; reject against the canonical form so an uppercase pin
+                // cannot slip past the guard and then silently never match during reconcile.
+                crate::mesh_network::reject_non_exit_pin(&nodes, &clean.to_ascii_lowercase())?;
+            }
+        }
         let prev_tun_exit = self.network.tun_exit_enabled();
         let prev_sys_proxy = self.network.system_proxy_enabled();
         let caps_changed = self.network.update_exit_config(patch, &self_node_id)?;

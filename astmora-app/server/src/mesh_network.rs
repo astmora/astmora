@@ -4,6 +4,7 @@
 //! - Persistent Jump Rules (TCP port forwards & dedicated per-node SOCKS5/HTTP LAN jump proxies)
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use astmora_mesh::proto::{DeviceCapabilitiesDto, NodeSummary, PeerRelation};
@@ -39,6 +40,26 @@ const EXIT_RECOVER_GOOD_PROBES: u32 = 3;
 const EXIT_COOLDOWN_SECS: i64 = 180;
 const EXIT_RTT_THRESHOLD_MIN_MS: u64 = 100;
 const EXIT_RTT_THRESHOLD_MAX_MS: u64 = 60_000;
+
+/// Linux Netlink transparent-exit policy routing installs at most 16 unique remote advertised
+/// subnets (`astmora-mesh` `tun.rs`). Never report more than that as active, otherwise the status
+/// view claims a route the kernel never got.
+pub const MAX_ACTIVE_REMOTE_SUBNETS: usize = 16;
+
+/// Port the local `astmora-server` management daemon listens on (`ASTMORA_NEXT_BIND`, injected
+/// into the env by the config center; falls back to the built-in default). Binding the Exit Proxy
+/// or a jump rule to it would break the management API itself.
+fn local_daemon_port() -> u16 {
+    std::env::var("ASTMORA_NEXT_BIND")
+        .ok()
+        .and_then(|raw| {
+            raw.trim()
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse::<u16>().ok())
+        })
+        .unwrap_or(8000)
+}
 
 fn default_true() -> bool {
     true
@@ -417,7 +438,14 @@ pub struct MeshNetworkStatusView {
     pub available_exit_nodes: Vec<ExitNodeCandidateView>,
     pub exit_health: ExitHealthView,
     pub active_subnet_routes: Vec<ActiveSubnetRouteView>,
+    /// More remote advertised subnets were accepted than Linux Netlink transparent-exit routing
+    /// installs (see [`MAX_ACTIVE_REMOTE_SUBNETS`]); the surplus is reported inactive.
+    pub remote_subnets_truncated: bool,
     pub jump_rules: Vec<MeshJumpRuleView>,
+    /// Custom direct-bypass lines that could not be parsed and were dropped. Empty when every
+    /// configured line is valid.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bypass_rule_errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -477,13 +505,55 @@ pub struct MeshNetworkManager {
     exit_router: Arc<RwLock<ExitProxyRouter>>,
     exit_proxy: Mutex<Option<ActiveExitProxy>>,
     exit_last_error: RwLock<Option<String>>,
+    /// Bypass/exclude lines that could not be parsed and were dropped when the persisted
+    /// config was loaded. Surfaced in the status view so a rule the user believes is active
+    /// is never silently ignored.
+    bypass_rule_errors: RwLock<Vec<String>>,
     system_proxy: Arc<SystemProxyController>,
+    /// Lock-free mirror of `system_proxy` state; see [`SystemProxyMirror`].
+    system_proxy_mirror: Arc<SystemProxyMirror>,
     jump_entries: Mutex<HashMap<String, ActiveJumpEntry>>,
     jump_start_errors: RwLock<HashMap<String, String>>,
     effective_exit: RwLock<Option<(String, String)>>,
     active_subnets: RwLock<Vec<ActiveSubnetRouteView>>,
+    /// True when more remote advertised subnets were accepted than Linux Netlink can install.
+    remote_subnets_truncated: RwLock<bool>,
     candidates: RwLock<Vec<ExitNodeCandidateView>>,
     exit_health: RwLock<ExitHealthState>,
+    /// Serializes [`Self::reconcile`] so two concurrent reconciles (status GET + POST, or GET +
+    /// health probe) can never interleave router / effective-exit / proxy-listener writes from
+    /// different persisted-config snapshots.
+    reconcile_lock: Mutex<()>,
+}
+
+/// Lock-free snapshot of the Desktop OS System Proxy state.
+///
+/// `SystemProxyController::sync()` holds a `std::sync::Mutex` across an OS call inside
+/// `spawn_blocking`, so `status_view` must never touch that mutex from an async worker. This
+/// mirror is refreshed right after every blocking `sync()` and read without blocking.
+#[derive(Default)]
+struct SystemProxyMirror {
+    active: AtomicBool,
+    last_error: RwLock<Option<String>>,
+}
+
+impl SystemProxyMirror {
+    fn store_from(&self, ctrl: &SystemProxyController) {
+        self.active.store(ctrl.is_active(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_error.write() {
+            *guard = ctrl.last_error();
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        // `try_read` keeps `status_view` non-blocking; a contended read reports "no error"
+        // instead of parking an async worker behind the OS-level `sync()` call.
+        self.last_error.try_read().ok().and_then(|g| g.clone())
+    }
 }
 
 fn normalize_bind_host(raw: &str) -> Result<String, String> {
@@ -505,6 +575,39 @@ fn node_advertise_exit(node: &NodeSummary) -> bool {
         .get("advertise_exit")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Rejects pinning a node that reconcile can never make effective: a known peer that has not
+/// enabled exit, or a peer whose relation is neither same-account nor same-mesh-group (reconcile
+/// only considers those). Unknown ids are allowed through; reconcile then leaves the effective
+/// exit empty and the data plane fails closed instead of leaking onto the physical NIC.
+///
+/// `node_id` is canonicalized to lowercase first: Hub node ids are lowercase hex, so an uppercase
+/// pin would otherwise pass validation here and then silently never match during reconcile.
+pub fn reject_non_exit_pin(nodes: &[NodeSummary], node_id: &str) -> Result<(), String> {
+    let canonical = node_id.trim().to_ascii_lowercase();
+    let Some(node) = nodes
+        .iter()
+        .find(|n| n.node_id.eq_ignore_ascii_case(&canonical))
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        node.relation,
+        PeerRelation::SelfAccount | PeerRelation::MeshGroup
+    ) {
+        return Err(format!(
+            "所选节点「{}」不在同一账号或同一 Mesh 分组内，不能设为首选出口",
+            node.name
+        ));
+    }
+    if node_advertise_exit(node) {
+        return Ok(());
+    }
+    Err(format!(
+        "所选节点「{}」尚未开启「本机作为出口节点」，不能设为首选出口",
+        node.name
+    ))
 }
 
 fn node_allow_jump_lan(node: &NodeSummary) -> bool {
@@ -606,12 +709,14 @@ impl MeshNetworkManager {
             allow_jump_lan: persisted.exit.allow_jump_lan,
             advertise_routes: advertise_cidrs,
         }));
-        let bypass = ExitBypassPolicy::from_lines(
+        let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
             persisted.exit.bypass_lan,
             persisted.exit.bypass_china_ips,
             &persisted.exit.exclude_routes,
-        )
-        .unwrap_or_default();
+        );
+        for err in &bypass_rule_errors {
+            tracing::warn!("自定义直连排除规则无效，已忽略该行：{err}");
+        }
         let exit_router = Arc::new(RwLock::new(ExitProxyRouter {
             bypass,
             ..Default::default()
@@ -626,13 +731,17 @@ impl MeshNetworkManager {
             exit_router,
             exit_proxy: Mutex::new(None),
             exit_last_error: RwLock::new(None),
+            bypass_rule_errors: RwLock::new(bypass_rule_errors),
             system_proxy: Arc::new(SystemProxyController::detect()),
+            system_proxy_mirror: Arc::new(SystemProxyMirror::default()),
             jump_entries: Mutex::new(HashMap::new()),
             jump_start_errors: RwLock::new(HashMap::new()),
             effective_exit: RwLock::new(None),
             active_subnets: RwLock::new(Vec::new()),
+            remote_subnets_truncated: RwLock::new(false),
             candidates: RwLock::new(Vec::new()),
             exit_health: RwLock::new(ExitHealthState::default()),
+            reconcile_lock: Mutex::new(()),
         }
     }
 
@@ -688,6 +797,16 @@ impl MeshNetworkManager {
             .unwrap_or_else(|| node_id.chars().take(12).collect())
     }
 
+    /// True when the last reconcile saw at least one OTHER online exit candidate, i.e. re-ranking
+    /// can actually move the effective exit node somewhere else.
+    fn has_other_online_exit_candidate(&self, node_id: &str) -> bool {
+        self.candidates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| c.node_id != node_id && c.online && c.advertise_exit)
+    }
+
     /// Clears probe history and any active degradation (used when the pinned node changes).
     pub fn reset_exit_health(&self, why: &str) {
         let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
@@ -739,6 +858,12 @@ impl MeshNetworkManager {
 
         let slow = outcome.ok && outcome.rtt_ms.is_some_and(|rtt| rtt > threshold);
         let bad = !outcome.ok || slow;
+        // Health of this node BEFORE this probe, so a non-preferred node that flips
+        // (healthy <-> bad) can ask for a re-rank of the fallback candidates.
+        let prev_bad = guard.nodes.get(node_id).is_some_and(|state| {
+            !state.ok || state.rtt_ms.is_some_and(|rtt| rtt > threshold)
+        });
+        let flipped = bad != prev_bad;
         let (consecutive_bad, consecutive_good, unhealthy_secs, node_name, last_error, last_rtt) = {
             let entry = guard
                 .nodes
@@ -817,7 +942,23 @@ impl MeshNetworkManager {
         }
 
         let mut decision = ExitHealthDecision::default();
-        if !failover_active || !is_preferred {
+        if !is_preferred {
+            // A NON-preferred node (typically the fallback currently carrying exit traffic) flipped
+            // health: ask for a reconcile so the ranking re-runs and an unhealthy fallback is
+            // replaced by another online exit instead of silently serving dead traffic.
+            drop(guard);
+            if flipped && cfg.auto_select_exit && self.has_other_online_exit_candidate(node_id) {
+                tracing::info!(
+                    node_id,
+                    node = %node_name,
+                    bad,
+                    "non-preferred exit candidate health flipped; re-ranking fallback exit nodes"
+                );
+                decision.reconcile_needed = true;
+            }
+            return decision;
+        }
+        if !failover_active {
             return decision;
         }
         match guard.degraded.clone() {
@@ -1062,6 +1203,21 @@ impl MeshNetworkManager {
             next.exit_proxy_bind = normalize_bind_host(&bind)?;
         }
         if let Some(port) = patch.exit_proxy_port {
+            if port == 0 {
+                return Err("本地混合代理端口必须为 1~65535".to_owned());
+            }
+            if port == local_daemon_port() {
+                return Err(format!(
+                    "本地混合代理端口 {port} 与本机管理服务端口冲突，请更换其他端口"
+                ));
+            }
+            if guard
+                .jump_rules
+                .iter()
+                .any(|r| r.enabled && r.local_port == port)
+            {
+                return Err(format!("本地端口 {port} 已被一条已启用的跳板规则占用"));
+            }
             next.exit_proxy_port = port;
         }
         if let Some(exit_opt) = patch.exit_node_id {
@@ -1073,10 +1229,14 @@ impl MeshNetworkManager {
                     if clean.eq_ignore_ascii_case(self_node_id) {
                         return Err("不能将本机设为自身的出口节点".to_owned());
                     }
-                    clean
+                    // Hub node ids are lowercase hex; canonicalize so reconcile / the pin guard
+                    // compare against the same form instead of silently falling back to another
+                    // exit node.
+                    let canonical = clean.to_ascii_lowercase();
+                    canonical
                         .parse::<EndpointId>()
                         .map_err(|_| format!("无效的出口节点 ID：{clean}"))?;
-                    next.exit_node_id = Some(clean.to_owned());
+                    next.exit_node_id = Some(canonical);
                 }
             } else {
                 next.exit_node_id = None;
@@ -1112,6 +1272,13 @@ impl MeshNetworkManager {
                 next.bypass_china_ips,
                 &next.exclude_routes,
             )?;
+        }
+
+        // Transparent TUN exit and the Desktop OS system proxy are mutually exclusive: force the
+        // system proxy off whenever the RESULTING config has TUN exit on, not only when this patch
+        // is the one that toggles it (the other flag may be flipped by a different patch).
+        if next.tun_exit_enabled {
+            next.system_proxy_enabled = false;
         }
 
         let adv_cidrs = parse_advertise_subnets(&next.advertise_routes).unwrap_or_default();
@@ -1203,13 +1370,19 @@ impl MeshNetworkManager {
         if guard.jump_rules.len() >= MAX_JUMP_RULES {
             return Err(format!("最多允许保存 {MAX_JUMP_RULES} 条跳板规则"));
         }
-        if local_port > 0
-            && guard
+        if local_port > 0 {
+            if local_port == guard.exit.exit_proxy_port {
+                return Err(format!(
+                    "本地端口 {local_port} 已被本地混合代理（出口/子网代理）占用"
+                ));
+            }
+            if guard
                 .jump_rules
                 .iter()
                 .any(|r| r.enabled && r.local_port == local_port)
-        {
-            return Err(format!("本地端口 {local_port} 已被另一条已启用的跳板规则占用"));
+            {
+                return Err(format!("本地端口 {local_port} 已被另一条已启用的跳板规则占用"));
+            }
         }
 
         let rule = MeshJumpRule {
@@ -1294,17 +1467,23 @@ impl MeshNetworkManager {
         if let Some(enabled) = req.enabled {
             updated.enabled = enabled;
         }
-        if updated.enabled
-            && updated.local_port > 0
-            && guard
+        if updated.enabled && updated.local_port > 0 {
+            if updated.local_port == guard.exit.exit_proxy_port {
+                return Err(format!(
+                    "本地端口 {} 已被本地混合代理（出口/子网代理）占用",
+                    updated.local_port
+                ));
+            }
+            if guard
                 .jump_rules
                 .iter()
                 .any(|r| r.id != id && r.enabled && r.local_port == updated.local_port)
-        {
-            return Err(format!(
-                "本地端口 {} 已被另一条已启用的跳板规则占用",
-                updated.local_port
-            ));
+            {
+                return Err(format!(
+                    "本地端口 {} 已被另一条已启用的跳板规则占用",
+                    updated.local_port
+                ));
+            }
         }
 
         guard.jump_rules[idx] = updated.clone();
@@ -1333,6 +1512,11 @@ impl MeshNetworkManager {
         self_node_id: &str,
         nodes: &[NodeSummary],
     ) -> (bool, Option<EndpointId>) {
+        // Serialize reconciles and read the persisted config INSIDE the lock: two concurrent
+        // reconciles used to snapshot the config first and then interleave router / effective-exit
+        // / proxy-listener writes, which could leave the proxy stopped while the config said
+        // enabled (or publish an older `exit_peer`).
+        let _serialize = self.reconcile_lock.lock().await;
         let persisted = self
             .persisted
             .read()
@@ -1346,6 +1530,10 @@ impl MeshNetworkManager {
         let mut raw_candidates: Vec<(NodeSummary, EndpointId, bool, bool, Vec<String>)> = Vec::new();
         let mut subnet_views: Vec<ActiveSubnetRouteView> = Vec::new();
         let mut active_subnet_pairs: Vec<(Ipv4Cidr, EndpointId)> = Vec::new();
+        // Mirrors the `astmora-mesh` Netlink installer, which de-duplicates by `(network, prefix)`
+        // and installs at most `MAX_ACTIVE_REMOTE_SUBNETS` rules.
+        let mut seen_remote_subnets: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut subnets_truncated = false;
 
         for node in nodes {
             if node.node_id == self_node_id {
@@ -1372,9 +1560,20 @@ impl MeshNetworkManager {
                 for cidr_str in &adv_routes {
                     if let Ok(cidr) = cidr_str.parse::<Ipv4Cidr>() {
                         let conflict = local_subnets.iter().any(|l| l.overlaps(cidr));
-                        let active = cfg.accept_routes && !conflict;
+                        let mut active = cfg.accept_routes && !conflict;
                         if active {
-                            active_subnet_pairs.push((cidr, ep));
+                            let pair = (cidr.network, cidr.prefix_len);
+                            if !seen_remote_subnets.contains(&pair) {
+                                seen_remote_subnets.push(pair);
+                            }
+                            if seen_remote_subnets.len() > MAX_ACTIVE_REMOTE_SUBNETS {
+                                // Linux Netlink only installs the first 16 unique subnets; report
+                                // the rest as inactive instead of claiming a route that is missing.
+                                active = false;
+                                subnets_truncated = true;
+                            } else {
+                                active_subnet_pairs.push((cidr, ep));
+                            }
                         }
                         subnet_views.push(ActiveSubnetRouteView {
                             cidr: cidr.to_string(),
@@ -1470,7 +1669,10 @@ impl MeshNetworkManager {
                 };
             } else if let Some(reason) = degraded.as_ref().map(|deg| deg.reason.clone()) {
                 exit_err = Some(format!("{reason}；且暂无其他在线出口节点可切换"));
-            } else if cfg.exit_proxy_enabled {
+            } else {
+                // Always report why no exit node is effective. Leaving this unset made the
+                // status view fall back to the mixed proxy's dial error, which reads like
+                // "the exit node failed to connect" instead of "no exit node is available".
                 exit_err = Some(
                     "暂无其他设备开启「本机作为出口节点」（请先在目标机器的「网络管理」中开启）"
                         .to_owned(),
@@ -1566,12 +1768,21 @@ impl MeshNetworkManager {
         }
 
         // 3. Hot-update ExitProxyRouter without dropping active connections.
-        let bypass = ExitBypassPolicy::from_lines(
+        //    Parse leniently: an unsupported legacy line must drop only that line, never the
+        //    whole DIRECT policy (the previous behaviour silently reset it to the default,
+        //    re-routing the user's excluded traffic through the Exit Node).
+        let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
             cfg.bypass_lan,
             cfg.bypass_china_ips,
             &cfg.exclude_routes,
-        )
-        .unwrap_or_default();
+        );
+        for err in &bypass_rule_errors {
+            tracing::warn!("自定义直连排除规则无效，已忽略该行：{err}");
+        }
+        *self
+            .bypass_rule_errors
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bypass_rule_errors;
         let effective_ep = chosen_exit.as_ref().map(|(_, _, ep)| *ep);
         let exit_changed = prev_effective_id != effective_id;
         {
@@ -1584,6 +1795,10 @@ impl MeshNetworkManager {
         *self.effective_exit.write().unwrap_or_else(|e| e.into_inner()) =
             chosen_exit.map(|(id, name, _)| (id, name));
         *self.active_subnets.write().unwrap_or_else(|e| e.into_inner()) = subnet_views;
+        *self
+            .remote_subnets_truncated
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = subnets_truncated;
         *self.candidates.write().unwrap_or_else(|e| e.into_inner()) = candidates_view;
 
         // 4. Reconcile local mixed Exit/Subnet Proxy listener.
@@ -1647,7 +1862,12 @@ impl MeshNetworkManager {
         };
         if self.system_proxy.needs_sync(sys_proxy_target.as_ref()) {
             let ctrl = Arc::clone(&self.system_proxy);
-            let _ = tokio::task::spawn_blocking(move || ctrl.sync(sys_proxy_target)).await;
+            let mirror = Arc::clone(&self.system_proxy_mirror);
+            let _ = tokio::task::spawn_blocking(move || {
+                ctrl.sync(sys_proxy_target);
+                mirror.store_from(&ctrl);
+            })
+            .await;
         }
 
         // 5. Reconcile persistent Jump Rules (TCP port forwards & dedicated node jump proxies).
@@ -1737,7 +1957,12 @@ impl MeshNetworkManager {
     pub async fn shutdown_all(&self) {
         if self.system_proxy.needs_sync(None) {
             let ctrl = Arc::clone(&self.system_proxy);
-            let _ = tokio::task::spawn_blocking(move || ctrl.sync(None)).await;
+            let mirror = Arc::clone(&self.system_proxy_mirror);
+            let _ = tokio::task::spawn_blocking(move || {
+                ctrl.sync(None);
+                mirror.store_from(&ctrl);
+            })
+            .await;
         }
         if let Some(old) = self.exit_proxy.lock().await.take() {
             old.proxy.shutdown().await;
@@ -1747,6 +1972,25 @@ impl MeshNetworkManager {
             old.handle.shutdown().await;
         }
         *self.effective_exit.write().unwrap_or_else(|e| e.into_inner()) = None;
+        // Drop every trace of the previous session: a re-login must not start the TUN / proxy
+        // against the old account's exit peer, subnet routes, or stale error.
+        {
+            let mut r = self.exit_router.write().unwrap_or_else(|e| e.into_inner());
+            r.exit_peer = None;
+            r.peer_names.clear();
+            r.set_subnet_routes(Vec::new());
+            r.bypass = ExitBypassPolicy::default();
+        }
+        *self.candidates.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *self.active_subnets.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *self
+            .remote_subnets_truncated
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = false;
+        *self
+            .exit_last_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub async fn status_view(
@@ -1793,6 +2037,10 @@ impl MeshNetworkManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let remote_subnets_truncated = *self
+            .remote_subnets_truncated
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let start_errors = self
             .jump_start_errors
             .read()
@@ -1836,11 +2084,13 @@ impl MeshNetworkManager {
             .collect();
 
         let caps = self.system_proxy.capabilities();
-        let system_proxy_active = self.system_proxy.is_active();
+        // Never touch `SystemProxyController`'s std mutex from an async worker: `sync()` holds it
+        // across an OS call inside `spawn_blocking`. Read the lock-free mirror instead.
+        let system_proxy_active = self.system_proxy_mirror.active();
         let system_proxy_error = if system_proxy_active {
             None
         } else {
-            self.system_proxy.last_error()
+            self.system_proxy_mirror.last_error()
         };
         let tun_exit_traffic = self.tun_exit_counters.snapshot();
         let last_error = self
@@ -1850,6 +2100,11 @@ impl MeshNetworkManager {
             .clone()
             .or_else(|| proxy_traffic.last_error.clone());
         let exit_health = self.exit_health_view(&persisted.exit);
+        let bypass_rule_errors = self
+            .bypass_rule_errors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         MeshNetworkStatusView {
             ok: true,
@@ -1878,7 +2133,9 @@ impl MeshNetworkManager {
             available_exit_nodes,
             exit_health,
             active_subnet_routes,
+            remote_subnets_truncated,
             jump_rules,
+            bypass_rule_errors,
             last_error,
         }
     }
@@ -2033,11 +2290,11 @@ mod tests {
             assert_eq!(initial_view.system_proxy_backend.as_deref(), Some("mock"));
         }
 
-        // Enable system proxy + reconcile with a dummy dial fn and ephemeral port (0)
+        // Enable system proxy + reconcile with a dummy dial fn and a free high port.
         mgr.update_exit_config(
             ExitNetworkPatch {
                 system_proxy_enabled: Some(true),
-                exit_proxy_port: Some(0),
+                exit_proxy_port: Some(45123),
                 ..Default::default()
             },
             &self_id,
@@ -2117,6 +2374,17 @@ mod tests {
             .exit
             .clone();
         mgr.exit_health_view(&cfg)
+    }
+
+    #[test]
+    fn reject_non_exit_pin_blocks_known_peers_that_do_not_advertise_exit() {
+        let exit = test_node("server-184", true, true);
+        let plain = test_node("relay-54", true, false);
+        assert!(reject_non_exit_pin(&[exit.clone(), plain.clone()], &exit.node_id).is_ok());
+        let err = reject_non_exit_pin(&[exit, plain.clone()], &plain.node_id).unwrap_err();
+        assert!(err.contains("relay-54"));
+        assert!(err.contains("尚未开启"));
+        assert!(reject_non_exit_pin(&[], "deadbeef").is_ok());
     }
 
     #[test]
@@ -2476,5 +2744,367 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("暂无其他在线出口节点可切换"));
+    }
+
+    #[tokio::test]
+    async fn uppercase_pinned_exit_id_is_canonicalized_and_reconciles() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let exit = test_node("server-184", true, true);
+        let plain = test_node("relay-54", true, false);
+        let nodes = vec![exit.clone(), plain.clone()];
+
+        // Hub ids are lowercase hex, so the uppercase form must be canonicalized rather than
+        // stored verbatim (which used to silently fall back to a different exit node).
+        let upper = exit.node_id.to_ascii_uppercase();
+        assert_ne!(upper, exit.node_id, "test assumes lowercase hub node ids");
+        assert!(reject_non_exit_pin(&nodes, &upper).is_ok());
+        assert!(reject_non_exit_pin(&nodes, &plain.node_id.to_ascii_uppercase()).is_err());
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(upper)),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert_eq!(
+            mgr.persisted
+                .read()
+                .unwrap()
+                .exit
+                .exit_node_id
+                .as_deref(),
+            Some(exit.node_id.as_str())
+        );
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(exit.node_id.as_str())
+        );
+    }
+
+    #[test]
+    fn reject_non_exit_pin_blocks_relations_reconcile_cannot_use() {
+        let mut peer = test_node("peer-grant", true, true);
+        peer.relation = PeerRelation::PeerGrant;
+        let err = reject_non_exit_pin(&[peer.clone()], &peer.node_id).unwrap_err();
+        assert!(err.contains("不在同一账号"), "{err}");
+
+        let mut group_peer = test_node("group-peer", true, true);
+        group_peer.relation = PeerRelation::GroupPeer;
+        assert!(reject_non_exit_pin(&[group_peer.clone()], &group_peer.node_id).is_err());
+
+        let mut group = test_node("same-group", true, true);
+        group.relation = PeerRelation::MeshGroup;
+        assert!(reject_non_exit_pin(&[group.clone()], &group.node_id).is_ok());
+    }
+
+    #[test]
+    fn exit_proxy_and_jump_rule_ports_are_cross_checked() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let jump_node = test_node("jump-1", true, false);
+        let nodes = vec![jump_node.clone()];
+
+        // Port 0 can never be bound meaningfully.
+        let err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_proxy_port: Some(0),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(err.contains("1~65535"), "{err}");
+
+        // The management daemon's own port must stay free.
+        let err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_proxy_port: Some(local_daemon_port()),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(err.contains("管理服务端口"), "{err}");
+
+        let exit_proxy_port = mgr.persisted.read().unwrap().exit.exit_proxy_port;
+        let make_req = |local_port: u16| CreateJumpRuleRequest {
+            name: "jump".to_owned(),
+            kind: JumpRuleKind::Proxy,
+            jump_node_id: jump_node.node_id.clone(),
+            jump_node_name: None,
+            local_bind: Some("127.0.0.1".to_owned()),
+            local_port: Some(local_port),
+            remote_host: None,
+            remote_port: None,
+            enabled: Some(true),
+        };
+
+        // A jump rule may not steal the Exit Proxy port.
+        let err = mgr
+            .create_jump_rule(make_req(exit_proxy_port), &self_id, &nodes)
+            .unwrap_err();
+        assert!(err.contains("本地混合代理"), "{err}");
+
+        // Two enabled jump rules may not share a port (create + update).
+        let first = mgr
+            .create_jump_rule(make_req(45124), &self_id, &nodes)
+            .unwrap();
+        let err = mgr
+            .create_jump_rule(make_req(45124), &self_id, &nodes)
+            .unwrap_err();
+        assert!(err.contains("另一条已启用的跳板规则"), "{err}");
+
+        let second = mgr
+            .create_jump_rule(make_req(45125), &self_id, &nodes)
+            .unwrap();
+        let err = mgr
+            .update_jump_rule(
+                &second.id,
+                UpdateJumpRuleRequest {
+                    local_port: Some(45124),
+                    ..Default::default()
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap_err();
+        assert!(err.contains("另一条已启用的跳板规则"), "{err}");
+
+        // ... nor may an update move a rule onto the Exit Proxy port.
+        let err = mgr
+            .update_jump_rule(
+                &second.id,
+                UpdateJumpRuleRequest {
+                    local_port: Some(exit_proxy_port),
+                    ..Default::default()
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap_err();
+        assert!(err.contains("本地混合代理"), "{err}");
+
+        // The Exit Proxy port may not be moved onto an enabled jump rule either.
+        let err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_proxy_port: Some(first.local_port),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(err.contains("跳板规则"), "{err}");
+    }
+
+    #[test]
+    fn tun_exit_forces_system_proxy_off_in_resulting_config() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                tun_exit_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(mgr.tun_exit_enabled());
+
+        // A later patch that only touches the system proxy must not leave both enabled.
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                system_proxy_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(mgr.tun_exit_enabled());
+        assert!(!mgr.system_proxy_enabled());
+        assert!(!mgr.persisted.read().unwrap().exit.system_proxy_enabled);
+    }
+
+    #[tokio::test]
+    async fn unhealthy_fallback_flip_requests_reconcile() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = test_node("relay-130", true, true);
+        let fallback = test_node("server-184", true, true);
+        let nodes = vec![pinned.clone(), fallback.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.node_id.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        // Candidates (and therefore "another online exit candidate") only exist after a reconcile.
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+
+        let t0 = Utc::now();
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+
+        // First healthy probe on the fallback is not a flip.
+        assert!(!mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_ok(150), at(0))
+            .reconcile_needed);
+        // Flipping to bad must re-rank, otherwise an unhealthy fallback serves traffic forever.
+        assert!(mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_failed(), at(20))
+            .reconcile_needed);
+        // Staying bad is not a flip.
+        assert!(!mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_failed(), at(40))
+            .reconcile_needed);
+        // Recovering flips back and re-ranks again.
+        assert!(mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_ok(150), at(60))
+            .reconcile_needed);
+
+        // With no OTHER online exit candidate there is nothing to re-rank to.
+        let (_dir2, solo_mgr) = new_test_manager();
+        solo_mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_node_id: Some(Some(pinned.node_id.clone())),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap();
+        solo_mgr
+            .reconcile(false, None, &self_id, &[fallback.clone()])
+            .await;
+        assert!(!solo_mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_ok(150), at(0))
+            .reconcile_needed);
+        assert!(!solo_mgr
+            .record_exit_probe_at(&fallback.node_id, &fallback.name, probe_failed(), at(20))
+            .reconcile_needed);
+    }
+
+    #[tokio::test]
+    async fn reconcile_reports_at_most_sixteen_active_remote_subnets() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let mut branch = test_node("branch-1", true, false);
+        // 198.18.0.0/15 (RFC 2544 benchmarking range) avoids colliding with this host's LAN.
+        let routes: Vec<String> = (1..=20).map(|i| format!("198.18.{i}.0/24")).collect();
+        branch
+            .capabilities
+            .extra
+            .insert("advertise_routes".to_owned(), json!(routes));
+        let nodes = vec![branch.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                accept_routes: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(view.active_subnet_routes.len(), 20);
+        assert_eq!(
+            view.active_subnet_routes.iter().filter(|r| r.active).count(),
+            MAX_ACTIVE_REMOTE_SUBNETS
+        );
+        assert!(view.remote_subnets_truncated);
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_clears_exit_router_and_session_state() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let mut exit = test_node("server-184", true, true);
+        exit.capabilities
+            .extra
+            .insert("advertise_routes".to_owned(), json!(["198.18.9.0/24"]));
+        let nodes = vec![exit.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(exit.node_id.clone())),
+                accept_routes: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert!(view.effective_exit_node_id.is_some());
+        assert!(!view.available_exit_nodes.is_empty());
+        assert!(!view.active_subnet_routes.is_empty());
+
+        mgr.shutdown_all().await;
+
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert!(view.effective_exit_node_id.is_none());
+        assert!(view.available_exit_nodes.is_empty());
+        assert!(view.active_subnet_routes.is_empty());
+        assert!(!view.remote_subnets_truncated);
+        assert!(view.last_error.is_none());
+        let router = mgr.exit_router.read().unwrap();
+        assert!(router.exit_peer.is_none());
+        assert!(router.peer_names.is_empty());
+        assert!(router.subnet_routes.is_empty());
+        assert_eq!(router.bypass, ExitBypassPolicy::default());
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconciles_are_serialized() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = test_node("relay-130", true, true);
+
+        // While one caller holds the serialization lock, a reconcile must wait instead of
+        // interleaving its router / effective-exit / proxy writes with another one.
+        let guard = mgr.reconcile_lock.lock().await;
+        let nodes = [pinned.clone()];
+        let mut fut = Box::pin(mgr.reconcile(false, None, &self_id, &nodes));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut fut)
+                .await
+                .is_err(),
+            "reconcile must wait for the serialization lock"
+        );
+        drop(guard);
+        let _ = fut.await;
+
+        // Smoke test: parallel reconciles all finish and leave a self-consistent state.
+        let mgr = std::sync::Arc::new(mgr);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let mgr = std::sync::Arc::clone(&mgr);
+            let self_id = self_id.clone();
+            let nodes = vec![pinned.clone()];
+            tasks.push(tokio::spawn(async move {
+                mgr.reconcile(false, None, &self_id, &nodes).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let view = mgr
+            .status_view(false, &self_id, &[pinned.clone()], false, None)
+            .await;
+        assert_eq!(
+            view.effective_exit_node_id.as_deref(),
+            Some(pinned.node_id.as_str())
+        );
+        assert!(!view.proxy_active, "exit proxy stays disabled as configured");
     }
 }
