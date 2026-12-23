@@ -2891,7 +2891,12 @@ fn is_strictly_readonly_command(bin: &str, args: &[String]) -> bool {
         | "tree" | "echo" | "printf" | "which" | "type" | "uname" | "whoami" | "id" | "date"
         | "df" | "du" | "free" | "uptime" | "ps" | "rg" | "grep" | "egrep" | "fgrep" | "ag"
         | "fd" | "diff" | "cmp" | "sha256sum" | "md5sum" | "realpath" | "readlink" | "dirname"
-        | "basename" | "sort" | "uniq" | "cut" | "tr" | "jq" | "true" | "false" | "test" | "[" => {
+        | "basename" | "sort" | "uniq" | "cut" | "tr" | "jq" | "true" | "false" | "test" | "["
+        // Forensics / inspection verbs (fb_37e727121dcc): pure read-only system introspection.
+        // NOTE `env` as a *wrapper* is still pierced by `split_command_head` (the real binary
+        // gets classified instead), so this arm only covers the bare `env` snapshot usage.
+        | "ss" | "netstat" | "lsof" | "env" | "printenv" | "groups" | "hostname" | "vmstat"
+        | "iostat" => {
             true
         }
         "find" => !args.iter().any(|a| {
@@ -2901,6 +2906,10 @@ fn is_strictly_readonly_command(bin: &str, args: &[String]) -> bool {
             )
         }),
         "sed" => !args.iter().any(|a| a == "-i" || a.starts_with("-i")),
+        // `sysctl` is read-only ONLY without write flags (`-w` / `--write`), mirroring the
+        // negative-style guard used for `sed -i` above. `ip` stays OFF the allowlist entirely
+        // (mutating subcommands like `ip rule add`), same for `python -c` (arbitrary code exec).
+        "sysctl" => !args.iter().any(|a| a == "-w" || a == "--write"),
         _ => false,
     }
 }
@@ -3197,6 +3206,104 @@ mod tests {
         );
         assert_eq!(r7.risk, RiskLevel::Low);
         assert!(!r7.strictly_readonly);
+    }
+
+    #[test]
+    fn readonly_allowlist_accepts_forensic_inspection_verbs() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let ws_c = canonicalize_for_guard(&ws);
+        let data_c = canonicalize_for_guard(&data);
+
+        // Positive (fb_37e727121dcc): pure inspection verbs must classify Low + strictly
+        // read-only so ReadOnly-mode patrol commands stop being falsely rejected.
+        for cmd in [
+            "ss -ltn | head -5",
+            "ss -ltn",
+            "lsof -i :8000",
+            "netstat -ltn",
+            "vmstat 1 2",
+            "iostat -x 1 1",
+            "printenv PATH",
+            "groups",
+            "hostname",
+            "sysctl net.core.somaxconn",
+        ] {
+            let r = classify_shell_command(cmd, &ws_c, &ws_c, &data_c, &[], true, true);
+            assert_eq!(r.risk, RiskLevel::Low, "expected Low risk for `{cmd}`");
+            assert!(r.strictly_readonly, "expected strictly_readonly for `{cmd}`");
+        }
+    }
+
+    #[test]
+    fn readonly_allowlist_rejects_writeful_and_arbitrary_exec_variants() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let ws_c = canonicalize_for_guard(&ws);
+        let data_c = canonicalize_for_guard(&data);
+
+        // Negative: arbitrary code execution channels and sysctl writes stay off the
+        // allowlist by design (security regression guard for this fix).
+        for cmd in [
+            "python3 -c \"print(1)\"",
+            "python -c 'print(1)'",
+            "sysctl -w net.core.somaxconn=1024",
+            "sysctl --write net.core.somaxconn=1024",
+            "ip rule add from 10.0.0.1 table 100",
+        ] {
+            let r = classify_shell_command(cmd, &ws_c, &ws_c, &data_c, &[], true, true);
+            assert!(
+                !r.strictly_readonly,
+                "expected NOT strictly_readonly for `{cmd}`"
+            );
+        }
+
+        // End-to-end: ReadOnly policy keeps denying exec/sysctl-write/ip mutations ...
+        let ro = SecurityPolicy::read_only();
+        for cmd in [
+            "python3 -c \"print(1)\"",
+            "sysctl -w net.core.somaxconn=1024",
+            "ip rule add from 10.0.0.1 table 100",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_tool_security(
+                        &ro,
+                        "bash",
+                        &json!({"command": cmd}),
+                        &ws,
+                        &ws,
+                        &data
+                    ),
+                    GuardVerdict::Deny { .. }
+                ),
+                "expected ReadOnly Deny for `{cmd}`"
+            );
+        }
+
+        // ... while the falsely-rejected patrol commands now pass end-to-end.
+        for cmd in ["ss -ltn | head -5", "lsof -i :8000", "netstat -ltn"] {
+            assert!(
+                matches!(
+                    evaluate_tool_security(
+                        &ro,
+                        "bash",
+                        &json!({"command": cmd}),
+                        &ws,
+                        &ws,
+                        &data
+                    ),
+                    GuardVerdict::Allow { sandbox: Some(sb) } if sb.level == SandboxLevel::ReadOnly
+                ),
+                "expected ReadOnly Allow for `{cmd}`"
+            );
+        }
     }
 
     #[test]
