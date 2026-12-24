@@ -1802,7 +1802,9 @@ async fn run_unified_voice_turn(
         emit_chunked_voice_reply(
             &cfg,
             turn_id,
-            "已急停并释放全部键鼠，说「继续」可以恢复。",
+            // fb_84e28511ac4f: "继续" only resumes the task flow and no longer lifts the
+            // human-takeover gate — point the user at the explicit hand-back phrase instead.
+            "已急停并释放全部键鼠。说「继续」可恢复任务；要交还控制权请说「交还AI」。",
             &out_tx,
             &tts_tx,
         );
@@ -1930,7 +1932,8 @@ async fn run_unified_voice_turn(
             }
             Err(err) => {
                 let msg = if err.contains("human_takeover") {
-                    "当前处于人工接管状态，说「继续」或在隔离屏小窗点「交还 AI」就能恢复。".to_owned()
+                    // fb_84e28511ac4f: "继续" no longer clears the gate; be explicit.
+                    "当前处于人工接管状态，说「交还AI」或在隔离屏小窗点「交还 AI」就能恢复。".to_owned()
                 } else {
                     let short: String = err.chars().take(72).collect();
                     format!("刚才操作没成功：{short}")

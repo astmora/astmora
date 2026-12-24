@@ -43,6 +43,44 @@ impl ControlMode {
     }
 }
 
+/// Trigger surface for emergency stop copy (fb_84e28511ac4f).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyStopSource {
+    /// Desktop Workbench / floating window / voice channel: `Esc×2` hint is meaningful.
+    Desktop,
+    /// Android client (MoraLink phone app / overlay) — no keyboard hotkeys exist.
+    Phone,
+    /// Trigger surface unknown — derive wording from the target device kind.
+    #[default]
+    Auto,
+}
+
+impl EmergencyStopSource {
+    /// Resolves the copy source against the target device kind (`"phone"` ⇒ phone wording).
+    pub fn resolve(self, device_kind: &str) -> Self {
+        match self {
+            Self::Desktop => Self::Desktop,
+            Self::Phone => Self::Phone,
+            Self::Auto => {
+                if device_kind.trim().eq_ignore_ascii_case("phone") {
+                    Self::Phone
+                } else {
+                    Self::Desktop
+                }
+            }
+        }
+    }
+
+    /// Default emergency-stop reason wording for this surface (fb_84e28511ac4f).
+    pub fn default_reason(self) -> String {
+        match self {
+            Self::Phone => "用户触发紧急停止".to_owned(),
+            Self::Desktop | Self::Auto => "用户触发紧急停止（Esc×2）".to_owned(),
+        }
+    }
+}
+
 /// Who initiated a human takeover / emergency stop. Persisted inside `DeviceTakeoverSnapshot`
 /// so the safety gate can tell a user-issued stop apart from an AI-tool-issued one
 /// (fb_cc7f35537a33): an AI tool call must never be able to lift a takeover the user started.
@@ -604,7 +642,27 @@ impl DeviceTakeoverArbiter {
         device_id: Option<&str>,
         reason: Option<String>,
     ) -> Vec<DeviceTakeoverSnapshot> {
-        self.emergency_stop_by(device_id, reason, TakeoverInitiator::User)
+        // fb_84e28511ac4f: legacy callers that pass no reason used to get the desktop-only
+        // `Esc×2` wording even for Android phones; route through the source-aware entry so
+        // the fallback copy matches the target device kind.
+        self.emergency_stop_by_source(
+            device_id,
+            reason,
+            TakeoverInitiator::User,
+            EmergencyStopSource::Auto,
+        )
+    }
+
+    /// Emergency stop with an explicit trigger surface (fb_84e28511ac4f): Android-sourced
+    /// stops keep phone-appropriate wording even when the device id looks desktop-like.
+    pub fn emergency_stop_from(
+        &self,
+        device_id: Option<&str>,
+        reason: Option<String>,
+        initiator: TakeoverInitiator,
+        source: EmergencyStopSource,
+    ) -> Vec<DeviceTakeoverSnapshot> {
+        self.emergency_stop_by_source(device_id, reason, initiator, source)
     }
 
     /// Attribution-carrying emergency stop (fb_cc7f35537a33). User-originated stops persist
@@ -616,10 +674,26 @@ impl DeviceTakeoverArbiter {
         reason: Option<String>,
         initiator: TakeoverInitiator,
     ) -> Vec<DeviceTakeoverSnapshot> {
-        let clean_reason = reason
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "用户触发紧急停止（Esc×2）".to_owned());
+        self.emergency_stop_by_source(
+            device_id,
+            reason,
+            initiator,
+            EmergencyStopSource::Auto,
+        )
+    }
+
+    /// Fully-parameterized emergency stop (fb_84e28511ac4f): attribution + trigger-surface
+    /// aware default reason. `None`/empty reasons fall back to wording that matches the
+    /// target device kind (phone ⇒ no `Esc×2` hotkey hint).
+    pub fn emergency_stop_by_source(
+        &self,
+        device_id: Option<&str>,
+        reason: Option<String>,
+        initiator: TakeoverInitiator,
+        source: EmergencyStopSource,
+    ) -> Vec<DeviceTakeoverSnapshot> {
+        let explicit_reason = reason.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let initiator_str = initiator.as_str().to_owned();
         let initiator_str = initiator.as_str().to_owned();
 
         let targets: Vec<String> = if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty())
@@ -642,9 +716,17 @@ impl DeviceTakeoverArbiter {
                 let entry = guard
                     .entry(key.clone())
                     .or_insert_with(|| DeviceTakeoverSnapshot::idle(key));
+                // fb_84e28511ac4f: when no explicit reason was given and the caller
+                // didn't know the trigger surface, derive the default wording from the
+                // actual target kind so Android never shows the desktop-only Esc×2 hint.
+                let reason_for_entry = explicit_reason.clone().unwrap_or_else(|| {
+                    source
+                        .resolve(device_kind_hint(key))
+                        .default_reason()
+                });
                 entry.human_takeover = true;
                 entry.owner = "human".to_owned();
-                entry.pause_reason = Some(clean_reason.clone());
+                entry.pause_reason = Some(reason_for_entry);
                 entry.takeover_initiator = Some(initiator_str.clone());
                 entry.updated_at = now.clone();
                 stopped.push(entry.clone());
@@ -869,6 +951,21 @@ impl Default for DeviceTakeoverArbiter {
     }
 }
 
+/// Kind hint for the per-device default emergency-stop reason (fb_84e28511ac4f).
+/// Device registry lookups live outside this lock-free arbiter, so the hint is derived
+/// from the device id: `"local"`/`"self"` ⇒ the workstation desktop, mesh node ids
+/// (paired Android phones in this build) ⇒ phone, everything else ⇒ desktop.
+fn device_kind_hint(device_id: &str) -> &str {
+    let key = device_id.trim();
+    if key.eq_ignore_ascii_case("local") || key.eq_ignore_ascii_case("self") {
+        return "desktop";
+    }
+    if key.to_ascii_lowercase().starts_with("mesh-") {
+        return "phone";
+    }
+    "desktop"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1089,82 @@ mod tests {
         assert!(!snap2.human_takeover);
         assert!(denial.is_none());
         assert!(arbiter.check_ai_action_allowed(dev, "ui.action").is_ok());
+    }
+
+    #[test]
+    fn emergency_stop_default_reason_matches_target_device_kind() {
+        // fb_84e28511ac4f: an Android-targeted stop with no explicit reason must not
+        // show the desktop-only Esc×2 hotkey wording.
+        let arbiter = DeviceTakeoverArbiter::new();
+
+        // Desktop target (id heuristics ⇒ desktop).
+        let stopped = arbiter.emergency_stop(Some("workstation-a"), None);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(
+            stopped[0].pause_reason.as_deref(),
+            Some("用户触发紧急停止（Esc×2）")
+        );
+
+        // Phone-like mesh target ⇒ neutral wording without Esc×2.
+        let stopped_phone = arbiter.emergency_stop(Some("mesh-android-1"), None);
+        assert_eq!(
+            stopped_phone[0].pause_reason.as_deref(),
+            Some("用户触发紧急停止")
+        );
+
+        // Explicit reason always wins over device-kind fallback.
+        let stopped_explicit = arbiter.emergency_stop(
+            Some("mesh-android-1"),
+            Some("Android 组网声控急停".to_owned()),
+        );
+        assert_eq!(
+            stopped_explicit[0].pause_reason.as_deref(),
+            Some("Android 组网声控急停")
+        );
+    }
+
+    #[test]
+    fn emergency_stop_source_overrides_kind_hint() {
+        let arbiter = DeviceTakeoverArbiter::new();
+
+        // Callers that know their trigger surface (Android client) get phone wording
+        // even when the device-id heuristic would say desktop.
+        let stopped = arbiter.emergency_stop_from(
+            Some("local"),
+            None,
+            TakeoverInitiator::User,
+            EmergencyStopSource::Phone,
+        );
+        assert_eq!(stopped[0].pause_reason.as_deref(), Some("用户触发紧急停止"));
+
+        // Desktop-sourced stop keeps the Esc×2 hint.
+        let stopped_desktop = arbiter.emergency_stop_from(
+            Some("local"),
+            None,
+            TakeoverInitiator::User,
+            EmergencyStopSource::Desktop,
+        );
+        assert_eq!(
+            stopped_desktop[0].pause_reason.as_deref(),
+            Some("用户触发紧急停止（Esc×2）")
+        );
+
+        // Helper semantics: Auto resolves by kind, explicit surfaces stay pinned.
+        assert_eq!(
+            EmergencyStopSource::Auto.resolve("phone"),
+            EmergencyStopSource::Phone
+        );
+        assert_eq!(
+            EmergencyStopSource::Auto.resolve("desktop"),
+            EmergencyStopSource::Desktop
+        );
+        assert_eq!(
+            EmergencyStopSource::Phone.resolve("desktop"),
+            EmergencyStopSource::Phone
+        );
+        assert_eq!(
+            EmergencyStopSource::Desktop.resolve("phone"),
+            EmergencyStopSource::Desktop
+        );
     }
 }

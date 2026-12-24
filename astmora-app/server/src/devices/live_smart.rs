@@ -185,29 +185,44 @@ pub fn collapse_repeated_short_phrase(raw: &str) -> String {
     clean.to_owned()
 }
 
+/// Voice resume verbs split into two safety-distinct semantics (fb_84e28511ac4f).
+///
+/// * [`ResumeIntent::ContinueTask`] — "继续 / 恢复 / resume / continue": the user wants the
+///   task flow to go on. This MUST NOT touch the human-takeover gate: previously all
+///   phrases were routed into one 0ms fast path that unconditionally called `resume_agent`,
+///   silently handing control back while the user only meant "keep going".
+/// * [`ResumeIntent::HandBackControl`] — "交还AI / 交还控制 / 解除急停 / 取消急停 / 恢复控制":
+///   explicit consent to lift the emergency stop / human takeover gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeIntent {
+    /// Only continues the task flow; the human-takeover gate stays untouched.
+    ContinueTask,
+    /// Explicit consent to hand control back to the AI (lifts `human_takeover`).
+    HandBackControl,
+}
+
+fn classify_resume_intent(norm: &str) -> Option<ResumeIntent> {
+    match norm {
+        // 恢复任务类：只恢复任务流，不触碰 human_takeover 闸门。
+        "继续" | "继续吧" | "继续执行" | "继续操作" | "恢复" | "恢复执行" | "resume" | "continue" => {
+            Some(ResumeIntent::ContinueTask)
+        }
+        // 交还控制类：明确解除急停/人工接管，才允许 resume_agent 清闸门。
+        "恢复控制" | "解除急停" | "取消急停" | "交还" | "交还ai" | "交还控制" | "交给你"
+        | "交给你了" | "还给你" => Some(ResumeIntent::HandBackControl),
+        _ => None,
+    }
+}
+
 /// Detects voice requests to resume / hand back control after emergency stop or human takeover.
 pub fn is_resume_agent_command(raw: &str) -> bool {
+    classify_resume_command(raw).is_some()
+}
+
+/// Classifies a voice phrase into its resume semantics; `None` for non-resume input.
+pub fn classify_resume_command(raw: &str) -> Option<ResumeIntent> {
     let norm = collapse_repeated_short_phrase(raw).to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "继续"
-            | "继续吧"
-            | "继续执行"
-            | "继续操作"
-            | "恢复"
-            | "恢复控制"
-            | "恢复执行"
-            | "解除急停"
-            | "取消急停"
-            | "交还"
-            | "交还ai"
-            | "交还控制"
-            | "交给你"
-            | "交给你了"
-            | "还给你"
-            | "resume"
-            | "continue"
-    )
+    classify_resume_intent(norm.as_str())
 }
 
 /// Instant 0ms reply for quick mic/presence checks ("在吗", "你还在吗", "听得到吗").
@@ -1938,37 +1953,90 @@ where
         ));
     }
 
-    // 3.5. 0ms voice resume fast-path ("继续，继续" / "恢复" / "交还AI") — actually clears human_takeover!
-    if is_resume_agent_command(&cmd_text) {
+    // 3.5. 0ms voice resume fast-path (fb_84e28511ac4f). Two safety-distinct semantics:
+    // "继续/恢复" only continues the task flow and MUST NOT touch the human-takeover gate;
+    // "交还AI/解除急停/恢复控制" explicitly hands control back (clears human_takeover).
+    if let Some(intent) = classify_resume_command(&cmd_text) {
         let arbiter = DeviceTakeoverArbiter::global();
         let was_paused_target = arbiter.snapshot(&target.id).human_takeover;
         let was_paused_local = target.is_local && arbiter.snapshot("local").human_takeover;
         let was_paused = was_paused_target || was_paused_local;
-        let _ = arbiter.resume_agent(&target.id);
-        if target.is_local {
-            let _ = arbiter.resume_agent("local");
-        }
         let recent = get_recent_smart_turns(&target.id);
-        let reply = if was_paused {
-            if let Some(last) = recent.last() {
-                format!(
-                    "已解除急停并恢复对「{}」的控制。上一条是「{}」，直接说要继续做什么。",
-                    target.name, last.user_text
-                )
-            } else {
-                format!("已解除急停，恢复对「{}」的控制。直接说要做什么。", target.name)
+
+        let (reply, source) = match intent {
+            ResumeIntent::ContinueTask => {
+                if was_paused {
+                    // 恢复任务类：任务流继续，但控制权闸门保持不动（human_takeover 期间
+                    // AI 变更类操作仍会被 check_ai_action_allowed 拦截）。
+                    (
+                        "好的，继续。控制权仍在您手中（急停/人工接管未解除），如需交还给 AI 请说「交还AI」。"
+                            .to_owned(),
+                        "resume_task",
+                    )
+                } else if let Some(last) = recent.last() {
+                    (
+                        format!(
+                            "好的，继续。上一条是「{}」，直接说要继续做什么。",
+                            last.user_text
+                        ),
+                        "resume_task",
+                    )
+                } else {
+                    ("好的，继续。直接说要做什么。".to_owned(), "resume_task")
+                }
             }
-        } else if let Some(last) = recent.last() {
-            format!("当前没有暂停的任务（上一条是「{}」），请直接说下一步做什么。", last.user_text)
-        } else {
-            "当前没有暂停的任务，直接说要做什么。".to_owned()
+            ResumeIntent::HandBackControl => {
+                let _ = arbiter.resume_agent(&target.id);
+                if target.is_local {
+                    let _ = arbiter.resume_agent("local");
+                }
+                if was_paused {
+                    if let Some(last) = recent.last() {
+                        (
+                            format!(
+                                "已解除急停并恢复对「{}」的控制。上一条是「{}」，直接说要继续做什么。",
+                                target.name, last.user_text
+                            ),
+                            "resume_agent",
+                        )
+                    } else {
+                        (
+                            format!(
+                                "已解除急停，恢复对「{}」的控制。直接说要做什么。",
+                                target.name
+                            ),
+                            "resume_agent",
+                        )
+                    }
+                } else if let Some(last) = recent.last() {
+                    (
+                        format!(
+                            "当前没有暂停的任务（上一条是「{}」），已确认 AI 控制可用，请直接说下一步做什么。",
+                            last.user_text
+                        ),
+                        "resume_agent",
+                    )
+                } else {
+                    (
+                        "当前没有暂停的任务，已确认 AI 控制可用，直接说要做什么。".to_owned(),
+                        "resume_agent",
+                    )
+                }
+            }
         };
-        record_smart_turn(&target.id, &cmd_text, "resume", &reply);
+        let intent_label = if intent == ResumeIntent::HandBackControl {
+            "hand_back_control"
+        } else {
+            "continue_task"
+        };
+        record_smart_turn(&target.id, &cmd_text, source, &reply);
         return Ok(attach_target_meta(
             json!({
                 "ok": true,
-                "source": "resume_agent",
+                "source": source,
+                "intent": intent_label,
                 "was_paused": was_paused,
+                "human_takeover_cleared": intent == ResumeIntent::HandBackControl,
                 "clocks": { "total_ms": started.elapsed().as_millis() as u64 },
             }),
             &target,
@@ -2466,7 +2534,7 @@ where
     let takeover_snap = DeviceTakeoverArbiter::global().snapshot(&target.id);
     let takeover_section = if takeover_snap.human_takeover {
         format!(
-            "\n当前设备处于人工接管/急停暂停状态（原因：{}）",
+            "\n当前设备处于人工接管/急停暂停状态（原因：{}）。注意：只有用户明确说「交还AI/解除急停」类指令才会解除该状态；用户说「继续」不代表交还控制权。",
             takeover_snap
                 .pause_reason
                 .as_deref()
@@ -3195,6 +3263,37 @@ mod tests {
         assert!(is_resume_agent_command("交还AI"));
         assert!(is_resume_agent_command("恢复控制"));
         assert!(!is_resume_agent_command("继续往下滚"));
+        // fb_84e28511ac4f: the two resume semantics must be distinguishable from the
+        // spoken phrase alone, so the reply can tell the user which action happened.
+        assert_eq!(
+            classify_resume_command("继续，继续。"),
+            Some(ResumeIntent::ContinueTask)
+        );
+        assert_eq!(
+            classify_resume_command("继续吧"),
+            Some(ResumeIntent::ContinueTask)
+        );
+        assert_eq!(
+            classify_resume_command("resume"),
+            Some(ResumeIntent::ContinueTask)
+        );
+        assert_eq!(
+            classify_resume_command("恢复"),
+            Some(ResumeIntent::ContinueTask)
+        );
+        assert_eq!(
+            classify_resume_command("交还AI"),
+            Some(ResumeIntent::HandBackControl)
+        );
+        assert_eq!(
+            classify_resume_command("解除急停"),
+            Some(ResumeIntent::HandBackControl)
+        );
+        assert_eq!(
+            classify_resume_command("恢复控制"),
+            Some(ResumeIntent::HandBackControl)
+        );
+        assert_eq!(classify_resume_command("继续往下滚"), None);
 
         assert!(match_presence_ping_reply("你还在吗？").is_some());
         assert!(match_presence_ping_reply("听得到吗").is_some());
