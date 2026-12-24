@@ -6,13 +6,13 @@
 //! files bidirectionally synchronized with Host A over P2P.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex, OnceLock,
     },
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use base64::Engine as _;
@@ -38,6 +38,42 @@ const MAX_PACK_FILES: usize = 600;
 const MAX_PACK_TOTAL_BYTES: usize = 48 * 1024 * 1024;
 const MAX_DATA_DIR_FILES: usize = 128;
 const MAX_DATA_DIR_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const REJECTED_PACK_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+fn rejected_pack_cache() -> &'static StdMutex<HashMap<(String, String), Instant>> {
+    static CACHE: OnceLock<StdMutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn is_rejected_pack_cooled_down(plugin_id: &str, tree_sha256: &str) -> bool {
+    if tree_sha256.is_empty() {
+        return false;
+    }
+    let Ok(mut map) = rejected_pack_cache().lock() else {
+        return false;
+    };
+    let key = (plugin_id.to_owned(), tree_sha256.to_owned());
+    match map.get(&key) {
+        Some(ts) if ts.elapsed() < REJECTED_PACK_COOLDOWN => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn remember_rejected_pack(plugin_id: &str, tree_sha256: &str) {
+    if tree_sha256.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = rejected_pack_cache().lock() {
+        if map.len() > 256 {
+            map.retain(|_, ts| ts.elapsed() < REJECTED_PACK_COOLDOWN);
+        }
+        map.insert((plugin_id.to_owned(), tree_sha256.to_owned()), Instant::now());
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncCatalogEntry {
@@ -192,6 +228,7 @@ pub struct PluginSyncCoordinator {
     push_notify: Arc<Notify>,
     bg_started: Arc<AtomicBool>,
     http: reqwest::Client,
+    fs_sync: Arc<StdMutex<Option<crate::sync::FsSyncEngine>>>,
 }
 
 impl PluginSyncCoordinator {
@@ -208,6 +245,16 @@ impl PluginSyncCoordinator {
             push_notify: Arc::new(Notify::new()),
             bg_started: Arc::new(AtomicBool::new(false)),
             http,
+            fs_sync: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Attaches the unified `FS Sync v1` engine so runtime plugin `${DATA_DIR}` files synchronize
+    /// incrementally (Manifest diff + tombstones + conflict copies + resumable large-file xfer)
+    /// instead of legacy full base64 dumps.
+    pub fn attach_fs_sync(&self, fs_sync: crate::sync::FsSyncEngine) {
+        if let Ok(mut guard) = self.fs_sync.lock() {
+            *guard = Some(fs_sync);
         }
     }
 
@@ -421,6 +468,9 @@ impl PluginSyncCoordinator {
             let local_sha = local_hashes.get(&remote.id).map(String::as_str);
             let needs_pack = local_sha != Some(remote.tree_sha256.as_str());
             if needs_pack {
+                if is_rejected_pack_cooled_down(&remote.id, &remote.tree_sha256) {
+                    continue;
+                }
                 let pack_url = format!("{peer_url}/api/plugins/{}/pack", remote.id);
                 let mut pack_req = Self::with_peer_auth(
                     self.http.get(&pack_url).header("accept", "application/json"),
@@ -456,7 +506,8 @@ impl PluginSyncCoordinator {
                         summary.plugins_synced += 1;
                     }
                     Err(e) => {
-                        tracing::warn!(plugin_id = %remote.id, error = %e, "install peer plugin pack failed");
+                        remember_rejected_pack(&remote.id, &remote.tree_sha256);
+                        tracing::warn!(plugin_id = %remote.id, error = %e, "install peer plugin pack failed (backing off 15m for unchanged sha)");
                     }
                 }
             } else {
@@ -543,10 +594,39 @@ impl PluginSyncCoordinator {
             }
         }
 
-        // 5. Bidirectional `${DATA_DIR}` file sync for runtime plugins (e.g. SQLite / JSON)
+        // 5. Bidirectional `${DATA_DIR}` file sync for runtime plugins:
+        // Prefer unified `FS Sync v1` (Manifest diff + tombstones + conflict copies + resumable
+        // large-file xfer, excluding raw SQLite files); gracefully fall back to legacy endpoint
+        // only when talking to an older peer that lacks `/api/sync/v1/fs/*`.
+        let fs_engine = self.fs_sync.lock().ok().and_then(|g| g.clone());
         for pid in &runtime_plugin_ids {
             if validate_id(pid).is_err() {
                 continue;
+            }
+            if let Some(ref fs) = fs_engine {
+                let scope = format!("plugin_data:{pid}");
+                match fs
+                    .sync_scope_with_peer(&self.http, peer_url, peer_token, &scope, "local-client")
+                    .await
+                {
+                    Ok(touched) => {
+                        summary.files_synced += touched;
+                        if touched > 0 {
+                            registry.event_bus().publish(
+                                "plugin.data_changed",
+                                pid,
+                                json!({ "action": "fs_sync_v1", "applied": touched }),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(err) if !err.contains("HTTP 404") => {
+                        // Peer supports FS Sync v1 or transient error; avoid unsafe legacy fallback.
+                        tracing::debug!(plugin = %pid, %err, "FS Sync v1 skipped/failed for plugin_data");
+                        continue;
+                    }
+                    Err(_) => {}
+                }
             }
             let local_dir = registry.plugin_data_dir(pid);
             let local_files = export_plugin_data_files(&local_dir, true).unwrap_or_default();

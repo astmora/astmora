@@ -13,6 +13,8 @@ pub mod alpn;
 #[cfg(feature = "endpoint")]
 pub mod discovery;
 #[cfg(feature = "endpoint")]
+pub mod dns;
+#[cfg(feature = "endpoint")]
 pub mod endpoint;
 #[cfg(feature = "exit-stack")]
 pub mod exit_stack;
@@ -32,22 +34,27 @@ pub mod tunnel;
 pub mod xfer;
 
 pub use bypass::{
-    geoip_cn_ipv4, is_force_exit_domain, is_geoip_cn_ipv4, is_routable_public_ipv4,
-    parse_advertise_subnets, ExitBypassPolicy, Ipv4Cidr, MAX_ADVERTISE_SUBNETS, MAX_EXCLUDE_RULES,
+    geoip_cn_ipv4, is_domestic_cn_domain, is_force_exit_domain, is_geoip_cn_ipv4,
+    is_routable_public_ipv4, parse_advertise_subnets, ExitBypassPolicy, Ipv4Cidr,
+    DOMESTIC_CN_DOMAIN_SUFFIXES, MAX_ADVERTISE_SUBNETS, MAX_EXCLUDE_RULES,
 };
 pub use identity::{compute_machine_id, DeviceKeypair, IdentityError};
 pub use iroh_base::{EndpointId, RelayUrl, SecretKey};
 pub use proto::{
-    is_astmora_mesh_ip, seal_for_node, sign_control_ticket, unseal_for_node, verify_control_ticket,
+    is_astmora_mesh_ip, seal_for_node, sign_control_ticket, unseal_for_node,
+    validate_domain_slug, validate_domain_target_host, verify_control_ticket,
     AdminCreateMeshGroupRequest, ControlInviteKind, ControlInviteView, ControlInvitesResponse,
-    ControlSessionView, ControlSessionsResponse, ControlTicketPayload, MeshGroupInviteView,
-    MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView, MeshPairUri,
-    PairInviteMode, ProtoError, PublishRelayRequest, RedeemControlInviteResponse,
+    ControlSessionView, ControlSessionsResponse, ControlTicketPayload, CreateDomainRouteRequest,
+    DomainRouteListResponse, DomainRouteResolveResponse, DomainRouteTargetKind, DomainRouteView,
+    MeshGroupInviteView, MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView,
+    MeshPairUri, PairInviteMode, ProtoError, PublishRelayRequest, RedeemControlInviteResponse,
     RelayEndpointView, RelayListResponse, RelayPeerAuthorizeResponse, RelayScope,
-    SignedControlTicket, SignedRequestHeaders, ASTMORA_MESH_DEFAULT_TUN_NAME,
-    ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN, ASTMORA_MESH_VIRTUAL_NET_CIDR,
-    DEFAULT_HUB_HTTP_PORT, DEFAULT_NODE_QUIC_PORT, DEFAULT_RELAY_PORT, DEFAULT_RELAY_QUIC_PORT,
-    HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_CONTROL, SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
+    SignedControlTicket, SignedRequestHeaders, UpdateDomainRouteRequest,
+    ASTMORA_MESH_DEFAULT_TUN_NAME, ASTMORA_MESH_TUN_MTU, ASTMORA_MESH_TUN_PREFIX_LEN,
+    ASTMORA_MESH_VIRTUAL_NET_CIDR, DEFAULT_HUB_HTTP_PORT, DEFAULT_NODE_QUIC_PORT,
+    DEFAULT_OFFICIAL_HUB_URL, DEFAULT_PUBLIC_DOMAIN_BASE, DEFAULT_RELAY_PORT,
+    DEFAULT_RELAY_QUIC_PORT, HEADER_HUB_KEY, RESERVED_DOMAIN_SLUGS, SCOPE_COMPUTE, SCOPE_CONTROL,
+    SCOPE_GROUP, SCOPE_WORKBENCH, SCOPE_XFER,
 };
 
 #[cfg(feature = "endpoint")]
@@ -56,25 +63,30 @@ pub use alpn::{
     ALPN_TUN, ALPN_WORKBENCH, ALPN_XFER,
 };
 #[cfg(feature = "endpoint")]
+pub use dns::{DnsStatsSnapshot, MeshDnsResolver, MeshDnsServer, DEFAULT_DNS_PORT};
+#[cfg(feature = "endpoint")]
 pub use endpoint::{
-    observe_connection_path, ControlStreamHandler, ForwardStreamHandler,
+    observe_connection_path, ControlStreamHandler, ForwardPoolSnapshot, ForwardStreamHandler,
     GroupVoiceConnectionHandler, MeshError, MeshNode, MeshNodeConfig, PathKind, PingReport,
-    TunConnectionHandler, DEFAULT_MAX_XFER_BYTES,
+    TunConnectionHandler, CACHED_PING_IO_TIMEOUT, DEFAULT_MAX_XFER_BYTES, FRESH_PING_IO_TIMEOUT,
+    QUIC_KEEP_ALIVE_INTERVAL, QUIC_MAX_IDLE_TIMEOUT,
 };
 #[cfg(feature = "exit-stack")]
 pub use exit_stack::{
-    extract_http_host, extract_tls_sni, is_domestic_cn_domain, start_exit_stack_with_tun,
-    ExitStackHandle, ExitStackOptions, VIRTUAL_VPN_DNS_IP,
+    extract_http_host, extract_tls_sni, start_exit_stack_with_tun, ExitStackHandle,
+    ExitStackOptions, VIRTUAL_VPN_DNS_IP,
 };
 #[cfg(all(feature = "exit-stack", unix))]
 pub use exit_stack::start_exit_stack_with_raw_fd;
 #[cfg(feature = "endpoint")]
 pub use forward::{
     await_forward_response, dial_via_mesh_peer, handle_mesh_forward_stream, mesh_forward_handler,
-    open_forward_stream_pipelined, probe_forward_target, ExitProxyRouter, ForwardConnectRequest,
-    ForwardConnectResponse, ForwardDialFn, ForwardPurpose, ForwardServerPolicy, MixedProxyMode,
+    open_forward_stream_pipelined, open_forward_stream_pipelined_with_conn, probe_forward_target,
+    ExitProxyRouter, ForwardConnectRequest, ForwardConnectResponse, ForwardDialFn,
+    ForwardDialWithRetireFn, ForwardPurpose, ForwardRetireFn, ForwardServerPolicy, MixedProxyMode,
     MixedSocksHttpProxy, TcpForwardProxy, TrafficCounters, TrafficSnapshot,
-    DEFAULT_EXIT_PROXY_PORT,
+    DEFAULT_EXIT_PROXY_PORT, EXIT_DIAL_BUDGET, EXIT_DNS_TIMEOUT, FWD_HEADER_TIMEOUT,
+    FWD_RESPONSE_TIMEOUT,
 };
 #[cfg(feature = "endpoint")]
 pub use hub_client::{HubClient, HubClientError};

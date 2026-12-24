@@ -7,12 +7,32 @@
 //!   Windows `HKCU\...\Internet Settings` + `wininet.dll` refresh, macOS `networksetup`) with
 //!   snapshot-before-apply and clean restoration on toggle-off or daemon shutdown.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+pub const SYSTEM_PROXY_SNAPSHOT_FILENAME: &str = "system_proxy_snapshot.json";
+
+#[allow(dead_code)]
+const GNOME_BYPASS_HOSTS: &str =
+    "['localhost', '127.0.0.0/8', '::1', '169.254.0.0/16', '10.123.45.0/24']";
+#[allow(dead_code)]
+const KDE_BYPASS_HOSTS: &str = "localhost,127.0.0.0/8,::1,169.254.0.0/16,10.123.45.0/24";
+#[allow(dead_code)]
+const WINDOWS_BYPASS_HOSTS: &str = "localhost;127.*;169.254.*;10.123.45.*;10.123.45.0/24;[::1]";
+#[allow(dead_code)]
+const MACOS_BYPASS_DOMAINS: [&str; 6] = [
+    "localhost",
+    "127.0.0.1",
+    "127.0.0.0/8",
+    "::1",
+    "169.254.0.0/16",
+    "10.123.45.0/24",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostNetworkCapabilities {
@@ -26,7 +46,7 @@ pub struct HostNetworkCapabilities {
     pub tun_exit_unavailable_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemProxyTarget {
     pub host: String,
     pub port: u16,
@@ -179,7 +199,7 @@ fn parse_reg_dword_u32(raw: &str) -> Option<u32> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MacosServiceProxyState {
     enabled: bool,
     server: String,
@@ -246,14 +266,60 @@ fn parse_macos_bypass_domains(stdout: &str) -> Vec<String> {
 // Platform Drivers
 // ============================================================================
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedSystemProxyState {
+    version: u32,
+    active_target: SystemProxyTarget,
+    driver_snapshot: PersistedDriverSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PersistedDriverSnapshot {
+    Mock {
+        initial_snapshot: Option<SystemProxyTarget>,
+    },
+    #[cfg(target_os = "linux")]
+    Linux {
+        gnome: Option<GnomeProxySnapshot>,
+        kde: Option<KdeProxySnapshot>,
+    },
+    #[cfg(target_os = "windows")]
+    Windows {
+        snapshot: Option<WindowsProxySnapshot>,
+    },
+    #[cfg(target_os = "macos")]
+    Macos {
+        snapshots: Option<Vec<MacosServiceSnapshot>>,
+    },
+}
+
+fn save_persisted_snapshot(path: &Path, state: &PersistedSystemProxyState) -> Result<(), String> {
+    astmora_core::domain::atomic_write_json(path, state)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn load_persisted_snapshot(path: &Path) -> Option<PersistedSystemProxyState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<PersistedSystemProxyState>(&raw) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "ignoring malformed system proxy snapshot file");
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct MockProxyState {
     initial_snapshot: Option<SystemProxyTarget>,
+    snapshot_captured: bool,
     current: Option<SystemProxyTarget>,
     apply_count: usize,
     restore_count: usize,
     restore_hook: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     fail_apply: Option<String>,
+    fail_restore: Option<String>,
 }
 
 enum SystemProxyDriver {
@@ -268,6 +334,84 @@ enum SystemProxyDriver {
 }
 
 impl SystemProxyDriver {
+    fn capture_snapshot_if_missing(&mut self) -> Result<(), String> {
+        match self {
+            Self::Unsupported => Ok(()),
+            Self::Mock(mock) => {
+                if !mock.snapshot_captured {
+                    mock.initial_snapshot = mock.current.clone();
+                    mock.snapshot_captured = true;
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Linux(drv) => {
+                drv.capture_snapshot_if_missing();
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            Self::Windows(drv) => {
+                drv.capture_snapshot_if_missing();
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Macos(drv) => drv.capture_snapshot_if_missing(),
+        }
+    }
+
+    fn export_snapshot(&self) -> Option<PersistedDriverSnapshot> {
+        match self {
+            Self::Unsupported => None,
+            Self::Mock(mock) => Some(PersistedDriverSnapshot::Mock {
+                initial_snapshot: mock.initial_snapshot.clone(),
+            }),
+            #[cfg(target_os = "linux")]
+            Self::Linux(drv) => Some(PersistedDriverSnapshot::Linux {
+                gnome: drv.gnome_snapshot.clone(),
+                kde: drv.kde_snapshot.clone(),
+            }),
+            #[cfg(target_os = "windows")]
+            Self::Windows(drv) => Some(PersistedDriverSnapshot::Windows {
+                snapshot: drv.snapshot.clone(),
+            }),
+            #[cfg(target_os = "macos")]
+            Self::Macos(drv) => Some(PersistedDriverSnapshot::Macos {
+                snapshots: drv.snapshots.clone(),
+            }),
+        }
+    }
+
+    fn load_persisted_snapshot(&mut self, snap: PersistedDriverSnapshot) {
+        match (self, snap) {
+            (Self::Mock(mock), PersistedDriverSnapshot::Mock { initial_snapshot }) => {
+                mock.initial_snapshot = initial_snapshot;
+                mock.snapshot_captured = true;
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Linux(drv), PersistedDriverSnapshot::Linux { gnome, kde }) => {
+                if drv.use_gnome && gnome.is_some() {
+                    drv.gnome_snapshot = gnome;
+                }
+                if drv.kde_tools.is_some() && kde.is_some() {
+                    drv.kde_snapshot = kde;
+                }
+            }
+            #[cfg(target_os = "windows")]
+            (Self::Windows(drv), PersistedDriverSnapshot::Windows { snapshot }) => {
+                if snapshot.is_some() {
+                    drv.snapshot = snapshot;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            (Self::Macos(drv), PersistedDriverSnapshot::Macos { snapshots }) => {
+                if snapshots.is_some() {
+                    drv.snapshots = snapshots;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn apply(&mut self, target: &SystemProxyTarget) -> Result<(), String> {
         match self {
             Self::Unsupported => Err("当前环境不支持桌面系统代理".to_owned()),
@@ -275,8 +419,9 @@ impl SystemProxyDriver {
                 if let Some(ref err) = mock.fail_apply {
                     return Err(err.clone());
                 }
-                if mock.initial_snapshot.is_none() && mock.current.is_some() {
+                if !mock.snapshot_captured {
                     mock.initial_snapshot = mock.current.clone();
+                    mock.snapshot_captured = true;
                 }
                 mock.current = Some(target.clone());
                 mock.apply_count += 1;
@@ -295,7 +440,11 @@ impl SystemProxyDriver {
         match self {
             Self::Unsupported => Ok(()),
             Self::Mock(mock) => {
+                if let Some(ref err) = mock.fail_restore {
+                    return Err(err.clone());
+                }
                 mock.current = mock.initial_snapshot.take();
+                mock.snapshot_captured = false;
                 mock.restore_count += 1;
                 if let Some(ref hook) = mock.restore_hook {
                     hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -379,7 +528,7 @@ fn linux_desktop_cmd(program: &str) -> Command {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct GnomeProxySnapshot {
     mode: Option<String>,
     ignore_hosts: Option<String>,
@@ -399,7 +548,7 @@ struct KdeTools {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct KdeProxySnapshot {
     proxy_type: Option<String>,
     http_proxy: Option<String>,
@@ -522,13 +671,24 @@ impl LinuxProxyDriver {
         }
     }
 
+    fn capture_snapshot_if_missing(&mut self) {
+        if self.use_gnome && self.gnome_snapshot.is_none() {
+            self.gnome_snapshot = Some(Self::snapshot_gnome());
+        }
+        if let Some(ref tools) = self.kde_tools {
+            if self.kde_snapshot.is_none() {
+                self.kde_snapshot = Some(Self::snapshot_kde(tools));
+            }
+        }
+    }
+
     fn apply_gnome(&mut self, target: &SystemProxyTarget) -> Result<(), String> {
         if self.gnome_snapshot.is_none() {
             self.gnome_snapshot = Some(Self::snapshot_gnome());
         }
         let host_gv = format_gvariant_string(&target.host);
         let port_str = target.port.to_string();
-        let ignore_gv = "['localhost', '127.0.0.0/8', '::1', '169.254.0.0/16']";
+        let ignore_gv = GNOME_BYPASS_HOSTS;
 
         let res = (|| {
             Self::gsettings_set("org.gnome.system.proxy.http", "host", &host_gv)?;
@@ -549,7 +709,7 @@ impl LinuxProxyDriver {
     }
 
     fn restore_gnome(&mut self) -> Result<(), String> {
-        if let Some(snap) = self.gnome_snapshot.take() {
+        if let Some(snap) = self.gnome_snapshot.as_ref() {
             if let Some(ref mode) = snap.mode {
                 if mode.contains("none") {
                     Self::gsettings_set("org.gnome.system.proxy", "mode", mode)?;
@@ -578,6 +738,7 @@ impl LinuxProxyDriver {
             }
             let target_mode = snap.mode.as_deref().unwrap_or("'none'");
             Self::gsettings_set("org.gnome.system.proxy", "mode", target_mode)?;
+            self.gnome_snapshot = None;
             Ok(())
         } else {
             Self::gsettings_set("org.gnome.system.proxy", "mode", "'none'")
@@ -652,7 +813,7 @@ impl LinuxProxyDriver {
         }
         let http_val = format!("http://{}:{}", target.host, target.port);
         let socks_val = format!("socks://{}:{}", target.host, target.port);
-        let no_proxy = "localhost,127.0.0.0/8,::1,169.254.0.0/16";
+        let no_proxy = KDE_BYPASS_HOSTS;
         let res = (|| {
             Self::kde_write(&tools, "httpProxy", Some(&http_val))?;
             Self::kde_write(&tools, "httpsProxy", Some(&http_val))?;
@@ -672,13 +833,14 @@ impl LinuxProxyDriver {
         let Some(tools) = self.kde_tools.clone() else {
             return Ok(());
         };
-        if let Some(snap) = self.kde_snapshot.take() {
+        if let Some(snap) = self.kde_snapshot.as_ref() {
             let _ = Self::kde_write(&tools, "httpProxy", snap.http_proxy.as_deref());
             let _ = Self::kde_write(&tools, "httpsProxy", snap.https_proxy.as_deref());
             let _ = Self::kde_write(&tools, "socksProxy", snap.socks_proxy.as_deref());
             let _ = Self::kde_write(&tools, "NoProxyFor", snap.no_proxy_for.as_deref());
             let pt = snap.proxy_type.as_deref().unwrap_or("0");
             Self::kde_write(&tools, "ProxyType", Some(pt))?;
+            self.kde_snapshot = None;
         } else {
             Self::kde_write(&tools, "ProxyType", Some("0"))?;
         }
@@ -727,7 +889,7 @@ impl LinuxProxyDriver {
 // ----------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct WindowsProxySnapshot {
     proxy_enable: Option<u32>,
     proxy_server: Option<String>,
@@ -863,12 +1025,16 @@ impl WindowsProxyDriver {
         }
     }
 
-    fn apply(&mut self, target: &SystemProxyTarget) -> Result<(), String> {
+    fn capture_snapshot_if_missing(&mut self) {
         if self.snapshot.is_none() {
             self.snapshot = Some(Self::snapshot_current());
         }
+    }
+
+    fn apply(&mut self, target: &SystemProxyTarget) -> Result<(), String> {
+        self.capture_snapshot_if_missing();
         let server = format!("{}:{}", target.host, target.port);
-        let bypass = "localhost;127.*;169.254.*;[::1]";
+        let bypass = WINDOWS_BYPASS_HOSTS;
         let res = (|| {
             Self::reg_set_sz("ProxyServer", &server)?;
             Self::reg_set_sz("ProxyOverride", bypass)?;
@@ -883,7 +1049,7 @@ impl WindowsProxyDriver {
     }
 
     fn restore(&mut self) -> Result<(), String> {
-        if let Some(snap) = self.snapshot.take() {
+        if let Some(snap) = self.snapshot.as_ref() {
             match snap.proxy_server {
                 Some(ref s) => {
                     let _ = Self::reg_set_sz("ProxyServer", s);
@@ -897,6 +1063,7 @@ impl WindowsProxyDriver {
                 None => Self::reg_delete_best_effort("ProxyOverride"),
             }
             Self::reg_set_dword("ProxyEnable", snap.proxy_enable.unwrap_or(0))?;
+            self.snapshot = None;
         } else {
             Self::reg_set_dword("ProxyEnable", 0)?;
         }
@@ -910,7 +1077,7 @@ impl WindowsProxyDriver {
 // ----------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct MacosServiceSnapshot {
     service: String,
     web: MacosServiceProxyState,
@@ -988,6 +1155,17 @@ impl MacosProxyDriver {
             .collect()
     }
 
+    fn capture_snapshot_if_missing(&mut self) -> Result<(), String> {
+        if self.snapshots.is_none() {
+            let services = Self::list_enabled_services()?;
+            if services.is_empty() {
+                return Err("未找到可用的 macOS 网络服务接口".to_owned());
+            }
+            self.snapshots = Some(Self::snapshot_all(&services));
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, target: &SystemProxyTarget) -> Result<(), String> {
         let services = Self::list_enabled_services()?;
         if services.is_empty() {
@@ -1005,14 +1183,9 @@ impl MacosProxyDriver {
                 Self::run(&["-setwebproxystate", service, "on"])?;
                 Self::run(&["-setsecurewebproxystate", service, "on"])?;
                 Self::run(&["-setsocksfirewallproxystate", service, "on"])?;
-                Self::run(&[
-                    "-setproxybypassdomains",
-                    service,
-                    "localhost",
-                    "127.0.0.1",
-                    "::1",
-                    "169.254.0.0/16",
-                ])?;
+                let mut bypass_args = vec!["-setproxybypassdomains", service.as_str()];
+                bypass_args.extend(MACOS_BYPASS_DOMAINS);
+                Self::run(&bypass_args)?;
             }
             Ok(())
         })();
@@ -1027,34 +1200,44 @@ impl MacosProxyDriver {
         set_cmd: &str,
         state_cmd: &str,
         saved: &MacosServiceProxyState,
-    ) {
+    ) -> Result<(), String> {
         if !saved.server.is_empty() && !saved.port.is_empty() {
             let _ = Self::run(&[set_cmd, service, &saved.server, &saved.port]);
         }
-        let _ = Self::run(&[state_cmd, service, if saved.enabled { "on" } else { "off" }]);
+        Self::run(&[state_cmd, service, if saved.enabled { "on" } else { "off" }])?;
+        Ok(())
     }
 
     fn restore(&mut self) -> Result<(), String> {
-        if let Some(snapshots) = self.snapshots.take() {
-            for snap in &snapshots {
-                Self::restore_service_proxy(
-                    &snap.service,
-                    "-setwebproxy",
-                    "-setwebproxystate",
-                    &snap.web,
-                );
-                Self::restore_service_proxy(
-                    &snap.service,
-                    "-setsecurewebproxy",
-                    "-setsecurewebproxystate",
-                    &snap.secure_web,
-                );
-                Self::restore_service_proxy(
-                    &snap.service,
-                    "-setsocksfirewallproxy",
-                    "-setsocksfirewallproxystate",
-                    &snap.socks,
-                );
+        if let Some(snapshots) = self.snapshots.as_ref() {
+            let mut first_err: Option<String> = None;
+            for snap in snapshots {
+                for res in [
+                    Self::restore_service_proxy(
+                        &snap.service,
+                        "-setwebproxy",
+                        "-setwebproxystate",
+                        &snap.web,
+                    ),
+                    Self::restore_service_proxy(
+                        &snap.service,
+                        "-setsecurewebproxy",
+                        "-setsecurewebproxystate",
+                        &snap.secure_web,
+                    ),
+                    Self::restore_service_proxy(
+                        &snap.service,
+                        "-setsocksfirewallproxy",
+                        "-setsocksfirewallproxystate",
+                        &snap.socks,
+                    ),
+                ] {
+                    if let Err(err) = res {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
                 if snap.bypass_domains.is_empty() {
                     let _ = Self::run(&["-setproxybypassdomains", &snap.service, "Empty"]);
                 } else {
@@ -1065,6 +1248,10 @@ impl MacosProxyDriver {
                     let _ = Self::run(&args);
                 }
             }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            self.snapshots = None;
             Ok(())
         } else {
             let services = Self::list_enabled_services()?;
@@ -1214,6 +1401,8 @@ struct ControllerState {
     driver: SystemProxyDriver,
     applied: Option<SystemProxyTarget>,
     force_clear: bool,
+    has_persisted_snapshot: bool,
+    snapshot_path: Option<PathBuf>,
     last_error: Option<String>,
 }
 
@@ -1224,13 +1413,39 @@ pub struct SystemProxyController {
 
 impl SystemProxyController {
     pub fn detect() -> Self {
+        Self::detect_with_snapshot_path(None)
+    }
+
+    pub fn detect_with_snapshot_path(snapshot_path: Option<PathBuf>) -> Self {
         let (capabilities, driver) = detect_capabilities_and_driver();
+        Self::from_parts(capabilities, driver, snapshot_path)
+    }
+
+    fn from_parts(
+        capabilities: HostNetworkCapabilities,
+        mut driver: SystemProxyDriver,
+        snapshot_path: Option<PathBuf>,
+    ) -> Self {
+        let mut has_persisted_snapshot = false;
+        if let Some(ref path) = snapshot_path {
+            if let Some(persisted) = load_persisted_snapshot(path) {
+                tracing::info!(
+                    path = %path.display(),
+                    prev_target = %format!("{}:{}", persisted.active_target.host, persisted.active_target.port),
+                    "loaded persisted pre-Astmora system proxy recovery snapshot from prior run"
+                );
+                driver.load_persisted_snapshot(persisted.driver_snapshot);
+                has_persisted_snapshot = true;
+            }
+        }
         Self {
             capabilities,
             state: Mutex::new(ControllerState {
                 driver,
                 applied: None,
-                force_clear: false,
+                force_clear: has_persisted_snapshot,
+                has_persisted_snapshot,
+                snapshot_path,
                 last_error: None,
             }),
         }
@@ -1238,15 +1453,16 @@ impl SystemProxyController {
 
     #[cfg(test)]
     fn with_driver_for_test(capabilities: HostNetworkCapabilities, driver: SystemProxyDriver) -> Self {
-        Self {
-            capabilities,
-            state: Mutex::new(ControllerState {
-                driver,
-                applied: None,
-                force_clear: false,
-                last_error: None,
-            }),
-        }
+        Self::from_parts(capabilities, driver, None)
+    }
+
+    #[cfg(test)]
+    fn with_driver_and_snapshot_path_for_test(
+        capabilities: HostNetworkCapabilities,
+        driver: SystemProxyDriver,
+        snapshot_path: PathBuf,
+    ) -> Self {
+        Self::from_parts(capabilities, driver, Some(snapshot_path))
     }
 
     pub fn capabilities(&self) -> &HostNetworkCapabilities {
@@ -1259,6 +1475,22 @@ impl SystemProxyController {
             .unwrap_or_else(|e| e.into_inner())
             .applied
             .is_some()
+    }
+
+    pub fn has_persisted_snapshot(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_persisted_snapshot
+    }
+
+    pub fn recover_orphaned_snapshot(&self) {
+        if self.has_persisted_snapshot() {
+            tracing::warn!(
+                "found orphaned system proxy snapshot from a prior crash while system_proxy_enabled=false; restoring OS proxy settings"
+            );
+            self.sync(None);
+        }
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -1277,14 +1509,19 @@ impl SystemProxyController {
     pub fn needs_sync(&self, target: Option<&SystemProxyTarget>) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = target.map(|t| SystemProxyTarget::normalized(&t.host, t.port));
-        normalized != guard.applied || guard.force_clear
+        normalized != guard.applied
+            || guard.force_clear
+            || (normalized.is_none() && guard.has_persisted_snapshot)
     }
 
     pub fn sync(&self, target: Option<SystemProxyTarget>) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let target = target.map(|t| SystemProxyTarget::normalized(&t.host, t.port));
 
-        if target == guard.applied && !guard.force_clear {
+        if target == guard.applied
+            && !guard.force_clear
+            && !(target.is_none() && guard.has_persisted_snapshot)
+        {
             return;
         }
 
@@ -1300,6 +1537,31 @@ impl SystemProxyController {
                         .or_else(|| Some("当前环境不支持桌面系统代理".to_owned()));
                     return;
                 }
+                let had_persisted_before = guard.has_persisted_snapshot;
+                if let Err(err) = guard.driver.capture_snapshot_if_missing() {
+                    guard.applied = None;
+                    guard.force_clear = false;
+                    guard.last_error = Some(err);
+                    return;
+                }
+                if let Some(ref path) = guard.snapshot_path {
+                    if let Some(driver_snapshot) = guard.driver.export_snapshot() {
+                        let persisted = PersistedSystemProxyState {
+                            version: 1,
+                            active_target: next.clone(),
+                            driver_snapshot,
+                        };
+                        if let Err(err) = save_persisted_snapshot(path, &persisted) {
+                            tracing::warn!(
+                                %err,
+                                path = %path.display(),
+                                "failed to persist system proxy recovery snapshot"
+                            );
+                        } else {
+                            guard.has_persisted_snapshot = true;
+                        }
+                    }
+                }
                 match guard.driver.apply(&next) {
                     Ok(()) => {
                         guard.applied = Some(next);
@@ -1310,15 +1572,25 @@ impl SystemProxyController {
                         guard.applied = None;
                         guard.force_clear = false;
                         guard.last_error = Some(err);
+                        if !had_persisted_before {
+                            if let Some(ref path) = guard.snapshot_path {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            guard.has_persisted_snapshot = false;
+                        }
                     }
                 }
             }
             None => {
-                if guard.applied.is_some() || guard.force_clear {
+                if guard.applied.is_some() || guard.force_clear || guard.has_persisted_snapshot {
                     match guard.driver.restore() {
                         Ok(()) => {
+                            if let Some(ref path) = guard.snapshot_path {
+                                let _ = std::fs::remove_file(path);
+                            }
                             guard.applied = None;
                             guard.force_clear = false;
+                            guard.has_persisted_snapshot = false;
                             guard.last_error = None;
                         }
                         Err(err) => {
@@ -1335,8 +1607,11 @@ impl SystemProxyController {
 impl Drop for SystemProxyController {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.state.lock() {
-            if guard.applied.is_some() {
-                let _ = guard.driver.restore();
+            if guard.applied.is_some() && guard.driver.restore().is_ok() {
+                if let Some(ref path) = guard.snapshot_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                guard.has_persisted_snapshot = false;
                 guard.applied = None;
             }
         }
@@ -1576,6 +1851,128 @@ Authenticated Proxy Enabled: 0
             let (sup_android, reason_android) = compute_tun_exit_support("android", false);
             assert!(!sup_android);
             assert!(reason_android.as_deref().unwrap().contains("Android 系统 VPN"));
+        }
+    }
+
+    #[test]
+    fn bypass_lists_include_mesh_subnet_and_macos_loopback_cidr() {
+        assert!(GNOME_BYPASS_HOSTS.contains("10.123.45.0/24"));
+        assert!(KDE_BYPASS_HOSTS.contains("10.123.45.0/24"));
+        assert!(WINDOWS_BYPASS_HOSTS.contains("10.123.45.0/24"));
+        assert!(MACOS_BYPASS_DOMAINS.contains(&"10.123.45.0/24"));
+        assert!(MACOS_BYPASS_DOMAINS.contains(&"127.0.0.0/8"));
+    }
+
+    #[test]
+    fn crash_recovery_persists_original_snapshot_reuses_it_and_retains_on_restore_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join(SYSTEM_PROXY_SNAPSHOT_FILENAME);
+        let pre_existing = SystemProxyTarget::local(7890);
+        let caps = HostNetworkCapabilities {
+            host_os: "linux".to_owned(),
+            is_desktop_host: true,
+            is_root: false,
+            system_proxy_supported: true,
+            system_proxy_backend: Some("mock".to_owned()),
+            system_proxy_unavailable_reason: None,
+            tun_exit_supported: false,
+            tun_exit_unavailable_reason: None,
+        };
+
+        // 1. First process applies Astmora proxy 10890 over pre-existing 7890 and crashes (no Drop restore).
+        {
+            let mock = MockProxyState {
+                current: Some(pre_existing.clone()),
+                ..Default::default()
+            };
+            let ctrl = SystemProxyController::with_driver_and_snapshot_path_for_test(
+                caps.clone(),
+                SystemProxyDriver::Mock(mock),
+                snap_path.clone(),
+            );
+            ctrl.sync(Some(SystemProxyTarget::local(10890)));
+            assert!(ctrl.is_active());
+            assert!(snap_path.is_file(), "snapshot file must be persisted on apply");
+            // Simulate hard crash (SIGKILL): forget controller so Drop does not run.
+            std::mem::forget(ctrl);
+        }
+
+        // 2. Restarted process sees dead 127.0.0.1:10890 in OS, loads original 7890 snapshot,
+        // and applying 10891 MUST NOT overwrite the original 7890 snapshot with 10890.
+        let restarted = SystemProxyController::with_driver_and_snapshot_path_for_test(
+            caps.clone(),
+            SystemProxyDriver::Mock(MockProxyState {
+                current: Some(SystemProxyTarget::local(10890)),
+                fail_restore: Some("simulated restore failure".to_owned()),
+                ..Default::default()
+            }),
+            snap_path.clone(),
+        );
+        assert!(restarted.has_persisted_snapshot());
+        restarted.sync(Some(SystemProxyTarget::local(10891)));
+        assert!(restarted.is_active());
+
+        // 3. Failed restore MUST keep both the snapshot file and the in-memory original snapshot,
+        // and surface last_error while applied stays active.
+        restarted.sync(None);
+        assert!(restarted.is_active());
+        assert_eq!(
+            restarted.last_error().as_deref(),
+            Some("simulated restore failure")
+        );
+        assert!(
+            snap_path.is_file(),
+            "snapshot file must remain when restore fails"
+        );
+
+        // 4. Retry restore succeeds -> restores original 7890 and deletes snapshot file!
+        {
+            let mut guard = restarted.state.lock().unwrap();
+            let SystemProxyDriver::Mock(ref mut m) = guard.driver else {
+                panic!("expected mock driver");
+            };
+            m.fail_restore = None;
+        }
+        restarted.sync(None);
+        assert!(!restarted.is_active());
+        assert_eq!(restarted.last_error(), None);
+        assert!(!snap_path.exists(), "snapshot file must be deleted after successful restore");
+        {
+            let guard = restarted.state.lock().unwrap();
+            let SystemProxyDriver::Mock(ref m) = guard.driver else {
+                panic!("expected mock driver");
+            };
+            assert_eq!(m.current, Some(pre_existing.clone()));
+        }
+
+        // 5. Orphaned snapshot recovery on startup when system_proxy_enabled == false:
+        let orphan_state = PersistedSystemProxyState {
+            version: 1,
+            active_target: SystemProxyTarget::local(10890),
+            driver_snapshot: PersistedDriverSnapshot::Mock {
+                initial_snapshot: Some(pre_existing.clone()),
+            },
+        };
+        save_persisted_snapshot(&snap_path, &orphan_state).unwrap();
+        let recovered = SystemProxyController::with_driver_and_snapshot_path_for_test(
+            caps,
+            SystemProxyDriver::Mock(MockProxyState {
+                current: Some(SystemProxyTarget::local(10890)),
+                ..Default::default()
+            }),
+            snap_path.clone(),
+        );
+        assert!(recovered.has_persisted_snapshot());
+        recovered.recover_orphaned_snapshot();
+        assert!(!recovered.has_persisted_snapshot());
+        assert!(!snap_path.exists());
+        {
+            let guard = recovered.state.lock().unwrap();
+            let SystemProxyDriver::Mock(ref m) = guard.driver else {
+                panic!("expected mock driver");
+            };
+            assert_eq!(m.current, Some(pre_existing));
+            assert_eq!(m.restore_count, 1);
         }
     }
 }

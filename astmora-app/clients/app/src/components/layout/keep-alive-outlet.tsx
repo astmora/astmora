@@ -1,4 +1,4 @@
-import { Outlet, useRouterState } from '@tanstack/react-router'
+import { Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Activity,
   useEffect,
@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 
+import { AppErrorBoundary } from '@/components/error-boundary'
 import type { KeepAliveRouteKey } from '@/lib/route-search'
 import { TabRouteProvider } from '@/lib/tab-route-context'
 import {
@@ -72,6 +73,7 @@ function KeepAliveSlotSurface({
     return () => cancelAnimationFrame(frame)
   }, [active])
 
+  const navigate = useNavigate()
   return (
     <TabRouteProvider slot={slot} active={active}>
       <div
@@ -79,7 +81,14 @@ function KeepAliveSlotSurface({
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
         data-keep-alive-slot={slot.key}
       >
-        {children}
+        <AppErrorBoundary
+          scope="screen"
+          label={slot.routeKey}
+          resetKeys={[slot.key, slot.search]}
+          onGoHome={() => void navigate({ to: '/home' })}
+        >
+          {children}
+        </AppErrorBoundary>
       </div>
     </TabRouteProvider>
   )

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::{
     daemon::{DaemonManager, PairExchangeRequest, UpdateDaemonAuthRequest},
-    mesh::{is_true_local_request, MeshManager, MeshPeerContext},
+    mesh::{is_local_or_trusted_web_request, MeshManager, MeshPeerContext},
 };
 
 use super::{ApiError, AppState};
@@ -34,10 +34,10 @@ pub async fn create_pairing_ticket(
     Extension(daemon): Extension<DaemonManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生端 (CLI / TUI / 桌面端) 生成配对二维码",
+            "仅允许本机原生端或可信 Web 会话生成配对二维码",
         ));
     }
     let ttl_secs = req.uri().query().and_then(|q| {
@@ -74,10 +74,10 @@ pub async fn list_paired_devices(
     Extension(daemon): Extension<DaemonManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机查看已配对设备列表",
+            "仅允许本机或可信 Web 会话查看已配对设备列表",
         ));
     }
     let (require_remote_auth, devices) = daemon.list_paired_devices();
@@ -92,10 +92,10 @@ pub async fn revoke_paired_device(
     Path(id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机吊销配对设备",
+            "仅允许本机或可信 Web 会话吊销配对设备",
         ));
     }
     let removed = daemon
@@ -114,10 +114,10 @@ pub async fn update_daemon_auth(
     Extension(daemon): Extension<DaemonManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机修改 Daemon 鉴权与身份设置",
+            "仅允许本机或可信 Web 会话修改 Daemon 鉴权与身份设置",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
@@ -160,6 +160,52 @@ fn is_remote_auth_exempt(path: &str) -> bool {
         || (path.starts_with("/api/channels/wecom/") && path.ends_with("/webhook"))
         || (path.starts_with("/api/channels/feishu/") && path.ends_with("/webhook"))
         || (path.starts_with("/api/channels/webhook/") && path.ends_with("/inbound"))
+        || path.starts_with("/api/triggers/hook/")
+}
+
+/// Server-wide mandatory account login policy installed by `run_server()`.
+/// When `required == true`, all workbench business APIs require a bound Astmora account
+/// (offline-tolerant once signed in on this device; strictly gated before first sign-in or after logout).
+#[derive(Clone, Copy, Debug)]
+pub struct AccountAuthPolicy {
+    pub required: bool,
+}
+
+impl AccountAuthPolicy {
+    pub fn from_env_for_daemon() -> Self {
+        let required = match std::env::var("ASTMORA_REQUIRE_AUTH")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "false" | "off" | "no") => false,
+            _ => true,
+        };
+        Self { required }
+    }
+}
+
+fn is_account_auth_exempt(path: &str) -> bool {
+    is_remote_auth_exempt(path)
+        || path == "/"
+        || path == "/api/auth/status"
+        || path == "/api/auth/providers"
+        || path.starts_with("/api/auth/")
+        || path == "/api/mesh/status"
+        || path.starts_with("/api/mesh/hub/")
+        || path == "/api/web-access"
+        || path.starts_with("/api/web-access/")
+        || path == "/api/daemon/auth"
+        || path.starts_with("/api/pair/")
+}
+
+fn is_private_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
 }
 
 pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
@@ -203,6 +249,13 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
+    // Allow same-LAN direct mobile H.264 uplinks authenticated by their single-use 128-bit UUIDv4
+    // `stream_id` slot (issued exclusively over the authenticated device bridge and consumed once).
+    if path.starts_with("/api/control/mobile-uplink/")
+        && peer.is_some_and(|addr| is_private_lan_ip(addr.ip()))
+    {
+        return next.run(req).await;
+    }
     if !daemon.is_remote_authorized(peer, req.headers(), req.uri().query()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -212,6 +265,33 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
             })),
         )
             .into_response();
+    }
+    let require_account_auth = req
+        .extensions()
+        .get::<AccountAuthPolicy>()
+        .map(|p| p.required)
+        .unwrap_or_else(|| {
+            matches!(
+                std::env::var("ASTMORA_REQUIRE_AUTH")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("1" | "true" | "on" | "yes")
+            )
+        });
+    if require_account_auth && !is_account_auth_exempt(path) {
+        if let Some(mesh) = req.extensions().get::<crate::mesh::MeshManager>() {
+            if !mesh.has_bound_account().await {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": "account_login_required",
+                        "message": "请先登录 Astmora 账号后再使用本软件"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
     next.run(req).await
 }

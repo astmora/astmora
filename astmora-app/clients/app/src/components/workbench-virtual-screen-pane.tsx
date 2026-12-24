@@ -2,10 +2,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
   Camera,
+  Check,
+  Copy,
   Eye,
+  FileText,
   Hand,
   Laptop,
   Loader2,
+  MessageSquarePlus,
   Monitor,
   MousePointerClick,
   PanelRight,
@@ -13,6 +17,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Send,
   Smartphone,
   Square,
@@ -53,6 +58,57 @@ type AndroidAppItem = {
   pkg: string
   label: string
   system?: boolean
+}
+
+type TextScreenSnapshot = {
+  seq: number
+  device_id: string
+  display_label: string
+  captured_at_ms: number
+  width: number
+  height: number
+  diff_percent: number
+  infer_ms: number
+  engine: string
+  summary: string
+  delta: string
+  markdown: string
+  private_app?: string
+}
+
+type TextScreenStatus = {
+  device_id: string
+  running: boolean
+  interval_ms: number
+  min_diff_percent: number
+  max_edge: number
+  display?: string
+  display_id: number
+  scans_total: number
+  skipped_unchanged: number
+  errors_total: number
+  avg_infer_ms: number
+  last_infer_ms: number
+  last_engine?: string
+  last_scan_at_ms?: number
+  last_error?: string
+  endpoint_configured: boolean
+  model_configured: string
+  history_len: number
+  latest?: TextScreenSnapshot
+}
+
+function formatScanTime(tsMs: number): string {
+  try {
+    return new Date(tsMs).toLocaleTimeString('zh-CN', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+  } catch {
+    return ''
+  }
 }
 
 export async function fetchControlDevices(refresh = false): Promise<ControlScreenAsset[]> {
@@ -160,6 +216,18 @@ export function WorkbenchVirtualScreenPane({
   const [appFilter, setAppFilter] = useState('')
   const [virtualPending, setVirtualPending] = useState(false)
 
+  // Live semantic text-screenshot panel state
+  const [textScanOpen, setTextScanOpen] = useState(false)
+  const [textScanStatus, setTextScanStatus] = useState<TextScreenStatus | null>(null)
+  const [textScanHistory, setTextScanHistory] = useState<TextScreenSnapshot[]>([])
+  const [textScanSelectedSeq, setTextScanSelectedSeq] = useState<number | null>(null)
+  const [textScanQuery, setTextScanQuery] = useState('')
+  const [textScanPending, setTextScanPending] = useState(false)
+  const [textScanError, setTextScanError] = useState('')
+  const [textScanCopied, setTextScanCopied] = useState(false)
+  const textScanQueryRef = useRef(textScanQuery)
+  textScanQueryRef.current = textScanQuery
+
   const assetsQuery = useQuery({
     queryKey: ['control-screen-assets'],
     queryFn: () => fetchScreenDevices(false),
@@ -201,8 +269,221 @@ export function WorkbenchVirtualScreenPane({
     setAppPickerOpen(false)
     setAndroidApps([])
     setActionNotice('')
+    setTextScanStatus(null)
+    setTextScanHistory([])
+    setTextScanSelectedSeq(null)
+    setTextScanError('')
     setVirtualScreenTarget({ assetId: nextId, display: 'auto', displayId: 0 })
   }
+
+  const refreshTextScanHistory = useCallback(
+    async (deviceId: string, q: string) => {
+      try {
+        const params = new URLSearchParams({ device_id: deviceId, limit: '10' })
+        if (q.trim()) params.set('q', q.trim())
+        const res = await fetch(
+          apiUrl(`/api/live-control/text-screen/history?${params.toString()}`),
+          { headers: { accept: 'application/json' }, cache: 'no-store' },
+        )
+        if (!res.ok) return
+        const body = (await res.json().catch(() => null)) as {
+          items?: TextScreenSnapshot[]
+        } | null
+        if (Array.isArray(body?.items)) {
+          setTextScanHistory(body.items)
+        }
+      } catch {
+        // Ignore transient polling failures; SSE will recover.
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!visible || !textScanOpen || !activeAsset?.id) return
+    void refreshTextScanHistory(activeAsset.id, textScanQuery)
+  }, [activeAsset?.id, refreshTextScanHistory, textScanOpen, textScanQuery, visible])
+
+  useEffect(() => {
+    if (!visible || !textScanOpen || !activeAsset?.id) return
+    const deviceId = activeAsset.id
+    let cancelled = false
+
+    void (async () => {
+      try {
+        const res = await fetch(
+          apiUrl(`/api/live-control/text-screen/status?device_id=${encodeURIComponent(deviceId)}`),
+          { headers: { accept: 'application/json' }, cache: 'no-store' },
+        )
+        if (!res.ok || cancelled) return
+        const body = (await res.json().catch(() => null)) as {
+          status?: TextScreenStatus
+        } | null
+        if (!cancelled && body?.status) {
+          setTextScanStatus(body.status)
+        }
+      } catch {
+        // Ignore initial status error; SSE reports status on open.
+      }
+    })()
+
+    const es = new EventSource(
+      apiUrl(`/api/live-control/text-screen/stream?device_id=${encodeURIComponent(deviceId)}`),
+    )
+    const onStatus = (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(String(ev.data)) as { status?: TextScreenStatus }
+        if (!cancelled && payload?.status) {
+          setTextScanStatus(payload.status)
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    }
+    const onSnapshot = (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(String(ev.data)) as { snapshot?: TextScreenSnapshot }
+        const snap = payload?.snapshot
+        if (!cancelled && snap) {
+          setTextScanError('')
+          setTextScanHistory((prev) => {
+            const needle = textScanQueryRef.current.trim().toLowerCase()
+            if (needle) {
+              const hay = `${snap.summary}\n${snap.delta}\n${snap.markdown}\n${snap.display_label}`.toLowerCase()
+              if (!hay.includes(needle)) return prev
+            }
+            const next = [snap, ...prev.filter((item) => item.seq !== snap.seq)]
+            return next.slice(0, 10)
+          })
+          setTextScanStatus((prev) => (prev ? { ...prev, latest: snap, last_error: undefined } : prev))
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    }
+    const onErrorEvent = (ev: MessageEvent) => {
+      if (typeof ev.data !== 'string' || !ev.data.trim()) return
+      try {
+        const payload = JSON.parse(ev.data) as { message?: string }
+        if (!cancelled && payload?.message) {
+          setTextScanError(payload.message)
+        }
+      } catch {
+        // ignore network SSE error event
+      }
+    }
+    es.addEventListener('status', onStatus)
+    es.addEventListener('snapshot', onSnapshot)
+    es.addEventListener('error', onErrorEvent)
+
+    return () => {
+      cancelled = true
+      es.removeEventListener('status', onStatus)
+      es.removeEventListener('snapshot', onSnapshot)
+      es.removeEventListener('error', onErrorEvent)
+      es.close()
+    }
+  }, [activeAsset?.id, textScanOpen, visible])
+
+  const handleToggleTextScan = useCallback(async () => {
+    if (!activeAsset) return
+    setTextScanPending(true)
+    setTextScanError('')
+    try {
+      const running = Boolean(textScanStatus?.running)
+      const url = running
+        ? '/api/live-control/text-screen/stop'
+        : '/api/live-control/text-screen/start'
+      const payload = running
+        ? { device_id: activeAsset.id }
+        : {
+            device_id: activeAsset.id,
+            interval_ms: 2500,
+            min_diff_percent: 2.0,
+            max_edge: 960,
+            display: !isPhone && state.display && state.display !== 'auto' ? state.display : undefined,
+            display_id: isPhone ? state.displayId : 0,
+          }
+      const res = await fetch(apiUrl(url), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = (await res.json().catch(() => null)) as {
+        status?: TextScreenStatus
+        error?: string
+      } | null
+      if (!res.ok) {
+        throw new Error(body?.error || (running ? '停止文字扫描失败' : '启动文字扫描失败'))
+      }
+      if (body?.status) setTextScanStatus(body.status)
+    } catch (err) {
+      setTextScanError(err instanceof Error ? err.message : '切换文字扫描状态失败')
+    } finally {
+      setTextScanPending(false)
+    }
+  }, [activeAsset, isPhone, state.display, state.displayId, textScanStatus?.running])
+
+  const handleScanTextOnce = useCallback(async () => {
+    if (!activeAsset) return
+    setTextScanPending(true)
+    setTextScanError('')
+    try {
+      const res = await fetch(apiUrl('/api/live-control/text-screen/scan'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          device_id: activeAsset.id,
+          display: !isPhone && state.display && state.display !== 'auto' ? state.display : undefined,
+          display_id: isPhone ? state.displayId : 0,
+          max_edge: 960,
+          force: true,
+        }),
+      })
+      const body = (await res.json().catch(() => null)) as {
+        snapshot?: TextScreenSnapshot
+        status?: TextScreenStatus
+        error?: string
+      } | null
+      if (!res.ok) {
+        throw new Error(body?.error || '立即扫描失败')
+      }
+      if (body?.status) setTextScanStatus(body.status)
+      if (body?.snapshot) {
+        setTextScanSelectedSeq(body.snapshot.seq)
+        void refreshTextScanHistory(activeAsset.id, textScanQuery)
+      }
+    } catch (err) {
+      setTextScanError(err instanceof Error ? err.message : '立即扫描失败')
+    } finally {
+      setTextScanPending(false)
+    }
+  }, [activeAsset, isPhone, refreshTextScanHistory, state.display, state.displayId, textScanQuery])
+
+  const inspectedSnapshot = useMemo(() => {
+    if (textScanSelectedSeq !== null) {
+      const found = textScanHistory.find((item) => item.seq === textScanSelectedSeq)
+      if (found) return found
+    }
+    return textScanHistory[0] ?? textScanStatus?.latest ?? null
+  }, [textScanHistory, textScanSelectedSeq, textScanStatus?.latest])
+
+  const handleInsertTextScan = useCallback(() => {
+    if (!onInsertContext || !activeAsset || !inspectedSnapshot) return
+    const header = `[实时文字扫描件 · ${activeAsset.name} (${inspectedSnapshot.display_label}) · #${inspectedSnapshot.seq}]`
+    onInsertContext(`${header}\n${inspectedSnapshot.markdown}`)
+  }, [activeAsset, inspectedSnapshot, onInsertContext])
+
+  const handleCopyTextScan = useCallback(async () => {
+    if (!inspectedSnapshot) return
+    try {
+      await navigator.clipboard.writeText(inspectedSnapshot.markdown)
+      setTextScanCopied(true)
+      window.setTimeout(() => setTextScanCopied(false), 1500)
+    } catch {
+      setTextScanError('复制失败，请手动选择文本')
+    }
+  }, [inspectedSnapshot])
 
   useEffect(() => {
     if (state.streamEnabled) return
@@ -259,12 +540,12 @@ export function WorkbenchVirtualScreenPane({
     }
     const targetTag = isPhone
       ? state.displayId > 0
-        ? `虚拟屏 #${state.displayId}`
-        : '主屏'
+        ? `隔离屏 #${state.displayId}`
+        : '主屏幕'
       : state.display && state.display !== 'auto'
         ? state.display
-        : '主屏'
-    onInsertContext(`[虚拟屏截屏 · ${activeAsset.name} (${targetTag})]`, [file])
+        : '主屏幕'
+    onInsertContext(`[隔离屏截屏 · ${activeAsset.name} (${targetTag})]`, [file])
   }
 
   const handleSendText = (e: FormEvent) => {
@@ -328,7 +609,7 @@ export function WorkbenchVirtualScreenPane({
         startVirtualScreen()
       }
     } catch (err) {
-      setActionNotice(err instanceof Error ? err.message : '打开虚拟屏应用失败')
+      setActionNotice(err instanceof Error ? err.message : '打开隔离屏应用失败')
     } finally {
       setVirtualPending(false)
     }
@@ -348,7 +629,46 @@ export function WorkbenchVirtualScreenPane({
       }
       stageRef.current?.refresh()
     } catch (err) {
-      setActionNotice(err instanceof Error ? err.message : '操作虚拟屏会话失败')
+      setActionNotice(err instanceof Error ? err.message : '操作隔离屏会话失败')
+    } finally {
+      setVirtualPending(false)
+    }
+  }
+
+  const handleToggleDesktopVirtualDisplay = async (enable: boolean) => {
+    if (!activeAsset || isPhone) return
+    setVirtualPending(true)
+    setActionNotice('')
+    try {
+      if (enable) {
+        const res = await invokeScreenAssetAction(activeAsset, 'virtual.ensure', {
+          width: 1920,
+          height: 1080,
+        })
+        if (res.active) {
+          const disp = typeof res.display === 'string' && res.display.trim() ? res.display.trim() : '@virtual'
+          setVirtualScreenTarget({ display: disp })
+          if (state.streamEnabled) {
+            stageRef.current?.refresh()
+          } else {
+            startVirtualScreen()
+          }
+        } else {
+          const msg =
+            typeof res.message === 'string' && res.message.trim()
+              ? res.message.trim()
+              : '当前设备缺少虚拟显示器权限，已降级为独立后台浏览器隔离'
+          setActionNotice(msg)
+        }
+      } else {
+        await invokeScreenAssetAction(activeAsset, 'display.virtual.apply', { mode: 'off' })
+        setVirtualScreenTarget({ display: 'auto' })
+        if (state.streamEnabled) {
+          stageRef.current?.refresh()
+        }
+      }
+    } catch (err) {
+      setActionNotice(err instanceof Error ? err.message : enable ? '开启隔离屏失败' : '关闭隔离屏失败')
     } finally {
       setVirtualPending(false)
     }
@@ -371,7 +691,7 @@ export function WorkbenchVirtualScreenPane({
           <PictureInPicture2 size={20} strokeWidth={1.6} />
         </div>
         <div className="space-y-1">
-          <p className="text-sm font-medium text-foreground">虚拟屏已浮出为画中画小窗</p>
+          <p className="text-sm font-medium text-foreground">隔离屏已浮出为画中画小窗</p>
           <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
             {activeAsset ? `当前正在小窗中串流「${activeAsset.name}」` : '可在任意页面拖动、缩放并直接操作'}
             ，已自动暂停工作台内重复拉流以节省带宽。
@@ -421,7 +741,7 @@ export function WorkbenchVirtualScreenPane({
           <Monitor size={20} strokeWidth={1.5} />
         </div>
         <div className="space-y-1">
-          <p className="text-sm font-medium text-foreground">暂无可用的虚拟屏设备</p>
+          <p className="text-sm font-medium text-foreground">暂无可用的隔离屏设备</p>
           <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">{reason}</p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -461,7 +781,7 @@ export function WorkbenchVirtualScreenPane({
             <Laptop size={13.5} className="shrink-0 text-muted-foreground" />
           )}
           <Select
-            aria-label="选择虚拟屏设备"
+            aria-label="选择隔离屏设备"
             variant="compact"
             value={activeAsset.id}
             onChange={(e) => handleSelectAsset(e.target.value)}
@@ -505,7 +825,7 @@ export function WorkbenchVirtualScreenPane({
         {state.streamEnabled ? (
           <button
             type="button"
-            title="停止当前虚拟屏拉流并断开连接"
+            title="停止当前隔离屏拉流并断开连接"
             onClick={handleStopStream}
             className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
           >
@@ -515,7 +835,7 @@ export function WorkbenchVirtualScreenPane({
         ) : (
           <button
             type="button"
-            title="开启当前设备的虚拟屏连接"
+            title="开启当前设备的隔离屏连接"
             onClick={handleStartStream}
             className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md bg-brand px-2.5 text-[11px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
           >
@@ -529,7 +849,7 @@ export function WorkbenchVirtualScreenPane({
           disabled={!state.streamEnabled}
           title={
             !state.streamEnabled
-              ? '请先开启虚拟屏连接'
+              ? '请先开启隔离屏连接'
               : isHumanTakeover
                 ? '当前为人工接管中（AI 已暂停），点击交还给 Agent'
                 : '点击接管设备并暂停 Agent 操作'
@@ -561,7 +881,7 @@ export function WorkbenchVirtualScreenPane({
 
         <button
           type="button"
-          title={state.interactive ? '当前可点击/输入控制，点击切为仅观看' : '当前为只读观看，点击启用键鼠交互'}
+          title={state.interactive ? '当前可点击/输入控制（双击 Alt 释放鼠键，点击切为只读）' : '当前为只读观看，点击启用键鼠交互'}
           onClick={() => updateVirtualScreenPrefs({ interactive: !state.interactive })}
           className={`inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors ${
             state.interactive
@@ -602,13 +922,31 @@ export function WorkbenchVirtualScreenPane({
           <button
             type="button"
             disabled={!state.streamEnabled}
-            title={state.streamEnabled ? '截屏并插入到当前对话' : '请先开启虚拟屏连接'}
+            title={state.streamEnabled ? '截屏并插入到当前对话' : '请先开启隔离屏连接'}
             onClick={() => void handleCaptureToChat()}
             className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
           >
             <Camera size={13.5} />
           </button>
         )}
+
+        <button
+          type="button"
+          aria-pressed={textScanOpen}
+          title="展开实时画面语义文字扫描件面板"
+          onClick={() => setTextScanOpen((prev) => !prev)}
+          className={`inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+            textScanOpen || textScanStatus?.running
+              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+              : 'border-border/70 bg-card text-foreground hover:bg-accent'
+          }`}
+        >
+          {textScanStatus?.running && (
+            <span className="size-1.5 shrink-0 rounded-full bg-emerald-500 animate-pulse" />
+          )}
+          <FileText size={11.5} />
+          <span>文字扫描</span>
+        </button>
 
         <button
           type="button"
@@ -677,7 +1015,7 @@ export function WorkbenchVirtualScreenPane({
                   <button
                     type="button"
                     disabled={virtualPending}
-                    title="关闭此虚拟屏会话"
+                    title="关闭此隔离屏会话"
                     onClick={() => void handleVirtualSessionAction('virtual.close', sess.displayId)}
                     className="rounded p-0.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                   >
@@ -692,7 +1030,7 @@ export function WorkbenchVirtualScreenPane({
               className="inline-flex h-6 items-center gap-1 rounded-md border border-dashed border-border px-2 text-[11px] text-muted-foreground hover:border-primary/50 hover:text-foreground"
             >
               <Plus size={11} />
-              虚拟屏应用
+              隔离屏应用
             </button>
 
             {meta && meta.screenWidth > 0 && (
@@ -756,9 +1094,9 @@ export function WorkbenchVirtualScreenPane({
                 const selected =
                   state.display === d.name || (state.display === 'auto' && d.primary)
                 const label = d.is_virtual
-                  ? '虚拟屏'
+                  ? '隔离屏'
                   : d.primary
-                    ? '主屏'
+                    ? '主屏幕'
                     : `副屏 ${idx + 1}`
                 return (
                   <button
@@ -804,8 +1142,33 @@ export function WorkbenchVirtualScreenPane({
 
             <button
               type="button"
+              disabled={virtualPending}
+              onClick={() => void handleToggleDesktopVirtualDisplay(!hasVirtualDisplay)}
+              title={
+                hasVirtualDisplay
+                  ? '关闭当前桌面虚拟显示器并回到物理主屏'
+                  : '在当前桌面创建或挂载独立虚拟显示器（不占物理主屏）'
+              }
+              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45 ${
+                hasVirtualDisplay
+                  ? 'border-rose-500/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/15 dark:text-rose-300'
+                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+              }`}
+            >
+              {virtualPending ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : hasVirtualDisplay ? (
+                <X size={11} />
+              ) : (
+                <Plus size={11} />
+              )}
+              <span>{hasVirtualDisplay ? '关闭隔离屏' : '+ 开启隔离屏'}</span>
+            </button>
+
+            <button
+              type="button"
               disabled={!state.streamEnabled}
-              title={state.streamEnabled ? '将当前选中屏幕指派给 Agent 操作' : '请先开启虚拟屏连接'}
+              title={state.streamEnabled ? '将当前选中屏幕指派给 Agent 操作' : '请先开启隔离屏连接'}
               onClick={() =>
                 stageRef.current?.sendControl('select_display', state.display || 'auto')
               }
@@ -834,6 +1197,48 @@ export function WorkbenchVirtualScreenPane({
         </div>
       )}
 
+      {/* AI / Human Takeover Live Banner */}
+      {state.streamEnabled && (isHumanTakeover || controlState?.owner === 'agent') && (
+        <div
+          className={`flex shrink-0 items-center justify-between gap-2 border-b px-2.5 py-1 text-[11px] ${
+            isHumanTakeover
+              ? 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              : 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                isHumanTakeover ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+              }`}
+            />
+            <span className="truncate font-medium">
+              {isHumanTakeover
+                ? '人工接管中（AI 已暂停）'
+                : `AI 正在隔离屏执行：${controlState?.last_ai_action || '操控中'}`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              stageRef.current?.sendControl(
+                isHumanTakeover ? 'resume_agent' : 'human_takeover',
+                undefined,
+                isHumanTakeover ? '' : '工作台人工接管',
+              )
+            }
+            className={`inline-flex h-5.5 shrink-0 items-center gap-1 rounded px-2 text-[10.5px] font-medium transition-colors ${
+              isHumanTakeover
+                ? 'bg-amber-500/20 text-amber-800 hover:bg-amber-500/30 dark:text-amber-200'
+                : 'bg-emerald-500/20 text-emerald-800 hover:bg-emerald-500/30 dark:text-emerald-200'
+            }`}
+          >
+            <Hand size={10.5} />
+            <span>{isHumanTakeover ? '交还 AI' : '立即接管'}</span>
+          </button>
+        </div>
+      )}
+
       {/* Main Live Interactive Stage or Standby Gate */}
       {state.streamEnabled ? (
         <VirtualScreenStage
@@ -853,6 +1258,11 @@ export function WorkbenchVirtualScreenPane({
           onVirtualSessionsChange={setVirtualSessions}
           onStatusChange={setStreamStatus}
           onStatsChange={setStats}
+          onNotice={setActionNotice}
+          onReleaseControl={() => {
+            updateVirtualScreenPrefs({ interactive: false })
+            setActionNotice('已双击 Alt 释放鼠键控制（已切为只读，点击「只读」可恢复）')
+          }}
         />
       ) : (
         <div className="home-dot-grid flex min-h-0 flex-1 flex-col items-center justify-center gap-3.5 bg-panel/75 px-6 text-center dark:bg-panel/55">
@@ -860,7 +1270,7 @@ export function WorkbenchVirtualScreenPane({
             {isPhone ? <Smartphone size={21} strokeWidth={1.6} /> : <Monitor size={21} strokeWidth={1.6} />}
           </div>
           <div className="space-y-1">
-            <p className="text-sm font-medium text-foreground">虚拟屏未开启</p>
+            <p className="text-sm font-medium text-foreground">隔离屏未开启</p>
             <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
               当前选中「{activeAsset.name} ({formatPlatformLabel(activeAsset)})」，点击开启后再建立画面连接，不会进入页面即拉流。
             </p>
@@ -872,7 +1282,7 @@ export function WorkbenchVirtualScreenPane({
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
             >
               <Play size={13.5} />
-              开启虚拟屏
+              开启隔离屏
             </button>
             <button
               type="button"
@@ -882,6 +1292,201 @@ export function WorkbenchVirtualScreenPane({
               <RefreshCw size={13} />
               刷新设备
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Live Semantic Text-Screenshot Panel */}
+      {textScanOpen && (
+        <div className="flex max-h-[46%] min-h-[180px] shrink-0 flex-col border-t border-border/80 bg-card/95 text-xs">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 bg-panel/45 px-2 py-1.5">
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                textScanStatus?.running ? 'bg-emerald-500 animate-pulse' : 'bg-muted-foreground/45'
+              }`}
+            />
+            <span className="font-medium text-foreground">实时文字扫描件</span>
+            <span
+              className="max-w-[160px] truncate rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+              title={textScanStatus?.last_engine || textScanStatus?.model_configured || ''}
+            >
+              {textScanStatus?.last_engine ||
+                (textScanStatus?.endpoint_configured
+                  ? `local-vlm:${textScanStatus.model_configured}`
+                  : 'cloud-vlm')}
+            </span>
+            {textScanStatus && textScanStatus.avg_infer_ms > 0 && (
+              <span className="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary tabular-nums">
+                均 {textScanStatus.avg_infer_ms}ms
+              </span>
+            )}
+            <span className="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+              跳过 {textScanStatus?.skipped_unchanged ?? 0} 静止帧
+            </span>
+
+            <div className="ml-auto flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                disabled={textScanPending}
+                onClick={() => void handleToggleTextScan()}
+                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
+                  textScanStatus?.running
+                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/15 dark:text-rose-300'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+                }`}
+              >
+                {textScanStatus?.running ? <Square size={10} /> : <Play size={10} />}
+                <span>{textScanStatus?.running ? '停止扫描' : '开启扫描'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={textScanPending}
+                onClick={() => void handleScanTextOnce()}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-background px-2 text-[10.5px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+              >
+                {textScanPending ? (
+                  <Loader2 size={10.5} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={10.5} />
+                )}
+                <span>立即扫描</span>
+              </button>
+              {onInsertContext && (
+                <button
+                  type="button"
+                  disabled={!inspectedSnapshot}
+                  onClick={handleInsertTextScan}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 text-[10.5px] font-medium text-primary hover:bg-primary/15 disabled:opacity-45"
+                >
+                  <MessageSquarePlus size={10.5} />
+                  <span>插入对话</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!inspectedSnapshot}
+                onClick={() => void handleCopyTextScan()}
+                title="复制当前扫描件文本"
+                className="inline-flex size-6 items-center justify-center rounded-md border border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-45"
+              >
+                {textScanCopied ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTextScanOpen(false)}
+                className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+
+          {(textScanError || textScanStatus?.last_error) && (
+            <div className="shrink-0 border-b border-destructive/25 bg-destructive/10 px-2.5 py-1 text-[10.5px] text-destructive">
+              {textScanError || textScanStatus?.last_error}
+            </div>
+          )}
+
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-0 md:grid-cols-[minmax(0,1.45fr)_minmax(200px,0.9fr)]">
+            {/* Active text screenshot view */}
+            <div className="flex min-h-0 flex-col overflow-y-auto border-b border-border/50 p-2 md:border-r md:border-b-0">
+              {inspectedSnapshot ? (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                      #{inspectedSnapshot.seq}
+                    </span>
+                    <span>{formatScanTime(inspectedSnapshot.captured_at_ms)}</span>
+                    <span>{inspectedSnapshot.display_label}</span>
+                    <span className="font-mono tabular-nums">
+                      {inspectedSnapshot.width}×{inspectedSnapshot.height}
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      Δ{inspectedSnapshot.diff_percent.toFixed(1)}%
+                    </span>
+                    <span className="font-mono tabular-nums">{inspectedSnapshot.infer_ms}ms</span>
+                  </div>
+                  {inspectedSnapshot.delta && (
+                    <div className="rounded border border-amber-500/25 bg-amber-500/8 px-2 py-1 text-[10.5px] leading-snug text-amber-800 dark:text-amber-200">
+                      变化：{inspectedSnapshot.delta}
+                    </div>
+                  )}
+                  <pre className="whitespace-pre-wrap break-words rounded-md border border-border/60 bg-background/80 p-2 font-sans text-[11px] leading-relaxed text-foreground">
+                    {inspectedSnapshot.markdown}
+                  </pre>
+                </div>
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center gap-1 py-6 text-center text-[11px] text-muted-foreground">
+                  <p>尚无文字扫描件</p>
+                  <p className="text-[10px]">点击「立即扫描」或「开启扫描」把当前画面转写成结构化中文描述</p>
+                </div>
+              )}
+            </div>
+
+            {/* Searchable timeline (last 10) */}
+            <div className="flex min-h-0 flex-col bg-panel/25">
+              <div className="flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-1">
+                <Search size={11} className="shrink-0 text-muted-foreground" />
+                <input
+                  type="text"
+                  value={textScanQuery}
+                  onChange={(e) => setTextScanQuery(e.target.value)}
+                  placeholder="搜索扫描历史关键词…"
+                  className="h-6 min-w-0 flex-1 bg-transparent text-[11px] text-foreground outline-none placeholder:text-muted-foreground"
+                />
+                {textScanQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setTextScanQuery('')}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-1">
+                {textScanHistory.length === 0 ? (
+                  <div className="px-2 py-4 text-center text-[10.5px] text-muted-foreground">
+                    {textScanQuery.trim() ? '无匹配的历史扫描件' : '暂无历史记录'}
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {textScanHistory.map((item) => {
+                      const active = inspectedSnapshot?.seq === item.seq
+                      return (
+                        <button
+                          key={item.seq}
+                          type="button"
+                          onClick={() => setTextScanSelectedSeq(item.seq)}
+                          className={`flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
+                            active
+                              ? 'border-primary/40 bg-primary/10 text-foreground'
+                              : 'border-transparent hover:border-border/60 hover:bg-muted/60 text-foreground/90'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-mono text-[9.5px] text-muted-foreground">
+                            <span>
+                              #{item.seq} · {formatScanTime(item.captured_at_ms)}
+                            </span>
+                            <span className="tabular-nums">
+                              Δ{item.diff_percent.toFixed(0)}% · {item.infer_ms}ms
+                            </span>
+                          </div>
+                          <p className="line-clamp-2 text-[10.5px] leading-snug">
+                            {item.summary || '（无摘要）'}
+                          </p>
+                          {item.delta && (
+                            <p className="truncate text-[9.5px] text-amber-700 dark:text-amber-300">
+                              ↳ {item.delta}
+                            </p>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

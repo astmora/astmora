@@ -37,6 +37,20 @@ impl Drop for LeanAutoFocusGuard<'_> {
     }
 }
 
+/// RAII guard tracking System One `high_risk` flag for the duration of a single turn.
+struct HighRiskTurnGuard<'a> {
+    runtime: &'a Runtime,
+    key: SessionKey,
+}
+
+impl Drop for HighRiskTurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runtime.high_risk_turns.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn run_session_loop<'a>(
@@ -166,7 +180,15 @@ impl Runtime {
                 events: events.clone(),
             });
 
-            let effective_model = model_override
+            let has_explicit_model_override = model_override
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || session
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            let mut effective_model = model_override
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
@@ -177,15 +199,7 @@ impl Runtime {
                         .filter(|s| !s.is_empty())
                 })
                 .or_else(|| {
-                    (session.kind == SessionKind::Review)
-                        .then(|| agent.model_for_triad_session(&session.id))
-                        .flatten()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
                     (agent.engine == crate::domain::SessionEngine::Api
-                        || session.kind == SessionKind::Review
                         || crate::domain::is_hub_mind_session_id(&session.id))
                     .then_some(agent.model.as_deref())
                     .flatten()
@@ -208,7 +222,7 @@ impl Runtime {
                 self.lsp.prewarm_workspace(lsp_ws, lsp_env);
             }
             let available_acp = self.available_acp_agent_ids_for_session(agent, &session);
-            let model_context_tokens = self
+            let mut model_context_tokens = self
                 .resolve_effective_context_tokens(agent, Some(&effective_model))
                 .await;
             // Session-pin Hot Memory into `messages[0]` so `memory_write` never breaks KV prefix cache;
@@ -258,6 +272,163 @@ impl Runtime {
                     &delta,
                 );
             }
+            let is_voice_turn = user_message.trim_start().starts_with("[语音]");
+            let mut chat_fast_path = false;
+            let mut decision_reasoning_override: Option<String> = None;
+            let mut _high_risk_guard: Option<HighRiskTurnGuard<'_>> = None;
+
+            // System One pre-flight intent router (Main interactive sessions only).
+            let decision_router = self.decision_router();
+            let router_cfg = decision_router.config().clone();
+            let systemone_decision = if session.kind == SessionKind::Main
+                && !crate::domain::is_internal_background_session_id(&session.id)
+                && !user_message.trim().is_empty()
+            {
+                let has_active_dag = self
+                    .board
+                    .list_dags(Some(&agent.id), Some(crate::domain::DagStatus::Active), 4)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let plan_state = self
+                    .board
+                    .get_plan_state(&agent.id, &session.id)
+                    .unwrap_or_else(|_| {
+                        crate::domain::SessionPlanState::inactive(&agent.id, &session.id)
+                    });
+                let recent_turns: Vec<crate::runtime::decision_router::RecentTurnDigest> = session
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|e| {
+                        e.seq < user_seq
+                            && matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                            && !e.content.trim().is_empty()
+                    })
+                    .take(3)
+                    .map(|e| crate::runtime::decision_router::RecentTurnDigest {
+                        role: match e.role {
+                            MessageRole::User => "user".to_owned(),
+                            MessageRole::Assistant => "assistant".to_owned(),
+                            _ => "other".to_owned(),
+                        },
+                        summary: e.content.chars().take(240).collect(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let has_images = session
+                    .entries
+                    .last()
+                    .map(|e| !e.images.is_empty())
+                    .unwrap_or(false);
+                let input = crate::runtime::decision_router::DecisionRouteInput {
+                    user_message: user_message.to_owned(),
+                    recent_turns,
+                    has_active_dag,
+                    plan_phase: plan_state.phase,
+                    is_voice: is_voice_turn,
+                    has_workspace: self.workspace_root.is_dir(),
+                    has_images,
+                };
+                decision_router.classify(&input).await
+            } else {
+                None
+            };
+
+            let mut skip_recall_for_fast_path = false;
+            if let Some(decision) = systemone_decision.as_ref() {
+                let _ = self.archive.record_event(
+                    &agent.id,
+                    &session.id,
+                    "intent_routed",
+                    &json!({
+                        "route": decision.route.as_str(),
+                        "source": decision.source,
+                        "confidence": decision.confidence,
+                        "needs_clarification": decision.needs_clarification,
+                        "high_risk": decision.high_risk,
+                        "high_risk_flagged": decision.high_risk_flagged,
+                        "recommended_tool_groups": decision.recommended_tool_groups,
+                        "latency_ms": decision.latency_ms,
+                    }),
+                );
+                if decision.high_risk_flagged {
+                    let key = (agent.id.clone(), session.id.clone());
+                    if let Ok(mut guard) = self.high_risk_turns.lock() {
+                        guard.insert(key.clone());
+                    }
+                    _high_risk_guard = Some(HighRiskTurnGuard {
+                        runtime: self,
+                        key,
+                    });
+                }
+                match decision.route {
+                    crate::runtime::decision_router::IntentRoute::Chat => {
+                        chat_fast_path = true;
+                        skip_recall_for_fast_path = true;
+                        if !has_explicit_model_override {
+                            if let Some(fast_model) = router_cfg
+                                .chat_fast_model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                effective_model = fast_model.to_owned();
+                                model_context_tokens = self
+                                    .resolve_effective_context_tokens(agent, Some(&effective_model))
+                                    .await;
+                            }
+                        }
+                        if !is_voice_turn {
+                            decision_reasoning_override = router_cfg.chat_reasoning_effort.clone();
+                        }
+                    }
+                    crate::runtime::decision_router::IntentRoute::PlanMode => {
+                        let new_plan_state = crate::domain::SessionPlanState {
+                            agent_id: agent.id.clone(),
+                            session_id: session.id.clone(),
+                            phase: crate::domain::SessionPlanPhase::Drafting,
+                            active_dag_id: None,
+                            auto_execute: router_cfg.plan_auto_execute,
+                            max_parallel_windows: router_cfg.plan_max_parallel_windows,
+                            updated_at: Utc::now(),
+                        };
+                        let _ = self.board.set_plan_state(&new_plan_state);
+                    }
+                    crate::runtime::decision_router::IntentRoute::QuickAction => {}
+                }
+                if !decision.recommended_tool_groups.is_empty() && !chat_fast_path {
+                    let network_disabled = self.security_policy().disable_network;
+                    let to_activate: Vec<String> = decision
+                        .recommended_tool_groups
+                        .iter()
+                        .filter(|g| !(network_disabled && matches!(g.as_str(), "web" | "browser")))
+                        .cloned()
+                        .collect();
+                    if !to_activate.is_empty() {
+                        if let Ok(updated) = self
+                            .sessions
+                            .activate_tool_groups(&agent.id, &session.id, &to_activate)
+                            .await
+                        {
+                            session = updated;
+                        }
+                    }
+                }
+                let hint_xml = decision.hint_xml(
+                    router_cfg.plan_auto_execute,
+                    router_cfg.plan_max_parallel_windows,
+                );
+                turn_board_notes = self.append_session_turn_note(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    user_seq,
+                    &hint_xml,
+                );
+            }
+
             let guide_active =
                 crate::runtime::guide::load_agent_guide(&self.workspace_root, &agent.id, true)
                     .is_some();
@@ -266,10 +437,13 @@ impl Runtime {
             } else {
                 None
             };
-            let skip_recall_for_fast_path = route_decision
+            if route_decision
                 .as_ref()
                 .map(|d| d.skip_pre_turn_recall)
-                .unwrap_or(false);
+                .unwrap_or(false)
+            {
+                skip_recall_for_fast_path = true;
+            }
             if let Some(decision) = route_decision.as_ref() {
                 turn_board_notes = self.append_session_turn_note(
                     &agent.id,
@@ -343,6 +517,31 @@ impl Runtime {
                 }
             }
 
+            if is_voice_turn {
+                turn_board_notes = self.append_session_turn_note(
+                    &agent.id,
+                    &session.id,
+                    session.watermark_seq,
+                    user_seq,
+                    "[实时语音通话] 当前回复将实时转语音播报：请自然口语化、简短直接（日常回答尽量 1~3 句、不超过 80 字，严禁 Markdown 标题/粗体/表格/代码块/长列表）；需查状态、控设备或派任务时再调用工具。",
+                );
+            }
+            let effective_reasoning_effort: Option<String> = if is_voice_turn {
+                let voice_effort = std::env::var("ASTMORA_VOICE_REASONING_EFFORT")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "low".to_owned());
+                match agent.reasoning_effort.as_deref().map(str::trim) {
+                    Some("none") | Some("minimal") => agent.reasoning_effort.clone(),
+                    _ => Some(voice_effort),
+                }
+            } else if let Some(override_effort) = decision_reasoning_override {
+                Some(override_effort)
+            } else {
+                agent.reasoning_effort.clone()
+            };
+
             let mut final_content = String::new();
             let mut last_assistant_seq = None;
             let mut empty_thinking_retries: u8 = 0;
@@ -373,7 +572,7 @@ impl Runtime {
             let mut turn_cached_reported_rounds: usize = 0;
             let mut max_output_tokens = resolve_max_output_tokens_for_model(
                 &effective_model,
-                agent.reasoning_effort.as_deref(),
+                effective_reasoning_effort.as_deref(),
             );
             let max_tool_rounds = resolve_max_tool_rounds(session.kind, agent.is_hub);
             let override_turn_tokens = self.max_turn_tokens_override.load(Ordering::Relaxed);
@@ -532,6 +731,7 @@ impl Runtime {
                         max_output_tokens_reserve: Some(max_output_tokens as usize),
                         force_emergency_trim_ratio: force_trim_ratio,
                         tool_surface_override: None,
+                        chat_fast_path,
                     },
                 )?;
                 trace_collector.record_span(
@@ -595,7 +795,7 @@ impl Runtime {
                     messages: assembled.messages,
                     tools: assembled.tools,
                     tool_choice: None,
-                    reasoning_effort: agent.reasoning_effort.clone(),
+                    reasoning_effort: effective_reasoning_effort.clone(),
                     max_output_tokens: Some(max_output_tokens),
                     temperature: None,
                 };

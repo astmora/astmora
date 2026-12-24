@@ -1,11 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "desktop-pet",
-  "description": "Only the hosted workbench and cow page may use the bounded pet controller",
+  "description": "Only the hosted workbench and floating robot page may use the bounded controller",
   "local": true,
   "remote": {
     "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
   },
-  "webviews": ["main", "pet", "pet-chat"],
+  "webviews": ["main", "pet"],
   "permissions": ["allow-desktop-pet-control"]
 }

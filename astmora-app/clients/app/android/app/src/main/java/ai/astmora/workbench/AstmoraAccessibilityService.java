@@ -115,7 +115,12 @@ public class AstmoraAccessibilityService extends AccessibilityService {
         AstmoraAccessibilityService svc = instance;
         if (svc == null) return false;
         if ("back".equals(operation)) return svc.performGlobalAction(GLOBAL_ACTION_BACK);
-        if ("home".equals(operation)) return svc.performGlobalAction(GLOBAL_ACTION_HOME);
+        if ("home".equals(operation)) {
+            if (ai.astmora.workbench.launcher.AstmoraLauncherController.launchHomeIfPreferred(svc)) {
+                return true;
+            }
+            return svc.performGlobalAction(GLOBAL_ACTION_HOME);
+        }
         if ("recents".equals(operation)) return svc.performGlobalAction(GLOBAL_ACTION_RECENTS);
         if ("notifications".equals(operation)) return svc.performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
         if ("lock".equals(operation) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -642,8 +647,11 @@ public class AstmoraAccessibilityService extends AccessibilityService {
             CharSequence pkg = event.getPackageName();
             if (pkg != null && pkg.length() > 0 && isEventOnDefaultDisplay(event)) {
                 String pkgStr = pkg.toString();
+                String clsStr = event.getClassName() == null ? "" : event.getClassName().toString();
                 latestForegroundPackage = pkgStr;
                 AndroidControlExecutor.notifyMainForegroundAsync(pkgStr);
+                ai.astmora.workbench.launcher.AstmoraLauncherController
+                        .redirectOemStockLauncherIfPreferred(this, pkgStr, clsStr);
             }
         }
         if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED

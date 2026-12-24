@@ -981,12 +981,12 @@ public final class OverlayQuickAskController {
                 streamingVoiceSession = null;
                 listeningVoice = false;
                 transcribingVoice = false;
-                preferSystemSpeech = true;
                 if (voiceButton != null) {
                     styleChip(voiceButton, false);
                     voiceButton.setText("🎙");
                 }
                 if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                    preferSystemSpeech = true;
                     startSystemSpeechRecognition();
                 } else if (statusView != null) {
                     statusView.setText(TextUtils.isEmpty(reason) ? "服务端未启用 ASR" : reason);

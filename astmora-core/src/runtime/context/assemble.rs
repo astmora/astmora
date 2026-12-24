@@ -8,57 +8,26 @@ use super::rehydrate::{
 use super::repo_map::render_compact_repo_map;
 use super::*;
 
-fn is_group_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "group_list"
-            | "group_members"
-            | "group_read_events"
-            | "group_search_messages"
-            | "group_sync"
-            | "group_post_event"
-            | "group_upload_file"
-            | "group_skip_reply"
-            | "group_task_create"
-            | "group_task_claim"
-            | "group_task_submit"
-            | "group_task_review"
-    )
-}
-
-fn is_group_window_resident_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "group_members"
-            | "group_read_events"
-            | "group_search_messages"
-            | "group_upload_file"
-            | "group_skip_reply"
-    )
-}
-
 fn is_hub_decision_main_tool(name: &str) -> bool {
+    // Kernel-native tools allowed on the hub decision-main plane.
+    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
     matches!(
         name,
-        "hub_briefing"
-            | "session_open"
+        "session_open"
             | "session_status"
             | "session_close"
             | "shared_memory"
             | "hub_orchestrate"
-            | "hub_queue"
-            | "brain_dispatch"
-            | "decision_resolve"
-            | "hub_companion"
             | "schedule"
             | "memory_recall"
             | "memory_write"
-            | "ask_choice"
     )
 }
 
 fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool {
     use crate::domain::HubBrainRole;
+    // Kernel-native tools allowed on the hub ops back-brain plane.
+    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
     match role {
         HubBrainRole::Ops => matches!(
             name,
@@ -68,65 +37,35 @@ fn hub_brain_tool_allowed(role: crate::domain::HubBrainRole, name: &str) -> bool
                 | "symbols"
                 | "bash"
                 | "shared_memory"
+                | "memory_recall"
+                | "memory_write"
+                | "kb_tree"
+                | "kb_search"
+                | "kb_read_section"
+                | "kb_deep_research"
+                | "mcp_call"
                 | "session_open"
                 | "session_status"
                 | "session_close"
                 | "hub_orchestrate"
-                | "hub_decide_choice"
-                | "hub_decide_approval"
-                | "hub_escalate_to_user"
-                | "hub_evolve"
-                | "hub_fitness"
-                | "hub_strategic_mind"
-                | "hub_manage_autonomy"
-                | "hub_trigger_evolution"
                 | "hub_patrol_sessions"
-                | "hub_queue"
-                | "directive_report"
         ),
     }
 }
 
-fn is_hub_zero_tool_background(session: &HotSession) -> bool {
-    if session.kind != SessionKind::Background {
-        return false;
-    }
-    matches!(
-        session.capability.as_deref().map(str::trim),
-        Some("companion_compose" | "hub_evolution")
-    ) || session.id.starts_with("bg-companion-")
-        || session.id.starts_with("bg-evolve-")
-}
-
-fn is_hub_gatekeeper_background(session: &HotSession) -> bool {
-    session.kind == SessionKind::Background
-        && (session
-            .capability
-            .as_deref()
-            .is_some_and(|c| c.trim() == "hub_gatekeeper")
-            || session.id.starts_with("bg-gatekeeper-"))
-}
-
 fn hub_gatekeeper_tool_allowed(name: &str) -> bool {
+    // Kernel-native tools allowed on the hub gatekeeper background plane.
+    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
     matches!(
         name,
-        "read"
-            | "glob"
-            | "grep"
-            | "symbols"
-            | "bash"
-            | "shared_memory"
-            | "hub_decide_choice"
-            | "hub_decide_approval"
-            | "hub_escalate_to_user"
-            | "hub_patrol_sessions"
-            | "hub_queue"
-            | "directive_report"
+        "read" | "glob" | "grep" | "symbols" | "bash" | "shared_memory" | "hub_patrol_sessions"
     )
 }
 
 fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> bool {
     use crate::domain::HubForkRole;
+    // Kernel-native tools allowed per hub fork role.
+    // Upper-layer `ToolProvider` tools opt in via `ToolProvider::hub_tool_scope`.
     match role {
         HubForkRole::Research => matches!(
             name,
@@ -142,7 +81,6 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
                 | "kb_search"
                 | "kb_read_section"
                 | "kb_deep_research"
-                | "experience_recall"
                 | "shared_memory"
                 | "branch_merge"
                 | "session_done"
@@ -156,8 +94,6 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
                 | "agent_foundry"
                 | "capability_registry"
                 | "capability_forge"
-                | "hub_manage_plugins"
-                | "hub_manage_experts"
                 | "web_search"
                 | "web_fetch"
                 | "credential"
@@ -178,13 +114,9 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
                 | "bash"
                 | "pty"
                 | "workbench_browser"
-                | "browser_control"
-                | "device_control"
                 | "mcp_call"
                 | "credential"
                 | "schedule"
-                | "hub_manage_schedules"
-                | "hub_companion"
                 | "shared_memory"
                 | "branch_merge"
                 | "session_done"
@@ -193,15 +125,12 @@ fn hub_fork_role_tool_allowed(role: crate::domain::HubForkRole, name: &str) -> b
         // `General` forks are general-purpose workers, NOT governance principals: their tool
         // surface must never exceed the decision main's authority. Deny ALL `hub_*` tools by
         // default (unless explicitly opted in via `ToolProvider::hub_tool_scope(FORK_GENERAL)`)
-        // plus non-prefixed governance / forging / main-session exclusive tools.
+        // plus kernel governance / forging / main-session exclusive tools.
         HubForkRole::General => {
             if name.starts_with("hub_") {
                 return false;
             }
             const NON_PREFIXED_HUB_CONTROL_TOOLS: &[&str] = &[
-                "decision_resolve",
-                "brain_dispatch",
-                "directive_report",
                 "agent_foundry",
                 "capability_registry",
                 "capability_forge",
@@ -227,7 +156,7 @@ struct SessionToolPlan {
     disabled_plugins: HashSet<String>,
     allow_direct_exec: bool,
     effective_surface: ToolSurfaceMode,
-    mode: RuntimeMode,
+    runtime_policy: RuntimePolicy,
     capability_plugin_enabled: bool,
     include_credential_tool: bool,
 }
@@ -281,8 +210,14 @@ impl ContextManager {
     ) -> SessionToolPlan {
         let remote_device = self.resolve_remote_device_context(agent, session, false);
         let include_host_paths = remote_device.is_none();
-        let session_mcp_servers =
-            crate::runtime::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
+        let disabled_plugins = self.current_disabled_plugins();
+        let session_mcp_servers = crate::runtime::mcp::resolve_session_mcp_servers_with_caps(
+            self.memory.paths(),
+            Some(&self.capabilities),
+            Some(&disabled_plugins),
+            agent,
+            session,
+        );
         let in_worktree_session = session.cwd.as_deref().is_some_and(|c| {
             c.contains("/.astmora/worktrees/") || c.contains("\\.astmora\\worktrees\\")
         });
@@ -321,13 +256,11 @@ impl ContextManager {
         let is_ops_agent = agent
             .effective_category()
             .eq_ignore_ascii_case("operations");
-        let cap_wants_browser = capability_hints.contains("product-experience")
-            || capability_hints.contains("browser")
+        let cap_wants_browser = capability_hints.contains("browser")
             || capability_hints.contains("webapp")
             || capability_hints.contains("ui-craft")
             || capability_hints.contains("frontend");
-        let cap_wants_web = capability_hints.contains("product-experience")
-            || capability_hints.contains("web")
+        let cap_wants_web = capability_hints.contains("web")
             || capability_hints.contains("search")
             || capability_hints.contains("research");
         let cap_wants_device = capability_hints.contains("device")
@@ -349,14 +282,14 @@ impl ContextManager {
             || capability_hints.contains("repl")
             || capability_hints.contains("terminal");
 
-        let disabled_plugins = self.current_disabled_plugins();
-        let mode = self.current_runtime_mode();
+        let runtime_policy = self.current_runtime_policy();
+        let split_planes = runtime_policy.split_front_back_planes;
         let is_specialist_back_brain = !agent.is_hub
             && crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
         let is_specialist_front_brain = !agent.is_hub
             && session.kind == SessionKind::Main
             && session.id == crate::domain::MAIN_SESSION_ID
-            && mode == RuntimeMode::ConsumerApp;
+            && split_planes;
         let allow_direct_exec = !agent.is_hub
             && !is_specialist_front_brain
             && (is_specialist_back_brain
@@ -384,14 +317,19 @@ impl ContextManager {
         let is_hub_decision_main = agent.is_hub
             && session.kind == SessionKind::Main
             && session.id == crate::domain::MAIN_SESSION_ID
-            && mode == RuntimeMode::ConsumerApp;
-        let is_hub_zero_tool_bg = agent.is_hub && is_hub_zero_tool_background(session);
-        let is_hub_gatekeeper_bg = agent.is_hub && is_hub_gatekeeper_background(session);
+            && split_planes;
+        let plane_override = self.extensions.resolve_session_plane_override(agent, session);
+        let is_hub_zero_tool_bg = agent.is_hub
+            && plane_override == Some(crate::runtime::extensions::SessionPlaneOverride::ZeroTools);
+        let is_hub_gatekeeper_bg = agent.is_hub
+            && plane_override == Some(crate::runtime::extensions::SessionPlaneOverride::Gatekeeper);
+        let is_hub_ops_override_bg = agent.is_hub
+            && plane_override == Some(crate::runtime::extensions::SessionPlaneOverride::OpsBrain);
         let is_hub_confined_bg = agent.is_hub
             && session.kind == SessionKind::Background
             && hub_brain.is_none()
             && !is_hub_zero_tool_bg
-            && (is_hub_gatekeeper_bg || mode == RuntimeMode::ConsumerApp);
+            && (is_hub_gatekeeper_bg || is_hub_ops_override_bg || split_planes);
 
         if is_hub_zero_tool_bg {
             return SessionToolPlan {
@@ -404,7 +342,7 @@ impl ContextManager {
                 disabled_plugins,
                 allow_direct_exec: false,
                 effective_surface,
-                mode,
+                runtime_policy,
                 capability_plugin_enabled,
                 include_credential_tool: false,
             };
@@ -428,7 +366,15 @@ impl ContextManager {
         } else if let Some(role) = hub_brain {
             use crate::domain::HubBrainRole;
             match role {
-                HubBrainRole::Ops => (true, false, false, false, false, false, false),
+                HubBrainRole::Ops => (
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    !session_mcp_servers.is_empty(),
+                ),
             }
         } else if is_hub_confined_bg {
             (true, false, false, false, false, false, false)
@@ -469,7 +415,7 @@ impl ContextManager {
         } else {
             (
                 agent.is_hub || (is_full_surface && !is_lean_task),
-                agent.is_hub || (is_full_surface && !is_lean_task),
+                agent.is_hub || is_specialist_back_brain || (is_full_surface && !is_lean_task),
                 !network_disabled
                     && (agent.is_hub || (is_full_surface && !is_lean_task) || cap_wants_web),
                 !network_disabled && cap_wants_browser,
@@ -509,8 +455,6 @@ impl ContextManager {
         } else {
             (is_full_surface && !is_lean_task) || cap_wants_device
         };
-        let include_device_tools =
-            base_device || (!is_fixed_hub_surface && has_activated("device"));
 
         let extra_tools = if session.kind != SessionKind::Compact {
             self.extensions
@@ -518,25 +462,40 @@ impl ContextManager {
         } else {
             Vec::new()
         };
-        let has_deferred_device_tools = session.kind != SessionKind::Review
-            && !include_device_tools
-            && extra_tools.iter().any(|t| t.name == "device_control");
-        let in_group_session = session.id.starts_with("group-")
-            || session
-                .parent_session_id
-                .as_deref()
-                .is_some_and(|p| p.starts_with("group-"));
-        let has_deferred_group_tools = session.kind != SessionKind::Review
+        let group_baseline_active = |group: &str| -> bool {
+            match group {
+                "memory" => base_memory,
+                "browser" => base_browser,
+                "device" => base_device,
+                "orchestration" => base_orchestration,
+                "web" => base_web,
+                "credential" => base_credential,
+                "pty" => base_pty,
+                _ => false,
+            }
+        };
+        let has_deferred_ext_tools = session.kind != SessionKind::Review
             && extra_tools.iter().any(|t| {
-                is_group_tool_name(&t.name)
-                    && (!in_group_session || !is_group_window_resident_tool(&t.name))
+                match self
+                    .extensions
+                    .resolve_tool_activation_policy(&t.name, agent, session)
+                {
+                    crate::runtime::extensions::ToolActivationPolicy::Resident => false,
+                    crate::runtime::extensions::ToolActivationPolicy::DeferredGroup {
+                        group,
+                        network_gated,
+                    } => {
+                        (!network_gated || !network_disabled)
+                            && !group_baseline_active(group)
+                            && !has_activated(group)
+                    }
+                }
             });
 
         let include_activate_tools = !is_fixed_hub_surface
             && !matches!(session.kind, SessionKind::Compact | SessionKind::Review)
             && (is_project_owner
-                || has_deferred_group_tools
-                || has_deferred_device_tools
+                || has_deferred_ext_tools
                 || (!network_disabled && (!include_web_tools || !include_browser_tools))
                 || !include_credential_tool
                 || !include_pty_tool
@@ -554,7 +513,7 @@ impl ContextManager {
             allow_fork,
             has_mcp_servers: has_mcp_baseline,
             allow_direct_exec,
-            mode,
+            policy: runtime_policy,
             include_web_tools: base_web,
             include_browser_tools: base_browser,
             include_credential_tool: base_credential,
@@ -591,47 +550,23 @@ impl ContextManager {
                     }
                 }
             }
-            let defer_project_extras = is_project_owner;
             for ext_tool in &extra_tools {
-                if is_group_tool_name(&ext_tool.name)
-                    && (!in_group_session || !is_group_window_resident_tool(&ext_tool.name))
+                match self
+                    .extensions
+                    .resolve_tool_activation_policy(&ext_tool.name, agent, session)
                 {
-                    continue;
+                    crate::runtime::extensions::ToolActivationPolicy::Resident => {
+                        push_ext(&mut tools, ext_tool.clone());
+                    }
+                    crate::runtime::extensions::ToolActivationPolicy::DeferredGroup {
+                        group,
+                        network_gated,
+                    } => {
+                        if (!network_gated || !network_disabled) && group_baseline_active(group) {
+                            push_ext(&mut tools, ext_tool.clone());
+                        }
+                    }
                 }
-                if ext_tool.name == "browser_control" && !base_browser {
-                    continue;
-                }
-                if ext_tool.name == "device_control" && !base_device {
-                    continue;
-                }
-                if !base_memory
-                    && matches!(
-                        ext_tool.name.as_str(),
-                        "experience_write" | "experience_recall"
-                    )
-                {
-                    continue;
-                }
-                if defer_project_extras
-                    && matches!(
-                        ext_tool.name.as_str(),
-                        "project_overview"
-                            | "project_board"
-                            | "project_workspace"
-                            | "project_equip"
-                            | "project_testcase"
-                    )
-                {
-                    continue;
-                }
-                if (!is_full_surface || is_lean_task)
-                    && !agent.is_hub
-                    && !base_orchestration
-                    && matches!(ext_tool.name.as_str(), "ask_choice" | "notify_user")
-                {
-                    continue;
-                }
-                push_ext(&mut tools, ext_tool.clone());
             }
 
             // Activated groups: append strictly at the tail in activation order (never re-sort).
@@ -654,7 +589,7 @@ impl ContextManager {
                         allow_fork,
                         has_mcp_servers: false,
                         allow_direct_exec,
-                        mode,
+                        policy: runtime_policy,
                         include_web_tools,
                         include_browser_tools,
                         include_credential_tool,
@@ -666,69 +601,31 @@ impl ContextManager {
                         bash_include_credentials: base_credential,
                     };
                     append_optional_tool_group(&mut tools, &active_profile, &g);
-                    match g.as_str() {
-                        "memory" => {
-                            if let Some(kb_provider) = self.extensions.knowledge_provider() {
-                                let caps = kb_provider.capabilities();
-                                for def in pluggable_knowledge_tool_definitions(
-                                    caps.supports_deep_research,
-                                ) {
-                                    push_ext(&mut tools, def);
-                                }
-                            }
-                            for ext_tool in &extra_tools {
-                                if matches!(
-                                    ext_tool.name.as_str(),
-                                    "experience_write" | "experience_recall"
-                                ) {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
+                    if g == "memory" {
+                        if let Some(kb_provider) = self.extensions.knowledge_provider() {
+                            let caps = kb_provider.capabilities();
+                            for def in
+                                pluggable_knowledge_tool_definitions(caps.supports_deep_research)
+                            {
+                                push_ext(&mut tools, def);
                             }
                         }
-                        "browser" if !network_disabled => {
-                            for ext_tool in &extra_tools {
-                                if ext_tool.name == "browser_control" {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
+                    }
+                    for ext_tool in &extra_tools {
+                        if let crate::runtime::extensions::ToolActivationPolicy::DeferredGroup {
+                            group,
+                            network_gated,
+                        } = self.extensions.resolve_tool_activation_policy(
+                            &ext_tool.name,
+                            agent,
+                            session,
+                        ) {
+                            if group.eq_ignore_ascii_case(&g)
+                                && (!network_gated || !network_disabled)
+                            {
+                                push_ext(&mut tools, ext_tool.clone());
                             }
                         }
-                        "device" => {
-                            for ext_tool in &extra_tools {
-                                if ext_tool.name == "device_control" {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
-                            }
-                        }
-                        "orchestration" => {
-                            for ext_tool in &extra_tools {
-                                if matches!(ext_tool.name.as_str(), "ask_choice" | "notify_user") {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
-                            }
-                        }
-                        "project" => {
-                            for ext_tool in &extra_tools {
-                                if matches!(
-                                    ext_tool.name.as_str(),
-                                    "project_overview"
-                                        | "project_board"
-                                        | "project_workspace"
-                                        | "project_equip"
-                                        | "project_testcase"
-                                        | "project_task"
-                                ) {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
-                            }
-                        }
-                        "group" => {
-                            for ext_tool in &extra_tools {
-                                if is_group_tool_name(&ext_tool.name) {
-                                    push_ext(&mut tools, ext_tool.clone());
-                                }
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -782,6 +679,26 @@ impl ContextManager {
                 tools.retain(|t| {
                     allows_for_plane(plane, &t.name, &|n| hub_fork_role_tool_allowed(fork_role, n))
                 });
+                if session.acp_mode.as_deref().is_some_and(|m| {
+                    matches!(
+                        m.trim().to_ascii_lowercase().as_str(),
+                        "read-only" | "read_only" | "readonly"
+                    )
+                }) {
+                    tools.retain(|t| {
+                        !matches!(
+                            t.name.as_str(),
+                            "write"
+                                | "edit"
+                                | "apply_patch"
+                                | "pty"
+                                | "schedule"
+                                | "hub_manage_schedules"
+                                | "report_feedback"
+                                | "memory_write"
+                        )
+                    });
+                }
             } else if is_specialist_front_brain {
                 // In ConsumerApp mode, every specialist's front brain (`main`) is a fast,
                 // non-blocking human/external interface: keep read-only inspection, memory,
@@ -805,7 +722,7 @@ impl ContextManager {
             disabled_plugins,
             allow_direct_exec,
             effective_surface,
-            mode,
+            runtime_policy,
             capability_plugin_enabled,
             include_credential_tool,
         }
@@ -820,7 +737,7 @@ impl ContextManager {
         opts: AssembleOptions<'_>,
     ) -> Result<AssembledContext, DomainError> {
         let SessionToolPlan {
-            tools,
+            mut tools,
             remote_device,
             include_host_paths,
             session_mcp_servers,
@@ -829,10 +746,13 @@ impl ContextManager {
             disabled_plugins,
             allow_direct_exec,
             effective_surface,
-            mode,
+            runtime_policy,
             capability_plugin_enabled,
             include_credential_tool,
         } = self.plan_session_tools(agent, session, opts.allow_fork, opts.tool_surface_override);
+        if opts.chat_fast_path {
+            tools.clear();
+        }
         let tools_tokens = estimate_tool_defs_tokens(&tools);
 
         // 1. Resolve mounted capabilities (1 capability per Fork/Compact window; light directory on Main)
@@ -882,15 +802,18 @@ impl ContextManager {
                 //     extension prompts inside `ResolvedCapabilitySnapshot` so mid-session rounds stay
                 //     100% KV-cache invariant without re-reading disk on every tool iteration.
                 if session.kind != SessionKind::Compact {
+                    let is_back_brain =
+                        crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
                     let include_agent_plugins =
-                        session.kind == SessionKind::Main || effective_cap.is_none();
-                    let scoped = self.capabilities.render_scoped_skills_for_window(
+                        session.kind == SessionKind::Main || is_back_brain || effective_cap.is_none();
+                    let scoped = self.capabilities.render_scoped_skills_for_session(
                         self.memory.paths(),
                         agent,
                         session.kind,
                         &disabled_plugins,
                         include_host_paths,
                         include_agent_plugins,
+                        is_back_brain,
                     )?;
                     if !scoped.trim().is_empty() {
                         if !rendered.is_empty() {
@@ -986,17 +909,24 @@ impl ContextManager {
             Some(dev) => &dev.available_acp_agents,
             None => opts.available_acp_agents,
         };
-        let compiled = compile_system_prompt_with_surface(
+        let constitution = self.extensions.resolve_session_constitution(
+            agent,
+            &session.id,
+            session.kind,
+            &effective_prompt_workspace,
+        );
+        let compiled = compile_system_prompt_with_constitution(
             agent,
             session,
             &hot_memory,
             &effective_prompt_workspace,
             effective_acp_agents,
             (!capability_prompt.is_empty()).then_some(capability_prompt.as_str()),
-            mode,
+            runtime_policy.as_mode(),
             capability_plugin_enabled,
             remote_device.as_ref(),
             effective_surface,
+            constitution.as_ref(),
         );
         let system_static_tokens = estimate_text_tokens(&compiled.static_prefix);
         let summary_tokens = estimate_text_tokens(&compiled.summary_section);
@@ -1247,15 +1177,22 @@ mod decision_main_tool_tests {
     use super::is_hub_decision_main_tool;
 
     #[test]
-    fn hub_decision_main_whitelist_accepts_hub_companion_and_schedule() {
-        assert!(
-            is_hub_decision_main_tool("hub_companion"),
-            "`hub_companion` must be part of the hub decision-main tool whitelist"
-        );
-        assert!(
-            is_hub_decision_main_tool("schedule"),
-            "`schedule` must be part of the hub decision-main tool whitelist"
-        );
+    fn hub_decision_main_whitelist_accepts_kernel_decision_tools() {
+        for name in [
+            "session_open",
+            "session_status",
+            "session_close",
+            "shared_memory",
+            "hub_orchestrate",
+            "schedule",
+            "memory_recall",
+            "memory_write",
+        ] {
+            assert!(
+                is_hub_decision_main_tool(name),
+                "`{name}` must be part of the kernel hub decision-main tool whitelist"
+            );
+        }
     }
 
     #[test]
@@ -1296,16 +1233,12 @@ mod fork_role_tool_tests {
             "hub_decide_choice",
             "hub_decide_approval",
             "hub_escalate_to_user",
-            "decision_resolve",
             "hub_manage_autonomy",
-            "hub_trigger_evolution",
             "hub_evolve",
             "hub_manage_experts",
             "hub_manage_plugins",
             "hub_manage_projects",
             "hub_manage_tasks",
-            "brain_dispatch",
-            "directive_report",
             "hub_orchestrate",
             "hub_queue",
             "hub_task_create",

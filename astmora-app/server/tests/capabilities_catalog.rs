@@ -2,6 +2,7 @@ use std::{collections::HashSet, path::PathBuf};
 
 use astmora_server::{
     capability::{static_scan_blueprint_yaml, static_scan_pack, CapabilityRegistry},
+    discover_app_capabilities,
     domain::AgentConfig,
 };
 
@@ -11,9 +12,13 @@ async fn loads_and_verifies_app_blueprints_and_plugins() {
         .parent()
         .expect("server/ parent is astmora-app root")
         .to_path_buf();
-    let reg = CapabilityRegistry::discover(&app_root);
+    let reg = discover_app_capabilities(&app_root);
 
     let plugins = reg.list_plugins().unwrap();
+    assert!(
+        plugins.iter().any(|p| p.id == "backbrain-evolution"),
+        "discover_app_capabilities must load server-owned backbrain-evolution plugin"
+    );
     for p in &plugins {
         assert!(reg.load_plugin(&p.id).unwrap().is_some());
     }

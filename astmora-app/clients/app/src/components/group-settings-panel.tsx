@@ -273,9 +273,7 @@ export function GroupSettingsPanel({
 
   const effectiveHasKey = overview?.has_key ?? hasKey
   const groupKind = effectiveGroupKind(effectiveGroup ?? { id: groupId })
-  const isStateMachine = groupKind === 'state_machine'
   const isLocalOnly = groupKind !== 'mesh_e2ee'
-  const isSystemStateMachine = isStateMachine && Boolean(effectiveGroup?.is_default)
   const isOpenPublicGroup = Boolean(
     effectiveGroup?.is_default ||
       (effectiveGroup?.visibility === 'public' && !effectiveGroup?.require_approval),
@@ -327,11 +325,9 @@ export function GroupSettingsPanel({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {isStateMachine
-                  ? '状态机协作群 · 固定三方角色（审校 / 守门 / 实作）'
-                  : isLocalOnly
-                    ? '本地群聊 · 仅本机落盘，无需 Hub'
-                    : `${effectiveGroup?.member_count ?? 0} 位成员 · ${effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}`}
+                {isLocalOnly
+                  ? '本地群聊 · 仅本机落盘，无需 Hub'
+                  : `${effectiveGroup?.member_count ?? 0} 位成员 · ${effectiveGroup?.visibility === 'public' ? '公开可发现' : '私密仅邀请'}`}
               </p>
             </div>
           </div>
@@ -483,63 +479,61 @@ export function GroupSettingsPanel({
           />
         </div>
 
-        {!isStateMachine && (
-          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
-                <Bot size={13} className="text-muted-foreground" />
-                <span>本机智能体响应模式</span>
-              </div>
-            </div>
-            <div className="grid grid-cols-3 gap-1 rounded-md border border-border/70 bg-background p-0.5">
-              {(
-                [
-                  ['mention_only', '仅 @提及'],
-                  ['free', '全员主动'],
-                  ['read_only', '仅只读'],
-                ] as const
-              ).map(([val, label]) => {
-                const active = (policy?.speak_policy || 'mention_only') === val
-                return (
-                  <button
-                    key={val}
-                    type="button"
-                    disabled={updatePolicyMutation.isPending}
-                    onClick={() => patchPolicy({ speak_policy: val }, `已切换为「${label}」`)}
-                    className={`rounded py-1 text-[11px] transition-colors ${
-                      active
-                        ? 'bg-foreground font-medium text-background'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                )
-              })}
-            </div>
-            <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
-              <span className="text-muted-foreground">
-                每日自动唤醒上限（今日已用 {policy?.wakes_today ?? 0}）
-              </span>
-              <div className="flex items-center gap-1">
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={wakeLimitDraft}
-                  onChange={(e) => setWakeLimitDraft(Math.max(1, Number(e.target.value) || 20))}
-                  onBlur={() => {
-                    if (policy && wakeLimitDraft !== policy.daily_wake_limit) {
-                      patchPolicy({ daily_wake_limit: wakeLimitDraft }, '已更新唤醒上限')
-                    }
-                  }}
-                  className="h-6 w-14 rounded border border-border bg-background px-1.5 text-right text-[11px] tabular-nums text-foreground outline-none focus:border-foreground/40"
-                />
-                <span className="text-[10.5px] text-muted-foreground">次/天</span>
-              </div>
+        <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
+              <Bot size={13} className="text-muted-foreground" />
+              <span>本机智能体响应模式</span>
             </div>
           </div>
-        )}
+          <div className="grid grid-cols-3 gap-1 rounded-md border border-border/70 bg-background p-0.5">
+            {(
+              [
+                ['mention_only', '仅 @提及'],
+                ['free', '全员主动'],
+                ['read_only', '仅只读'],
+              ] as const
+            ).map(([val, label]) => {
+              const active = (policy?.speak_policy || 'mention_only') === val
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  disabled={updatePolicyMutation.isPending}
+                  onClick={() => patchPolicy({ speak_policy: val }, `已切换为「${label}」`)}
+                  className={`rounded py-1 text-[11px] transition-colors ${
+                    active
+                      ? 'bg-foreground font-medium text-background'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+            <span className="text-muted-foreground">
+              每日自动唤醒上限（今日已用 {policy?.wakes_today ?? 0}）
+            </span>
+            <div className="flex items-center gap-1">
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={wakeLimitDraft}
+                onChange={(e) => setWakeLimitDraft(Math.max(1, Number(e.target.value) || 20))}
+                onBlur={() => {
+                  if (policy && wakeLimitDraft !== policy.daily_wake_limit) {
+                    patchPolicy({ daily_wake_limit: wakeLimitDraft }, '已更新唤醒上限')
+                  }
+                }}
+                className="h-6 w-14 rounded border border-border bg-background px-1.5 text-right text-[11px] tabular-nums text-foreground outline-none focus:border-foreground/40"
+              />
+              <span className="text-[10.5px] text-muted-foreground">次/天</span>
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* 3. Group Space Storage & Local Cache */}
@@ -689,26 +683,15 @@ export function GroupSettingsPanel({
         <section className="space-y-2.5 rounded-xl border border-border/80 bg-card/60 p-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium text-foreground">
-              <GitBranch
-                size={14}
-                className={
-                  isStateMachine
-                    ? 'text-violet-600 dark:text-violet-400'
-                    : 'text-emerald-600 dark:text-emerald-400'
-                }
-              />
-              <span>
-                {isStateMachine ? '状态机协作（纯本地状态）' : '本地群聊（本机离线存储）'}
-              </span>
+              <GitBranch size={14} className="text-emerald-600 dark:text-emerald-400" />
+              <span>本地群聊（本机离线存储）</span>
             </div>
             <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
               免 Hub / 无需密钥
             </span>
           </div>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
-            {isStateMachine
-              ? '该状态机协作已迁移至各智能体右侧工作台的「复盘」标签页，历史流转与经验快照仍持久化在本机 SQLite。'
-              : '该群的消息与上传文件仅持久化于本机 SQLite 与群空间目录，无需连接中继 Hub 或交换端到端密钥。'}
+            该群的消息与上传文件仅持久化于本机 SQLite 与群空间目录，无需连接中继 Hub 或交换端到端密钥。
           </p>
           <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-[11px]">
             <div className="flex items-center justify-between gap-2">
@@ -730,14 +713,6 @@ export function GroupSettingsPanel({
                 )}
               </button>
             </div>
-            {isStateMachine && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">进化范围</span>
-                <span className="font-mono text-[11px] text-foreground">
-                  {effectiveGroup?.target_agent_id || '全域本机智能体'}
-                </span>
-              </div>
-            )}
           </div>
         </section>
       ) : (
@@ -842,13 +817,9 @@ export function GroupSettingsPanel({
       <section className="space-y-2 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-3.5">
         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-destructive/90 uppercase">
           <AlertTriangle size={12} />
-          <span>{isSystemStateMachine ? '系统保护策略' : '危险操作'}</span>
+          <span>危险操作</span>
         </div>
-        {isSystemStateMachine ? (
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
-            内置默认三方进化状态机群受系统保护，不可解散。所有本机智能体的异步进化流转都会在此群留痕。
-          </p>
-        ) : !isOwner && !isLocalOnly ? (
+        {!isOwner && !isLocalOnly ? (
           <button
             type="button"
             onClick={() => setLeaveConfirmOpen(true)}

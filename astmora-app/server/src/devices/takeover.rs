@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -9,6 +9,74 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 const AUTO_TAKEOVER_AI_WINDOW_MS: i64 = 120_000;
+const MAX_ACTIVE_OVERLAYS_PER_DEVICE: usize = 24;
+
+/// Operating mode for live device control & human-in-the-loop safety.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlMode {
+    DryRun,
+    Background,
+    #[default]
+    Drive,
+    Guide,
+}
+
+impl ControlMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dry_run" | "dry-run" | "dryrun" => Some(Self::DryRun),
+            "background" | "bg" => Some(Self::Background),
+            "drive" => Some(Self::Drive),
+            "guide" => Some(Self::Guide),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::Background => "background",
+            Self::Drive => "drive",
+            Self::Guide => "guide",
+        }
+    }
+}
+
+/// Who initiated a human takeover / emergency stop. Persisted inside `DeviceTakeoverSnapshot`
+/// so the safety gate can tell a user-issued stop apart from an AI-tool-issued one
+/// (fb_cc7f35537a33): an AI tool call must never be able to lift a takeover the user started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverInitiator {
+    /// Real human action: web/desktop UI button, floating window, Esc×2 hotkey, voice command.
+    User,
+    /// An AI agent invoked a control tool (`device_control` / MCP) that triggered this state.
+    AgentTool,
+    /// Automatic internal logic: on-human-input auto takeover, watchdog, offline benchmarks.
+    SystemAuto,
+}
+
+impl TakeoverInitiator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::AgentTool => "agent_tool",
+            Self::SystemAuto => "system_auto",
+        }
+    }
+
+    /// Reads the persisted attribution off a snapshot. Absent/unknown values (legacy snapshots
+    /// serialized before the field existed) map to [`Self::SystemAuto`], which keeps the
+    /// pre-upgrade semantics: only an explicit `user` attribution arms the anti-AI gate.
+    pub fn of_snapshot(snap: &DeviceTakeoverSnapshot) -> Self {
+        match snap.takeover_initiator.as_deref() {
+            Some("user") => Self::User,
+            Some("agent_tool") => Self::AgentTool,
+            _ => Self::SystemAuto,
+        }
+    }
+}
 
 /// Live human-vs-agent takeover state for any controllable device (desktop or Android phone).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,8 +85,15 @@ pub struct DeviceTakeoverSnapshot {
     pub human_takeover: bool,
     /// `"human"` | `"agent"` | `"idle"`
     pub owner: String,
+    #[serde(default)]
+    pub control_mode: ControlMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// Who initiated the current human takeover / emergency stop
+    /// (`"user" | "agent_tool" | "system_auto"`). `None` while no takeover is active or for
+    /// legacy snapshots serialized before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_initiator: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_ai_action: Option<String>,
     pub last_ai_display_id: i32,
@@ -32,7 +107,9 @@ impl DeviceTakeoverSnapshot {
             device_id: device_id.to_owned(),
             human_takeover: false,
             owner: "idle".to_owned(),
+            control_mode: ControlMode::Drive,
             pause_reason: None,
+            takeover_initiator: None,
             last_ai_action: None,
             last_ai_display_id: 0,
             last_ai_at_ms: 0,
@@ -44,7 +121,9 @@ impl DeviceTakeoverSnapshot {
         json!({
             "human_takeover": self.human_takeover,
             "owner": self.owner,
+            "control_mode": self.control_mode.as_str(),
             "pause_reason": self.pause_reason,
+            "takeover_initiator": self.takeover_initiator,
             "last_ai_action": self.last_ai_action,
             "last_ai_display_id": self.last_ai_display_id,
             "updated_at": self.updated_at,
@@ -63,6 +142,9 @@ pub fn is_mutating_control_action(action: &str) -> bool {
             | "ui.steps"
             | "input.action"
             | "desktop.ui_action"
+            | "desktop.open_url"
+            | "desktop.open_app"
+            | "browser.cdp"
             | "control.act"
             | "control.batch"
             | "virtual.open"
@@ -106,6 +188,40 @@ pub struct AiGestureEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub label: String,
+}
+
+/// Visual guide / dry-run annotation primitive streamed to native transparent overlays and remote viewers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OverlayDrawEvent {
+    pub id: String,
+    pub device_id: String,
+    pub display_id: i32,
+    /// `"point"` | `"circle"` | `"arrow"` | `"highlight"` | `"clear"`
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x2: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y2: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub normalized: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 fn num_field(v: &Value, keys: &[&str]) -> Option<f64> {
@@ -356,12 +472,15 @@ pub fn build_ai_gesture_event(
     None
 }
 
-/// Process-wide human/agent takeover arbiter shared across `/api/control/*` HTTP/WS handlers
-/// and the native `device_control` ToolProvider.
+/// Process-wide human/agent takeover arbiter shared across `/api/control/*`, `/api/live-control/*`
+/// HTTP/WS handlers and the native `device_control` ToolProvider.
 pub struct DeviceTakeoverArbiter {
     entries: Mutex<HashMap<String, DeviceTakeoverSnapshot>>,
     updates_tx: broadcast::Sender<DeviceTakeoverSnapshot>,
     gestures_tx: broadcast::Sender<AiGestureEvent>,
+    overlays_tx: broadcast::Sender<OverlayDrawEvent>,
+    active_overlays: Mutex<HashMap<String, Vec<OverlayDrawEvent>>>,
+    virtual_screens: Mutex<HashSet<String>>,
 }
 
 impl DeviceTakeoverArbiter {
@@ -373,11 +492,42 @@ impl DeviceTakeoverArbiter {
     pub fn new() -> Self {
         let (updates_tx, _) = broadcast::channel(128);
         let (gestures_tx, _) = broadcast::channel(128);
+        let (overlays_tx, _) = broadcast::channel(128);
         Self {
             entries: Mutex::new(HashMap::new()),
             updates_tx,
             gestures_tx,
+            overlays_tx,
+            active_overlays: Mutex::new(HashMap::new()),
+            virtual_screens: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn set_virtual_screen_active(&self, device_id: &str, active: bool) {
+        let key = device_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .virtual_screens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active {
+            guard.insert(key.to_owned());
+        } else {
+            guard.remove(key);
+        }
+    }
+
+    pub fn has_virtual_screen(&self, device_id: &str) -> bool {
+        let key = device_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        self.virtual_screens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DeviceTakeoverSnapshot> {
@@ -388,8 +538,41 @@ impl DeviceTakeoverArbiter {
         self.gestures_tx.subscribe()
     }
 
+    pub fn subscribe_overlays(&self) -> broadcast::Receiver<OverlayDrawEvent> {
+        self.overlays_tx.subscribe()
+    }
+
     pub fn emit_gesture(&self, ev: AiGestureEvent) {
         let _ = self.gestures_tx.send(ev);
+    }
+
+    pub fn emit_overlay(&self, ev: OverlayDrawEvent) {
+        {
+            let mut guard = self
+                .active_overlays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ev.kind.eq_ignore_ascii_case("clear") {
+                guard.remove(&ev.device_id);
+            } else {
+                let list = guard.entry(ev.device_id.clone()).or_default();
+                list.push(ev.clone());
+                if list.len() > MAX_ACTIVE_OVERLAYS_PER_DEVICE {
+                    let excess = list.len() - MAX_ACTIVE_OVERLAYS_PER_DEVICE;
+                    list.drain(0..excess);
+                }
+            }
+        }
+        let _ = self.overlays_tx.send(ev);
+    }
+
+    pub fn active_overlays(&self, device_id: &str) -> Vec<OverlayDrawEvent> {
+        let key = device_id.trim();
+        let guard = self
+            .active_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(key).cloned().unwrap_or_default()
     }
 
     pub fn snapshot(&self, device_id: &str) -> DeviceTakeoverSnapshot {
@@ -401,11 +584,108 @@ impl DeviceTakeoverArbiter {
             .unwrap_or_else(|| DeviceTakeoverSnapshot::idle(key))
     }
 
+    pub fn set_control_mode(&self, device_id: &str, mode: ControlMode) -> DeviceTakeoverSnapshot {
+        let key = device_id.trim().to_owned();
+        let snap = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .entry(key.clone())
+                .or_insert_with(|| DeviceTakeoverSnapshot::idle(&key));
+            entry.control_mode = mode;
+            entry.updated_at = Utc::now().to_rfc3339();
+            entry.clone()
+        };
+        let _ = self.updates_tx.send(snap.clone());
+        snap
+    }
+
+    pub fn emergency_stop(
+        &self,
+        device_id: Option<&str>,
+        reason: Option<String>,
+    ) -> Vec<DeviceTakeoverSnapshot> {
+        self.emergency_stop_by(device_id, reason, TakeoverInitiator::User)
+    }
+
+    /// Attribution-carrying emergency stop (fb_cc7f35537a33). User-originated stops persist
+    /// `takeover_initiator = "user"` so the AI tool channel can no longer silently lift them;
+    /// AI-tool or system stops keep the pre-fix relaxable behavior.
+    pub fn emergency_stop_by(
+        &self,
+        device_id: Option<&str>,
+        reason: Option<String>,
+        initiator: TakeoverInitiator,
+    ) -> Vec<DeviceTakeoverSnapshot> {
+        let clean_reason = reason
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "用户触发紧急停止（Esc×2）".to_owned());
+        let initiator_str = initiator.as_str().to_owned();
+
+        let targets: Vec<String> = if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            vec![id.to_owned()]
+        } else {
+            let mut keys: HashSet<String> = {
+                let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.keys().cloned().collect()
+            };
+            keys.insert("local".to_owned());
+            keys.into_iter().collect()
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut stopped = Vec::with_capacity(targets.len());
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &targets {
+                let entry = guard
+                    .entry(key.clone())
+                    .or_insert_with(|| DeviceTakeoverSnapshot::idle(key));
+                entry.human_takeover = true;
+                entry.owner = "human".to_owned();
+                entry.pause_reason = Some(clean_reason.clone());
+                entry.takeover_initiator = Some(initiator_str.clone());
+                entry.updated_at = now.clone();
+                stopped.push(entry.clone());
+            }
+        }
+
+        for snap in &stopped {
+            let _ = self.updates_tx.send(snap.clone());
+            self.emit_overlay(OverlayDrawEvent {
+                id: format!("clear-{}", snap.device_id),
+                device_id: snap.device_id.clone(),
+                display_id: snap.last_ai_display_id.max(0),
+                kind: "clear".to_owned(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                radius: None,
+                width: None,
+                height: None,
+                normalized: true,
+                label: String::new(),
+                color: None,
+                ttl_ms: None,
+                dry_run: false,
+            });
+        }
+        stopped
+    }
+
     pub fn check_ai_action_allowed(&self, device_id: &str, action: &str) -> Result<(), String> {
         if !is_mutating_control_action(action) {
             return Ok(());
         }
         let snap = self.snapshot(device_id);
+        if snap.control_mode == ControlMode::Guide {
+            return Err(
+                "guide_mode_active: 当前处于引导模式（Guide），仅允许屏幕标注与讲解，禁止执行键鼠/控制操作。"
+                    .to_owned(),
+            );
+        }
         if snap.human_takeover {
             let reason = snap
                 .pause_reason
@@ -432,14 +712,15 @@ impl DeviceTakeoverArbiter {
             let entry = guard
                 .entry(key.clone())
                 .or_insert_with(|| DeviceTakeoverSnapshot::idle(&key));
-            if !entry.human_takeover {
+            let mutating = is_mutating_control_action(action);
+            if !entry.human_takeover && mutating {
                 entry.owner = "agent".to_owned();
+                entry.last_ai_at_ms = now.timestamp_millis();
             }
             entry.last_ai_action = Some(action.trim().to_owned());
             if display_id >= 0 {
                 entry.last_ai_display_id = display_id;
             }
-            entry.last_ai_at_ms = now.timestamp_millis();
             entry.updated_at = now.to_rfc3339();
             entry.clone()
         };
@@ -452,11 +733,22 @@ impl DeviceTakeoverArbiter {
         device_id: &str,
         reason: Option<String>,
     ) -> DeviceTakeoverSnapshot {
+        self.set_human_takeover_by(device_id, reason, TakeoverInitiator::User)
+    }
+
+    /// Attribution-carrying human takeover. See [`Self::emergency_stop_by`].
+    pub fn set_human_takeover_by(
+        &self,
+        device_id: &str,
+        reason: Option<String>,
+        initiator: TakeoverInitiator,
+    ) -> DeviceTakeoverSnapshot {
         let key = device_id.trim().to_owned();
         let clean_reason = reason
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| Some("用户主动接管".to_owned()));
+        let initiator_str = initiator.as_str().to_owned();
         let snap = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
@@ -465,6 +757,7 @@ impl DeviceTakeoverArbiter {
             entry.human_takeover = true;
             entry.owner = "human".to_owned();
             entry.pause_reason = clean_reason;
+            entry.takeover_initiator = Some(initiator_str);
             entry.updated_at = Utc::now().to_rfc3339();
             entry.clone()
         };
@@ -473,20 +766,75 @@ impl DeviceTakeoverArbiter {
     }
 
     pub fn resume_agent(&self, device_id: &str) -> DeviceTakeoverSnapshot {
+        match self.resume_agent_by(device_id, TakeoverInitiator::User) {
+            (snap, None) => snap,
+            // Legacy callers (human HTTP/WS channels) never hit this arm because they resume
+            // with `TakeoverInitiator::User`; kept total so the signature stays unchanged.
+            (snap, Some(_)) => snap,
+        }
+    }
+
+    /// Attribution-aware agent resume (fb_cc7f35537a33). Returns `(snapshot, denial)`:
+    /// - `None` denial → takeover lifted, AI control resumes as before;
+    /// - `Some(reason)` → the active takeover is **user-initiated**, so only the human channel
+    ///   may lift it. The snapshot is returned unchanged (state fully intact) and the AI tool
+    ///   path must surface the denial as a tool_error instead of reporting success.
+    pub fn resume_agent_by(
+        &self,
+        device_id: &str,
+        initiator: TakeoverInitiator,
+    ) -> (DeviceTakeoverSnapshot, Option<String>) {
         let key = device_id.trim().to_owned();
-        let snap = {
+        let (snap, denial) = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .entry(key.clone())
                 .or_insert_with(|| DeviceTakeoverSnapshot::idle(&key));
-            entry.human_takeover = false;
-            entry.owner = "agent".to_owned();
-            entry.pause_reason = None;
-            entry.updated_at = Utc::now().to_rfc3339();
-            entry.clone()
+            if entry.human_takeover
+                && matches!(TakeoverInitiator::of_snapshot(entry), TakeoverInitiator::User)
+                && !matches!(initiator, TakeoverInitiator::User)
+            {
+                let reason = entry
+                    .pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "用户主动接管".to_owned());
+                (
+                    entry.clone(),
+                    Some(format!(
+                        "takeover_user_locked: 用户已通过人工接管/急停暂停 AI 控制（{reason}）。\
+                         AI 工具无权解除该状态，请提示用户在界面上点击「交还 AI」或双击 Esc 恢复。"
+                    )),
+                )
+            } else {
+                entry.human_takeover = false;
+                entry.owner = "agent".to_owned();
+                entry.pause_reason = None;
+                entry.takeover_initiator = None;
+                entry.updated_at = Utc::now().to_rfc3339();
+                (entry.clone(), None)
+            }
         };
-        let _ = self.updates_tx.send(snap.clone());
-        snap
+        // Broadcast only real state changes; a denied attempt keeps the current state (and the
+        // UI stays on "user takeover") so clients cannot mistake a rejected lift for a success.
+        if denial.is_none() {
+            let _ = self.updates_tx.send(snap.clone());
+        }
+        (snap, denial)
+    }
+
+    /// Returns true when an AI agent is actively operating this device (within the auto-takeover
+    /// recency window) and the user has not taken over.
+    pub fn is_ai_recently_active(&self, device_id: &str) -> bool {
+        let key = device_id.trim();
+        let now_ms = Utc::now().timestamp_millis();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(key) else {
+            return false;
+        };
+        !entry.human_takeover
+            && entry.owner == "agent"
+            && entry.last_ai_at_ms > 0
+            && now_ms.saturating_sub(entry.last_ai_at_ms) <= AUTO_TAKEOVER_AI_WINDOW_MS
     }
 
     /// Called when the user interacts directly with the device screen in the remote floating window.
@@ -547,6 +895,8 @@ mod tests {
         // Mutating AI action is blocked, read-only observation stays allowed.
         let err = arbiter.check_ai_action_allowed(dev, "ui.action").unwrap_err();
         assert!(err.contains("human_takeover_active"), "err={err}");
+        let cdp_err = arbiter.check_ai_action_allowed(dev, "browser.cdp").unwrap_err();
+        assert!(cdp_err.contains("human_takeover_active"), "cdp_err={cdp_err}");
         assert!(arbiter.check_ai_action_allowed(dev, "ui.screen").is_ok());
         assert!(arbiter.check_ai_action_allowed(dev, "device.status").is_ok());
 
@@ -554,6 +904,93 @@ mod tests {
         let s3 = arbiter.resume_agent(dev);
         assert!(!s3.human_takeover);
         assert_eq!(s3.owner, "agent");
+        assert!(arbiter.check_ai_action_allowed(dev, "ui.action").is_ok());
+        assert!(arbiter.check_ai_action_allowed(dev, "browser.cdp").is_ok());
+    }
+
+    #[test]
+    fn guide_mode_overlay_and_emergency_stop_work() {
+        let arbiter = DeviceTakeoverArbiter::new();
+        let dev = "local-guide-test";
+
+        let s_guide = arbiter.set_control_mode(dev, ControlMode::Guide);
+        assert_eq!(s_guide.control_mode, ControlMode::Guide);
+        let err = arbiter.check_ai_action_allowed(dev, "input.action").unwrap_err();
+        assert!(err.contains("guide_mode_active"), "err={err}");
+        let cdp_err = arbiter.check_ai_action_allowed(dev, "browser.cdp").unwrap_err();
+        assert!(cdp_err.contains("guide_mode_active"), "cdp_err={cdp_err}");
+        assert!(arbiter.check_ai_action_allowed(dev, "screen.capture").is_ok());
+
+        arbiter.emit_overlay(OverlayDrawEvent {
+            id: "ov-1".to_owned(),
+            device_id: dev.to_owned(),
+            display_id: 0,
+            kind: "point".to_owned(),
+            x: Some(500.0),
+            y: Some(300.0),
+            x2: None,
+            y2: None,
+            radius: None,
+            width: None,
+            height: None,
+            normalized: false,
+            label: "点击设置".to_owned(),
+            color: None,
+            ttl_ms: Some(4000),
+            dry_run: false,
+        });
+        assert_eq!(arbiter.active_overlays(dev).len(), 1);
+
+        let stopped = arbiter.emergency_stop(Some(dev), Some("双击 Esc".to_owned()));
+        assert_eq!(stopped.len(), 1);
+        assert!(stopped[0].human_takeover);
+        assert_eq!(stopped[0].owner, "human");
+        assert!(arbiter.active_overlays(dev).is_empty());
+    }
+
+    #[test]
+    fn agent_tool_cannot_lift_user_initiated_takeover() {
+        let arbiter = DeviceTakeoverArbiter::new();
+        let dev = "local-user-lock";
+
+        // User stops the agent (web button / Esc×2 hotkey → User attribution).
+        let snap = arbiter.set_human_takeover_by(dev, Some("用户接管".to_owned()), TakeoverInitiator::User);
+        assert!(snap.human_takeover);
+        assert_eq!(snap.takeover_initiator.as_deref(), Some("user"));
+
+        // AI tool attempts to resume → denied, state must stay fully intact.
+        let (snap2, denial) = arbiter.resume_agent_by(dev, TakeoverInitiator::AgentTool);
+        assert!(snap2.human_takeover);
+        assert_eq!(snap2.owner, "human");
+        let denial = denial.expect("agent_tool resume must be denied on user-locked takeover");
+        assert!(denial.contains("takeover_user_locked"), "denial={denial}");
+        assert!(arbiter.check_ai_action_allowed(dev, "ui.action").is_err());
+
+        // The human channel can still lift it (unchanged power).
+        let (snap3, denial3) = arbiter.resume_agent_by(dev, TakeoverInitiator::User);
+        assert!(!snap3.human_takeover);
+        assert_eq!(snap3.owner, "agent");
+        assert!(denial3.is_none());
+        assert!(arbiter.check_ai_action_allowed(dev, "ui.action").is_ok());
+    }
+
+    #[test]
+    fn agent_tool_can_lift_own_own_takeover_and_legacy_resume_stays_user_channel() {
+        let arbiter = DeviceTakeoverArbiter::new();
+        let dev = "local-agent-lift";
+
+        // AI tool puts itself on pause (AgentTool attribution) → it may lift its own pause.
+        let snap = arbiter.set_human_takeover_by(
+            dev,
+            Some("AI 暂停等待确认".to_owned()),
+            TakeoverInitiator::AgentTool,
+        );
+        assert!(snap.human_takeover);
+        assert_eq!(snap.takeover_initiator.as_deref(), Some("agent_tool"));
+
+        let (snap2, denial) = arbiter.resume_agent_by(dev, TakeoverInitiator::AgentTool);
+        assert!(!snap2.human_takeover);
+        assert!(denial.is_none());
         assert!(arbiter.check_ai_action_allowed(dev, "ui.action").is_ok());
     }
 }

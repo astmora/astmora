@@ -85,18 +85,20 @@ export function ComputeShareCard() {
   const [addingPeer, setAddingPeer] = useState(false)
   const [removingGrantId, setRemovingGrantId] = useState('')
 
-  const load = useCallback(async (forceRefresh = false) => {
+  const load = useCallback(async (forceRefresh = false, silent = false) => {
     if (forceRefresh) {
       setRefreshing(true)
-    } else {
+    } else if (!silent) {
       setLoading(true)
     }
-    setError('')
+    if (!silent) setError('')
     try {
       const next = await getComputeShare({ refresh: forceRefresh })
       setShare(next)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '算力分享没有读到')
+      if (!silent) {
+        setError(err instanceof Error ? err.message : '算力分享没有读到')
+      }
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -159,6 +161,10 @@ export function ComputeShareCard() {
           providerIds: draftProviderIds,
           acpIds: draftAcpIds,
         })
+        setShare((prev) => ({
+          ...prev,
+          records: prev.records.map((item) => (item.id === updated.id ? updated : item)),
+        }))
         setNotice(`已更新分享「${updated.name}」。`)
       } else {
         const created = await createComputeShareRecord({
@@ -167,11 +173,15 @@ export function ComputeShareCard() {
           acpIds: draftAcpIds,
           enabled: true,
         })
+        setShare((prev) => ({
+          ...prev,
+          records: [created, ...prev.records.filter((item) => item.id !== created.id)],
+        }))
         setRevealedKeys((prev) => ({ ...prev, [created.id]: true }))
         setNotice(`已新增分享「${created.name}」并生成专属密钥，复制发给对方即可接入。`)
       }
       closeForm()
-      await load(false)
+      void load(false, true)
     } catch (err) {
       setError(err instanceof Error ? err.message : editingId ? '保存修改失败' : '新增分享失败')
     } finally {
@@ -185,13 +195,17 @@ export function ComputeShareCard() {
     setNotice('')
     try {
       const next = !record.enabled
-      await updateComputeShareRecord(record.id, { enabled: next })
+      const updated = await updateComputeShareRecord(record.id, { enabled: next })
+      setShare((prev) => ({
+        ...prev,
+        records: prev.records.map((item) => (item.id === record.id ? updated : item)),
+      }))
       setNotice(
         next
           ? `已启用分享「${record.name}」，绑定设备可立即调用。`
           : `已停用分享「${record.name}」，绑定设备暂时无法调用，随时可重新启用。`,
       )
-      await load(false)
+      void load(false, true)
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换分享状态失败')
     } finally {
@@ -205,9 +219,13 @@ export function ComputeShareCard() {
     setNotice('')
     try {
       const updated = await rotateComputeShareRecordKey(record.id)
+      setShare((prev) => ({
+        ...prev,
+        records: prev.records.map((item) => (item.id === record.id ? updated : item)),
+      }))
       setRevealedKeys((prev) => ({ ...prev, [updated.id]: true }))
       setNotice(`已为「${updated.name}」生成新密钥（已接入设备不受影响）。`)
-      await load(false)
+      void load(false, true)
     } catch (err) {
       setError(err instanceof Error ? err.message : '刷新密钥失败')
     } finally {
@@ -223,8 +241,12 @@ export function ComputeShareCard() {
       await deleteComputeShareRecord(record.id)
       setConfirmDeleteId('')
       if (editingId === record.id) closeForm()
+      setShare((prev) => ({
+        ...prev,
+        records: prev.records.filter((item) => item.id !== record.id),
+      }))
       setNotice(`已删除分享「${record.name}」并撤销对应外部授权。`)
-      await load(false)
+      void load(false, true)
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除分享失败')
     } finally {
@@ -337,6 +359,21 @@ export function ComputeShareCard() {
         </div>
       </div>
 
+      {/* Feedback banner (always visible near the top of the card) */}
+      {error && !formOpen ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          {error}
+        </div>
+      ) : null}
+      {notice ? (
+        <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          {notice}
+        </div>
+      ) : null}
+
       {/* Inline Create / Edit Drawer */}
       {formOpen ? (
         <div
@@ -433,6 +470,15 @@ export function ComputeShareCard() {
               )}
             </div>
           </div>
+
+          {error ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+            >
+              {error}
+            </div>
+          ) : null}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
             <span className="text-[11px] text-muted-foreground">
@@ -560,9 +606,10 @@ export function ComputeShareCard() {
                           type="button"
                           disabled={busy}
                           onClick={() => void removeRecord(record)}
-                          className="inline-flex h-7 items-center rounded-md bg-destructive px-2 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-destructive px-2 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                         >
-                          确认删除
+                          {busy ? <Loader2 size={11} className="animate-spin" /> : null}
+                          <span>{busy ? '删除中…' : '确认删除'}</span>
                         </button>
                         <button
                           type="button"
@@ -766,9 +813,6 @@ export function ComputeShareCard() {
           </div>
         ) : null}
       </div>
-
-      {error ? <p className="text-xs text-amber-600 dark:text-amber-400">{error}</p> : null}
-      {notice ? <p className="text-xs text-muted-foreground">{notice}</p> : null}
     </section>
   )
 }

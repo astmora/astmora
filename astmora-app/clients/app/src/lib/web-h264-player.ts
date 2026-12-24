@@ -25,10 +25,18 @@ export interface WebH264PlayerCallbacks {
   onResolutionChange?: (width: number, height: number) => void
   onRequestIdr?: () => void
   onFrameDecoded?: (width: number, height: number, frameCount?: number) => void
+  onFramePresented?: (ptsUs: number) => void
   onAutoplayBlocked?: (blocked: boolean) => void
   onError?: (message: string) => void
-  sharpen?: boolean
+  sharpen?: boolean | number
   preferredBackend?: H264DecoderPreference
+}
+
+function resolveSharpenAmount(sharpen: boolean | number | undefined): number {
+  if (typeof sharpen === 'number') {
+    return Number.isFinite(sharpen) ? Math.max(0, Math.min(1, sharpen)) : 0
+  }
+  return sharpen ? 0.55 : 0.0
 }
 
 /**
@@ -53,17 +61,17 @@ class WebGlFramePresenter {
     tex: WebGLTexture,
     uTexelSize: WebGLUniformLocation | null,
     uSharp: WebGLUniformLocation | null,
-    sharpen: boolean,
+    sharpen: boolean | number,
   ) {
     this.gl = gl
     this.program = program
     this.tex = tex
     this.uTexelSize = uTexelSize
     this.uSharp = uSharp
-    this.sharpenAmount = sharpen ? 0.55 : 0.0
+    this.sharpenAmount = resolveSharpenAmount(sharpen)
   }
 
-  static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean): WebGlFramePresenter | null {
+  static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean | number): WebGlFramePresenter | null {
     try {
       const baseAttrs: WebGLContextAttributes = {
         alpha: false,
@@ -166,8 +174,8 @@ class WebGlFramePresenter {
     }
   }
 
-  setSharpen(enabled: boolean): void {
-    this.sharpenAmount = enabled ? 0.55 : 0.0
+  setSharpen(enabled: boolean | number): void {
+    this.sharpenAmount = resolveSharpenAmount(enabled)
   }
 
   private renderBoundTexture(fw: number, fh: number): void {
@@ -293,6 +301,7 @@ export class WebH264Player {
   private wcPendingFrame: VideoFrame | null = null
   private wcRafId = 0
   private wcLastPresentAt = 0
+  private wcLastInputPtsUs = 0
   private wcLastFps = 60
   private lastIdrReqMs = 0
   private wcAccelMode: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
@@ -311,6 +320,7 @@ export class WebH264Player {
   private mseSeq = 1
   private mseDecodeTime = 0n
   private mseLastPtsUs: number | null = null
+  private mseAppendingPtsUs = 0
   private msePendingIdrSeek = false
   private mseSyncTimer = 0
   private mseLastEvictMs = 0
@@ -343,7 +353,7 @@ export class WebH264Player {
     this.selectBackend()
   }
 
-  setSharpen(enabled: boolean): void {
+  setSharpen(enabled: boolean | number): void {
     this.glPresenter?.setSharpen(enabled)
   }
 
@@ -492,6 +502,13 @@ export class WebH264Player {
       this.wcLastPresentAt = performance.now()
       this.wcDecodedAnyFrame = true
       this.callbacks.onFrameDecoded?.(fw, fh, 1)
+      const ackPts =
+        typeof frame.timestamp === 'number' && frame.timestamp > 0
+          ? frame.timestamp
+          : this.wcLastInputPtsUs
+      if (ackPts > 0) {
+        this.callbacks.onFramePresented?.(ackPts)
+      }
     } finally {
       frame.close()
     }
@@ -548,9 +565,9 @@ export class WebH264Player {
               frame.close()
               return
             }
-            // Immediate present after idle gap (>=10ms) for 0ms click/keystroke response;
+            // Immediate present after idle gap (>=6ms) for minimal display/click latency;
             // coalesce rapid intra-VSync decode bursts into single-slot rAF mailbox.
-            if (!this.wcRafId && !this.wcPendingFrame && performance.now() - this.wcLastPresentAt >= 10) {
+            if (!this.wcRafId && !this.wcPendingFrame && performance.now() - this.wcLastPresentAt >= 6) {
               this.presentWebCodecsFrame(frame)
               return
             }
@@ -618,10 +635,11 @@ export class WebH264Player {
 
     if (!this.wcDecoder || this.wcDecoder.state !== 'configured') return
 
-    // Tolerate normal GPU-IPC bursts (up to ~100ms) on P-frames so brief browser GC/render hiccups
-    // don't nuke the decoder and trigger a 200ms WAN IDR freeze; flush immediately when an IDR arrives.
+    // Keep WebCodecs decode queue bounded (~100ms) so transient GPU stalls never accumulate
+    // multi-hundred-millisecond video lag, while still absorbing 3–4 frame Wi-Fi/QUIC bursts
+    // without falsely resetting the decoder and triggering an IDR storm.
     const maxDeltaQueue = Math.max(6, Math.ceil(this.wcLastFps / 10))
-    if (this.wcDecoder.decodeQueueSize > maxDeltaQueue || (isIdr && this.wcDecoder.decodeQueueSize > 2)) {
+    if (this.wcDecoder.decodeQueueSize > maxDeltaQueue || (isIdr && this.wcDecoder.decodeQueueSize > 3)) {
       try {
         const avcC = buildAvcCRecord(this.sps, this.pps)
         this.wcDecoder.reset()
@@ -644,6 +662,9 @@ export class WebH264Player {
     }
 
     try {
+      if (ptsUs > 0) {
+        this.wcLastInputPtsUs = ptsUs
+      }
       const chunk = new EncodedVideoChunk({
         type: isIdr ? 'key' : 'delta',
         timestamp: ptsUs,
@@ -844,7 +865,7 @@ export class WebH264Player {
       }
     }
 
-    if (this.mseQueue.length > 4) {
+    if (this.mseQueue.length > 2) {
       this.mseQueue = []
       this.mseQueuedFrames = 0
       this.mseWaitingKey = true
@@ -917,6 +938,7 @@ export class WebH264Player {
     this.mseQueue = []
     this.mseQueuedFrames = 0
     this.mseAppendingFrames = batchFrames
+    this.mseAppendingPtsUs = this.mseLastPtsUs ?? 0
     try {
       sb.appendBuffer(batch as unknown as BufferSource)
     } catch (err) {
@@ -953,13 +975,18 @@ export class WebH264Player {
       this.mseConsecutiveErrors = 0
     }
     const appendedFrames = this.mseAppendingFrames
+    const appendedPtsUs = this.mseAppendingPtsUs
     this.mseAppendingFrames = 0
+    this.mseAppendingPtsUs = 0
     if (!this.mseUsingRvfc && appendedFrames > 0) {
       this.callbacks.onFrameDecoded?.(
         this.video.videoWidth || this.width,
         this.video.videoHeight || this.height,
         appendedFrames,
       )
+    }
+    if (appendedFrames > 0 && appendedPtsUs > 0) {
+      this.callbacks.onFramePresented?.(appendedPtsUs)
     }
     const idrSeek = this.msePendingIdrSeek
     this.msePendingIdrSeek = false
@@ -988,28 +1015,30 @@ export class WebH264Player {
           }
         })
     }
-    const seekMargin = Math.max(0.006, 0.45 / this.mseLastFps)
-    if (lag < -0.05 || (justAppendedIdr && lag > 0.025)) {
+    const seekMargin = Math.max(0.005, 0.35 / this.mseLastFps)
+    if (lag < -0.05 || (justAppendedIdr && lag > 0.02)) {
       try {
         v.currentTime = Math.max(0, end - seekMargin)
         v.playbackRate = 1.0
       } catch {
         // Ignore seek errors.
       }
-    } else if (lag > 0.30) {
-      this.requestIdrThrottled()
+    } else if (lag > 0.14) {
+      if (lag > 0.45) {
+        this.requestIdrThrottled()
+      }
       try {
         v.currentTime = Math.max(0, end - seekMargin)
         v.playbackRate = 1.0
       } catch {
         // Ignore seek errors.
       }
-    } else if (lag > 0.16) {
-      v.playbackRate = 1.5
-    } else if (lag > 0.09) {
-      v.playbackRate = 1.18
-    } else if (lag > 0.045) {
-      v.playbackRate = 1.06
+    } else if (lag > 0.08) {
+      v.playbackRate = 1.35
+    } else if (lag > 0.04) {
+      v.playbackRate = 1.15
+    } else if (lag > 0.02) {
+      v.playbackRate = 1.05
     } else if (v.playbackRate !== 1.0) {
       v.playbackRate = 1.0
     }

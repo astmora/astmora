@@ -15,12 +15,22 @@ name = "astmora-node"
 path = "src/main.rs"
 
 [features]
-# Default build: Pure Mesh + explicit opt-in P2P encrypted TCP port forwarding.
+# Default build: Pure Mesh + explicit opt-in P2P encrypted TCP port forwarding + optional Edge HTTPS Ingress.
 # Zero astmora-core, zero astmora-server, zero SQLite, zero Web UI, zero X11/Wayland/PipeWire.
-default = ["port-forward"]
+default = ["port-forward", "ingress"]
 
 # Encrypted P2P TCP port forwarding over /astmora/fwd/1 (trusted Mesh peers + explicit --expose only).
 port-forward = []
+
+# Wildcard Public Domain HTTPS/WebSocket Edge Ingress (`*.astmora.ai` -> Mesh QUIC `/astmora/fwd/1`).
+ingress = [
+    "dep:bytes",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rustls-pki-types",
+    "dep:tokio-rustls",
+]
 
 # Embedded NAT hole-punching (QAD UDP 16882) + encrypted Relay server (TCP 16881) with Group/Global ACL.
 # Zero SQLite, zero astmora-hub, zero astmora-core, zero Web UI, zero desktop capture libs.
@@ -48,7 +58,7 @@ remote-control = [
 ]
 
 # All modular node capabilities combined (still zero astmora-core/SQLite/Web UI).
-full = ["port-forward", "relay", "hands", "remote-control"]
+full = ["port-forward", "ingress", "relay", "hands", "remote-control"]
 
 [dependencies]
 astmora-mesh = { path = "../astmora-mesh" }
@@ -67,15 +77,18 @@ uuid = { version = "1", features = ["v4"] }
 
 # Optional: Embedded Relay + QAD server feature
 base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
 iroh-relay = { version = "1.6.0", features = ["server"], optional = true }
 rcgen = { version = "0.14", optional = true }
 rustls-pki-types = { version = "1", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 
 # Optional: Hands feature
 astmora-acp = { path = "../astmora-acp", optional = true }
-astmora-hands = { path = "../astmora-app/crates/hands", optional = true }
+astmora-hands = { path = "../astmora-hands", optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
-hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper = { version = "1", features = ["client", "http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 

@@ -462,6 +462,7 @@ fn fetch_mesh_group_view_sync(
     requester_account_id: Option<&str>,
     now_str: &str,
     hub_sk: Option<&SecretKey>,
+    include_invite: bool,
 ) -> Result<Option<MeshGroupView>, StoreError> {
     let row = conn
         .query_row(
@@ -517,8 +518,9 @@ fn fetch_mesh_group_view_sync(
             .unwrap_or(MeshGroupRole::Member)
     };
 
-    let can_view_invite =
-        is_account_owner || matches!(my_role, MeshGroupRole::Owner | MeshGroupRole::Admin);
+    let can_view_invite = include_invite
+        || is_account_owner
+        || matches!(my_role, MeshGroupRole::Owner | MeshGroupRole::Admin);
     let active_invite = if can_view_invite {
         fetch_active_mesh_group_invite_sync(conn, &id, requester_node_id, now_str, hub_sk)?
     } else {
@@ -951,6 +953,7 @@ impl SqliteHubStore {
                     Some(&requester.account_id),
                     &now_str,
                     hub_sk.as_ref(),
+                    false,
                 )? {
                     groups.push(view);
                 }
@@ -989,6 +992,7 @@ impl SqliteHubStore {
                 Some(&requester.account_id),
                 &now_str,
                 hub_sk.as_ref(),
+                false,
             )
         })
         .await
@@ -1043,6 +1047,7 @@ impl SqliteHubStore {
                 Some(&actor.account_id),
                 &now_str,
                 hub_sk.as_ref(),
+                false,
             )?
             .ok_or_else(|| StoreError::NotFound("mesh group not found".into()))?;
             Ok((view, members))
@@ -1145,7 +1150,7 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             if duplicate.is_some() {
                 return Err(StoreError::Conflict(
-                    "fixed mesh group invite code already exists".into(),
+                    "该邀请码不可用，请更换其他邀请码".into(),
                 ));
             }
             let aad = format!("mesh_group_invite:{group_id}");
@@ -1337,6 +1342,7 @@ impl SqliteHubStore {
                 Some(&joiner.account_id),
                 &now_str,
                 hub_sk.as_ref(),
+                false,
             )?
             .ok_or_else(|| StoreError::NotFound("mesh group not found".into()))?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -1547,6 +1553,7 @@ impl SqliteHubStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<MeshGroupView>, StoreError> {
         let now_str = now.to_rfc3339();
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let mut stmt = conn
                 .prepare(
@@ -1564,9 +1571,15 @@ impl SqliteHubStore {
 
             let mut groups = Vec::with_capacity(ids.len());
             for gid in ids {
-                if let Some(view) =
-                    fetch_mesh_group_view_sync(conn, &gid, None, None, &now_str, None)?
-                {
+                if let Some(view) = fetch_mesh_group_view_sync(
+                    conn,
+                    &gid,
+                    None,
+                    None,
+                    &now_str,
+                    hub_sk.as_ref(),
+                    true,
+                )? {
                     groups.push(view);
                 }
             }
@@ -1611,7 +1624,7 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             if duplicate.is_some() {
                 return Err(StoreError::Conflict(
-                    "fixed mesh group invite code already exists".into(),
+                    "该邀请码不可用，请更换其他邀请码".into(),
                 ));
             }
 
@@ -1646,8 +1659,9 @@ impl SqliteHubStore {
                 params![group_id, detail.to_string(), now_str],
             );
 
-            let mut view = fetch_mesh_group_view_sync(&tx, &group_id, None, None, &now_str, None)?
-                .ok_or_else(|| StoreError::Storage("mesh group missing after creation".into()))?;
+            let mut view =
+                fetch_mesh_group_view_sync(&tx, &group_id, None, None, &now_str, hub_sk.as_ref(), false)?
+                    .ok_or_else(|| StoreError::Storage("mesh group missing after creation".into()))?;
             view.active_invite = Some(MeshGroupInviteView {
                 id: invite_id,
                 group_id,
@@ -1744,8 +1758,9 @@ impl SqliteHubStore {
                 (iid, gid)
             };
 
-            let mut view = fetch_mesh_group_view_sync(&tx, &group_id, None, None, &now_str, None)?
-                .ok_or_else(|| StoreError::Storage("bootstrap mesh group missing".into()))?;
+            let mut view =
+                fetch_mesh_group_view_sync(&tx, &group_id, None, None, &now_str, hub_sk.as_ref(), false)?
+                    .ok_or_else(|| StoreError::Storage("bootstrap mesh group missing".into()))?;
             let used_count: i64 = tx
                 .query_row(
                     "SELECT used_count FROM mesh_group_invites WHERE id = ?1",
@@ -1780,6 +1795,7 @@ impl SqliteHubStore {
         let group_id = group_id.to_owned();
         let node_id = node_id.to_owned();
         let now_str = now.to_rfc3339();
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let tx = conn.transaction().map_err(map_sqlite_err)?;
             let exists_grp: Option<i64> = tx
@@ -1822,8 +1838,16 @@ impl SqliteHubStore {
             )
             .map_err(map_sqlite_err)?;
             let members = list_active_mesh_group_member_ids_sync(&tx, &group_id)?;
-            let view = fetch_mesh_group_view_sync(&tx, &group_id, None, None, &now_str, None)?
-                .ok_or_else(|| StoreError::NotFound("mesh group not found".into()))?;
+            let view = fetch_mesh_group_view_sync(
+                &tx,
+                &group_id,
+                None,
+                None,
+                &now_str,
+                hub_sk.as_ref(),
+                true,
+            )?
+            .ok_or_else(|| StoreError::NotFound("mesh group not found".into()))?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok((view, members))
         })
@@ -2456,12 +2480,67 @@ impl SqliteHubStore {
         now: DateTime<Utc>,
     ) -> Result<(RelayEndpointView, Vec<String>), StoreError> {
         let raw_url = req.relay_url.trim();
+        if raw_url.is_empty() || raw_url.len() > 512 {
+            return Err(StoreError::InvalidInput(
+                "relay_url must be 1..=512 characters".into(),
+            ));
+        }
         let parsed = url::Url::parse(raw_url)
             .map_err(|e| StoreError::InvalidInput(format!("invalid relay_url: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
             return Err(StoreError::InvalidInput(
                 "relay_url must be a valid http:// or https:// URL".into(),
             ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(StoreError::InvalidInput(
+                "relay_url must not contain userinfo credentials".into(),
+            ));
+        }
+        if let Some(host) = parsed.host() {
+            match host {
+                url::Host::Domain(d) => {
+                    let low = d.trim_end_matches('.').to_ascii_lowercase();
+                    if matches!(
+                        low.as_str(),
+                        "metadata.google.internal"
+                            | "metadata.goog"
+                            | "metadata"
+                            | "instance-data"
+                            | "0.0.0.0"
+                            | "169.254.169.254"
+                    ) {
+                        return Err(StoreError::InvalidInput(
+                            "relay_url points to a restricted host".into(),
+                        ));
+                    }
+                }
+                url::Host::Ipv4(v4) => {
+                    if v4.is_unspecified()
+                        || v4.is_link_local()
+                        || v4.is_multicast()
+                        || v4.is_broadcast()
+                    {
+                        return Err(StoreError::InvalidInput(
+                            "relay_url points to a restricted IPv4 address".into(),
+                        ));
+                    }
+                }
+                url::Host::Ipv6(v6) => {
+                    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                    let mapped_bad = v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_unspecified()
+                            || v4.is_link_local()
+                            || v4.is_multicast()
+                            || v4.is_broadcast()
+                    });
+                    if v6.is_unspecified() || v6.is_multicast() || is_link_local || mapped_bad {
+                        return Err(StoreError::InvalidInput(
+                            "relay_url points to a restricted IPv6 address".into(),
+                        ));
+                    }
+                }
+            }
         }
         let clean_url = parsed.as_str().trim_end_matches('/').to_owned();
         let quic_port = req.quic_port.filter(|&p| p > 0);
@@ -2478,6 +2557,33 @@ impl SqliteHubStore {
         let owner = owner.clone();
 
         self.run(move |conn| {
+            if scope == RelayScope::Group {
+                // Allow group relay publication only for mesh group owners/admins or members of
+                // Hub-managed bootstrap fleet groups (prevents invited low-privilege members of
+                // another user's private group from injecting rogue relays).
+                let allowed: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1
+                         FROM mesh_group_members m
+                         JOIN mesh_groups g ON g.id = m.group_id
+                         WHERE m.node_id = ?1
+                           AND g.dissolved_at IS NULL
+                           AND (
+                               m.role IN ('owner', 'admin')
+                               OR (g.owner_node_id IS NULL AND g.owner_account_id IS NULL)
+                           )
+                         LIMIT 1",
+                        params![owner.node_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if allowed.is_none() {
+                    return Err(StoreError::Forbidden(
+                        "only mesh group owner/admin can publish a group-scoped relay".into(),
+                    ));
+                }
+            }
             // Check whether an existing live row already holds the exact same relay descriptor.
             // Pure TTL heartbeat refreshes do not change the RelayMap and should not broadcast
             // `relay_published` bells to every mobile/desktop node every 30–90 seconds.

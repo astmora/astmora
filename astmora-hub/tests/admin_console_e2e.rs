@@ -54,7 +54,27 @@ async fn admin_console_ui_and_management_apis_e2e() {
     );
     let html = ui_resp.text().await.expect("html");
     assert!(html.contains("Astmora Hub 管理控制台"));
+    assert!(html.contains("/admin/assets/"));
     assert!(!html.contains(&admin_key));
+
+    // Verify embedded Vite asset under /admin/assets/* serves cleanly with immutable caching.
+    let script_path = html
+        .split("src=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("embedded module script src");
+    let asset_resp = http
+        .get(format!("{base}{script_path}"))
+        .send()
+        .await
+        .expect("get embedded js asset");
+    assert_eq!(asset_resp.status(), 200);
+    assert!(asset_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("javascript"));
 
     // 2. Admin APIs reject missing/invalid key.
     let unauth = http

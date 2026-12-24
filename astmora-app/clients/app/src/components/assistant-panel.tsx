@@ -1,12 +1,11 @@
-import { Select } from '@/components/ui/select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   Bell,
   BookOpen,
   Clock,
   ExternalLink,
   MessageSquarePlus,
-  Plus,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -15,7 +14,6 @@ import {
 import { useMemo, useState } from 'react'
 
 import {
-  createSchedule,
   deleteSchedule,
   listSchedules,
   readWorkspacePreview,
@@ -124,10 +122,6 @@ export function AssistantPanel({
   })
 
   const [docTab, setDocTab] = useState<'memory' | 'self'>('memory')
-  const [addingSchedule, setAddingSchedule] = useState(false)
-  const [schedAmount, setSchedAmount] = useState('30')
-  const [schedUnit, setSchedUnit] = useState<'minute' | 'hour'>('minute')
-  const [schedContent, setSchedContent] = useState('')
   const [schedBusy, setSchedBusy] = useState(false)
   const [schedError, setSchedError] = useState('')
 
@@ -193,34 +187,13 @@ export function AssistantPanel({
     }
   }
 
-  async function handleAddSchedule() {
-    const amount = Number(schedAmount)
-    const content = schedContent.trim()
-    if (!Number.isFinite(amount) || amount < 1 || !content) return
-    setSchedBusy(true)
-    setSchedError('')
-    try {
-      await createSchedule({
-        agentId,
-        delay: { amount: Math.floor(amount), unit: schedUnit },
-        content,
-      })
-      setSchedContent('')
-      setAddingSchedule(false)
-      await queryClient.invalidateQueries({ queryKey: ['schedules'] })
-    } catch (caught) {
-      setSchedError(caught instanceof Error ? caught.message : '创建提醒失败')
-    } finally {
-      setSchedBusy(false)
-    }
-  }
-
   async function handleDeleteSchedule(id: string) {
     setSchedBusy(true)
     setSchedError('')
     try {
       await deleteSchedule(id)
       await queryClient.invalidateQueries({ queryKey: ['schedules'] })
+      await queryClient.invalidateQueries({ queryKey: ['triggers'] })
     } catch (caught) {
       setSchedError(caught instanceof Error ? caught.message : '取消提醒失败')
     } finally {
@@ -298,80 +271,14 @@ export function AssistantPanel({
                 {agentSchedules.length}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setAddingSchedule((v) => !v)
-                setSchedError('')
-              }}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-foreground transition-colors hover:bg-accent"
+            <Link
+              to="/triggers"
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
-              <Plus size={11.5} strokeWidth={1.7} />
-              <span>{addingSchedule ? '收起' : '新建'}</span>
-            </button>
+              <span>管理触发器</span>
+              <ExternalLink size={10.5} strokeWidth={1.6} />
+            </Link>
           </div>
-
-          {addingSchedule ? (
-            <div className="mt-2.5 space-y-2 rounded-lg border border-border/80 bg-muted/30 p-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {[
-                  { label: '30分钟后', amount: '30', unit: 'minute' as const },
-                  { label: '2小时后', amount: '2', unit: 'hour' as const },
-                  { label: '明天此时', amount: '24', unit: 'hour' as const },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => {
-                      setSchedAmount(preset.amount)
-                      setSchedUnit(preset.unit)
-                    }}
-                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
-                      schedAmount === preset.amount && schedUnit === preset.unit
-                        ? 'bg-foreground text-background'
-                        : 'bg-background text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="number"
-                  min={1}
-                  max={720}
-                  value={schedAmount}
-                  onChange={(e) => setSchedAmount(e.target.value)}
-                  className="h-7 w-16 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-foreground/30"
-                />
-                <Select value={schedUnit}
-                onChange={(e) => setSchedUnit(e.target.value as 'minute' | 'hour')}
-                className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground"><option value="minute">分钟后</option>
-                <option value="hour">小时后</option></Select>
-              </div>
-              <input
-                type="text"
-                value={schedContent}
-                onChange={(e) => setSchedContent(e.target.value)}
-                placeholder="提醒内容，例如：出门记得带伞"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleAddSchedule()
-                }}
-                className="h-7 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:ring-1 focus:ring-foreground/30"
-              />
-              <div className="flex justify-end gap-1.5">
-                <button
-                  type="button"
-                  disabled={schedBusy || !schedContent.trim()}
-                  onClick={() => void handleAddSchedule()}
-                  className="inline-flex h-6 items-center rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40"
-                >
-                  {schedBusy ? '保存中…' : '添加提醒'}
-                </button>
-              </div>
-            </div>
-          ) : null}
 
           {schedError ? <p className="mt-2 text-[11px] text-destructive">{schedError}</p> : null}
 

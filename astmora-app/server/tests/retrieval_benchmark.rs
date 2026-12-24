@@ -17,16 +17,14 @@ use tower::ServiceExt as _;
 use astmora_core::{
     domain::{tokenize_for_fts, DataPaths},
     memory::{l2_normalize, MemoryEmbedder, MemoryKind, MemoryScope, MemoryStore, MemoryTier},
-    runtime::{
-        KnowledgeSearchRequest, KnowledgeTreeRequest, MemoryRecallRequest, MemoryScopeContext,
-        MemoryWriteRequest,
-    },
+    runtime::{KnowledgeSearchRequest, KnowledgeTreeRequest, MemoryScopeContext},
 };
 use astmora_server::library::{
     embedding::{encode_vec_bytes, Embedder},
     evals::run_eval_suite,
     experiences::{ExperienceRecallQuery, ExperienceService, UpsertExperienceReq},
     library_router,
+    schema::{MemoryRecallRequest, MemoryWriteRequest},
     store::MindStore,
     LibraryEngine,
 };

@@ -2134,6 +2134,33 @@ impl ToolProvider for ExperienceToolProvider {
         ]
     }
 
+    fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
+        use astmora_core::runtime::HubToolScope;
+        match name {
+            "experience_recall" => {
+                Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_RESEARCH | HubToolScope::FORK_GENERAL)
+            }
+            "experience_write" => Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_GENERAL),
+            _ => None,
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        _agent: &AgentConfig,
+        _session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        if matches!(name, "experience_write" | "experience_recall") {
+            Some(astmora_core::runtime::ToolActivationPolicy::DeferredGroup {
+                group: "memory",
+                network_gated: false,
+            })
+        } else {
+            None
+        }
+    }
+
     fn classify_safety(&self, name: &str, _arguments: &Value) -> ToolSafetyClass {
         if name == "experience_recall" {
             ToolSafetyClass::ReadOnlySpeculative

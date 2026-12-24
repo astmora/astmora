@@ -15,12 +15,11 @@ pub mod task;
 pub mod trace;
 
 pub use agent::{
-    canonical_governance_agent_id, default_review_enabled, infer_agent_category,
-    is_governance_agent_id, is_protected_system_agent_id, normalize_acp_device_field,
-    normalize_agent_nickname, normalize_device_id, normalize_workspace_dir,
-    resolve_acp_host_device, resolve_hands_device, AgentConfig, AgentStore, TriggerMode,
-    AUDIT_OFFICER_ID, BUILD_OFFICER_ID, GATE_OFFICER_ID, GOVERNANCE_AGENT_IDS, HUB_AGENT_ID,
-    LOCAL_ACP_DEVICE_SENTINEL,
+    infer_agent_category, is_governance_agent_id, is_protected_system_agent_id,
+    normalize_acp_device_field, normalize_agent_nickname, normalize_device_id,
+    normalize_workspace_dir, resolve_acp_host_device, resolve_hands_device, AgentConfig,
+    AgentStore, TriggerMode, AUDIT_OFFICER_ID, BUILD_OFFICER_ID, GATE_OFFICER_ID,
+    GOVERNANCE_AGENT_IDS, HUB_AGENT_ID, LOCAL_ACP_DEVICE_SENTINEL,
 };
 pub use archive::{
     ArchiveStore, ArchivedSessionSummary, FailedTrajectorySample, FrictionEventRow, HistoryRow,
@@ -30,8 +29,8 @@ pub use archive::{
 };
 pub use board::{
     is_ephemeral_board_session_id, AttentionItem, AttentionMutation, BoardDag, BoardStore,
-    CreateDagNodeSpec, CreateDagRequest, DagNode, DagNodeMutation, DagNodeStatus, DagStatus,
-    WindowAttention,
+    CreateDagNodeSpec, CreateDagRequest, DagNode, DagNodeExecMode, DagNodeMutation,
+    DagNodePlanMeta, DagNodeStatus, DagStatus, SessionPlanPhase, SessionPlanState, WindowAttention,
 };
 pub use collab::{CollabStore, DirectLink, DirectLinkStatus};
 pub use credential::{
@@ -54,14 +53,13 @@ pub use schedule::{
     ScheduleKind, ScheduleStatus, ScheduleStore, ScheduleTarget,
 };
 pub use session::{
-    derive_session_title_from_text, evolve_session_id, hub_mind_role_goal, hub_mind_short_label,
+    derive_session_title_from_text, hub_mind_role_goal, hub_mind_short_label,
     is_hub_introspection_session_id, is_hub_mind_session_id, is_internal_background_session_id,
-    is_triad_session_id, parse_evolve_target_id, triad_role_goal, HotSession, HubBrainRole,
-    HubForkRole, SessionEngine, SessionEntry, SessionKind, SessionStatus, SessionStore,
-    SessionSummary, BRAIN_OPS_SESSION_ID, BUILDER_SESSION_ID, COACH_SESSION_ID,
-    EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
-    RETIRED_HUB_MIND_SESSION_IDS, REVIEW_SESSION_ID, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS,
-    SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS,
+    is_triad_session_id, HotSession, HubBrainRole, HubForkRole, SessionEngine, SessionEntry,
+    SessionKind, SessionStatus, SessionStore, SessionSummary, BRAIN_OPS_SESSION_ID,
+    BUILDER_SESSION_ID, COACH_SESSION_ID, EVOLVE_SESSION_PREFIX, GUARDIAN_SESSION_ID,
+    HUB_MIND_SESSION_IDS, MAIN_SESSION_ID, RETIRED_HUB_MIND_SESSION_IDS, REVIEW_SESSION_ID,
+    SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS, SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS,
 };
 pub use shared_memory::{
     BranchFactInput, BranchMergeMode, BranchMergeRecord, BranchMergeStatus, NewBranchMerge,

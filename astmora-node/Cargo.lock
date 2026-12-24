@@ -312,11 +312,13 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -360,9 +362,11 @@ dependencies = [
  "astmora-mesh",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
  "futures",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "iroh-relay",
@@ -374,6 +378,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "tower",
  "tracing",

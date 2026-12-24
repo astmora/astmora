@@ -17,6 +17,7 @@ import {
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
+import { AppErrorBoundary } from '@/components/error-boundary'
 import { fetchPlugins } from '@/components/plugins/api'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
@@ -336,38 +337,52 @@ export function EmbeddedAppScreen() {
 
   if (activeItem.source === 'plugin' && activeItem.uiKind === 'native') {
     return (
-      <PluginNativeModulePane
-        pluginId={activeItem.sourceId}
-        title={activeItem.title}
-        version={activePluginRecord?.manifest.version ?? '1.0.0'}
-        uiModule={activeItem.uiModule}
-        appChrome={activeItem.appChrome}
-        hidden={!isRouteActive}
-        leadingChrome={
-          <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
-        }
-        appIcon={
-          <AppTileIcon
-            size="sm"
-            item={{
-              title: activeItem.title,
-              kind: 'web',
-              target: '',
-              lan_url: '',
-              icon_kind: activeItem.iconKind,
-              icon_value: activeItem.iconValue,
-              accent_color: activeItem.accentColor,
-            }}
-          />
-        }
+      <AppErrorBoundary
+        scope="plugin"
+        label={activeItem.title}
+        resetKeys={[activeItem.entryKey, activeItem.uiModule]}
         onOpenSettings={() => handleOpenSettings(activeItem)}
-      />
+        onGoHome={() => void navigate({ to: '/home' })}
+      >
+        <PluginNativeModulePane
+          pluginId={activeItem.sourceId}
+          title={activeItem.title}
+          version={activePluginRecord?.manifest.version ?? '1.0.0'}
+          uiModule={activeItem.uiModule}
+          appChrome={activeItem.appChrome}
+          hidden={!isRouteActive}
+          leadingChrome={
+            <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
+          }
+          appIcon={
+            <AppTileIcon
+              size="sm"
+              item={{
+                title: activeItem.title,
+                kind: 'web',
+                target: '',
+                lan_url: '',
+                icon_kind: activeItem.iconKind,
+                icon_value: activeItem.iconValue,
+                accent_color: activeItem.accentColor,
+              }}
+            />
+          }
+          onOpenSettings={() => handleOpenSettings(activeItem)}
+        />
+      </AppErrorBoundary>
     )
   }
 
   if (activeItem.source === 'plugin' && activeItem.uiKind === 'html') {
     return (
-      <>
+      <AppErrorBoundary
+        scope="plugin"
+        label={activeItem.title}
+        resetKeys={[activeItem.entryKey]}
+        onOpenSettings={() => handleOpenSettings(activeItem)}
+        onGoHome={() => void navigate({ to: '/home' })}
+      >
         <PluginHtmlSandboxPane
           pluginId={activeItem.sourceId}
           title={activeItem.title}
@@ -401,7 +416,7 @@ export function EmbeddedAppScreen() {
           onClose={() => setEditingPluginModalOpen(false)}
           onSaved={() => setEditingPluginModalOpen(false)}
         />
-      </>
+      </AppErrorBoundary>
     )
   }
 
@@ -412,31 +427,39 @@ export function EmbeddedAppScreen() {
     activeItem.openMode === 'embed'
   ) {
     return (
-      <PluginAppFramePane
-        pluginId={activeItem.sourceId}
-        title={activeItem.title}
-        url={activeItem.url}
-        appChrome={activeItem.appChrome}
-        hidden={!isRouteActive}
-        leadingChrome={
-          <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
-        }
-        appIcon={
-          <AppTileIcon
-            size="sm"
-            item={{
-              title: activeItem.title,
-              kind: 'web',
-              target: '',
-              lan_url: '',
-              icon_kind: activeItem.iconKind,
-              icon_value: activeItem.iconValue,
-              accent_color: activeItem.accentColor,
-            }}
-          />
-        }
+      <AppErrorBoundary
+        scope="plugin"
+        label={activeItem.title}
+        resetKeys={[activeItem.entryKey, activeItem.url]}
         onOpenSettings={() => handleOpenSettings(activeItem)}
-      />
+        onGoHome={() => void navigate({ to: '/home' })}
+      >
+        <PluginAppFramePane
+          pluginId={activeItem.sourceId}
+          title={activeItem.title}
+          url={activeItem.url}
+          appChrome={activeItem.appChrome}
+          hidden={!isRouteActive}
+          leadingChrome={
+            <SidebarTrigger className="size-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
+          }
+          appIcon={
+            <AppTileIcon
+              size="sm"
+              item={{
+                title: activeItem.title,
+                kind: 'web',
+                target: '',
+                lan_url: '',
+                icon_kind: activeItem.iconKind,
+                icon_value: activeItem.iconValue,
+                accent_color: activeItem.accentColor,
+              }}
+            />
+          }
+          onOpenSettings={() => handleOpenSettings(activeItem)}
+        />
+      </AppErrorBoundary>
     )
   }
 

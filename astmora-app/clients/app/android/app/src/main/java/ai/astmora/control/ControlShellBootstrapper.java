@@ -188,7 +188,7 @@ public final class ControlShellBootstrapper {
                 }
 
                 long now = System.currentTimeMillis();
-                boolean rootAllowedNow = rootAvail
+                boolean rootAllowedNow = (rootAvail || allowInteractivePrompt)
                         && (allowInteractivePrompt || (now - lastRootDeniedMs) >= ROOT_DENIED_COOLDOWN_MS);
                 if (rootAllowedNow) {
                     String err = launchViaRoot(pkg, apkPath);
@@ -203,12 +203,12 @@ public final class ControlShellBootstrapper {
                                 .put("root_detected", true)
                                 .put("message", "已通过 Root 自动降权 UID 2000 启动 Astmora 特权引擎");
                     }
-                    if (err != null) {
+                    if (err != null && rootAvail) {
                         if (err.contains("拒绝") || err.contains("denied") || err.contains("exit=")) {
                             lastRootDeniedMs = System.currentTimeMillis();
                         }
                         attemptErr = attemptErr.isEmpty() ? ("Root: " + err) : (attemptErr + "；Root: " + err);
-                    } else {
+                    } else if (rootAvail) {
                         attemptErr = attemptErr.isEmpty() ? "Root 启动超时" : (attemptErr + "；Root 启动超时");
                     }
                 }
@@ -342,7 +342,10 @@ public final class ControlShellBootstrapper {
 
     private static String launchViaRoot(String pkg, String apkPath) {
         String suBin = findSuBinary();
-        if (suBin == null) return "未找到 su";
+        if (suBin == null) {
+            // KernelSU / SukiSU hooks execve("su") directly in kernel even when stat() hides the file.
+            suBin = "su";
+        }
         Process proc = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(suBin);
@@ -374,11 +377,13 @@ public final class ControlShellBootstrapper {
 
     private static String findSuBinary() {
         String[] candidates = {
+            "/debug_ramdisk/su",
+            "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
+            "/data/adb/magisk/su",
             "/system/bin/su",
             "/system/xbin/su",
             "/sbin/su",
-            "/data/adb/ap/bin/su",
-            "/data/adb/ksu/bin/su",
             "/vendor/bin/su",
             "/su/bin/su"
         };
@@ -388,6 +393,17 @@ public final class ControlShellBootstrapper {
                 if (f.exists() && f.canExecute()) return path;
             } catch (Throwable ignored) {
             }
+        }
+        try {
+            String envPath = System.getenv("PATH");
+            if (envPath != null && !envPath.isEmpty()) {
+                for (String dir : envPath.split(":")) {
+                    if (dir == null || dir.trim().isEmpty()) continue;
+                    File f = new File(dir.trim(), "su");
+                    if (f.exists() && f.canExecute()) return f.getAbsolutePath();
+                }
+            }
+        } catch (Throwable ignored) {
         }
         return null;
     }

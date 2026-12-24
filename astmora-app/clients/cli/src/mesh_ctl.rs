@@ -18,23 +18,41 @@ use serde_json::{json, Value};
 use crate::cli::{MeshAction, MeshGrantsAction, MeshPairAction, MeshTunnelAction};
 
 pub fn is_loopback_base(base: &str) -> bool {
-    let stripped = base
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| base.trim().strip_prefix("https://"))
-        .unwrap_or(base.trim());
-    let host_part = stripped.split('/').next().unwrap_or("");
-    let host_only = if host_part.starts_with('[') {
-        host_part
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
     } else {
-        host_part.split(':').next().unwrap_or(host_part)
+        format!("http://{trimmed}")
     };
-    let lower = host_only.to_ascii_lowercase();
-    lower == "localhost" || lower == "::1" || lower.starts_with("127.")
+    let Ok(parsed) = reqwest::Url::parse(&with_scheme) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 pub async fn ensure_local_mesh_daemon(home: &Path, base: &str) -> Result<(), String> {
@@ -50,6 +68,7 @@ pub async fn ensure_local_mesh_daemon(home: &Path, base: &str) -> Result<(), Str
 
 pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
@@ -182,8 +201,9 @@ async fn resolve_mesh_node_id(base: &str, target: &str) -> Result<String, String
 pub async fn ping_mesh_node(base: &str, node_id: &str) -> Result<PingReport, String> {
     let clean = base.trim().trim_end_matches('/');
     let client = http_client(15)?;
+    let encoded_id = encode_path_segment(node_id.trim());
     send_json(
-        client.post(format!("{clean}/api/mesh/ping/{}", node_id.trim())),
+        client.post(format!("{clean}/api/mesh/ping/{encoded_id}")),
         clean,
         "Mesh Ping",
     )
@@ -206,8 +226,9 @@ pub async fn open_mesh_tunnel(base: &str, node_id: &str) -> Result<MeshTunnelRes
 pub async fn close_mesh_tunnel(base: &str, node_id: &str) -> Result<Value, String> {
     let clean = base.trim().trim_end_matches('/');
     let client = http_client(10)?;
+    let encoded_id = encode_path_segment(node_id.trim());
     send_json(
-        client.delete(format!("{clean}/api/mesh/tunnels/{}", node_id.trim())),
+        client.delete(format!("{clean}/api/mesh/tunnels/{encoded_id}")),
         clean,
         "关闭 Mesh 隧道",
     )
@@ -227,6 +248,44 @@ pub async fn redeem_mesh_pair(base: &str, code_or_uri: &str) -> Result<PeerGrant
     .await
 }
 
+#[cfg(unix)]
+struct TerminalEchoGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl TerminalEchoGuard {
+    fn disable_echo() -> Self {
+        use std::os::fd::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return Self {
+                fd,
+                orig,
+                active: false,
+            };
+        }
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        let active = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } == 0;
+        Self { fd, orig, active }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+}
+
 fn resolve_password(explicit: Option<String>) -> Result<String, String> {
     if let Some(pw) = explicit.filter(|s| !s.is_empty()) {
         return Ok(pw);
@@ -239,10 +298,14 @@ fn resolve_password(explicit: Option<String>) -> Result<String, String> {
     if std::io::stdin().is_terminal() {
         print!("Hub 密码: ");
         let _ = std::io::stdout().flush();
+        #[cfg(unix)]
+        let echo_guard = TerminalEchoGuard::disable_echo();
         let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| format!("读取密码输入失败：{e}"))?;
+        let read_res = std::io::stdin().read_line(&mut line);
+        #[cfg(unix)]
+        drop(echo_guard);
+        println!();
+        read_res.map_err(|e| format!("读取密码输入失败：{e}"))?;
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if !trimmed.is_empty() {
             return Ok(trimmed);
@@ -253,13 +316,12 @@ fn resolve_password(explicit: Option<String>) -> Result<String, String> {
 
 fn print_status(status: &MeshStatusView) {
     let identity_label = match status.auth_mode.as_str() {
-        "anonymous" => "免账号设备密钥（零账号）".to_owned(),
         "account" => status
             .account_handle
             .as_deref()
             .map(|h| format!("账号 {h}"))
             .unwrap_or_else(|| "Hub 账号".to_owned()),
-        _ => "未连接（运行 `astmora mesh up` 一键免账号入网）".to_owned(),
+        _ => "未登录（单机模式；运行 `astmora mesh login <账号>` 开启组网）".to_owned(),
     };
     println!(
         "Astmora Mesh 状态\n  节点 ID:  {}\n  设备名:   {}\n  状态:     {}\n  Hub 地址: {}\n  身份模式: {}\n  Relay:    {}",
@@ -270,6 +332,40 @@ fn print_status(status: &MeshStatusView) {
         identity_label,
         status.relay_url.as_deref().unwrap_or("-"),
     );
+    if let Some(ip) = status.mesh_ip.as_deref().filter(|s| !s.is_empty()) {
+        println!("  组网 IP:  {ip}");
+    }
+    if status.tun.running {
+        let tun_ip = status
+            .tun
+            .mesh_ip
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| status.mesh_ip.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or(&status.tun.cidr);
+        let addr_label = if tun_ip.contains('/') {
+            tun_ip.to_owned()
+        } else {
+            format!("{tun_ip}/24")
+        };
+        println!(
+            "  虚拟网卡: 运行中 ({} · {} · {} 台同组路由)",
+            status.tun.interface_name, addr_label, status.tun.peer_count
+        );
+    } else if status.tun.enabled {
+        let err_suffix = status
+            .tun
+            .last_error
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|e| format!("（{e}）"))
+            .unwrap_or_default();
+        println!("  虚拟网卡: 已启用但未运行{err_suffix}");
+    } else if let Some(err) = status.tun.last_error.as_deref().filter(|s| !s.is_empty()) {
+        println!("  虚拟网卡: 未开启（上次提示：{err}）");
+    } else {
+        println!("  虚拟网卡: 未开启");
+    }
     if let Some(err) = status.last_error.as_deref().filter(|s| !s.is_empty()) {
         println!("  最近错误: {err}");
     }
@@ -282,40 +378,13 @@ fn print_status(status: &MeshStatusView) {
 }
 
 async fn run_anonymous_connect(
-    clean_base: &str,
-    hub_url: Option<String>,
-    device_name: Option<String>,
-    access_key: Option<String>,
-    json_out: bool,
+    _clean_base: &str,
+    _hub_url: Option<String>,
+    _device_name: Option<String>,
+    _access_key: Option<String>,
+    _json_out: bool,
 ) -> Result<(), String> {
-    let resolved_key = access_key.or_else(|| {
-        std::env::var("ASTMORA_HUB_ACCESS_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    });
-    let client = http_client(15)?;
-    let status: MeshStatusView = send_json(
-        client
-            .post(format!("{clean_base}/api/mesh/hub/connect"))
-            .json(&json!({
-                "hub_url": hub_url,
-                "device_name": device_name,
-                "access_key": resolved_key,
-            })),
-        clean_base,
-        "免账号接入 Astmora Hub",
-    )
-    .await?;
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into())
-        );
-    } else {
-        print_status(&status);
-    }
-    Ok(())
+    Err("已关闭免账号匿名组网模式，单机使用无需登录；如需组网请运行 `astmora mesh login <账号>` 或 `astmora mesh register <账号>`".into())
 }
 
 async fn run_hub_auth(
@@ -437,8 +506,14 @@ pub async fn run_mesh(home: &Path, base: &str, action: MeshAction) -> Result<(),
                     (false, true) => n.os.clone(),
                     _ => "-".to_owned(),
                 };
+                let ip_seg = n
+                    .mesh_ip
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|ip| format!("  ip={ip}"))
+                    .unwrap_or_default();
                 println!(
-                    "  {marker}  {}  [{}] ({})  {}  last_seen={}",
+                    "  {marker}  {}  [{}] ({}){ip_seg}  {}  last_seen={}",
                     n.name,
                     relation,
                     short_node_id(&n.node_id),
@@ -586,8 +661,9 @@ pub async fn run_mesh(home: &Path, base: &str, action: MeshAction) -> Result<(),
         }
         MeshAction::Grants(MeshGrantsAction::Revoke(grant_id)) => {
             let client = http_client(10)?;
+            let encoded_grant = encode_path_segment(grant_id.trim());
             let res: Value = send_json(
-                client.delete(format!("{clean}/api/mesh/grants/{}", grant_id.trim())),
+                client.delete(format!("{clean}/api/mesh/grants/{encoded_grant}")),
                 clean,
                 "吊销 Mesh 授权",
             )
@@ -634,5 +710,33 @@ pub async fn run_mesh(home: &Path, base: &str, action: MeshAction) -> Result<(),
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_loopback_base_validates_host_strictly() {
+        assert!(is_loopback_base("http://127.0.0.1:8000"));
+        assert!(is_loopback_base("https://127.0.1.1:8000/api"));
+        assert!(is_loopback_base("http://localhost:8000"));
+        assert!(is_loopback_base("http://[::1]:8000"));
+        assert!(is_loopback_base("127.0.0.1:8000"));
+
+        assert!(!is_loopback_base("http://127.evil.com"));
+        assert!(!is_loopback_base("http://127.0.0.1.evil.com:8000"));
+        assert!(!is_loopback_base("http://localhost.evil.com:8000"));
+        assert!(!is_loopback_base("http://127.0.0.1@evil.com:8000"));
+        assert!(!is_loopback_base("http://192.168.1.10:8000"));
+        assert!(!is_loopback_base(""));
+    }
+
+    #[test]
+    fn encode_path_segment_escapes_reserved_chars() {
+        assert_eq!(encode_path_segment("abc-123_XYZ.0~"), "abc-123_XYZ.0~");
+        assert_eq!(encode_path_segment("../admin?x=1#y"), "..%2Fadmin%3Fx%3D1%23y");
+        assert_eq!(encode_path_segment("id with space"), "id%20with%20space");
     }
 }

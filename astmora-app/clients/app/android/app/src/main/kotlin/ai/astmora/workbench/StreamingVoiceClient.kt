@@ -194,18 +194,32 @@ class StreamingVoiceSession private constructor(
 
     private fun begin() {
         ServerEndpointStore.init(appContext)
-        candidateList = ServerEndpointStore.candidateEndpoints(appContext).ifEmpty {
-            listOf(
-                ServerEndpoint(
-                    id = "fallback",
-                    label = "default",
-                    baseUrl = ServerEndpointStore.activeBaseUrl(appContext),
-                    kind = ServerNetworkKind.Lan,
-                    enabled = true,
-                ),
-            )
-        }
+        candidateList = ServerEndpointStore.candidateEndpoints(appContext)
+            .filter { it.baseUrl.isNotBlank() }
+            .ifEmpty {
+                val active = ServerEndpointStore.activeBaseUrl(appContext).trim()
+                if (active.isNotBlank()) {
+                    listOf(
+                        ServerEndpoint(
+                            id = "fallback",
+                            label = "default",
+                            baseUrl = active,
+                            kind = ServerNetworkKind.Lan,
+                            enabled = true,
+                        ),
+                    )
+                } else {
+                    emptyList()
+                }
+            }
         candidateIdx = 0
+
+        if (candidateList.isEmpty()) {
+            if (terminated.compareAndSet(false, true)) {
+                postMain { listener.onUnavailable("尚未连接 Astmora 主机") }
+            }
+            return
+        }
 
         ioPool.execute {
             val rec = createAndStartAudioRecord()

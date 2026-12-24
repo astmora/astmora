@@ -5,16 +5,7 @@ impl Runtime {
         self.extensions.set_remote_acp_executor(executor);
     }
 
-    /// Install or clear a pluggable external MemoryProvider (e.g. `astmora-mind` or 3rd-party).
-    pub fn set_memory_provider(&self, provider: Option<Arc<dyn MemoryProvider>>) {
-        self.extensions.set_memory_provider(provider);
-    }
-
-    pub fn memory_provider(&self) -> Option<Arc<dyn MemoryProvider>> {
-        self.extensions.memory_provider()
-    }
-
-    /// Install or clear a pluggable external KnowledgeProvider (e.g. `astmora-mind` KB or 3rd-party).
+    /// Install or clear a pluggable external KnowledgeProvider (e.g. `astmora-library` KB or 3rd-party).
     pub fn set_knowledge_provider(&self, provider: Option<Arc<dyn KnowledgeProvider>>) {
         self.extensions.set_knowledge_provider(provider);
     }
@@ -503,10 +494,6 @@ impl Runtime {
             permission_mode: bp.permission_mode.clone(),
             is_hub: false,
             model: bp.model.clone(),
-            review_enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: bp.reasoning_effort.clone(),
             engine: bp.default_engine.clone(),
             device_id: None,

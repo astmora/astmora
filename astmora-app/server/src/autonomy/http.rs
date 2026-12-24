@@ -17,8 +17,9 @@ use crate::plugins::PluginRegistry;
 
 use super::{
     companion::{self, CompanionMoment},
-    evolution,
+    evolution::{self, DirectGeneCommitInput},
     jobs::{EnqueueJobInput, JobFilter, JobLane, JobStatus},
+    proposals::SubmitProposalInput,
     pump::AutonomyKernel,
     schema::verify_hmac_sha256_hex,
 };
@@ -88,11 +89,23 @@ pub async fn get_autonomy_overview(Extension(kernel): Extension<AutonomyKernel>)
     let fitness = kernel.daily_fitness().ok();
     let recent_runs = evolution::list_evolution_runs(kernel.db(), 10).unwrap_or_default();
     let active_genes = kernel.fitness().list_genes(Some("active"), 20).unwrap_or_default();
+    let pending_proposals = kernel
+        .proposals()
+        .list(Some("pending"), 20)
+        .unwrap_or_default();
+    let recently_executed_proposals = kernel
+        .proposals()
+        .list_unverified_executed(10)
+        .unwrap_or_default();
+    let patrol = kernel.patrol_stats();
     Json(json!({
         "sensor": sensor,
         "today_fitness": fitness,
         "recent_evolution_runs": recent_runs,
         "active_genes": active_genes,
+        "pending_proposals": pending_proposals,
+        "recently_executed_proposals": recently_executed_proposals,
+        "patrol": patrol,
     }))
     .into_response()
 }
@@ -189,6 +202,188 @@ pub async fn trigger_evolution_run(
     match kernel.run_evolution_cycle(&reason).await {
         Ok(run) => Json(json!({ "run": run })).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
+    }
+}
+
+pub async fn get_evolution_opportunities(Extension(kernel): Extension<AutonomyKernel>) -> Response {
+    match evolution::scan_proactive_opportunities(
+        kernel.db(),
+        kernel.jobs(),
+        kernel.fitness(),
+        kernel.proposals(),
+    ) {
+        Ok(digest) => Json(json!(digest)).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct InspectTraceQuery {
+    #[serde(default, alias = "target_agent_id")]
+    pub agent_id: String,
+    #[serde(default, alias = "window_id")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn get_evolution_trace(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Query(q): Query<InspectTraceQuery>,
+) -> Response {
+    match evolution::inspect_session_trace(
+        kernel.db(),
+        &q.agent_id,
+        q.session_id.as_deref(),
+        q.limit.unwrap_or(24),
+    ) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn apply_evolution_gene(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Json(input): Json<DirectGeneCommitInput>,
+) -> Response {
+    match evolution::commit_direct_gene_from_backbrain(
+        kernel.db(),
+        kernel.jobs(),
+        kernel.fitness(),
+        kernel.runtime(),
+        kernel.experiences(),
+        input,
+    )
+    .await
+    {
+        Ok(run) => Json(json!({ "ok": true, "run": run })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct TriggerPatrolBody {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+pub async fn trigger_backbrain_patrol(
+    Extension(kernel): Extension<AutonomyKernel>,
+    body: Option<Json<TriggerPatrolBody>>,
+) -> Response {
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let reason = b
+        .reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "manual_backbrain_patrol".to_owned());
+    let force = b.force.unwrap_or(true);
+    match kernel.trigger_backbrain_patrol(&reason, force).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ProposalsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn list_evolution_proposals(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Query(q): Query<ProposalsQuery>,
+) -> Response {
+    match kernel
+        .proposals()
+        .list(q.status.as_deref(), q.limit.unwrap_or(30))
+    {
+        Ok(proposals) => Json(json!({ "proposals": proposals })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn submit_evolution_proposal(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Json(input): Json<SubmitProposalInput>,
+) -> Response {
+    match kernel.submit_proposal(input) {
+        Ok((proposal, deduped)) => (
+            if deduped {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            Json(json!({ "ok": true, "deduped": deduped, "proposal": proposal })),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ProposalDecisionBody {
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub defer: bool,
+}
+
+pub async fn approve_evolution_proposal(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Path(id): Path<String>,
+    body: Option<Json<ProposalDecisionBody>>,
+) -> Response {
+    let note = body.and_then(|Json(b)| b.note);
+    match kernel.approve_proposal(&id, note.as_deref()) {
+        Ok((proposal, job)) => Json(json!({
+            "ok": true,
+            "proposal": proposal,
+            "job": job,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ProposalVerifyBody {
+    #[serde(default = "default_true")]
+    pub verified: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+pub async fn verify_evolution_proposal(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Path(id): Path<String>,
+    body: Option<Json<ProposalVerifyBody>>,
+) -> Response {
+    let b = body.map(|Json(v)| v).unwrap_or(ProposalVerifyBody {
+        verified: true,
+        note: None,
+    });
+    match kernel.proposals().verify(&id, b.verified, b.note.as_deref()) {
+        Ok(proposal) => Json(json!({ "ok": true, "proposal": proposal })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn dismiss_evolution_proposal(
+    Extension(kernel): Extension<AutonomyKernel>,
+    Path(id): Path<String>,
+    body: Option<Json<ProposalDecisionBody>>,
+) -> Response {
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    match kernel
+        .proposals()
+        .dismiss(&id, b.defer, b.note.as_deref())
+    {
+        Ok(proposal) => Json(json!({ "ok": true, "proposal": proposal })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -376,7 +571,7 @@ pub async fn cancel_queue_job(
 /// External plugin inbound event protocol (`POST /api/plugins/external/{plugin_id}/events`).
 /// Supports HMAC-SHA256 verification via `X-Astmora-Signature-256: sha256=<hex>` when a shared
 /// secret is configured, and either enqueues directly into an agent's queue or routes to
-/// `brain-dispatch` for intelligent decomposition.
+/// `brain-ops` for intelligent decomposition.
 pub async fn ingest_external_plugin_event(
     Extension(kernel): Extension<AutonomyKernel>,
     Extension(plugins): Extension<PluginRegistry>,
@@ -433,7 +628,8 @@ pub async fn ingest_external_plugin_event(
     let dispatch_mode = payload
         .get("dispatch_mode")
         .and_then(Value::as_str)
-        .unwrap_or("direct");
+        .map(str::trim)
+        .unwrap_or("");
 
     let agent_id = payload
         .get("agent_id")
@@ -445,6 +641,27 @@ pub async fn ingest_external_plugin_event(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // Pure UI/state change notifications (e.g. `plugin.data_changed`, `plugin.status_changed`,
+    // `ui.*`, or explicit `dispatch_mode: broadcast|notify|none`) are broadcast over the plugin
+    // WebSocket event bus ONLY — never wake `brain-ops` LLM or enqueue background jobs unless
+    // the caller explicitly requested `dispatch_mode: "tactical"` or provided `(agent_id, prompt)`.
+    let is_broadcast_only = matches!(dispatch_mode, "broadcast" | "notify" | "none")
+        || (dispatch_mode != "tactical"
+            && (agent_id.is_none() || prompt.is_none())
+            && (event_type.starts_with("plugin.") || event_type.starts_with("ui.")));
+    if is_broadcast_only {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "accepted": true,
+                "mode": "broadcast",
+                "plugin_id": plugin_id,
+                "event_type": event_type,
+            })),
+        )
+            .into_response();
+    }
 
     if dispatch_mode == "tactical" || agent_id.is_none() || prompt.is_none() {
         let k = kernel.clone();

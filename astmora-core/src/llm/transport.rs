@@ -73,6 +73,9 @@ pub fn transport_retryable(error: &reqwest::Error) -> bool {
 /// A successful TCP connect is immediately closed again — it proves L3/L4
 /// reachability only, and is far cheaper than an HTTP round-trip.
 pub async fn probe_gateway_reachable(url: &str) -> Result<(), LlmError> {
+    if should_skip_direct_probe_for_proxy(url) {
+        return Ok(());
+    }
     let addr = probe_target(url)?;
     let addr_for_log = addr.clone();
     // `tokio::time::timeout` yields `Result<io::Result<TcpStream>, Elapsed>`; flatten explicitly
@@ -98,6 +101,9 @@ pub async fn probe_gateway_reachable(url: &str) -> Result<(), LlmError> {
 /// an async context (hub health sensors on the autonomy loop). Same 2s budget,
 /// same `LlmError::Unreachable` classification.
 pub fn probe_gateway_reachable_sync(url: &str) -> Result<(), LlmError> {
+    if should_skip_direct_probe_for_proxy(url) {
+        return Ok(());
+    }
     let addr = probe_target(url)?;
     let addr_for_log = addr.clone();
     // std TcpStream::connect_timeout requires a SocketAddr; resolve first.
@@ -124,6 +130,26 @@ pub fn probe_gateway_reachable_sync(url: &str) -> Result<(), LlmError> {
             "connect probe failed for {addr_for_log}: {io_err}"
         ))),
     }
+}
+
+fn should_skip_direct_probe_for_proxy(url: &str) -> bool {
+    // Public `https://` domain endpoints (e.g. `https://api.openai.com/v1`) may be routed through
+    // an OS system proxy (Windows Internet Settings / macOS SystemConfiguration), PAC, Clash/VPN,
+    // or high-latency internet hops where a 2s direct raw TCP pre-probe bypassing the HTTP client
+    // proxy causes false `Unreachable` failures. Keep the fast raw TCP pre-probe strictly for
+    // plain `http://`, loopback, and direct LAN/IP-literal gateways (e.g. `192.168.x.x:8317`).
+    if !url.trim_start().to_ascii_lowercase().starts_with("https://") {
+        return false;
+    }
+    let Ok(addr) = probe_target(url) else {
+        return false;
+    };
+    let host = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(&addr)
+        .trim_matches(|c| c == '[' || c == ']');
+    !matches!(host, "127.0.0.1" | "localhost" | "::1") && host.parse::<std::net::IpAddr>().is_err()
 }
 
 fn probe_target(url: &str) -> Result<String, LlmError> {
@@ -167,6 +193,7 @@ pub fn is_non_retryable_quota_exhausted(body: &str) -> bool {
         || lower.contains("请升级")
         || lower.contains("购买积分")
         || lower.contains("insufficient_quota")
+        || lower.contains("subscription_sharing_usage_limit_exceeded")
         || lower.contains("insufficient balance")
         || lower.contains("out of credits")
         || lower.contains("billing_not_active")

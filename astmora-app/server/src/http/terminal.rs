@@ -19,11 +19,11 @@
 //! its session scope is `(agent_id, hub_session_id)`, not the workbench term
 //! tab ids this pane uses.
 //!
-//! Web access policy: unlike the mesh/pair/compute control routes, the terminal
-//! is a first-class workbench surface exposed to the same local web port. It is
-//! NOT added to `is_forbidden_web_control_route`, so the standard web-access
-//! token/session auth chain decides reachability and remote callers get the
-//! ordinary 403/401 JSON body — no silent failures.
+//! Web access & Mesh isolation policy: an interactive shell PTY grants arbitrary
+//! local code execution, so `/api/terminal/*` is blocked at the Web Access
+//! gateway (`is_forbidden_web_control_route` + `ForwardedWebAccessRequest`) and
+//! restricted to direct local callers plus same-account / same-Mesh-group peers
+//! (cross-account `PeerGrant` guests are rejected with 403 Forbidden).
 
 use std::{
     collections::HashMap,
@@ -37,7 +37,11 @@ use std::{
 };
 
 use axum::{
-    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        FromRequestParts, Path, Query, Request, State,
+    },
+    http::{Extensions, StatusCode},
     response::Response,
 };
 use futures::{SinkExt, StreamExt};
@@ -341,6 +345,69 @@ mod unix_pty {
     }
 }
 
+#[cfg(not(unix))]
+mod unix_pty {
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{
+            atomic::{AtomicBool, AtomicU64},
+            Arc, Mutex,
+        },
+    };
+
+    use tokio::sync::Notify;
+
+    pub struct SpawnedPty {
+        pub child: Mutex<tokio::process::Child>,
+        pub pid: u32,
+        pub buffer: Arc<Mutex<VecDeque<u8>>>,
+        pub eof: Arc<AtomicBool>,
+        pub notify: Arc<Notify>,
+        pub data_seq: Arc<AtomicU64>,
+    }
+
+    impl SpawnedPty {
+        pub fn write_input(&self, _data: &[u8]) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "interactive PTY terminal is not supported on Windows",
+            ))
+        }
+
+        pub fn set_winsize(&self, _cols: u16, _rows: u16) {}
+
+        pub fn signal_group(&self, _sig: i32) {
+            let _ = self
+                .child
+                .lock()
+                .expect("term child mutex poisoned")
+                .start_kill();
+        }
+
+        pub fn kill_group_once(&self) -> bool {
+            let _ = self
+                .child
+                .lock()
+                .expect("term child mutex poisoned")
+                .start_kill();
+            true
+        }
+    }
+
+    pub fn spawn_pty_process(
+        _command: Option<&str>,
+        _cwd: &std::path::Path,
+        _cols: u16,
+        _rows: u16,
+    ) -> io::Result<SpawnedPty> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interactive PTY terminal is only supported on Unix hosts",
+        ))
+    }
+}
+
 /// Server-wide terminal session store, keyed by `(agent, term)`.
 static TERM_SESSIONS: OnceLock<Mutex<HashMap<(String, String), Arc<TermSession>>>> =
     OnceLock::new();
@@ -453,7 +520,6 @@ fn spawn_session(
     cols: u16,
     rows: u16,
 ) -> Result<Arc<TermSession>, ApiError> {
-    #[cfg(unix)]
     let command = command.map(|raw| raw.trim()).filter(|s| !s.is_empty());
     let shell = command.unwrap_or("bash").to_owned();
     let spawned = unix_pty::spawn_pty_process(Some(&shell), &cwd, cols, rows).map_err(|err| {
@@ -566,12 +632,38 @@ pub struct TerminalSessionQuery {
     agent: Option<String>,
 }
 
+fn ensure_terminal_authorized(extensions: &Extensions) -> Result<(), ApiError> {
+    if extensions
+        .get::<crate::mesh::ForwardedWebAccessRequest>()
+        .is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Web Access 网关不允许访问本机交互式终端",
+        ));
+    }
+    if let Some(peer) = extensions.get::<crate::mesh::MeshPeerContext>() {
+        if !peer.is_same_account && !peer.is_same_mesh_group {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "仅允许本机或同账号/同 Mesh 分组设备访问交互式终端",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `GET /api/terminal/ws` — upgrade to the interactive terminal bridge.
 pub async fn terminal_ws(
     State(state): State<AppState>,
-    ws: WebSocketUpgrade,
     Query(q): Query<TerminalWsQuery>,
+    req: Request,
 ) -> Result<Response, ApiError> {
+    ensure_terminal_authorized(req.extensions())?;
+    let (mut parts, _) = req.into_parts();
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let term = sanitize_label(q.term.as_deref().unwrap_or("term-1"), "term-1");
     let title = q.title.as_deref().and_then(|t| {
@@ -751,7 +843,9 @@ pub async fn delete_terminal_session(
     State(_state): State<AppState>,
     Path(term): Path<String>,
     Query(q): Query<TerminalSessionQuery>,
+    req: Request,
 ) -> Result<axum::Json<Value>, ApiError> {
+    ensure_terminal_authorized(req.extensions())?;
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let removed = kill_session(&agent, &term);
     Ok(axum::Json(json!({ "ok": true, "closed": removed })))
@@ -774,7 +868,9 @@ pub struct TerminalSessionView {
 /// scrollback ring instead of respawning a shell.
 pub async fn list_sessions(
     Query(q): Query<TerminalSessionQuery>,
+    req: Request,
 ) -> Result<axum::Json<Value>, ApiError> {
+    ensure_terminal_authorized(req.extensions())?;
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let sessions: Vec<TerminalSessionView> = {
         let guard = term_sessions().lock().expect("term sessions mutex poisoned");
@@ -954,5 +1050,55 @@ mod tests {
     #[test]
     fn ws_port_env_guard_exists() {
         ws_port_env_guard();
+    }
+
+    #[test]
+    fn terminal_authorization_blocks_web_access_and_cross_account_grants() {
+        // Direct local request (no extensions) is allowed.
+        let local = Extensions::new();
+        assert!(ensure_terminal_authorized(&local).is_ok());
+
+        // Forwarded Web Access gateway request is blocked.
+        let mut forwarded = Extensions::new();
+        forwarded.insert(crate::mesh::ForwardedWebAccessRequest);
+        assert_eq!(
+            ensure_terminal_authorized(&forwarded).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Cross-account PeerGrant guest (even with compute/workbench scope) is blocked.
+        let mut guest = Extensions::new();
+        guest.insert(crate::mesh::MeshPeerContext {
+            remote_node_id: "guest-peer".to_owned(),
+            account_id: "other-acct".to_owned(),
+            is_same_account: false,
+            is_same_mesh_group: false,
+            scopes: vec!["compute".to_owned(), "workbench".to_owned()],
+        });
+        assert_eq!(
+            ensure_terminal_authorized(&guest).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Same-account and same-Mesh-group peers remain allowed.
+        let mut same_acct = Extensions::new();
+        same_acct.insert(crate::mesh::MeshPeerContext {
+            remote_node_id: "own-peer".to_owned(),
+            account_id: "my-acct".to_owned(),
+            is_same_account: true,
+            is_same_mesh_group: false,
+            scopes: vec![],
+        });
+        assert!(ensure_terminal_authorized(&same_acct).is_ok());
+
+        let mut same_group = Extensions::new();
+        same_group.insert(crate::mesh::MeshPeerContext {
+            remote_node_id: "group-peer".to_owned(),
+            account_id: "other-acct".to_owned(),
+            is_same_account: false,
+            is_same_mesh_group: true,
+            scopes: vec![],
+        });
+        assert!(ensure_terminal_authorized(&same_group).is_ok());
     }
 }

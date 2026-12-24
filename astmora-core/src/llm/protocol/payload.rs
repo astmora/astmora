@@ -229,7 +229,7 @@ pub fn build_responses_payload(
                 if !msg.responses_output.is_empty() {
                     let has_kept_reasoning = msg.responses_output.iter().any(|item| {
                         item.get("type").and_then(Value::as_str) == Some("reasoning")
-                            && should_replay_responses_reasoning(route.vendor, item)
+                            && should_replay_responses_reasoning(route, item)
                     });
                     if !has_kept_reasoning && route.vendor == Vendor::Kimi {
                         if let Some(ref text) = msg.reasoning_content {
@@ -239,21 +239,29 @@ pub fn build_responses_payload(
                         }
                     }
                     for item in &msg.responses_output {
-                        if item.get("type").and_then(Value::as_str) == Some("reasoning")
-                            && !should_replay_responses_reasoning(route.vendor, item)
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        if item_type == "reasoning"
+                            && !should_replay_responses_reasoning(route, item)
                         {
                             continue;
                         }
-                        input.push(item.clone());
-                        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                        let sanitized = sanitize_replayed_responses_item(route, item);
+                        let call_id = if item_type == "function_call" {
+                            sanitized
+                                .get("call_id")
+                                .or_else(|| item.get("call_id"))
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned()
+                        } else {
+                            String::new()
+                        };
+                        input.push(sanitized);
+                        if item_type != "function_call" {
                             continue;
                         }
-                        let call_id = item
-                            .get("call_id")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if let Some(result_index) = tool_results.get(call_id) {
+                        if let Some(result_index) = tool_results.get(call_id.as_str()) {
                             input.push(function_call_output(&rest_messages[*result_index]));
                             replayed_tool_messages.insert(*result_index);
                         }
@@ -672,15 +680,114 @@ fn reasoning_item(text: &str) -> Value {
     })
 }
 
-fn should_replay_responses_reasoning(vendor: Vendor, item: &Value) -> bool {
+fn is_openai_responses_model_leaf(model_lower: &str) -> bool {
+    model_lower.starts_with("gpt-")
+        || model_lower == "o1"
+        || model_lower.starts_with("o1-")
+        || model_lower == "o3"
+        || model_lower.starts_with("o3-")
+        || model_lower == "o4"
+        || model_lower.starts_with("o4-")
+        || model_lower.starts_with("codex")
+        || model_lower.starts_with("chatgpt")
+}
+
+fn is_strict_openai_responses_route(route: &ModelRoute) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(route.base_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let host = host.to_ascii_lowercase();
+            if host == "api.openai.com"
+                || host.ends_with(".openai.com")
+                || host == "chatgpt.com"
+                || host.ends_with(".chatgpt.com")
+            {
+                return true;
+            }
+        }
+    }
+    let upstream_lower = route.upstream_model.trim().to_ascii_lowercase();
+    let model_id_lower = route.model_id.trim().to_ascii_lowercase();
+    let upstream_leaf = upstream_lower
+        .rsplit(['/', '~', ':'])
+        .next()
+        .unwrap_or("");
+    let model_id_leaf = model_id_lower
+        .rsplit(['/', '~', ':'])
+        .next()
+        .unwrap_or("");
+
+    // Compute-share and router-proxied OpenAI routes (e.g.
+    // `share~<node>~openai~gpt-5.6-luna` or `openai/gpt-5.6-luna`) forward to OpenAI's
+    // strict `/v1/responses` validator even when `base_url` is a local proxy or the
+    // upstream/model identifier carries `~` / `:` routing prefixes.
+    let tagged_openai_proxy = upstream_lower.contains("~openai~")
+        || upstream_lower.contains("/openai/")
+        || model_id_lower.contains("~openai~")
+        || model_id_lower.contains("/openai/");
+    if tagged_openai_proxy
+        && (is_openai_responses_model_leaf(upstream_leaf)
+            || is_openai_responses_model_leaf(model_id_leaf))
+    {
+        return true;
+    }
+
+    if route.vendor != Vendor::OpenAi {
+        return false;
+    }
+    is_openai_responses_model_leaf(upstream_leaf) || is_openai_responses_model_leaf(model_id_leaf)
+}
+
+fn should_replay_responses_reasoning(route: &ModelRoute, item: &Value) -> bool {
     if item
         .get("encrypted_content")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
     {
+        if is_strict_openai_responses_route(route) {
+            // OpenAI's `/v1/responses` validator rejects reasoning items whose `id` does not
+            // begin with `"rs"` (e.g. `<32hex>_rs` emitted by third-party Responses gateways),
+            // and OpenAI cannot decrypt foreign `encrypted_content`.
+            return item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("rs"));
+        }
         return true;
     }
-    vendor == Vendor::Kimi
+    route.vendor == Vendor::Kimi
+}
+
+fn sanitize_replayed_responses_item(route: &ModelRoute, item: &Value) -> Value {
+    if !is_strict_openai_responses_route(route) {
+        return item.clone();
+    }
+    let mut cloned = item.clone();
+    let Some(obj) = cloned.as_object_mut() else {
+        return cloned;
+    };
+    match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+        "message" => {
+            // With `store: false`, `message.id` is optional and foreign IDs (e.g. `..._msg`)
+            // fail OpenAI's strict prefix check (`Expected an ID that begins with 'msg'`).
+            obj.remove("id");
+        }
+        "function_call" => {
+            // Preserve `call_id` for pairing with `function_call_output`, then strip `id` so
+            // foreign IDs (e.g. `..._fc`) never trigger `Expected an ID that begins with 'fc'`.
+            let missing_call_id = obj
+                .get("call_id")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if missing_call_id {
+                if let Some(id_val) = obj.get("id").cloned() {
+                    obj.insert("call_id".into(), id_val);
+                }
+            }
+            obj.remove("id");
+        }
+        _ => {}
+    }
+    cloned
 }
 
 #[cfg(test)]
@@ -1008,6 +1115,91 @@ mod tests {
     }
 
     #[test]
+    fn responses_sanitizes_foreign_gateway_item_ids_for_openai_routes() {
+        let mut assistant = LlmMessage::assistant("done");
+        assistant.responses_output = vec![
+            json!({
+                "id": "076375cef9d29f45b99a31efc6fb3ea7_rs",
+                "type": "reasoning",
+                "encrypted_content": "foreign_gateway_blob",
+                "summary": []
+            }),
+            json!({
+                "id": "076375cef9d29f45b99a31efc6fb3ea7_msg",
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "checking" }]
+            }),
+            json!({
+                "id": "076375cef9d29f45b99a31efc6fb3ea7_fc",
+                "type": "function_call",
+                "call_id": "call_foreign_1",
+                "name": "read",
+                "arguments": "{\"path\":\"lib.rs\"}"
+            }),
+        ];
+        let req = CompletionRequest {
+            model: "gpt-5.6-luna".into(),
+            messages: vec![
+                LlmMessage::user("hi"),
+                assistant,
+                LlmMessage::tool_result("call_foreign_1", "ok"),
+                LlmMessage::user("next"),
+            ],
+            ..Default::default()
+        };
+
+        // Strict OpenAI route drops foreign `<uuid>_rs` reasoning and strips `id` from
+        // `message` and `function_call` while keeping `call_id` paired with tool output.
+        let (_, openai_payload) = build_upstream_payload(
+            &route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-luna"),
+            &req,
+        );
+        let openai_input = openai_payload["input"].as_array().unwrap();
+        let openai_types: Vec<&str> = openai_input
+            .iter()
+            .filter_map(|i| i.get("type").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            openai_types,
+            vec![
+                "message",
+                "message",
+                "function_call",
+                "function_call_output",
+                "message",
+            ]
+        );
+        assert!(openai_input[1].get("id").is_none());
+        assert!(openai_input[2].get("id").is_none());
+        assert_eq!(openai_input[2]["call_id"], json!("call_foreign_1"));
+        assert_eq!(openai_input[3]["call_id"], json!("call_foreign_1"));
+
+        // Non-OpenAI proxy route serving a non-OpenAI model preserves its own encrypted reasoning.
+        let mut local_proxy_route =
+            route(Vendor::OpenAi, Protocol::OpenAiResponses, "gemini-2.5-pro");
+        local_proxy_route.base_url = "http://127.0.0.1:15721/v1".into();
+        let (_, proxy_payload) = build_upstream_payload(&local_proxy_route, &req);
+        let proxy_types: Vec<&str> = proxy_payload["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i.get("type").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            proxy_types,
+            vec![
+                "message",
+                "reasoning",
+                "message",
+                "function_call",
+                "function_call_output",
+                "message",
+            ]
+        );
+    }
+
+    #[test]
     fn responses_sets_prompt_cache_key_for_openai_and_glm_sessions() {
         let base_req = CompletionRequest {
             model: "glm-5.3".into(),
@@ -1155,5 +1347,70 @@ mod tests {
             json!("astmora:coder:fork-2222bbbb")
         );
         assert_ne!(payload_a["prompt_cache_key"], payload_b["prompt_cache_key"]);
+    }
+
+    #[test]
+    fn responses_sanitizes_foreign_ids_for_tilde_shared_openai_routes() {
+        let mut assistant = LlmMessage::assistant("checked");
+        assistant.responses_output = vec![
+            json!({
+                "type": "reasoning",
+                "id": "077bccc6e4db1cc2f7a9a0f16854db06_rs",
+                "encrypted_content": "foreign_encrypted_blob",
+                "summary": []
+            }),
+            json!({
+                "type": "message",
+                "id": "077bccc6e4db1cc2f7a9a0f16854db06_msg",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "checked" }]
+            }),
+            json!({
+                "type": "function_call",
+                "id": "077bccc6e4db1cc2f7a9a0f16854db06_fc",
+                "call_id": "call_shared_1",
+                "name": "read",
+                "arguments": "{}"
+            }),
+        ];
+        let req = CompletionRequest {
+            model: "share~c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18~openai~gpt-5.6-luna".into(),
+            messages: vec![
+                LlmMessage::user("start"),
+                assistant,
+                LlmMessage::tool_result("call_shared_1", "ok"),
+                LlmMessage::user("continue"),
+            ],
+            ..Default::default()
+        };
+
+        // Case 1: tilde-delimited upstream_model via local compute-share proxy (even with non-OpenAi vendor tag)
+        let mut tilde_upstream = route(
+            Vendor::Glm,
+            Protocol::OpenAiResponses,
+            "share~c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18~openai~gpt-5.6-luna",
+        );
+        tilde_upstream.base_url = "http://127.0.0.1:8000/api/compute-share/proxy/node1/openai".into();
+        let (_, payload1) = build_upstream_payload(&tilde_upstream, &req);
+        let items1 = payload1["input"].as_array().unwrap();
+        assert!(
+            items1.iter().all(|i| i["type"] != json!("reasoning")),
+            "foreign `_rs` reasoning item must be dropped for tilde shared OpenAI route: {items1:?}"
+        );
+        assert!(items1[1].get("id").is_none(), "foreign `_msg` id must be stripped");
+        assert!(items1[2].get("id").is_none(), "foreign `_fc` id must be stripped");
+        assert_eq!(items1[2]["call_id"], json!("call_shared_1"));
+
+        // Case 2: tilde-delimited model_id with bare upstream_model via local proxy
+        let mut tilde_model_id = route(Vendor::OpenAi, Protocol::OpenAiResponses, "gpt-5.6-luna");
+        tilde_model_id.model_id =
+            "share~c5334b5dcb37a25ea89502be60865bc67a2aca2b22f66124dc7d9d919311ae18~openai~gpt-5.6-luna".into();
+        tilde_model_id.base_url = "http://127.0.0.1:8000/api/compute-share/proxy/node1/openai".into();
+        let (_, payload2) = build_upstream_payload(&tilde_model_id, &req);
+        let items2 = payload2["input"].as_array().unwrap();
+        assert!(items2.iter().all(|i| i["type"] != json!("reasoning")));
+        assert!(items2[1].get("id").is_none());
+        assert!(items2[2].get("id").is_none());
+        assert_eq!(items2[2]["call_id"], json!("call_shared_1"));
     }
 }

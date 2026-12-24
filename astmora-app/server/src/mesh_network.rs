@@ -4,15 +4,19 @@
 //! - Persistent Jump Rules (TCP port forwards & dedicated per-node SOCKS5/HTTP LAN jump proxies)
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 
 use astmora_mesh::proto::{DeviceCapabilitiesDto, NodeSummary, PeerRelation};
+#[cfg(target_os = "linux")]
+use astmora_mesh::LINUX_EXIT_BYPASS_SOCKET_MARK;
 use astmora_mesh::{
-    is_overlay_interface_name, mesh_forward_handler, parse_advertise_subnets, EndpointId,
-    ExitBypassPolicy, ExitProxyRouter, ForwardDialFn, ForwardServerPolicy, ForwardStreamHandler,
-    Ipv4Cidr, MixedProxyMode, MixedSocksHttpProxy, TcpForwardProxy, TrafficCounters,
-    TrafficSnapshot, DEFAULT_EXIT_PROXY_PORT,
+    is_overlay_interface_name, mesh_forward_handler, parse_advertise_subnets, DnsStatsSnapshot,
+    EndpointId, ExitBypassPolicy, ExitProxyRouter, ForwardDialFn, ForwardDialWithRetireFn,
+    ForwardRetireFn, ForwardServerPolicy, ForwardStreamHandler, Ipv4Cidr, MeshDnsResolver,
+    MeshDnsServer, MeshNode, MixedProxyMode, MixedSocksHttpProxy, TcpForwardProxy, TrafficCounters,
+    TrafficSnapshot, DEFAULT_DNS_PORT, DEFAULT_EXIT_PROXY_PORT,
 };
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -46,19 +50,25 @@ const EXIT_RTT_THRESHOLD_MAX_MS: u64 = 60_000;
 /// view claims a route the kernel never got.
 pub const MAX_ACTIVE_REMOTE_SUBNETS: usize = 16;
 
-/// Port the local `astmora-server` management daemon listens on (`ASTMORA_NEXT_BIND`, injected
-/// into the env by the config center; falls back to the built-in default). Binding the Exit Proxy
-/// or a jump rule to it would break the management API itself.
-fn local_daemon_port() -> u16 {
-    std::env::var("ASTMORA_NEXT_BIND")
+/// Port the local `astmora-server` management daemon listens on (`ASTMORA_NEXT_BIND` /
+/// `ASTMORA_DAEMON_PORT`, injected into the env by the config center; falls back to the built-in
+/// default). Binding the Exit Proxy or a jump rule to it would break the management API itself.
+pub(crate) fn local_daemon_port() -> u16 {
+    if let Some(port) = std::env::var("ASTMORA_NEXT_BIND").ok().and_then(|raw| {
+        raw.trim()
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+    }) {
+        return port;
+    }
+    if let Some(port) = std::env::var("ASTMORA_DAEMON_PORT")
         .ok()
-        .and_then(|raw| {
-            raw.trim()
-                .rsplit(':')
-                .next()
-                .and_then(|port| port.parse::<u16>().ok())
-        })
-        .unwrap_or(8000)
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+    {
+        return port;
+    }
+    8000
 }
 
 fn default_true() -> bool {
@@ -75,6 +85,10 @@ fn default_local_bind() -> String {
 
 fn default_exit_proxy_port() -> u16 {
     DEFAULT_EXIT_PROXY_PORT
+}
+
+fn default_dns_port() -> u16 {
+    DEFAULT_DNS_PORT
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +121,17 @@ pub struct ExitNetworkConfig {
     /// Preferred local port for the Exit Proxy (default `10890`).
     #[serde(default = "default_exit_proxy_port")]
     pub exit_proxy_port: u16,
+    /// Enable the built-in unified Split-DNS server (UDP + TCP), resolving `*.astmora`,
+    /// domestic direct, and overseas via Exit Node DNS-over-TCP without external dnsmasq.
+    #[serde(default)]
+    pub dns_enabled: bool,
+    /// Local bind host for the built-in DNS server (`127.0.0.1` or `0.0.0.0`).
+    #[serde(default = "default_local_bind")]
+    pub dns_bind: String,
+    /// Local port for the built-in DNS server (default `1053`; set `53` when
+    /// `CAP_NET_BIND_SERVICE` / root is available to directly replace `astmora-dns.service`).
+    #[serde(default = "default_dns_port")]
+    pub dns_port: u16,
     /// Preferred primary Exit Node ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node_id: Option<String>,
@@ -143,6 +168,9 @@ impl Default for ExitNetworkConfig {
             tun_exit_enabled: false,
             exit_proxy_bind: default_local_bind(),
             exit_proxy_port: default_exit_proxy_port(),
+            dns_enabled: false,
+            dns_bind: default_local_bind(),
+            dns_port: default_dns_port(),
             exit_node_id: None,
             auto_select_exit: true,
             exit_health_failover: true,
@@ -183,6 +211,12 @@ pub struct ExitNetworkPatch {
     pub exit_proxy_bind: Option<String>,
     #[serde(default)]
     pub exit_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub dns_enabled: Option<bool>,
+    #[serde(default)]
+    pub dns_bind: Option<String>,
+    #[serde(default)]
+    pub dns_port: Option<u16>,
     #[serde(default, deserialize_with = "deserialize_double_option_string")]
     pub exit_node_id: Option<Option<String>>,
     #[serde(default)]
@@ -403,6 +437,20 @@ pub struct MeshJumpRuleView {
     pub start_error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MeshNetworkDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_exit_fwd_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_exit_fwd_age_secs: Option<u64>,
+    pub retired_fwd_conns: u64,
+    pub boot_reconnect_attempts: u64,
+    pub network_changes_detected: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_network_change_at: Option<String>,
+    pub netlink_reapply_count: u64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct MeshNetworkStatusView {
     pub ok: bool,
@@ -429,6 +477,12 @@ pub struct MeshNetworkStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_addr: Option<String>,
     pub proxy_traffic: TrafficSnapshot,
+    pub dns_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_error: Option<String>,
+    pub dns_stats: DnsStatsSnapshot,
     pub tun_exit_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun_exit_error: Option<String>,
@@ -448,12 +502,20 @@ pub struct MeshNetworkStatusView {
     pub bypass_rule_errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<MeshNetworkDiagnostics>,
 }
 
 struct ActiveExitProxy {
     bind_host: String,
     preferred_port: u16,
     proxy: MixedSocksHttpProxy,
+}
+
+struct ActiveDnsServer {
+    bind_host: String,
+    port: u16,
+    server: MeshDnsServer,
 }
 
 enum ActiveJumpHandle {
@@ -503,7 +565,14 @@ pub struct MeshNetworkManager {
     inbound_counters: Arc<TrafficCounters>,
     tun_exit_counters: Arc<TrafficCounters>,
     exit_router: Arc<RwLock<ExitProxyRouter>>,
+    dns_resolver: Arc<MeshDnsResolver>,
+    dns_server: Mutex<Option<ActiveDnsServer>>,
+    active_dns_port: AtomicU16,
+    dns_last_error: RwLock<Option<String>>,
     exit_proxy: Mutex<Option<ActiveExitProxy>>,
+    /// Actual bound port of the live Exit/Subnet mixed proxy (0 when stopped). May differ from
+    /// `persisted.exit.exit_proxy_port` when `start_with_fallback_ports` fell back to another port.
+    active_exit_proxy_port: AtomicU16,
     exit_last_error: RwLock<Option<String>>,
     /// Bypass/exclude lines that could not be parsed and were dropped when the persisted
     /// config was loaded. Surfaced in the status view so a rule the user believes is active
@@ -638,6 +707,30 @@ fn node_advertise_routes(node: &NodeSummary) -> Vec<String> {
         .collect()
 }
 
+fn is_excluded_physical_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || (a == 10 && b == 123 && c == 45)
+        || (a == 100 && (64..=127).contains(&b))
+        || a >= 224
+        || !ip.is_private()
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_tun_interface(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return false;
+    }
+    std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_tun_interface(_name: &str) -> bool {
+    false
+}
+
 /// Detects non-overlay physical LAN IPv4 subnets on this machine (e.g. `192.168.31.0/24`).
 pub fn detect_local_physical_subnets() -> Vec<Ipv4Cidr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
@@ -645,21 +738,17 @@ pub fn detect_local_physical_subnets() -> Vec<Ipv4Cidr> {
     };
     let mut out = Vec::new();
     for iface in ifaces {
-        if iface.is_loopback() || is_overlay_interface_name(&iface.name) {
+        if iface.is_loopback()
+            || is_overlay_interface_name(&iface.name)
+            || is_linux_tun_interface(&iface.name)
+        {
             continue;
         }
         let if_addrs::IfAddr::V4(v4) = iface.addr else {
             continue;
         };
         let ip = v4.ip;
-        let [a, b, _, _] = ip.octets();
-        if ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_link_local()
-            || (a == 100 && (64..=127).contains(&b))
-            || a >= 224
-            || !ip.is_private()
-        {
+        if is_excluded_physical_lan_ipv4(ip) {
             continue;
         }
         let pfx = u32::from(v4.netmask).count_ones() as u8;
@@ -670,6 +759,42 @@ pub fn detect_local_physical_subnets() -> Vec<Ipv4Cidr> {
             if !out.contains(&cidr) {
                 out.push(cidr);
             }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Detects non-overlay physical host IPv4 addresses (excluding loopback, link-local,
+/// multicast, and virtual/TUN/overlay interfaces) for change detection on desktop/Linux hosts.
+pub fn detect_local_physical_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback()
+            || is_overlay_interface_name(&iface.name)
+            || is_linux_tun_interface(&iface.name)
+        {
+            continue;
+        }
+        let if_addrs::IfAddr::V4(v4) = iface.addr else {
+            continue;
+        };
+        let ip = v4.ip;
+        let [a, b, c, _] = ip.octets();
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_link_local()
+            || (a == 10 && b == 123 && c == 45)
+            || (a == 100 && (64..=127).contains(&b))
+            || a >= 224
+        {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
         }
     }
     out.sort_unstable();
@@ -690,6 +815,14 @@ fn jump_rule_signature(rule: &MeshJumpRule) -> String {
 
 impl MeshNetworkManager {
     pub fn new(store: ConfigStore) -> Self {
+        Self::new_inner(store, None)
+    }
+
+    pub fn new_with_state_dir(store: ConfigStore, state_dir: PathBuf) -> Self {
+        Self::new_inner(store, Some(state_dir))
+    }
+
+    fn new_inner(store: ConfigStore, state_dir: Option<PathBuf>) -> Self {
         let mut persisted = store
             .load_internal_json::<MeshNetworkPersisted>(INTERNAL_MESH_NETWORK_KEY)
             .ok()
@@ -708,6 +841,7 @@ impl MeshNetworkManager {
             advertise_exit: persisted.exit.advertise_exit,
             allow_jump_lan: persisted.exit.allow_jump_lan,
             advertise_routes: advertise_cidrs,
+            web_ui_ingress_port: None,
         }));
         let (bypass, bypass_rule_errors) = ExitBypassPolicy::from_lines_lenient(
             persisted.exit.bypass_lan,
@@ -721,6 +855,25 @@ impl MeshNetworkManager {
             bypass,
             ..Default::default()
         }));
+        #[cfg(target_os = "linux")]
+        let dns_bypass_mark = Some(LINUX_EXIT_BYPASS_SOCKET_MARK);
+        #[cfg(not(target_os = "linux"))]
+        let dns_bypass_mark = None;
+        let dns_resolver = Arc::new(MeshDnsResolver::new(
+            Arc::clone(&exit_router),
+            dns_bypass_mark,
+        ));
+
+        let snapshot_path =
+            state_dir.map(|dir| dir.join(crate::system_proxy::SYSTEM_PROXY_SNAPSHOT_FILENAME));
+        let system_proxy = Arc::new(SystemProxyController::detect_with_snapshot_path(
+            snapshot_path,
+        ));
+        let system_proxy_mirror = Arc::new(SystemProxyMirror::default());
+        if system_proxy.has_persisted_snapshot() && !persisted.exit.system_proxy_enabled {
+            system_proxy.recover_orphaned_snapshot();
+            system_proxy_mirror.store_from(&system_proxy);
+        }
 
         Self {
             store,
@@ -729,11 +882,16 @@ impl MeshNetworkManager {
             inbound_counters: Arc::new(TrafficCounters::default()),
             tun_exit_counters: Arc::new(TrafficCounters::default()),
             exit_router,
+            dns_resolver,
+            dns_server: Mutex::new(None),
+            active_dns_port: AtomicU16::new(0),
+            dns_last_error: RwLock::new(None),
             exit_proxy: Mutex::new(None),
+            active_exit_proxy_port: AtomicU16::new(0),
             exit_last_error: RwLock::new(None),
             bypass_rule_errors: RwLock::new(bypass_rule_errors),
-            system_proxy: Arc::new(SystemProxyController::detect()),
-            system_proxy_mirror: Arc::new(SystemProxyMirror::default()),
+            system_proxy,
+            system_proxy_mirror,
             jump_entries: Mutex::new(HashMap::new()),
             jump_start_errors: RwLock::new(HashMap::new()),
             effective_exit: RwLock::new(None),
@@ -1111,6 +1269,109 @@ impl MeshNetworkManager {
         detect_local_physical_subnets()
     }
 
+    pub fn dns_resolver(&self) -> Arc<MeshDnsResolver> {
+        Arc::clone(&self.dns_resolver)
+    }
+
+    pub fn set_dns_node(&self, node: Option<Arc<MeshNode>>) {
+        self.dns_resolver.set_node(node);
+    }
+
+    /// Updates the local loopback port of the token-protected `ServerWebAccess` Web UI listener
+    /// for incoming `ForwardPurpose::Ingress` streams (`None` fails closed).
+    pub fn set_web_ui_ingress_port(&self, port: Option<u16>) {
+        let mut pol = self.server_policy.write().unwrap_or_else(|e| e.into_inner());
+        pol.web_ui_ingress_port = port;
+    }
+
+    pub fn clear_dns_cache(&self) {
+        self.dns_resolver.clear_cache();
+    }
+
+    pub fn dns_enabled(&self) -> bool {
+        self.persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .dns_enabled
+    }
+
+    /// Reconciles ONLY the built-in DNS UDP/TCP listener against persisted config so local DNS
+    /// (`127.0.0.1:53` / `1053`) comes up immediately on server boot before Mesh finishes dialing.
+    pub async fn ensure_dns_server(&self) {
+        let _serialize = self.reconcile_lock.lock().await;
+        let cfg = self
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .clone();
+        self.reconcile_dns_server_for(&cfg).await;
+    }
+
+    async fn reconcile_dns_server_for(&self, cfg: &ExitNetworkConfig) {
+        let want_dns = cfg.dns_enabled;
+        let mut dns_err: Option<String> = None;
+        let live_dns_port = {
+            let mut dns_guard = self.dns_server.lock().await;
+            let need_restart = match dns_guard.as_ref() {
+                Some(active) => {
+                    !want_dns
+                        || !active.server.is_alive()
+                        || active.bind_host != cfg.dns_bind
+                        || active.port != cfg.dns_port
+                }
+                None => false,
+            };
+            if need_restart {
+                if let Some(old) = dns_guard.take() {
+                    old.server.shutdown().await;
+                }
+            }
+            if want_dns && dns_guard.is_none() {
+                let bind_addr = format!("{}:{}", cfg.dns_bind, cfg.dns_port);
+                match MeshDnsServer::start(&bind_addr, Arc::clone(&self.dns_resolver)).await {
+                    Ok(server) => {
+                        *dns_guard = Some(ActiveDnsServer {
+                            bind_host: cfg.dns_bind.clone(),
+                            port: cfg.dns_port,
+                            server,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, bind_addr = %bind_addr, "failed to start built-in unified DNS server");
+                        dns_err = Some(err);
+                    }
+                }
+            }
+            dns_guard
+                .as_ref()
+                .filter(|active| active.server.is_alive())
+                .map(|active| active.server.local_addr().port())
+        };
+        self.active_dns_port
+            .store(live_dns_port.unwrap_or(0), Ordering::Relaxed);
+        *self
+            .dns_last_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dns_err;
+    }
+
+    pub fn exit_bypass_lan_and_cidrs(&self) -> (bool, Vec<Ipv4Cidr>) {
+        let cfg = self
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .clone();
+        let (policy, _) = ExitBypassPolicy::from_lines_lenient(
+            cfg.bypass_lan,
+            cfg.bypass_china_ips,
+            &cfg.exclude_routes,
+        );
+        (cfg.bypass_lan, policy.exclude_cidrs)
+    }
+
     /// Active (accepted, non-conflicting) remote advertised LAN subnets currently routed via Mesh
     /// peers. Used by Linux transparent exit to install `/32`-style remote subnet rules BEFORE the
     /// LAN bypass rules so remote SD-WAN subnets are never swallowed by local LAN bypass.
@@ -1181,6 +1442,7 @@ impl MeshNetworkManager {
                 caps_changed = true;
             }
         }
+        let effective_tun_exit = patch.tun_exit_enabled.unwrap_or(next.tun_exit_enabled);
         if let Some(v) = patch.exit_proxy_enabled {
             next.exit_proxy_enabled = v;
             if !v {
@@ -1188,9 +1450,13 @@ impl MeshNetworkManager {
             }
         }
         if let Some(v) = patch.system_proxy_enabled {
-            next.system_proxy_enabled = v;
-            if v {
-                next.exit_proxy_enabled = true;
+            if v && effective_tun_exit {
+                next.system_proxy_enabled = false;
+            } else {
+                next.system_proxy_enabled = v;
+                if v {
+                    next.exit_proxy_enabled = true;
+                }
             }
         }
         if let Some(v) = patch.tun_exit_enabled {
@@ -1219,6 +1485,36 @@ impl MeshNetworkManager {
                 return Err(format!("本地端口 {port} 已被一条已启用的跳板规则占用"));
             }
             next.exit_proxy_port = port;
+        }
+        if let Some(v) = patch.dns_enabled {
+            next.dns_enabled = v;
+        }
+        if let Some(bind) = patch.dns_bind {
+            next.dns_bind = normalize_bind_host(&bind)?;
+        }
+        if let Some(port) = patch.dns_port {
+            if port == 0 {
+                return Err("内置 DNS 端口必须为 1~65535".to_owned());
+            }
+            if port == local_daemon_port() {
+                return Err(format!(
+                    "内置 DNS 端口 {port} 与本机管理服务端口冲突，请更换其他端口"
+                ));
+            }
+            if guard
+                .jump_rules
+                .iter()
+                .any(|r| r.enabled && r.local_port == port)
+            {
+                return Err(format!("内置 DNS 端口 {port} 已被一条已启用的跳板规则占用"));
+            }
+            next.dns_port = port;
+        }
+        if next.dns_enabled && next.exit_proxy_enabled && next.dns_port == next.exit_proxy_port {
+            return Err(format!(
+                "内置 DNS 端口 {} 不能与本地混合代理端口相同",
+                next.dns_port
+            ));
         }
         if let Some(exit_opt) = patch.exit_node_id {
             if let Some(ref id) = exit_opt {
@@ -1290,11 +1586,18 @@ impl MeshNetworkManager {
         }
 
         let pin_changed = guard.exit.exit_node_id != next.exit_node_id;
+        let dns_rules_changed = pin_changed
+            || guard.exit.bypass_lan != next.bypass_lan
+            || guard.exit.bypass_china_ips != next.bypass_china_ips
+            || guard.exit.exclude_routes != next.exclude_routes;
         guard.exit = next;
         self.save_persisted(&guard);
         drop(guard);
         if pin_changed {
             self.reset_exit_health("pinned exit node changed");
+        }
+        if dns_rules_changed {
+            self.dns_resolver.clear_cache();
         }
         Ok(caps_changed)
     }
@@ -1305,7 +1608,7 @@ impl MeshNetworkManager {
         self_node_id: &str,
         nodes: &[NodeSummary],
     ) -> Result<MeshJumpRule, String> {
-        let jump_id = req.jump_node_id.trim();
+        let jump_id = req.jump_node_id.trim().to_ascii_lowercase();
         if jump_id.is_empty() {
             return Err("请选择跳板节点".to_owned());
         }
@@ -1346,7 +1649,7 @@ impl MeshNetworkManager {
             .or_else(|| {
                 nodes
                     .iter()
-                    .find(|n| n.node_id == jump_id)
+                    .find(|n| n.node_id.eq_ignore_ascii_case(&jump_id))
                     .map(|n| n.name.clone())
             })
             .unwrap_or_else(|| jump_id.chars().take(12).collect());
@@ -1371,10 +1674,24 @@ impl MeshNetworkManager {
             return Err(format!("最多允许保存 {MAX_JUMP_RULES} 条跳板规则"));
         }
         if local_port > 0 {
-            if local_port == guard.exit.exit_proxy_port {
+            if local_port == local_daemon_port() {
+                return Err(format!(
+                    "本地端口 {local_port} 与本机管理服务端口冲突，请更换其他端口"
+                ));
+            }
+            let active_exit_port = self.active_exit_proxy_port.load(Ordering::Relaxed);
+            if local_port == guard.exit.exit_proxy_port
+                || (active_exit_port > 0 && local_port == active_exit_port)
+            {
                 return Err(format!(
                     "本地端口 {local_port} 已被本地混合代理（出口/子网代理）占用"
                 ));
+            }
+            let active_dns_port = self.active_dns_port.load(Ordering::Relaxed);
+            if (guard.exit.dns_enabled && local_port == guard.exit.dns_port)
+                || (active_dns_port > 0 && local_port == active_dns_port)
+            {
+                return Err(format!("本地端口 {local_port} 已被内置 DNS 服务占用"));
             }
             if guard
                 .jump_rules
@@ -1389,7 +1706,7 @@ impl MeshNetworkManager {
             id: format!("jmp_{}", Uuid::new_v4().simple()),
             name,
             kind: req.kind,
-            jump_node_id: jump_id.to_owned(),
+            jump_node_id: jump_id,
             jump_node_name: resolved_node_name,
             local_bind,
             local_port,
@@ -1425,17 +1742,17 @@ impl MeshNetworkManager {
             }
         }
         if let Some(jump_id) = req.jump_node_id {
-            let clean = jump_id.trim();
+            let clean = jump_id.trim().to_ascii_lowercase();
             if clean.eq_ignore_ascii_case(self_node_id) {
                 return Err("不能将本机设为跳板目标节点".to_owned());
             }
             clean
                 .parse::<EndpointId>()
                 .map_err(|_| format!("无效的跳板节点 ID：{clean}"))?;
-            updated.jump_node_id = clean.to_owned();
-            if let Some(found) = nodes.iter().find(|n| n.node_id == clean) {
+            if let Some(found) = nodes.iter().find(|n| n.node_id.eq_ignore_ascii_case(&clean)) {
                 updated.jump_node_name = found.name.clone();
             }
+            updated.jump_node_id = clean;
         }
         if let Some(name) = req.jump_node_name {
             let trimmed = name.trim();
@@ -1468,9 +1785,27 @@ impl MeshNetworkManager {
             updated.enabled = enabled;
         }
         if updated.enabled && updated.local_port > 0 {
-            if updated.local_port == guard.exit.exit_proxy_port {
+            if updated.local_port == local_daemon_port() {
+                return Err(format!(
+                    "本地端口 {} 与本机管理服务端口冲突，请更换其他端口",
+                    updated.local_port
+                ));
+            }
+            let active_exit_port = self.active_exit_proxy_port.load(Ordering::Relaxed);
+            if updated.local_port == guard.exit.exit_proxy_port
+                || (active_exit_port > 0 && updated.local_port == active_exit_port)
+            {
                 return Err(format!(
                     "本地端口 {} 已被本地混合代理（出口/子网代理）占用",
+                    updated.local_port
+                ));
+            }
+            let active_dns_port = self.active_dns_port.load(Ordering::Relaxed);
+            if (guard.exit.dns_enabled && updated.local_port == guard.exit.dns_port)
+                || (active_dns_port > 0 && updated.local_port == active_dns_port)
+            {
+                return Err(format!(
+                    "本地端口 {} 已被内置 DNS 服务占用",
                     updated.local_port
                 ));
             }
@@ -1512,6 +1847,30 @@ impl MeshNetworkManager {
         self_node_id: &str,
         nodes: &[NodeSummary],
     ) -> (bool, Option<EndpointId>) {
+        let wrapped = dial.map(|d| -> ForwardDialWithRetireFn {
+            Arc::new(move |peer: EndpointId| {
+                let d = Arc::clone(&d);
+                Box::pin(async move {
+                    let (send, recv) = (d)(peer).await?;
+                    let noop: ForwardRetireFn = Box::new(|| {});
+                    Ok((send, recv, noop))
+                })
+            })
+        });
+        self.reconcile_with_retire(mesh_ready, wrapped, self_node_id, nodes)
+            .await
+    }
+
+    /// Same as [`Self::reconcile`], accepting a [`ForwardDialWithRetireFn`] so the Exit Proxy and
+    /// Jump Rule proxies can immediately retire a silently stalled pooled `/astmora/fwd/1` QUIC
+    /// connection on handshake timeout without waiting for periodic health probes.
+    pub async fn reconcile_with_retire(
+        &self,
+        mesh_ready: bool,
+        dial: Option<ForwardDialWithRetireFn>,
+        self_node_id: &str,
+        nodes: &[NodeSummary],
+    ) -> (bool, Option<EndpointId>) {
         // Serialize reconciles and read the persisted config INSIDE the lock: two concurrent
         // reconciles used to snapshot the config first and then interleave router / effective-exit
         // / proxy-listener writes, which could leave the proxy stopped while the config said
@@ -1527,6 +1886,8 @@ impl MeshNetworkManager {
 
         // 1. Build peer lookup, trusted exit candidates, and remote advertised subnet routes.
         let mut peer_names: HashMap<String, EndpointId> = HashMap::new();
+        let mut dns_peer_ips: Vec<(EndpointId, std::net::Ipv4Addr)> = Vec::new();
+        let mut self_dns_record: Option<(String, Option<std::net::Ipv4Addr>)> = None;
         let mut raw_candidates: Vec<(NodeSummary, EndpointId, bool, bool, Vec<String>)> = Vec::new();
         let mut subnet_views: Vec<ActiveSubnetRouteView> = Vec::new();
         let mut active_subnet_pairs: Vec<(Ipv4Cidr, EndpointId)> = Vec::new();
@@ -1536,7 +1897,12 @@ impl MeshNetworkManager {
         let mut subnets_truncated = false;
 
         for node in nodes {
-            if node.node_id == self_node_id {
+            if node.node_id.eq_ignore_ascii_case(self_node_id) {
+                let ip = node
+                    .mesh_ip
+                    .as_deref()
+                    .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+                self_dns_record = Some((node.name.clone(), ip));
                 continue;
             }
             if !matches!(
@@ -1551,6 +1917,13 @@ impl MeshNetworkManager {
             let name_lc = node.name.trim().to_ascii_lowercase();
             if !name_lc.is_empty() {
                 peer_names.insert(name_lc, ep);
+            }
+            if let Some(ip) = node
+                .mesh_ip
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            {
+                dns_peer_ips.push((ep, ip));
             }
             let adv_exit = node_advertise_exit(node);
             let allow_jump = node_allow_jump_lan(node);
@@ -1590,12 +1963,33 @@ impl MeshNetworkManager {
 
         // 2. Select effective Exit Node (pinned preferred -> health / offline failover -> auto).
         let failover_active = Self::health_failover_active(cfg);
+        let prev_effective_for_prune = self
+            .effective_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(id, _)| id.clone());
         let (degraded, health_snapshot) = {
+            let now = Utc::now();
+            let stale_cutoff = now - chrono::Duration::seconds(EXIT_COOLDOWN_SECS);
             let mut guard = self.exit_health.write().unwrap_or_else(|e| e.into_inner());
             if !failover_active && guard.degraded.is_some() {
                 tracing::info!("exit health failover disabled; clearing pinned exit node degradation");
                 guard.degraded = None;
             }
+            // Expire stale probe entries for non-pinned, non-effective fallback nodes so a
+            // fallback that had a transient failure hours ago is not permanently penalized or
+            // surfaced with stale errors once traffic moved elsewhere.
+            guard.nodes.retain(|id, state| {
+                let is_pinned = cfg
+                    .exit_node_id
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(id));
+                let is_effective = prev_effective_for_prune
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(id));
+                is_pinned || is_effective || state.last_probe_at >= stale_cutoff
+            });
             let snapshot: HashMap<String, (bool, Option<u64>)> = guard
                 .nodes
                 .iter()
@@ -1616,7 +2010,7 @@ impl MeshNetworkManager {
         if let Some(ref preferred) = cfg.exit_node_id {
             match raw_candidates
                 .iter()
-                .find(|(n, _, _, _, _)| &n.node_id == preferred)
+                .find(|(n, _, _, _, _)| n.node_id.eq_ignore_ascii_case(preferred))
             {
                 Some((n, ep, adv_exit, _, _)) => {
                     if !n.online {
@@ -1624,7 +2018,10 @@ impl MeshNetworkManager {
                     } else if !*adv_exit {
                         preferred_blocked =
                             Some(format!("所选节点「{}」尚未开启「本机作为出口节点」", n.name));
-                    } else if degraded_preferred.as_deref() == Some(preferred.as_str()) {
+                    } else if degraded_preferred
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(preferred))
+                    {
                         preferred_blocked = degraded.as_ref().map(|deg| deg.reason.clone());
                     } else {
                         chosen_exit = Some((n.node_id.clone(), n.name.clone(), *ep));
@@ -1647,7 +2044,9 @@ impl MeshNetworkManager {
                 .enumerate()
                 .filter(|(_, (n, _, adv_exit, _, _))| n.online && *adv_exit)
                 .filter(|(_, (n, _, _, _, _))| {
-                    degraded_preferred.as_deref() != Some(n.node_id.as_str())
+                    !degraded_preferred
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&n.node_id))
                 })
                 .map(|(idx, (n, _, _, _, _))| {
                     let (rank, rtt) = match health_snapshot.get(&n.node_id) {
@@ -1684,7 +2083,7 @@ impl MeshNetworkManager {
         let effective_name = chosen_exit.as_ref().map(|(_, name, _)| name.clone());
         let pinned_id = cfg.exit_node_id.clone();
         let pinned_mismatch = match (&pinned_id, &effective_id) {
-            (Some(pinned), Some(effective)) => pinned != effective,
+            (Some(pinned), Some(effective)) => !pinned.eq_ignore_ascii_case(effective),
             (Some(_), None) => true,
             _ => false,
         };
@@ -1743,7 +2142,9 @@ impl MeshNetworkManager {
         let candidates_view: Vec<ExitNodeCandidateView> = raw_candidates
             .into_iter()
             .map(|(n, _, adv_exit, allow_jump, adv_routes)| {
-                let active = effective_id.as_deref() == Some(n.node_id.as_str());
+                let active = effective_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&n.node_id));
                 ExitNodeCandidateView {
                     node_id: n.node_id,
                     name: n.name,
@@ -1792,6 +2193,13 @@ impl MeshNetworkManager {
             r.set_subnet_routes(active_subnet_pairs);
             r.bypass = bypass;
         }
+        self.dns_resolver.update_peers(&dns_peer_ips);
+        if let Some((self_name, self_ip)) = self_dns_record {
+            self.dns_resolver.set_self_record(Some(self_name), self_ip);
+        }
+        if exit_changed {
+            self.dns_resolver.clear_cache();
+        }
         *self.effective_exit.write().unwrap_or_else(|e| e.into_inner()) =
             chosen_exit.map(|(id, name, _)| (id, name));
         *self.active_subnets.write().unwrap_or_else(|e| e.into_inner()) = subnet_views;
@@ -1821,7 +2229,7 @@ impl MeshNetworkManager {
             }
             if want_proxy && proxy_guard.is_none() {
                 if let Some(ref dial_fn) = dial {
-                    match MixedSocksHttpProxy::start_with_fallback_ports(
+                    match MixedSocksHttpProxy::start_with_fallback_ports_with_retire(
                         Arc::clone(dial_fn),
                         &cfg.exit_proxy_bind,
                         cfg.exit_proxy_port,
@@ -1849,6 +2257,8 @@ impl MeshNetworkManager {
                 .filter(|active| active.proxy.is_alive())
                 .map(|active| active.proxy.local_addr().port())
         };
+        self.active_exit_proxy_port
+            .store(live_proxy_port.unwrap_or(0), Ordering::Relaxed);
         *self
             .exit_last_error
             .write()
@@ -1869,6 +2279,10 @@ impl MeshNetworkManager {
             })
             .await;
         }
+
+        // 4c. Reconcile built-in unified Split-DNS server (independent of `mesh_ready` so local
+        //     domestic & `.astmora` DNS stay alive across brief Mesh reconnects).
+        self.reconcile_dns_server_for(cfg).await;
 
         // 5. Reconcile persistent Jump Rules (TCP port forwards & dedicated node jump proxies).
         let mut entries = self.jump_entries.lock().await;
@@ -1913,7 +2327,7 @@ impl MeshNetworkManager {
                     JumpRuleKind::TcpForward => {
                         let host = rule.remote_host.clone().unwrap_or_default();
                         let port = rule.remote_port.unwrap_or(0);
-                        TcpForwardProxy::start(
+                        TcpForwardProxy::start_with_retire(
                             Arc::clone(dial_fn),
                             peer,
                             &bind_addr,
@@ -1923,7 +2337,7 @@ impl MeshNetworkManager {
                         .await
                         .map(ActiveJumpHandle::Tcp)
                     }
-                    JumpRuleKind::Proxy => MixedSocksHttpProxy::start(
+                    JumpRuleKind::Proxy => MixedSocksHttpProxy::start_with_retire(
                         Arc::clone(dial_fn),
                         &bind_addr,
                         MixedProxyMode::DirectJump { peer },
@@ -1967,10 +2381,28 @@ impl MeshNetworkManager {
         if let Some(old) = self.exit_proxy.lock().await.take() {
             old.proxy.shutdown().await;
         }
+        self.active_exit_proxy_port.store(0, Ordering::Relaxed);
+        if let Some(old) = self.dns_server.lock().await.take() {
+            old.server.shutdown().await;
+        }
+        self.active_dns_port.store(0, Ordering::Relaxed);
+        self.dns_resolver.set_node(None);
+        self.dns_resolver.update_peers(&[]);
+        self.dns_resolver.set_self_record(None, None);
+        self.dns_resolver.clear_cache();
+        *self
+            .dns_last_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut entries = self.jump_entries.lock().await;
         for (_, old) in entries.drain() {
             old.handle.shutdown().await;
         }
+        self.jump_start_errors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.reset_exit_health("mesh network shutdown");
         *self.effective_exit.write().unwrap_or_else(|e| e.into_inner()) = None;
         // Drop every trace of the previous session: a re-login must not start the TUN / proxy
         // against the old account's exit peer, subnet routes, or stale error.
@@ -2022,6 +2454,22 @@ impl MeshNetworkManager {
                 _ => (false, None, TrafficSnapshot::default()),
             }
         };
+        let (dns_active, dns_addr) = {
+            let guard = self.dns_server.lock().await;
+            match guard.as_ref() {
+                Some(active) if active.server.is_alive() => (
+                    true,
+                    Some(active.server.local_addr().to_string()),
+                ),
+                _ => (false, None),
+            }
+        };
+        let dns_error = self
+            .dns_last_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dns_stats = self.dns_resolver.stats_snapshot();
         let inbound_traffic = self.inbound_counters.snapshot();
         let local_physical_subnets: Vec<String> = detect_local_physical_subnets()
             .into_iter()
@@ -2046,9 +2494,9 @@ impl MeshNetworkManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let online_map: HashMap<&str, (bool, &str)> = nodes
+        let online_map: HashMap<String, (bool, &str)> = nodes
             .iter()
-            .map(|n| (n.node_id.as_str(), (n.online, n.name.as_str())))
+            .map(|n| (n.node_id.to_ascii_lowercase(), (n.online, n.name.as_str())))
             .collect();
 
         let entries = self.jump_entries.lock().await;
@@ -2057,7 +2505,7 @@ impl MeshNetworkManager {
             .into_iter()
             .map(|mut rule| {
                 let (jump_node_online, live_name) = online_map
-                    .get(rule.jump_node_id.as_str())
+                    .get(&rule.jump_node_id.to_ascii_lowercase())
                     .copied()
                     .unwrap_or((false, ""));
                 if !live_name.is_empty() {
@@ -2086,12 +2534,10 @@ impl MeshNetworkManager {
         let caps = self.system_proxy.capabilities();
         // Never touch `SystemProxyController`'s std mutex from an async worker: `sync()` holds it
         // across an OS call inside `spawn_blocking`. Read the lock-free mirror instead.
+        // Always surface `last_error` even while `system_proxy_active == true` so a failed
+        // restore() is never silently hidden from the UI or diagnostics.
         let system_proxy_active = self.system_proxy_mirror.active();
-        let system_proxy_error = if system_proxy_active {
-            None
-        } else {
-            self.system_proxy_mirror.last_error()
-        };
+        let system_proxy_error = self.system_proxy_mirror.last_error();
         let tun_exit_traffic = self.tun_exit_counters.snapshot();
         let last_error = self
             .exit_last_error
@@ -2125,6 +2571,10 @@ impl MeshNetworkManager {
             proxy_active,
             proxy_addr,
             proxy_traffic,
+            dns_active,
+            dns_addr,
+            dns_error,
+            dns_stats,
             tun_exit_active,
             tun_exit_error,
             tun_exit_traffic,
@@ -2137,6 +2587,7 @@ impl MeshNetworkManager {
             jump_rules,
             bypass_rule_errors,
             last_error,
+            diagnostics: None,
         }
     }
 }
@@ -3106,5 +3557,370 @@ mod tests {
             Some(pinned.node_id.as_str())
         );
         assert!(!view.proxy_active, "exit proxy stays disabled as configured");
+    }
+
+    #[test]
+    fn jump_rules_reject_daemon_port_and_active_fallback_exit_proxy_port() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let peer = test_node("peer-1", true, false);
+        let nodes = vec![peer.clone()];
+        let daemon_port = local_daemon_port();
+
+        let err = mgr
+            .create_jump_rule(
+                CreateJumpRuleRequest {
+                    name: "daemon-collision".to_owned(),
+                    kind: JumpRuleKind::Proxy,
+                    jump_node_id: peer.node_id.clone(),
+                    jump_node_name: None,
+                    local_bind: None,
+                    local_port: Some(daemon_port),
+                    remote_host: None,
+                    remote_port: None,
+                    enabled: Some(true),
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap_err();
+        assert!(err.contains("管理服务端口"), "{err}");
+
+        let ok_rule = mgr
+            .create_jump_rule(
+                CreateJumpRuleRequest {
+                    name: "valid-jump".to_owned(),
+                    kind: JumpRuleKind::Proxy,
+                    jump_node_id: peer.node_id.clone(),
+                    jump_node_name: None,
+                    local_bind: None,
+                    local_port: Some(19201),
+                    remote_host: None,
+                    remote_port: None,
+                    enabled: Some(true),
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap();
+
+        let err = mgr
+            .update_jump_rule(
+                &ok_rule.id,
+                UpdateJumpRuleRequest {
+                    local_port: Some(daemon_port),
+                    ..Default::default()
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap_err();
+        assert!(err.contains("管理服务端口"), "{err}");
+
+        // Simulate fallback exit proxy bound on port 10895 (different from configured 10890).
+        mgr.active_exit_proxy_port.store(10895, Ordering::Relaxed);
+        let err = mgr
+            .create_jump_rule(
+                CreateJumpRuleRequest {
+                    name: "fallback-proxy-collision".to_owned(),
+                    kind: JumpRuleKind::Proxy,
+                    jump_node_id: peer.node_id.clone(),
+                    jump_node_name: None,
+                    local_bind: None,
+                    local_port: Some(10895),
+                    remote_host: None,
+                    remote_port: None,
+                    enabled: Some(true),
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap_err();
+        assert!(err.contains("本地混合代理"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn jump_rule_canonicalizes_uppercase_node_id_and_matches_online_status() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let peer = test_node("office-box", true, false);
+        let nodes = vec![peer.clone()];
+        let upper_id = peer.node_id.to_ascii_uppercase();
+
+        let rule = mgr
+            .create_jump_rule(
+                CreateJumpRuleRequest {
+                    name: "upper-id".to_owned(),
+                    kind: JumpRuleKind::Proxy,
+                    jump_node_id: upper_id.clone(),
+                    jump_node_name: None,
+                    local_bind: None,
+                    local_port: Some(19202),
+                    remote_host: None,
+                    remote_port: None,
+                    enabled: Some(true),
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap();
+        assert_eq!(rule.jump_node_id, peer.node_id);
+        assert_eq!(rule.jump_node_name, "office-box");
+
+        let updated = mgr
+            .update_jump_rule(
+                &rule.id,
+                UpdateJumpRuleRequest {
+                    jump_node_id: Some(upper_id),
+                    ..Default::default()
+                },
+                &self_id,
+                &nodes,
+            )
+            .unwrap();
+        assert_eq!(updated.jump_node_id, peer.node_id);
+
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(view.jump_rules.len(), 1);
+        assert!(view.jump_rules[0].jump_node_online);
+    }
+
+    #[test]
+    fn tun_exit_does_not_silently_enable_exit_proxy_when_system_proxy_requested() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_proxy_enabled: Some(false),
+                tun_exit_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(mgr.tun_exit_enabled());
+        assert!(!mgr.persisted.read().unwrap().exit.exit_proxy_enabled);
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                system_proxy_enabled: Some(true),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+        assert!(mgr.tun_exit_enabled());
+        assert!(!mgr.system_proxy_enabled());
+        assert!(
+            !mgr.persisted.read().unwrap().exit.exit_proxy_enabled,
+            "exit_proxy_enabled must not be silently mutated when TUN exit forces system proxy off"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_view_surfaces_system_proxy_error_even_when_active() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+
+        mgr.system_proxy_mirror
+            .active
+            .store(true, Ordering::Relaxed);
+        *mgr.system_proxy_mirror.last_error.write().unwrap() =
+            Some("restore failed: permission denied".to_owned());
+
+        let view = mgr.status_view(false, &self_id, &[], false, None).await;
+        assert!(view.system_proxy_active);
+        assert_eq!(
+            view.system_proxy_error.as_deref(),
+            Some("restore failed: permission denied")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_clears_exit_health_and_jump_start_errors() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let exit = test_node("exit-1", true, true);
+        let t0 = Utc::now();
+
+        mgr.record_exit_probe_at(&exit.node_id, &exit.name, probe_ok(42), t0);
+        mgr.jump_start_errors
+            .write()
+            .unwrap()
+            .insert("jmp_test".to_owned(), "bind failed".to_owned());
+        mgr.active_exit_proxy_port.store(10891, Ordering::Relaxed);
+
+        mgr.shutdown_all().await;
+
+        assert!(mgr.exit_health.read().unwrap().nodes.is_empty());
+        assert!(mgr.jump_start_errors.read().unwrap().is_empty());
+        assert_eq!(mgr.active_exit_proxy_port.load(Ordering::Relaxed), 0);
+        let view = mgr.status_view(false, &self_id, &[], false, None).await;
+        assert!(view.exit_health.nodes.is_empty());
+    }
+
+    #[test]
+    fn physical_lan_filter_excludes_mesh_subnet_10_123_45() {
+        assert!(is_excluded_physical_lan_ipv4(std::net::Ipv4Addr::new(
+            10, 123, 45, 7
+        )));
+        assert!(is_excluded_physical_lan_ipv4(std::net::Ipv4Addr::new(
+            100, 64, 1, 2
+        )));
+        assert!(!is_excluded_physical_lan_ipv4(std::net::Ipv4Addr::new(
+            192, 168, 31, 10
+        )));
+        assert!(!is_excluded_physical_lan_ipv4(std::net::Ipv4Addr::new(
+            10, 20, 30, 40
+        )));
+    }
+
+    #[tokio::test]
+    async fn reconcile_prunes_stale_non_pinned_non_effective_fallback_probe_records() {
+        let (_dir, mgr) = new_test_manager();
+        let self_id = astmora_mesh::DeviceKeypair::generate("self").node_id_str();
+        let pinned = test_node("server-214", true, true);
+        let fallback_old = test_node("relay-130", true, true);
+        let fallback_active = test_node("server-184", true, true);
+        let nodes = vec![pinned.clone(), fallback_old.clone(), fallback_active.clone()];
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                exit_node_id: Some(Some(pinned.node_id.clone())),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        let old_ts = Utc::now() - chrono::Duration::seconds(EXIT_COOLDOWN_SECS + 60);
+        mgr.record_exit_probe_at(
+            &fallback_old.node_id,
+            &fallback_old.name,
+            probe_failed(),
+            old_ts,
+        );
+        mgr.record_exit_probe_at(&pinned.node_id, &pinned.name, probe_ok(180), old_ts);
+
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert!(
+            view.exit_health
+                .nodes
+                .iter()
+                .all(|n| n.node_id != fallback_old.node_id),
+            "stale non-pinned non-effective fallback probe entry should be pruned"
+        );
+        assert!(
+            view.exit_health
+                .nodes
+                .iter()
+                .any(|n| n.node_id == pinned.node_id),
+            "pinned node probe entry should be kept"
+        );
+    }
+
+    #[test]
+    fn cross_crate_mesh_timeout_budgets_do_not_invert() {
+        let probe_budget = std::time::Duration::from_secs(EXIT_PROBE_TIMEOUT_SECS);
+        assert!(
+            astmora_mesh::CACHED_PING_IO_TIMEOUT + astmora_mesh::FRESH_PING_IO_TIMEOUT
+                <= probe_budget,
+            "cached ping ({:?}) + fresh ping ({:?}) must fit inside EXIT_PROBE_TIMEOUT_SECS ({:?})",
+            astmora_mesh::CACHED_PING_IO_TIMEOUT,
+            astmora_mesh::FRESH_PING_IO_TIMEOUT,
+            probe_budget,
+        );
+        assert!(
+            astmora_mesh::EXIT_DNS_TIMEOUT + astmora_mesh::EXIT_DIAL_BUDGET
+                <= astmora_mesh::FWD_RESPONSE_TIMEOUT,
+            "exit DNS + dial budget must fit inside client FWD_RESPONSE_TIMEOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_dns_server_reconciles_serves_mesh_names_without_tun_and_cleans_up() {
+        let (_tmp, mgr) = new_test_manager();
+        let mut self_node = test_node("home-server", true, false);
+        self_node.mesh_ip = Some("10.123.45.1".to_owned());
+        let self_id = self_node.node_id.clone();
+        let probe_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let free_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        // Reject port collision when both exit_proxy and dns are enabled on the same port.
+        let err = mgr
+            .update_exit_config(
+                ExitNetworkPatch {
+                    exit_proxy_enabled: Some(true),
+                    exit_proxy_port: Some(free_port),
+                    dns_enabled: Some(true),
+                    dns_port: Some(free_port),
+                    ..Default::default()
+                },
+                &self_id,
+            )
+            .unwrap_err();
+        assert!(err.contains("不能与本地混合代理端口相同"), "unexpected: {err}");
+
+        mgr.update_exit_config(
+            ExitNetworkPatch {
+                dns_enabled: Some(true),
+                dns_bind: Some("127.0.0.1".to_owned()),
+                dns_port: Some(free_port),
+                ..Default::default()
+            },
+            &self_id,
+        )
+        .unwrap();
+
+        let mut peer = test_node("server-214", true, true);
+        peer.mesh_ip = Some("10.123.45.17".to_owned());
+        let nodes = vec![self_node, peer];
+
+        // Even with mesh_ready=false (e.g. during reconnect), unified DNS server binds and
+        // serves local `.astmora` names immediately.
+        mgr.reconcile(false, None, &self_id, &nodes).await;
+        let view = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert!(view.dns_active);
+        assert_eq!(view.dns_addr.as_deref(), Some(format!("127.0.0.1:{free_port}").as_str()));
+        assert!(view.dns_error.is_none());
+
+        // Real UDP DNS query for `server-214.astmora` and `home-server.astmora`.
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr: std::net::SocketAddr = view.dns_addr.unwrap().parse().unwrap();
+        for (tx_id, domain, expected_ip) in [
+            ([0xAA, 0x01], "server-214.astmora", std::net::Ipv4Addr::new(10, 123, 45, 17)),
+            ([0xAA, 0x02], "home-server.astmora", std::net::Ipv4Addr::new(10, 123, 45, 1)),
+        ] {
+            let mut q = vec![
+                tx_id[0], tx_id[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            for label in domain.split('.') {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+            client.send_to(&q, addr).await.unwrap();
+            let mut buf = vec![0u8; 512];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                astmora_mesh::dns::extract_dns_a_records(&buf[..n]),
+                vec![expected_ip],
+                "unexpected DNS A answer for {domain}"
+            );
+        }
+
+        let after = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert_eq!(after.dns_stats.queries_total, 2);
+        assert_eq!(after.dns_stats.mesh_domain_queries, 2);
+
+        mgr.shutdown_all().await;
+        let stopped = mgr.status_view(false, &self_id, &nodes, false, None).await;
+        assert!(!stopped.dns_active);
+        assert!(stopped.dns_addr.is_none());
     }
 }

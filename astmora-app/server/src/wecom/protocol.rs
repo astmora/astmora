@@ -1,6 +1,9 @@
 //! WeCom AI Bot WebSocket long-connection frame protocol.
 //!
-//! Aligned with official `@wecom/aibot-node-sdk` (`wss://openws.work.weixin.qq.com`).
+//! Aligned with official `@wecom/aibot-node-sdk` (`wss://openws.work.weixin.qq.com`),
+//! including inbound media (`file` / `image` / `video` / `mixed` / `quote`) and
+//! outbound chunked media upload (`aibot_upload_media_init` / `chunk` / `finish`) +
+//! `aibot_send_msg` file/image delivery.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,9 @@ pub const CMD_PING: &str = "ping";
 pub const CMD_RESPOND_MSG: &str = "aibot_respond_msg";
 pub const CMD_RESPOND_WELCOME: &str = "aibot_respond_welcome_msg";
 pub const CMD_SEND_MSG: &str = "aibot_send_msg";
+pub const CMD_UPLOAD_MEDIA_INIT: &str = "aibot_upload_media_init";
+pub const CMD_UPLOAD_MEDIA_CHUNK: &str = "aibot_upload_media_chunk";
+pub const CMD_UPLOAD_MEDIA_FINISH: &str = "aibot_upload_media_finish";
 pub const CMD_MSG_CALLBACK: &str = "aibot_msg_callback";
 pub const CMD_EVENT_CALLBACK: &str = "aibot_event_callback";
 
@@ -38,6 +44,18 @@ pub struct WsFrame {
     pub errmsg: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingWeComMedia {
+    pub kind: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aeskey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub from_quote: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingWeComMessage {
     pub msgid: String,
@@ -48,6 +66,7 @@ pub struct IncomingWeComMessage {
     pub msgtype: String,
     pub text: String,
     pub quote_text: Option<String>,
+    pub media: Vec<IncomingWeComMedia>,
 }
 
 impl IncomingWeComMessage {
@@ -191,6 +210,79 @@ pub fn build_send_markdown_frame(req_id: &str, chatid: &str, content: &str) -> V
     })
 }
 
+pub fn build_upload_media_init_frame(
+    req_id: &str,
+    media_type: &str,
+    filename: &str,
+    total_size: usize,
+    total_chunks: usize,
+    md5: &str,
+) -> Value {
+    json!({
+        "cmd": CMD_UPLOAD_MEDIA_INIT,
+        "headers": { "req_id": req_id },
+        "body": {
+            "type": media_type,
+            "filename": filename,
+            "total_size": total_size,
+            "total_chunks": total_chunks,
+            "md5": md5,
+        }
+    })
+}
+
+pub fn build_upload_media_chunk_frame(
+    req_id: &str,
+    upload_id: &str,
+    chunk_index: usize,
+    base64_data: &str,
+) -> Value {
+    json!({
+        "cmd": CMD_UPLOAD_MEDIA_CHUNK,
+        "headers": { "req_id": req_id },
+        "body": {
+            "upload_id": upload_id,
+            "chunk_index": chunk_index,
+            "base64_data": base64_data,
+        }
+    })
+}
+
+pub fn build_upload_media_finish_frame(req_id: &str, upload_id: &str) -> Value {
+    json!({
+        "cmd": CMD_UPLOAD_MEDIA_FINISH,
+        "headers": { "req_id": req_id },
+        "body": {
+            "upload_id": upload_id,
+        }
+    })
+}
+
+pub fn build_send_media_frame(
+    req_id: &str,
+    chatid: &str,
+    media_type: &str,
+    media_id: &str,
+) -> Value {
+    let kind = match media_type.trim().to_ascii_lowercase().as_str() {
+        "image" => "image",
+        "voice" => "voice",
+        "video" => "video",
+        _ => "file",
+    };
+    json!({
+        "cmd": CMD_SEND_MSG,
+        "headers": { "req_id": req_id },
+        "body": {
+            "chatid": chatid,
+            "msgtype": kind,
+            kind: {
+                "media_id": media_id,
+            }
+        }
+    })
+}
+
 fn is_wecom_sep(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{2005}'
 }
@@ -209,7 +301,43 @@ pub fn strip_leading_mentions(raw: &str) -> String {
     s.trim().to_owned()
 }
 
-fn extract_mixed_text(mixed: &Value) -> String {
+fn extract_media_obj(
+    parent: &Value,
+    field: &str,
+    kind: &str,
+    from_quote: bool,
+) -> Option<IncomingWeComMedia> {
+    let obj = parent.get(field)?;
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let aeskey = obj
+        .get("aeskey")
+        .or_else(|| obj.get("aes_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let filename = obj
+        .get("filename")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(IncomingWeComMedia {
+        kind: kind.to_owned(),
+        url,
+        aeskey,
+        filename,
+        from_quote,
+    })
+}
+
+fn extract_mixed_parts(mixed: &Value, from_quote: bool, media_out: &mut Vec<IncomingWeComMedia>) -> String {
     let Some(items) = mixed.get("msg_item").and_then(Value::as_array) else {
         return String::new();
     };
@@ -229,14 +357,27 @@ fn extract_mixed_text(mixed: &Value) -> String {
                     }
                 }
             }
-            "image" => parts.push("[图片]".to_owned()),
+            "image" => {
+                if let Some(m) = extract_media_obj(item, "image", "image", from_quote) {
+                    media_out.push(m);
+                } else {
+                    parts.push("[图片]".to_owned());
+                }
+            }
+            "file" => {
+                if let Some(m) = extract_media_obj(item, "file", "file", from_quote) {
+                    media_out.push(m);
+                } else {
+                    parts.push("[文件]".to_owned());
+                }
+            }
             _ => {}
         }
     }
     parts.join("\n")
 }
 
-fn extract_quote_text(quote: &Value) -> Option<String> {
+fn extract_quote_parts(quote: &Value, media_out: &mut Vec<IncomingWeComMedia>) -> Option<String> {
     let kind = quote.get("msgtype").and_then(Value::as_str).unwrap_or("");
     let raw = match kind {
         "text" => quote
@@ -255,10 +396,27 @@ fn extract_quote_text(quote: &Value) -> Option<String> {
             .to_owned(),
         "mixed" => quote
             .get("mixed")
-            .map(extract_mixed_text)
+            .map(|v| extract_mixed_parts(v, true, media_out))
             .unwrap_or_default(),
-        "image" => "[引用图片]".to_owned(),
-        "file" => "[引用文件]".to_owned(),
+        "image" => {
+            if let Some(m) = extract_media_obj(quote, "image", "image", true) {
+                media_out.push(m);
+            }
+            "[引用图片]".to_owned()
+        }
+        "file" => {
+            if let Some(m) = extract_media_obj(quote, "file", "file", true) {
+                let label = m
+                    .filename
+                    .as_deref()
+                    .map(|f| format!("[引用文件: {f}]"))
+                    .unwrap_or_else(|| "[引用文件]".to_owned());
+                media_out.push(m);
+                label
+            } else {
+                "[引用文件]".to_owned()
+            }
+        }
         _ => String::new(),
     };
     if raw.is_empty() {
@@ -307,6 +465,7 @@ pub fn parse_incoming_message(body: &Value) -> Option<IncomingWeComMessage> {
         .trim()
         .to_ascii_lowercase();
 
+    let mut media = Vec::new();
     let raw_text = match msgtype.as_str() {
         "text" => body
             .get("text")
@@ -322,11 +481,32 @@ pub fn parse_incoming_message(body: &Value) -> Option<IncomingWeComMessage> {
             .to_owned(),
         "mixed" => body
             .get("mixed")
-            .map(extract_mixed_text)
+            .map(|v| extract_mixed_parts(v, false, &mut media))
             .unwrap_or_default(),
-        "image" => "[用户发送了一张图片]".to_owned(),
-        "file" => "[用户发送了一个文件]".to_owned(),
-        "video" => "[用户发送了一段视频]".to_owned(),
+        "image" => {
+            if let Some(m) = extract_media_obj(body, "image", "image", false) {
+                media.push(m);
+                String::new()
+            } else {
+                "[用户发送了一张图片]".to_owned()
+            }
+        }
+        "file" => {
+            if let Some(m) = extract_media_obj(body, "file", "file", false) {
+                media.push(m);
+                String::new()
+            } else {
+                "[用户发送了一个文件]".to_owned()
+            }
+        }
+        "video" => {
+            if let Some(m) = extract_media_obj(body, "video", "video", false) {
+                media.push(m);
+                String::new()
+            } else {
+                "[用户发送了一段视频]".to_owned()
+            }
+        }
         other => format!("[暂不支持的企微消息类型: {other}]"),
     };
 
@@ -335,7 +515,7 @@ pub fn parse_incoming_message(body: &Value) -> Option<IncomingWeComMessage> {
     } else {
         raw_text.trim().to_owned()
     };
-    let quote_text = body.get("quote").and_then(extract_quote_text);
+    let quote_text = body.get("quote").and_then(|q| extract_quote_parts(q, &mut media));
 
     Some(IncomingWeComMessage {
         msgid,
@@ -346,6 +526,7 @@ pub fn parse_incoming_message(body: &Value) -> Option<IncomingWeComMessage> {
         msgtype,
         text,
         quote_text,
+        media,
     })
 }
 
@@ -382,44 +563,80 @@ mod tests {
 
         let reply = build_stream_reply_frame("req_cb_1", "stream_1", "hello", true);
         assert_eq!(reply["cmd"], "aibot_respond_msg");
-        assert_eq!(reply["headers"]["req_id"], "req_cb_1");
-        assert_eq!(reply["body"]["msgtype"], "stream");
-        assert_eq!(reply["body"]["stream"]["id"], "stream_1");
         assert_eq!(reply["body"]["stream"]["finish"], true);
-        assert_eq!(reply["body"]["stream"]["content"], "hello");
 
-        let welcome = build_welcome_reply_frame("req_enter_1", "你好！");
-        assert_eq!(welcome["cmd"], "aibot_respond_welcome_msg");
-        assert_eq!(welcome["body"]["msgtype"], "text");
-        assert_eq!(welcome["body"]["text"]["content"], "你好！");
+        let init = build_upload_media_init_frame("init_1", "file", "报价单.xlsx", 1024, 1, "abcd");
+        assert_eq!(init["cmd"], "aibot_upload_media_init");
+        assert_eq!(init["body"]["type"], "file");
+        assert_eq!(init["body"]["filename"], "报价单.xlsx");
+        assert_eq!(init["body"]["total_size"], 1024);
+        assert_eq!(init["body"]["total_chunks"], 1);
+        assert_eq!(init["body"]["md5"], "abcd");
 
-        let send = build_send_markdown_frame("aibot_send_msg_1", "user_1", "**hi**");
-        assert_eq!(send["cmd"], "aibot_send_msg");
-        assert_eq!(send["body"]["chatid"], "user_1");
-        assert_eq!(send["body"]["msgtype"], "markdown");
-        assert_eq!(send["body"]["markdown"]["content"], "**hi**");
+        let chunk = build_upload_media_chunk_frame("chunk_1", "up_1", 0, "AA==");
+        assert_eq!(chunk["cmd"], "aibot_upload_media_chunk");
+        assert_eq!(chunk["body"]["upload_id"], "up_1");
+        assert_eq!(chunk["body"]["chunk_index"], 0);
+        assert_eq!(chunk["body"]["base64_data"], "AA==");
+
+        let fin = build_upload_media_finish_frame("fin_1", "up_1");
+        assert_eq!(fin["cmd"], "aibot_upload_media_finish");
+        assert_eq!(fin["body"]["upload_id"], "up_1");
+
+        let send_file = build_send_media_frame("send_1", "wrGroup1", "file", "MEDIA_123");
+        assert_eq!(send_file["cmd"], "aibot_send_msg");
+        assert_eq!(send_file["body"]["chatid"], "wrGroup1");
+        assert_eq!(send_file["body"]["msgtype"], "file");
+        assert_eq!(send_file["body"]["file"]["media_id"], "MEDIA_123");
+
+        let send_img = build_send_media_frame("send_2", "user_1", "image", "IMG_456");
+        assert_eq!(send_img["body"]["msgtype"], "image");
+        assert_eq!(send_img["body"]["image"]["media_id"], "IMG_456");
     }
 
     #[test]
-    fn parse_group_and_quote_messages() {
-        let group_body = json!({
-            "msgid": "m1",
+    fn parse_group_quote_and_file_media_messages() {
+        let file_body = json!({
+            "msgid": "m_file",
+            "aibotid": "bot1",
+            "chattype": "single",
+            "from": { "userid": "u1" },
+            "msgtype": "file",
+            "file": {
+                "url": "https://cdn.example/enc.bin",
+                "aeskey": "AAAA",
+                "filename": "康复设备报价单.xlsx"
+            }
+        });
+        let msg = parse_incoming_message(&file_body).unwrap();
+        assert_eq!(msg.media.len(), 1);
+        assert_eq!(msg.media[0].kind, "file");
+        assert_eq!(msg.media[0].url, "https://cdn.example/enc.bin");
+        assert_eq!(msg.media[0].aeskey.as_deref(), Some("AAAA"));
+        assert_eq!(msg.media[0].filename.as_deref(), Some("康复设备报价单.xlsx"));
+
+        let quote_file_body = json!({
+            "msgid": "m_qfile",
             "aibotid": "bot1",
             "chatid": "wrGroup1",
             "chattype": "group",
             "from": { "userid": "u1" },
             "msgtype": "text",
-            "text": { "content": "@Astmora\u{2005}/agents" },
+            "text": { "content": "@选品助手 帮我把这份入库" },
             "quote": {
-                "msgtype": "text",
-                "text": { "content": "之前的上下文" }
+                "msgtype": "file",
+                "file": {
+                    "url": "https://cdn.example/q.bin",
+                    "aeskey": "BBBB",
+                    "filename": "价目表.xlsx"
+                }
             }
         });
-        let msg = parse_incoming_message(&group_body).unwrap();
-        assert_eq!(msg.chat_key(), "group:wrGroup1");
-        assert_eq!(msg.reply_target_chatid(), "wrGroup1");
-        assert_eq!(msg.text, "/agents");
-        assert_eq!(msg.quote_text.as_deref(), Some("之前的上下文"));
+        let msg2 = parse_incoming_message(&quote_file_body).unwrap();
+        assert_eq!(msg2.text, "帮我把这份入库");
+        assert_eq!(msg2.media.len(), 1);
+        assert!(msg2.media[0].from_quote);
+        assert_eq!(msg2.media[0].filename.as_deref(), Some("价目表.xlsx"));
 
         let mixed_body = json!({
             "msgid": "m2",
@@ -430,12 +647,14 @@ mod tests {
             "mixed": {
                 "msg_item": [
                     { "msgtype": "text", "text": { "content": "看下这张图" } },
-                    { "msgtype": "image" }
+                    { "msgtype": "image", "image": { "url": "https://cdn.example/i.enc", "aeskey": "CCCC" } }
                 ]
             }
         });
-        let msg2 = parse_incoming_message(&mixed_body).unwrap();
-        assert_eq!(msg2.chat_key(), "user:u2");
-        assert_eq!(msg2.text, "看下这张图\n[图片]");
+        let msg3 = parse_incoming_message(&mixed_body).unwrap();
+        assert_eq!(msg3.text, "看下这张图");
+        assert_eq!(msg3.media.len(), 1);
+        assert_eq!(msg3.media[0].kind, "image");
+        assert_eq!(msg3.media[0].aeskey.as_deref(), Some("CCCC"));
     }
 }

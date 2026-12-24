@@ -31,7 +31,7 @@ use astmora_server::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, MessageRole, ToolCall,
     },
-    local_groups::{LocalGroupStore, BUILTIN_TRIAD_GROUP_ID},
+    local_groups::LocalGroupStore,
     memory::MemoryStore,
     runtime::{CompactPolicy, RiskLevel, Runtime, TurnRequest},
 };
@@ -639,11 +639,11 @@ async fn hub_gatekeeper_respects_security_red_lines_and_mesh_bypass() {
     assert_eq!(card.id, direct_id);
 
     // Legacy standalone governance officer agents are retired and must not be seeded.
-    let officers = runtime
+    let removed = runtime
         .agents()
-        .ensure_governance_agents_bootstrapped()
+        .cleanup_legacy_governance_agents()
         .unwrap();
-    assert!(officers.is_empty());
+    assert!(removed.is_empty());
     assert!(runtime.agents().get(AUDIT_OFFICER_ID).is_err());
     assert!(runtime.agents().get(GATE_OFFICER_ID).is_err());
     assert!(runtime.agents().get(BUILD_OFFICER_ID).is_err());
@@ -655,7 +655,7 @@ async fn hub_gatekeeper_respects_security_red_lines_and_mesh_bypass() {
             .list_groups()
             .unwrap()
             .iter()
-            .all(|g| g.id != BUILTIN_TRIAD_GROUP_ID),
+            .all(|g| g.id != "smgrp_triad_evolution"),
         "legacy builtin state_machine group should not be seeded"
     );
 }
@@ -714,16 +714,14 @@ impl LlmClient for HubAutonomyScriptLlm {
                         arguments: json!({
                             "action": "write",
                             "file": "EXECUTION_PLAN.md",
-                            "content": "# Short-Term Execution Plan\n- fixed circuit for specialist-alpha\n"
+                            "content": "# Short-Term Execution Plan\n- verified hub ops self-heal loop\n"
                         }),
                     },
                     ToolCall {
-                        id: "call_reset_circuit".into(),
-                        name: "hub_trigger_evolution".into(),
+                        id: "call_evolve_digest".into(),
+                        name: "hub_evolve".into(),
                         arguments: json!({
-                            "action": "reset_circuit",
-                            "target_agent_id": "specialist-alpha",
-                            "reason": "llm healthy"
+                            "action": "harvest_digest"
                         }),
                     },
                 ],
@@ -882,7 +880,11 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
         tools_seen.len() >= 2,
         "expected >= 2 tool calls in self_heal turn, got {tools_seen:?}"
     );
-    assert!(tools_seen.iter().all(|v| v["ok"] == true), "{tools_seen:?}");
+    assert_eq!(tools_seen[0]["ok"], true, "{tools_seen:?}");
+    assert!(
+        tools_seen[1]["has_signals"].is_boolean() && tools_seen[1].get("error").is_none(),
+        "expected valid hub_evolve harvest payload, got {tools_seen:?}"
+    );
 
     // 4. Strategic mind file was created & written on disk.
     let plan_path = dir
@@ -891,24 +893,9 @@ async fn hub_autonomy_http_policy_and_pulse_executes_mind_evolution_and_records_
         .join("hub-mind")
         .join("EXECUTION_PLAN.md");
     let plan_text = std::fs::read_to_string(&plan_path).expect("EXECUTION_PLAN.md must exist");
-    assert!(plan_text.contains("fixed circuit for specialist-alpha"));
+    assert!(plan_text.contains("verified hub ops self-heal loop"));
 
-    // 5. Decisions ledger recorded evolution circuit reset.
-    let evo_decisions = read_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/hub/decisions?kind=evolution")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(!evo_decisions["items"].as_array().unwrap().is_empty());
-
-    // 6. MainEventInbox received the structured report event from brain-ops.
+    // 5. MainEventInbox received the structured report event from brain-ops.
     let inbox = read_json(
         app.clone()
             .oneshot(
@@ -1110,7 +1097,7 @@ async fn hub_tools_overview_schedules_and_expert_trigger_updates() {
         .expect("hub_overview output missing");
     for field in [
         "llm_health",
-        "triad_circuits_open",
+        "evolution_overview",
         "active_schedules",
         "recent_friction",
         "hub_autonomy",
@@ -1144,7 +1131,7 @@ async fn hub_tools_overview_schedules_and_expert_trigger_updates() {
 }
 
 #[tokio::test]
-async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
+async fn self_evolution_policy_persists_and_syncs_autonomy_snapshot() {
     let (mock_llm, _, _) = GatekeeperScriptLlm::new(HubGatekeeperBehavior::AutoDecideJson);
     let (_dir, _rt, _bus, app) = setup_app(Arc::new(mock_llm));
 
@@ -1158,7 +1145,7 @@ async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
                 .body(Body::from(
                     json!({
                         "enabled": true,
-                        "hub_only_orchestration": true
+                        "allow_self_evolution": false
                     })
                     .to_string(),
                 ))
@@ -1169,7 +1156,7 @@ async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
     assert_eq!(upd.status(), StatusCode::OK);
     let upd_json = read_json(upd).await;
     assert_eq!(upd_json["policy"]["enabled"], true);
-    assert_eq!(upd_json["policy"]["hub_only_orchestration"], true);
+    assert_eq!(upd_json["policy"]["allow_self_evolution"], false);
 
     let hub_resp = read_json(
         app.oneshot(
@@ -1182,7 +1169,7 @@ async fn hub_only_orchestration_policy_persists_and_syncs_autonomy_snapshot() {
         .unwrap(),
     )
     .await;
-    assert_eq!(hub_resp["policy"]["hub_only_orchestration"], true);
+    assert_eq!(hub_resp["policy"]["allow_self_evolution"], false);
 }
 
 #[tokio::test]
@@ -2571,5 +2558,516 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
     assert!(
         bodies.iter().any(|b| b.contains("反馈已结案") && b.contains("src/export/csv.rs")),
         "missing automatic closure reply in group timeline: {bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e() {
+    struct BackbrainEvolutionPatrolLlm {
+        saw_backbrain_skill: Arc<std::sync::atomic::AtomicBool>,
+        patrol_step: Arc<std::sync::atomic::AtomicUsize>,
+        committed_gene_id: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for BackbrainEvolutionPatrolLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let sys = req
+                .messages
+                .iter()
+                .find(|m| m.role == MessageRole::System)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let is_hub_patrol = req.tools.iter().any(|t| t.name == "hub_evolve");
+
+            if !is_hub_patrol {
+                // Specialist execution job for the approved proposal!
+                return Ok(CompletionResponse {
+                    content: "已完成预检脚本 scripts/pre_release_check.sh 并通过全部校验。".into(),
+                    ..Default::default()
+                });
+            }
+
+            if sys.contains("Back-Brain Evolution Playbook") {
+                self.saw_backbrain_skill
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            // Capture gene_id returned from previous `apply_gene` tool output so we can link `supersedes_gene_id`.
+            for msg in req.messages.iter().rev() {
+                if msg.role == MessageRole::Tool {
+                    if let Ok(val) = serde_json::from_str::<Value>(&msg.content) {
+                        if let Some(gid) = val.get("gene_id").and_then(Value::as_str) {
+                            *self.committed_gene_id.lock().unwrap() = Some(gid.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let turn = self
+                .patrol_step
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match turn {
+                0 => Ok(CompletionResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "tc-scan".into(),
+                        name: "hub_evolve".into(),
+                        arguments: json!({ "action": "scan_opportunities" }),
+                    }],
+                    ..Default::default()
+                }),
+                1 => Ok(CompletionResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "tc-gene".into(),
+                        name: "hub_evolve".into(),
+                        arguments: json!({
+                            "action": "apply_gene",
+                            "action_kind": "memory_rule",
+                            "target_scope": "global",
+                            "title": "发布前优先跑严格校验",
+                            "summary": "插件改动先执行 astmora_plugin_tool validate --strict",
+                            "content_markdown": "任何插件更新前先运行 strict 校验器再重载。",
+                            "reasoning": "减少运行时插件加载报错"
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                2 => {
+                    let temp_gid = self.committed_gene_id.lock().unwrap().clone();
+                    Ok(CompletionResponse {
+                        tool_calls: vec![ToolCall {
+                            id: "tc-prop".into(),
+                            name: "hub_evolve".into(),
+                            arguments: json!({
+                                "action": "submit_proposal",
+                                "category": "workflow_automation",
+                                "title": "增加发布前一键体检脚本",
+                                "summary": "汇总单测与插件校验为单条命令",
+                                "evidence_markdown": "- 巡检发现多轮会话重复手工运行相同校验组合",
+                                "action_plan": "新增统一预检脚本并在文档中登记",
+                                // Deliberately pass a non-existent agent_id to verify kernel resolves a real specialist!
+                                "target_agent_id": "proj-astmora",
+                                "expected_benefit": "每次发版节省 3 轮工具调用",
+                                "risk_level": "low",
+                                "supersedes_gene_id": temp_gid
+                            }),
+                        }],
+                        ..Default::default()
+                    })
+                }
+                3 => Ok(CompletionResponse {
+                    // Deliberately DO NOT call `advance_watermarks`: kernel MUST advance watermarks
+                    // deterministically when `directive_report(status="done")` runs!
+                    tool_calls: vec![ToolCall {
+                        id: "tc-done".into(),
+                        name: "directive_report".into(),
+                        arguments: json!({
+                            "status": "done",
+                            "summary": "后脑动态巡检完成：已沉淀 1 条临时规则基因并提交 1 条可替代它的建设建议。"
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                _ => Ok(CompletionResponse {
+                    content: "后脑动态进化巡检已结束。".into(),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    let saw_skill = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let llm = Arc::new(BackbrainEvolutionPatrolLlm {
+        saw_backbrain_skill: saw_skill.clone(),
+        patrol_step: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        committed_gene_id: Arc::new(Mutex::new(None)),
+    });
+
+    // Build an app with a single unified `shared_db` (matching production) so telemetry,
+    // watermarks, jobs, genes, and proposals share the same SQLite database.
+    let dir = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let mut specialist = AgentConfig::default_hub();
+    specialist.id = "specialist-alpha".into();
+    specialist.name = "数据专员".into();
+    specialist.is_hub = false;
+    specialist.engine = SessionEngine::Api;
+    specialist.model = Some("mock-model".into());
+    agents.create(specialist).unwrap();
+
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let caps = CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+
+    let llm_hub = LlmHub::new(
+        Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+        AcpRuntime::default(),
+    );
+    let runtime = Runtime::with_custom_client(
+        llm,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        dir.path(),
+    );
+    runtime.register_tool_provider(bus.tool_provider());
+
+    let app = router(AppState {
+        llm: llm_hub,
+        runtime: runtime.clone(),
+        workspace_root: dir.path().to_path_buf(),
+        bus: bus.clone(),
+        devices: DeviceHub::in_memory().unwrap(),
+        shared_db: shared_db.clone(),
+        config: ConfigStore::in_memory().unwrap(),
+    });
+
+    // Seed a real user correction on `intelligence-hub/main` to verify:
+    // (a) Hub's own `main` conversation is NO LONGER blinded from evolution perception;
+    // (b) Kernel deterministically advances `evolution_last_chat_seq` on patrol completion.
+    {
+        let conn = shared_db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, session_kind, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'main', 'assistant', '好的我已跳过严格校验直接发布', '2026-12-23T01:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, session_kind, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'main', 'user', '不对，记住以后一律先跑严格校验再发布，千万别跳过！', '2026-12-23T01:00:05Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. 0-Token opportunities endpoint detects the unblinded `intelligence-hub/main` correction.
+    let opp = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/autonomy/evolution/opportunities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(opp["has_any_opportunity"], true);
+    let hub_corr = opp["base_digest"]["user_corrections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["agent_id"] == HUB_AGENT_ID);
+    assert!(
+        hub_corr,
+        "intelligence-hub/main real user correction must be visible to evolution: {opp:?}"
+    );
+    let expected_chat_seq = opp["base_digest"]["max_harvested_chat_seq"]
+        .as_i64()
+        .unwrap();
+    assert!(expected_chat_seq > 0);
+
+    // 2. Trigger back-brain proactive patrol -> dispatches to `intelligence-hub/brain-ops`.
+    let patrol = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/autonomy/evolution/patrol")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "reason": "e2e_backbrain_patrol", "force": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(patrol["ok"], true);
+    assert_eq!(patrol["dispatched"], true);
+    let directive_id = patrol["directive_id"].as_str().unwrap().to_owned();
+
+    // Wait for `brain-ops` patrol directive to complete.
+    let mut done = false;
+    for _ in 0..120 {
+        let list_json = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/hub/directives?limit=10")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        if list_json["items"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|d| d["id"] == directive_id))
+            .is_some_and(|d| d["status"] == "done")
+        {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(done, "back-brain evolution patrol directive must finish");
+
+    // 2b. Verify deterministic kernel watermark advancement happened WITHOUT LLM calling `advance_watermarks`!
+    let wm_chat_seq: i64 = {
+        let conn = shared_db.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM autonomy_watermarks WHERE key = 'evolution_last_chat_seq'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+    };
+    assert!(
+        wm_chat_seq >= expected_chat_seq,
+        "kernel must deterministically advance evolution_last_chat_seq ({wm_chat_seq} < {expected_chat_seq})"
+    );
+
+    // 3. Overview surfaces the committed gene, pending proposal (with resolved real target_agent_id), and patrol stats.
+    let overview = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/autonomy/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let genes = overview["active_genes"].as_array().unwrap();
+    assert_eq!(genes.len(), 1, "expected 1 committed gene: {overview:?}");
+    let gene_id = genes[0]["gene_id"].as_str().unwrap().to_owned();
+    let proposals = overview["pending_proposals"].as_array().unwrap();
+    assert_eq!(proposals.len(), 1, "expected 1 pending proposal: {overview:?}");
+    let proposal_id = proposals[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(proposals[0]["category"], "workflow_automation");
+    assert_eq!(
+        proposals[0]["target_agent_id"], "specialist-alpha",
+        "nonexistent proj-astmora must resolve to real existing specialist: {overview:?}"
+    );
+    assert_eq!(
+        proposals[0]["supersedes_gene_id"].as_str(),
+        Some(gene_id.as_str())
+    );
+    assert_eq!(overview["patrol"]["enabled"], true);
+
+    // 4. Proposal submission notified Hub MainEventInbox SILENTLY (gentle companion rhythm, never interrupting).
+    let loud_inbox = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hub/inbox")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        !loud_inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["directive_id"] == proposal_id),
+        "silent proposal must not appear in loud/intrusive inbox: {loud_inbox:?}"
+    );
+    let inbox = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hub/inbox?include_silent=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let prop_event = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["kind"] == "decision_needed" && ev["directive_id"] == proposal_id)
+        .expect("new proposal must notify Hub MainEventInbox (with include_silent=true)");
+    assert_eq!(
+        prop_event["severity"], "silent",
+        "evolution proposals must use silent severity for non-intrusive companion delivery: {prop_event:?}"
+    );
+
+    // 5. Approving the proposal enqueues an immediate `hub_authorized` job targeting the real specialist.
+    let approved = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/autonomy/proposals/{proposal_id}/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "note": "同意实施" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(approved["ok"], true);
+    assert_eq!(approved["proposal"]["status"], "approved");
+    assert_eq!(approved["job"]["source"], "hub_authorized");
+    assert_eq!(approved["job"]["agent_id"], "specialist-alpha");
+
+    // 6. Wait for the Autonomy pump to execute the job -> proposal transitions to `executed`
+    //    AND the superseded temporary L1 gene is automatically retired (`rolled_back`)!
+    let mut executed = false;
+    for _ in 0..150 {
+        let ov = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/autonomy/overview")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        if ov["recently_executed_proposals"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["id"] == proposal_id))
+            .is_some_and(|p| p["status"] == "executed")
+        {
+            executed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        executed,
+        "approved proposal must transition to `executed` once its linked job finishes"
+    );
+
+    // Ephemeral `job-*` hot session MUST be automatically cleaned up after execution so it
+    // never accumulates as a dead child window in the UI (full transcript remains in chat_history).
+    let spec_sessions = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/specialist-alpha/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let leaked_job_sessions: Vec<&Value> = spec_sessions["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["id"].as_str().is_some_and(|id| id.starts_with("job-")))
+        .collect();
+    assert!(
+        leaked_job_sessions.is_empty(),
+        "completed autonomy job sessions must be auto-cleaned and never leak into active child windows: {leaked_job_sessions:?}"
+    );
+
+    let genes_after_exec = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/autonomy/genes?limit=20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let retired_gene = genes_after_exec["genes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["gene_id"] == gene_id)
+        .expect("superseded gene must exist");
+    assert_eq!(
+        retired_gene["status"], "rolled_back",
+        "temporary L1 gene superseded by executed proposal must be auto-retired: {retired_gene:?}"
+    );
+
+    // 7. Post-delivery outcome verification closes the loop cleanly (`executed` -> `verified`).
+    let verified = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/autonomy/proposals/{proposal_id}/verify"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "verified": true,
+                            "note": "发版预检工具调用次数已稳定下降"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["proposal"]["status"], "verified");
+    assert!(verified["proposal"]["verified_at"].is_string());
+
+    let final_ov = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/autonomy/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        final_ov["recently_executed_proposals"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "verified proposal must leave unverified queue: {final_ov:?}"
     );
 }

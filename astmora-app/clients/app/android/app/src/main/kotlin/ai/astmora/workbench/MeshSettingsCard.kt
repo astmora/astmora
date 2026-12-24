@@ -44,8 +44,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URLEncoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -79,6 +81,64 @@ data class MeshTunStatusData(
     val lastError: String = "",
 )
 
+internal const val DEFAULT_OFFICIAL_HUB_URL = "https://hub.astmora.ai"
+
+internal object AccountAuthEvents {
+    val revision = MutableStateFlow(0)
+    fun notifyChanged() {
+        revision.value = revision.value + 1
+    }
+}
+
+@Immutable
+data class AccountAuthStatusData(
+    val requireAuth: Boolean = true,
+    val authenticated: Boolean = false,
+    val accountId: String = "",
+    val accountHandle: String = "",
+    val accountEmail: String = "",
+    val accountDisplayName: String = "",
+    val hubUrl: String = DEFAULT_OFFICIAL_HUB_URL,
+    val defaultHubUrl: String = DEFAULT_OFFICIAL_HUB_URL,
+    val meshStatus: String = "disabled",
+)
+
+@Immutable
+data class AuthProvidersData(
+    val hubUrl: String = DEFAULT_OFFICIAL_HUB_URL,
+    val reachable: Boolean = false,
+    val allowRegister: Boolean = true,
+    val password: Boolean = true,
+    val emailCode: Boolean = true,
+    val google: Boolean = true,
+    val github: Boolean = true,
+    val error: String = "",
+)
+
+@Immutable
+data class SendEmailCodeData(
+    val ok: Boolean = true,
+    val expiresInSecs: Long = 600L,
+    val cooldownSecs: Long = 60L,
+    val debugCode: String = "",
+)
+
+@Immutable
+data class OAuthStartData(
+    val hubUrl: String,
+    val provider: String,
+    val authUrl: String,
+    val pollId: String,
+    val pollSecret: String,
+    val expiresInSecs: Long = 300L,
+)
+
+@Immutable
+data class OAuthPollData(
+    val status: String,
+    val error: String = "",
+)
+
 @Immutable
 data class MeshStatusData(
     val nodeId: String = "",
@@ -86,11 +146,14 @@ data class MeshStatusData(
     val hubUrl: String = "",
     val accountId: String = "",
     val accountHandle: String = "",
+    val accountEmail: String = "",
     val authMode: String = "none",
     val status: String = "disabled",
     val relayUrl: String = "",
     val meshIp: String = "",
     val tun: MeshTunStatusData? = null,
+    val tunActive: Boolean = false,
+    val tunGeneration: Long = 0L,
     val lastError: String = "",
     val activeTunnelCount: Int = 0,
 )
@@ -179,13 +242,22 @@ internal object LocalMeshClient {
 
     suspend fun resolveLocalBaseUrl(context: Context? = null): String {
         context?.let { EmbeddedMeshEngine.init(it) }
+        val ctx = context ?: EmbeddedMeshEngine.appContextOrNull()
+        val preferSystemVpn = AstmoraVpnService.stateFlow.value.running ||
+            (ctx != null && NetworkTakeoverMode.load(ctx) == NetworkTakeoverMode.SYSTEM_VPN)
+        if (preferSystemVpn) {
+            val embedded = EmbeddedMeshEngine.ensureStarted(ctx).getOrNull()
+            if (!embedded.isNullOrBlank()) {
+                return embedded
+            }
+        }
         val status = runCatching { LocalRootServerController.probeStatus() }.getOrNull()
         val chrootPort = status?.port?.takeIf { it in 1..65535 } ?: LOCAL_ROOT_DEFAULT_PORT
         val chrootUrl = localRootBaseUrl(chrootPort)
         if (status?.running == true || fetchStatus(chrootUrl).isSuccess) {
             return chrootUrl
         }
-        val embedded = EmbeddedMeshEngine.ensureStarted(context).getOrNull()
+        val embedded = EmbeddedMeshEngine.ensureStarted(ctx).getOrNull()
         if (!embedded.isNullOrBlank()) {
             return embedded
         }
@@ -195,20 +267,168 @@ internal object LocalMeshClient {
     suspend fun fetchStatus(baseUrl: String): Result<MeshStatusData> =
         requestJson(baseUrl, "GET", "/api/mesh/status", null).map { parseStatus(it) }
 
-    suspend fun connectAnonymous(
+    suspend fun fetchAuthStatus(baseUrl: String): Result<AccountAuthStatusData> {
+        val direct = requestJson(baseUrl, "GET", "/api/auth/status", null)
+        if (direct.isSuccess) {
+            val obj = direct.getOrThrow()
+            return Result.success(
+                AccountAuthStatusData(
+                    requireAuth = obj.bool("require_auth", true),
+                    authenticated = obj.bool("authenticated", false),
+                    accountId = obj.str("account_id"),
+                    accountHandle = obj.str("account_handle"),
+                    accountEmail = obj.str("account_email"),
+                    accountDisplayName = obj.str("account_display_name"),
+                    hubUrl = obj.str("hub_url").ifBlank { DEFAULT_OFFICIAL_HUB_URL },
+                    defaultHubUrl = obj.str("default_hub_url").ifBlank { DEFAULT_OFFICIAL_HUB_URL },
+                    meshStatus = obj.str("mesh_status").ifBlank { "disabled" },
+                ),
+            )
+        }
+        return fetchStatus(baseUrl).map { st ->
+            AccountAuthStatusData(
+                requireAuth = true,
+                authenticated = st.authMode == "account" && (st.accountId.isNotBlank() || st.accountHandle.isNotBlank()),
+                accountId = st.accountId,
+                accountHandle = st.accountHandle,
+                accountEmail = st.accountEmail,
+                hubUrl = st.hubUrl.ifBlank { DEFAULT_OFFICIAL_HUB_URL },
+                defaultHubUrl = DEFAULT_OFFICIAL_HUB_URL,
+                meshStatus = st.status,
+            )
+        }
+    }
+
+    suspend fun fetchAuthProviders(baseUrl: String, hubUrl: String = ""): Result<AuthProvidersData> {
+        val query = if (hubUrl.isNotBlank()) {
+            "?hub_url=" + URLEncoder.encode(hubUrl.trim(), "UTF-8")
+        } else {
+            ""
+        }
+        return requestJson(baseUrl, "GET", "/api/auth/providers$query", null).map { obj ->
+            val providers = obj["auth_providers"] as? JsonObject
+            AuthProvidersData(
+                hubUrl = obj.str("hub_url").ifBlank { hubUrl.ifBlank { DEFAULT_OFFICIAL_HUB_URL } },
+                reachable = obj.bool("reachable", false),
+                allowRegister = obj.bool("allow_register", true),
+                password = providers?.bool("password", true) ?: true,
+                emailCode = providers?.bool("email_code", true) ?: true,
+                google = providers?.bool("google", true) ?: true,
+                github = providers?.bool("github", true) ?: true,
+                error = obj.str("error"),
+            )
+        }
+    }
+
+    suspend fun sendEmailCode(
         baseUrl: String,
-        deviceName: String = Build.MODEL.orEmpty().trim().ifBlank { "Android" },
+        email: String,
+        purpose: String = "login",
+        hubUrl: String = "",
+    ): Result<SendEmailCodeData> {
+        val body = buildJsonObject {
+            put("email", email.trim())
+            put("purpose", purpose)
+            if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
+        }.toString()
+        return requestJson(baseUrl, "POST", "/api/mesh/hub/email/send-code", body).map { obj ->
+            SendEmailCodeData(
+                ok = obj.bool("ok", true),
+                expiresInSecs = (obj["expires_in_secs"] as? JsonPrimitive)?.longOrNull ?: 600L,
+                cooldownSecs = (obj["cooldown_secs"] as? JsonPrimitive)?.longOrNull ?: 60L,
+                debugCode = obj.str("debug_code"),
+            )
+        }
+    }
+
+    suspend fun loginWithEmailCode(
+        baseUrl: String,
+        email: String,
+        code: String,
         hubUrl: String = "",
     ): Result<MeshStatusData> {
         val body = buildJsonObject {
-            put("device_name", deviceName)
+            put("email", email.trim())
+            put("code", code.trim())
             if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
         }.toString()
-        return requestJson(baseUrl, "POST", "/api/mesh/hub/connect", body).map { parseStatus(it) }
+        return requestJson(baseUrl, "POST", "/api/mesh/hub/email/login", body).map { obj ->
+            AccountAuthEvents.notifyChanged()
+            parseStatus(obj)
+        }
+    }
+
+    suspend fun registerWithEmail(
+        baseUrl: String,
+        email: String,
+        code: String,
+        handle: String,
+        password: String,
+        hubUrl: String = "",
+    ): Result<MeshStatusData> {
+        val body = buildJsonObject {
+            put("email", email.trim())
+            put("code", code.trim())
+            if (handle.isNotBlank()) put("handle", handle.trim())
+            put("password", password)
+            if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
+        }.toString()
+        return requestJson(baseUrl, "POST", "/api/mesh/hub/register", body).map { obj ->
+            AccountAuthEvents.notifyChanged()
+            parseStatus(obj)
+        }
+    }
+
+    suspend fun startOAuth(
+        baseUrl: String,
+        provider: String,
+        hubUrl: String = "",
+    ): Result<OAuthStartData> {
+        val body = buildJsonObject {
+            put("provider", provider.trim().lowercase())
+            put("client_kind", "android")
+            if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
+        }.toString()
+        return requestJson(baseUrl, "POST", "/api/mesh/hub/oauth/start", body).map { obj ->
+            OAuthStartData(
+                hubUrl = obj.str("hub_url").ifBlank { hubUrl.ifBlank { DEFAULT_OFFICIAL_HUB_URL } },
+                provider = obj.str("provider").ifBlank { provider },
+                authUrl = obj.str("auth_url"),
+                pollId = obj.str("poll_id"),
+                pollSecret = obj.str("poll_secret"),
+                expiresInSecs = (obj["expires_in_secs"] as? JsonPrimitive)?.longOrNull ?: 300L,
+            )
+        }
+    }
+
+    suspend fun pollOAuth(
+        baseUrl: String,
+        pollId: String,
+        pollSecret: String,
+        hubUrl: String = "",
+    ): Result<OAuthPollData> {
+        val body = buildJsonObject {
+            put("poll_id", pollId)
+            put("poll_secret", pollSecret)
+            if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
+        }.toString()
+        return requestJson(baseUrl, "POST", "/api/mesh/hub/oauth/poll", body).map { obj ->
+            val st = obj.str("status").ifBlank { "pending" }
+            if (st == "completed") {
+                AccountAuthEvents.notifyChanged()
+            }
+            OAuthPollData(
+                status = st,
+                error = obj.str("error"),
+            )
+        }
     }
 
     suspend fun disconnect(baseUrl: String): Result<MeshStatusData> =
-        requestJson(baseUrl, "POST", "/api/mesh/hub/logout", "{}").map { parseStatus(it) }
+        requestJson(baseUrl, "POST", "/api/mesh/hub/logout", "{}").map { obj ->
+            AccountAuthEvents.notifyChanged()
+            parseStatus(obj)
+        }
 
     suspend fun authAccount(
         baseUrl: String,
@@ -223,11 +443,17 @@ internal object LocalMeshClient {
             if (hubUrl.isNotBlank()) put("hub_url", hubUrl.trim())
         }.toString()
         val path = if (register) "/api/mesh/hub/register" else "/api/mesh/hub/login"
-        return requestJson(baseUrl, "POST", path, body).map { parseStatus(it) }
+        return requestJson(baseUrl, "POST", path, body).map { obj ->
+            AccountAuthEvents.notifyChanged()
+            parseStatus(obj)
+        }
     }
 
     suspend fun unbindAccount(baseUrl: String): Result<MeshStatusData> =
-        requestJson(baseUrl, "POST", "/api/mesh/hub/unbind", "{}").map { parseStatus(it) }
+        requestJson(baseUrl, "POST", "/api/mesh/hub/unbind", "{}").map { obj ->
+            AccountAuthEvents.notifyChanged()
+            parseStatus(obj)
+        }
 
     suspend fun listMeshGroups(baseUrl: String): Result<List<MeshGroupItem>> =
         requestJson(baseUrl, "GET", "/api/mesh/groups", null).map { obj ->
@@ -241,11 +467,9 @@ internal object LocalMeshClient {
             return Result.failure(IllegalArgumentException("请输入分组邀请码或扫描二维码"))
         }
         val parsed = parseAstmoraMeshGroupInput(trimmed)
-        if (parsed != null && parsed.hubUrl.isNotBlank()) {
-            val cur = fetchStatus(baseUrl).getOrNull()
-            if (cur == null || cur.status != "ready") {
-                connectAnonymous(baseUrl, hubUrl = parsed.hubUrl)
-            }
+        val cur = fetchStatus(baseUrl).getOrNull()
+        if (cur == null || cur.status != "ready" || cur.authMode != "account") {
+            return Result.failure(IllegalStateException("请先登录或注册账号后再加入 Mesh 分组"))
         }
         val codeToSend = parsed?.code ?: trimmed
         val body = buildJsonObject {
@@ -365,7 +589,8 @@ internal object LocalMeshClient {
             val cleanBase = baseUrl.trim().trimEnd('/')
             val fullUrl = "$cleanBase$path"
             val reqBuilder = Request.Builder().url(fullUrl)
-            val authToken = ServerEndpointStore.tokenForUrl(fullUrl)
+            val authToken = EmbeddedMeshEngine.authTokenForUrl(fullUrl)
+                .ifBlank { ServerEndpointStore.tokenForUrl(fullUrl) }
             if (authToken.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer $authToken")
             }
@@ -457,11 +682,14 @@ internal object LocalMeshClient {
             hubUrl = obj.str("hub_url"),
             accountId = obj.str("account_id"),
             accountHandle = obj.str("account_handle"),
+            accountEmail = obj.str("account_email"),
             authMode = obj.str("auth_mode").ifBlank { "none" },
             status = obj.str("status").ifBlank { "disabled" },
             relayUrl = obj.str("relay_url"),
             meshIp = obj.str("mesh_ip"),
             tun = tun,
+            tunActive = obj.bool("tun_active", tun?.running == true),
+            tunGeneration = (obj["tun_generation"] as? JsonPrimitive)?.longOrNull ?: 0L,
             lastError = obj.str("last_error"),
             activeTunnelCount = tunnels,
         )
@@ -508,9 +736,10 @@ internal fun MeshSettingsCard(
     var nodes by remember { mutableStateOf<List<MeshNodeItem>>(emptyList()) }
     var pingResults by remember { mutableStateOf<Map<String, MeshPingResult>>(emptyMap()) }
     var qrOpenGroupId by remember { mutableStateOf<String?>(null) }
+    var voiceTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
-    // Optional Account Login / Register
-    var authOpen by remember { mutableStateOf(false) }
+    // Account Login / Register (required to enable Mesh; standalone local use needs no login)
+    var authOpen by remember { mutableStateOf(true) }
     var authRegister by remember { mutableStateOf(false) }
     var authHandle by remember { mutableStateOf("") }
     var authPassword by remember { mutableStateOf("") }
@@ -527,12 +756,20 @@ internal fun MeshSettingsCard(
 
     suspend fun refreshMesh(resolvePort: Boolean = false) {
         loading = true
-        val base = if (resolvePort) LocalMeshClient.resolveLocalBaseUrl().also { localBaseUrl = it } else localBaseUrl
+        val base = if (resolvePort) LocalMeshClient.resolveLocalBaseUrl(context).also { localBaseUrl = it } else localBaseUrl
         LocalMeshClient.fetchStatus(base).fold(
             onSuccess = { cur ->
                 reachable = true
                 status = cur
                 errorMsg = cur.lastError
+                if (EmbeddedMeshEngine.isEmbeddedBaseUrl(base) &&
+                    !cur.tunActive &&
+                    cur.tun?.running != true &&
+                    AstmoraVpnService.stateFlow.value.running &&
+                    !AstmoraVpnService.isTransitioning()
+                ) {
+                    AstmoraVpnService.stopAndAwait(context)
+                }
                 if (cur.status == "ready") {
                     LocalMeshClient.listMeshGroups(base).fold(
                         onSuccess = { list -> groups = list },
@@ -566,7 +803,7 @@ internal fun MeshSettingsCard(
         scope.launch {
             busyAction = "join"
             errorMsg = ""
-            val base = LocalMeshClient.resolveLocalBaseUrl().also { localBaseUrl = it }
+            val base = LocalMeshClient.resolveLocalBaseUrl(context).also { localBaseUrl = it }
             if (parseAstmoraMeshGroupInput(clean) != null) {
                 LocalMeshClient.joinMeshGroup(base, clean).fold(
                     onSuccess = { grp ->
@@ -617,8 +854,21 @@ internal fun MeshSettingsCard(
     }
 
     val curStatus = status
-    val isAccountBound = curStatus?.authMode == "account" && curStatus.accountHandle.isNotBlank()
     val selfNodeId = curStatus?.nodeId.orEmpty()
+    val ownDefaultGroup = groups.firstOrNull { g ->
+        g.isAccountDefault && g.ownerAccountId.isNotBlank() && (
+            (curStatus?.accountId?.isNotBlank() == true && curStatus.accountId == g.ownerAccountId) ||
+                g.members.any { m -> m.nodeId == selfNodeId && m.accountId == g.ownerAccountId }
+            )
+    }
+    val inferredHandle = Regex("[（(]@([^）)]+)[）)]")
+        .find(ownDefaultGroup?.name.orEmpty())
+        ?.groupValues?.getOrNull(1)?.trim()
+        ?.takeIf { it.isNotEmpty() && !it.startsWith("anon_") }
+        .orEmpty()
+    val effectiveAccountHandle = curStatus?.accountHandle?.trim().orEmpty().ifBlank { inferredHandle }
+    val isAccountBound = (curStatus?.authMode == "account" && effectiveAccountHandle.isNotBlank()) ||
+        (curStatus?.status == "ready" && ownDefaultGroup != null && effectiveAccountHandle.isNotBlank())
     val badgeText: String
     val badgeColor: Color
     when {
@@ -630,7 +880,7 @@ internal fun MeshSettingsCard(
             badgeText = "探测中"
             badgeColor = colors.mutedForeground
         }
-        curStatus.status == "ready" -> {
+        curStatus.status == "ready" && isAccountBound -> {
             badgeText = "内置组网在线"
             badgeColor = colors.statusOnline
         }
@@ -643,7 +893,7 @@ internal fun MeshSettingsCard(
             badgeColor = colors.destructive
         }
         else -> {
-            badgeText = "未接入"
+            badgeText = "单机模式"
             badgeColor = colors.mutedForeground
         }
     }
@@ -671,10 +921,14 @@ internal fun MeshSettingsCard(
                         fontWeight = FontWeight.Medium,
                     )
                     val subtitle = when {
-                        !reachable -> "请先在下方高级选项启动「本机内核 (KernelSU chroot)」"
+                        !reachable -> if (EmbeddedMeshNative.loadError.isNotBlank()) {
+                            "内置组网引擎加载失败：${EmbeddedMeshNative.loadError}"
+                        } else {
+                            "本机内核离线，请检查内置组网引擎或在下方高级选项启动「本机内核 (KernelSU chroot)」"
+                        }
                         curStatus == null -> "正在读取本机 Mesh 节点状态…"
-                        isAccountBound -> "已登录账号 @${curStatus.accountHandle} · 同账号设备自动同组"
-                        else -> "免账号模式 · 点击「加入分组」直接扫码加入他人账号分组"
+                        isAccountBound -> "已登录账号 @$effectiveAccountHandle · 同账号设备自动同组"
+                        else -> "单机模式（未登录）· 单机自用无需登录，如需组网请先登录或注册账号"
                     }
                     Text(
                         text = subtitle,
@@ -735,36 +989,13 @@ internal fun MeshSettingsCard(
                 )
             }
 
-            // Primary action bar: tapping「加入分组」directly launches the camera QR scanner!
+            // Primary action bar: account login is required before joining groups or using Mesh
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (reachable && curStatus != null && curStatus.status != "ready") {
-                    SmallButton(
-                        label = if (busyAction == "connect") "接入中…" else "一键接入组网",
-                        enabled = busyAction.isEmpty(),
-                    ) {
-                        scope.launch {
-                            busyAction = "connect"
-                            errorMsg = ""
-                            LocalMeshClient.connectAnonymous(localBaseUrl).fold(
-                                onSuccess = {
-                                    status = it
-                                    refreshMesh()
-                                    Toast.makeText(context, "已接入 Astmora Mesh", Toast.LENGTH_SHORT).show()
-                                },
-                                onFailure = { err ->
-                                    errorMsg = err.message ?: "接入 Mesh 失败"
-                                },
-                            )
-                            busyAction = ""
-                        }
-                    }
-                }
-
-                if (reachable) {
+                if (reachable && curStatus != null && curStatus.status == "ready" && isAccountBound) {
                     SmallButton(
                         label = if (busyAction == "join") "加入中…" else "加入分组（扫码）",
                         enabled = busyAction.isEmpty(),
@@ -786,38 +1017,43 @@ internal fun MeshSettingsCard(
                         manualJoinOpen = !manualJoinOpen
                         errorMsg = ""
                     }
-                }
-
-                if (reachable && curStatus != null && curStatus.status == "ready") {
-                    if (isAccountBound) {
-                        TextButton(
-                            label = if (busyAction == "unbind") "退出中…" else "退出账号",
-                            color = colors.destructive,
-                            enabled = busyAction.isEmpty(),
-                        ) {
-                            scope.launch {
-                                busyAction = "unbind"
-                                errorMsg = ""
-                                LocalMeshClient.unbindAccount(localBaseUrl).fold(
-                                    onSuccess = {
-                                        status = it
-                                        refreshMesh()
-                                        onEndpointsChanged()
-                                        Toast.makeText(context, "已退出账号", Toast.LENGTH_SHORT).show()
-                                    },
-                                    onFailure = { err -> errorMsg = err.message ?: "退出账号失败" },
-                                )
-                                busyAction = ""
-                            }
-                        }
-                    } else {
-                        TextButton(
-                            label = if (authOpen) "收起登录" else "登录 / 注册账号",
-                            enabled = busyAction.isEmpty(),
-                        ) {
-                            authOpen = !authOpen
+                    TextButton(
+                        label = if (busyAction == "unbind") "退出中…" else "退出账号",
+                        color = colors.destructive,
+                        enabled = busyAction.isEmpty(),
+                    ) {
+                        scope.launch {
+                            busyAction = "unbind"
                             errorMsg = ""
+                            LocalMeshClient.unbindAccount(localBaseUrl).fold(
+                                onSuccess = {
+                                    status = it
+                                    groups = emptyList()
+                                    nodes = emptyList()
+                                    manualJoinOpen = false
+                                    authOpen = true
+                                    if (EmbeddedMeshEngine.isEmbeddedBaseUrl(localBaseUrl) &&
+                                        !it.tunActive &&
+                                        AstmoraVpnService.stateFlow.value.running
+                                    ) {
+                                        AstmoraVpnService.stopAndAwait(context)
+                                    }
+                                    refreshMesh()
+                                    onEndpointsChanged()
+                                    Toast.makeText(context, "已退出账号并断开组网", Toast.LENGTH_SHORT).show()
+                                },
+                                onFailure = { err -> errorMsg = err.message ?: "退出账号失败" },
+                            )
+                            busyAction = ""
                         }
+                    }
+                } else if (reachable) {
+                    SmallButton(
+                        label = if (authOpen) "收起登录" else "登录 / 注册账号",
+                        enabled = busyAction.isEmpty(),
+                    ) {
+                        authOpen = !authOpen
+                        errorMsg = ""
                     }
                 }
 
@@ -1300,6 +1536,16 @@ internal fun MeshSettingsCard(
                                                     }
                                                 }
                                                 SmallButton(
+                                                    label = "声控",
+                                                    enabled = busyAction.isEmpty(),
+                                                ) {
+                                                    voiceTarget = Triple(
+                                                        member.deviceName.ifBlank { member.nodeId },
+                                                        member.deviceName,
+                                                        isPhone,
+                                                    )
+                                                }
+                                                SmallButton(
                                                     label = if (busyAction == "tunnel:${member.nodeId}") "切换中" else "切换主机",
                                                     enabled = busyAction.isEmpty(),
                                                 ) {
@@ -1365,6 +1611,16 @@ internal fun MeshSettingsCard(
                 }
             }
         }
+    }
+
+    voiceTarget?.let { (devId, devName, isPhone) ->
+        MeshLiveControlSheet(
+            context = context,
+            initialDeviceId = devId,
+            initialDeviceName = devName,
+            initialIsPhone = isPhone,
+            onDismiss = { voiceTarget = null },
+        )
     }
 }
 

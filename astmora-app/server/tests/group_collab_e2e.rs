@@ -1272,28 +1272,6 @@ impl LlmClient for OfflineGroupTriadLlm {
         _events: Option<EventSink>,
         _cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<CompletionResponse, LlmError> {
-        let has_triad_propose = req.tools.iter().any(|t| t.name == "triad_propose");
-        let already_noop = req
-            .messages
-            .iter()
-            .any(|m| m.content.contains("\"run_id\"") && m.content.contains("\"noop\""));
-        if has_triad_propose && !already_noop {
-            return Ok(CompletionResponse {
-                id: "offline-triad-noop".into(),
-                model: req.model,
-                provider_id: "mock".into(),
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: "call_triad_noop".into(),
-                    name: "triad_propose".into(),
-                    arguments: json!({
-                        "action": "noop",
-                        "summary": "offline e2e verified noop"
-                    }),
-                }],
-                ..Default::default()
-            });
-        }
         Ok(CompletionResponse {
             id: "offline-local-reply".into(),
             model: req.model,
@@ -1396,8 +1374,8 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
         "unexpected legacy state_machine group offline: {initial_groups:?}"
     );
 
-    // 2. Per-agent evolution state machine API works directly without any group chat shell.
-    let agent_rev_resp = app
+    // 2. Removed legacy per-agent Triad review route returns 404, while Autonomy v3 overview works offline.
+    let legacy_rev_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1408,7 +1386,20 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
         )
         .await
         .unwrap();
-    assert_eq!(agent_rev_resp.status(), StatusCode::OK);
+    assert_eq!(legacy_rev_resp.status(), StatusCode::NOT_FOUND);
+
+    let autonomy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/autonomy/overview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(autonomy_resp.status(), StatusCode::OK);
 
     // 3. Create a local_chat group offline with initial HUB_AGENT_ID.
     let create_local_resp = app
@@ -1571,7 +1562,7 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
     }
     assert!(local_reply_ok, "expected offline local_chat @agent reply");
 
-    // 6. Creating state_machine groups is rejected; per-agent evolution trigger runs directly.
+    // 6. Creating state_machine groups is rejected; Autonomy v3 overview & manual trigger work.
     let create_sm_resp = app
         .clone()
         .oneshot(
@@ -1594,42 +1585,37 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
         .unwrap();
     assert_eq!(create_sm_resp.status(), StatusCode::BAD_REQUEST);
 
-    let triad_ov_resp = app
+    let evo_ov_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/triad/overview?target_agent_id=intelligence-hub")
+                .uri("/api/autonomy/overview")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(triad_ov_resp.status(), StatusCode::OK);
-    let triad_ov: Value = serde_json::from_slice(
-        &axum::body::to_bytes(triad_ov_resp.into_body(), 128 * 1024)
+    assert_eq!(evo_ov_resp.status(), StatusCode::OK);
+    let evo_ov: Value = serde_json::from_slice(
+        &axum::body::to_bytes(evo_ov_resp.into_body(), 128 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert!(triad_ov["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a["agent_id"] == HUB_AGENT_ID));
+    assert!(evo_ov["sensor"]["energy"].is_string());
 
-    // 7. Trigger per-agent evolution state machine directly via /api/agent/{id}/review/trigger.
+    // 7. Trigger Autonomy v3 evolution cycle directly via /api/autonomy/evolution/run (noop with no signals).
     let trigger_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(&format!("/api/agent/{HUB_AGENT_ID}/review/trigger"))
+                .uri("/api/autonomy/evolution/run")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "prompt": "复盘并检查可优化点",
-                        "wait": true,
+                        "reason": "offline_e2e_check",
                     })
                     .to_string(),
                 ))
@@ -1644,7 +1630,7 @@ async fn local_chat_and_state_machine_groups_work_offline_without_hub() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(trigger_json["ok"], true);
+    assert_eq!(trigger_json["run"]["status"], "noop");
     assert!(trigger_json["run"]["id"].as_str().is_some());
 
     // 8. Custom local_chat group can be deleted cleanly.

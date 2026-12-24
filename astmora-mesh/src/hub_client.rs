@@ -14,21 +14,24 @@ use crate::proto::{
     sign_http_request, AddGroupAgentRequest, AdminAddMeshGroupMemberRequest,
     AdminCreateMeshGroupRequest, AuthRequest,
     AuthResponse, ClaimGroupTaskRequest, ControlInviteKind, ControlInviteView,
-    ControlInvitesResponse, ControlSessionsResponse, CreateGroupRequest, CreateGroupTaskRequest,
-    CreateMeshGroupInviteRequest, CreateMeshGroupRequest, CreatePairInviteRequest,
-    CreatePairInviteResponse, DeviceView, GroupAgentView, GroupAgentsResponse,
-    GroupCatchupResponse, GroupEventView, GroupFileView, GroupFilesResponse, GroupListResponse,
-    GroupMemberView, GroupMembersResponse, GroupSummaryView, GroupTaskListResponse, GroupTaskView,
-    GroupView, HubInfoResponse, JoinGroupRequestBody, JoinMeshGroupRequest,
-    JoinRequestListResponse, JoinRequestView, MeshGroupInviteView, MeshGroupListResponse,
-    MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse, NodeListResponse,
+    ControlInvitesResponse, ControlSessionsResponse, CreateDomainRouteRequest, CreateGroupRequest,
+    CreateGroupTaskRequest, CreateMeshGroupInviteRequest, CreateMeshGroupRequest,
+    CreatePairInviteRequest, CreatePairInviteResponse, DeviceView, DomainRouteListResponse,
+    DomainRouteResolveResponse, DomainRouteView, EmailCodeLoginRequest, GroupAgentView,
+    GroupAgentsResponse, GroupCatchupResponse, GroupEventView, GroupFileView, GroupFilesResponse,
+    GroupListResponse, GroupMemberView, GroupMembersResponse, GroupSummaryView,
+    GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse, JoinGroupRequestBody,
+    JoinMeshGroupRequest, JoinRequestListResponse, JoinRequestView, MeshGroupInviteView,
+    MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse,
+    NodeListResponse, OAuthPollRequest, OAuthPollResponse, OAuthStartRequest, OAuthStartResponse,
     PatchDeviceRequest, PeerGrantsResponse, PostGroupEventRequest, PostGroupSummaryRequest,
     PostGroupTypingRequest, PublishRelayRequest, RedeemControlInviteRequest,
     RedeemControlInviteResponse, RedeemPairInviteRequest, RefreshControlInviteRequest,
-    RegisterDeviceRequest, RelayEndpointView, RelayListResponse, RelayPeerAuthorizeResponse,
-    ReviewGroupTaskRequest, ReviewJoinRequestBody, RevokeDeviceResponse, SignedRequestHeaders,
-    SubmitGroupTaskResultRequest, UpdateControlInviteRequest, UpdateEndpointAddrRequest,
-    UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest,
+    RegisterAccountRequest, RegisterDeviceRequest, RelayEndpointView, RelayListResponse,
+    RelayPeerAuthorizeResponse, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse, SignedRequestHeaders,
+    SubmitGroupTaskResultRequest, UpdateControlInviteRequest, UpdateDomainRouteRequest,
+    UpdateEndpointAddrRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest,
     UpdateMeshGroupMemberRequest, UpdateMeshGroupRequest, UploadGroupFileMeta, HEADER_FILE_META,
     HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
@@ -45,7 +48,47 @@ pub enum HubClientError {
     Api { status: StatusCode, message: String },
 }
 
-#[derive(Clone, Debug)]
+impl HubClientError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        )
+    }
+}
+
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FILE_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+const FILE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Percent-encodes a single URL path segment according to RFC 3986 unreserved characters
+/// (`[A-Za-z0-9._~-]`), additionally escaping `.` and `..` so interpolated IDs can never
+/// perform path traversal or query/fragment injection.
+fn encode_path_segment(s: &str) -> String {
+    if s == "." {
+        return "%2E".to_owned();
+    }
+    if s == ".." {
+        return "%2E%2E".to_owned();
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
 pub struct HubClient {
     http: reqwest::Client,
     hub_url: Url,
@@ -54,10 +97,42 @@ pub struct HubClient {
     access_key: Arc<RwLock<Option<String>>>,
 }
 
+impl std::fmt::Debug for HubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_session = self
+            .session_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let has_access_key = self
+            .access_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        f.debug_struct("HubClient")
+            .field("hub_url", &self.hub_url)
+            .field("node_id", &self.secret_key.public())
+            .field(
+                "session_token",
+                &if has_session { "<redacted>" } else { "<none>" },
+            )
+            .field(
+                "access_key",
+                &if has_access_key { "<redacted>" } else { "<none>" },
+            )
+            .finish()
+    }
+}
+
 impl HubClient {
     pub fn new(hub_url: Url, secret_key: SecretKey) -> Result<Self, HubClientError> {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .timeout(std::time::Duration::from_secs(12))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             http,
@@ -107,16 +182,52 @@ impl HubClient {
     }
 
     fn endpoint_url(&self, path: &str) -> Result<Url, HubClientError> {
-        self.hub_url
-            .join(path.trim_start_matches('/'))
+        let mut base = self.hub_url.clone();
+        base.set_query(None);
+        base.set_fragment(None);
+        if !base.path().ends_with('/') {
+            let new_path = format!("{}/", base.path());
+            base.set_path(&new_path);
+        }
+        base.join(path.trim_start_matches('/'))
             .map_err(|e| HubClientError::InvalidUrl(e.to_string()))
+    }
+
+    async fn read_response_bytes_capped(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HubClientError> {
+        let status = resp.status();
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(HubClientError::Api {
+                    status,
+                    message: format!("response body exceeds limit ({len} > {max_bytes} bytes)"),
+                });
+            }
+        }
+        let initial_cap = resp
+            .content_length()
+            .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(HubClientError::Api {
+                    status,
+                    message: format!("response body exceeds limit ({max_bytes} bytes)"),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 
     async fn decode_response<T: DeserializeOwned>(
         resp: reqwest::Response,
     ) -> Result<T, HubClientError> {
         let status = resp.status();
-        let bytes = resp.bytes().await?;
+        let bytes = Self::read_response_bytes_capped(resp, MAX_JSON_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -240,6 +351,65 @@ impl HubClient {
         Ok(resp)
     }
 
+    pub async fn register_account_ex(
+        &self,
+        req: &RegisterAccountRequest,
+    ) -> Result<AuthResponse, HubClientError> {
+        let resp: AuthResponse = self
+            .send_unsigned(Method::POST, "/api/v1/auth/register", Some(req), None)
+            .await?;
+        self.set_session_token(Some(resp.session_token.clone()));
+        Ok(resp)
+    }
+
+    pub async fn send_email_code(
+        &self,
+        req: &SendEmailCodeRequest,
+    ) -> Result<SendEmailCodeResponse, HubClientError> {
+        self.send_unsigned(
+            Method::POST,
+            "/api/v1/auth/email/send-code",
+            Some(req),
+            None,
+        )
+        .await
+    }
+
+    pub async fn login_with_email_code(
+        &self,
+        req: &EmailCodeLoginRequest,
+    ) -> Result<AuthResponse, HubClientError> {
+        let resp: AuthResponse = self
+            .send_unsigned(Method::POST, "/api/v1/auth/email/login", Some(req), None)
+            .await?;
+        self.set_session_token(Some(resp.session_token.clone()));
+        Ok(resp)
+    }
+
+    pub async fn start_oauth(
+        &self,
+        provider: &str,
+        req: &OAuthStartRequest,
+    ) -> Result<OAuthStartResponse, HubClientError> {
+        let provider_seg = encode_path_segment(provider);
+        let path = format!("/api/v1/auth/oauth/{provider_seg}/start");
+        self.send_unsigned(Method::POST, &path, Some(req), None)
+            .await
+    }
+
+    pub async fn poll_oauth(
+        &self,
+        req: &OAuthPollRequest,
+    ) -> Result<OAuthPollResponse, HubClientError> {
+        let resp: OAuthPollResponse = self
+            .send_unsigned(Method::POST, "/api/v1/auth/oauth/poll", Some(req), None)
+            .await?;
+        if let Some(auth) = resp.auth.as_ref() {
+            self.set_session_token(Some(auth.session_token.clone()));
+        }
+        Ok(resp)
+    }
+
     pub async fn login(&self, handle: &str, password: &str) -> Result<AuthResponse, HubClientError> {
         let req = AuthRequest {
             handle: handle.to_owned(),
@@ -256,6 +426,8 @@ impl HubClient {
         let Some(tok) = self.session_token() else {
             return Ok(());
         };
+        // Always clear local session token even if the remote HTTP logout fails.
+        self.set_session_token(None);
         let _: serde_json::Value = self
             .send_unsigned::<(), serde_json::Value>(
                 Method::POST,
@@ -264,7 +436,6 @@ impl HubClient {
                 Some(&tok),
             )
             .await?;
-        self.set_session_token(None);
         Ok(())
     }
 
@@ -308,6 +479,7 @@ impl HubClient {
     }
 
     pub async fn resolve_addr(&self, node_id: &str) -> Result<NodeAddrResponse, HubClientError> {
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/nodes/{node_id}/addr");
         self.send_signed::<(), NodeAddrResponse>(Method::GET, &path, None, false)
             .await
@@ -318,6 +490,7 @@ impl HubClient {
         node_id: &str,
         req: &PatchDeviceRequest,
     ) -> Result<DeviceView, HubClientError> {
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/devices/{node_id}");
         self.send_signed(Method::PATCH, &path, Some(req), true)
             .await
@@ -327,6 +500,7 @@ impl HubClient {
         &self,
         node_id: &str,
     ) -> Result<RevokeDeviceResponse, HubClientError> {
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/devices/{node_id}/revoke");
         self.send_signed::<(), RevokeDeviceResponse>(Method::POST, &path, None, true)
             .await
@@ -338,6 +512,7 @@ impl HubClient {
         mesh_ip: &str,
         swap: bool,
     ) -> Result<crate::proto::SetDeviceMeshIpResponse, HubClientError> {
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/devices/{node_id}/ip");
         let req = crate::proto::SetDeviceMeshIpRequest {
             mesh_ip: mesh_ip.to_owned(),
@@ -394,6 +569,7 @@ impl HubClient {
     }
 
     pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), HubClientError> {
+        let grant_id = encode_path_segment(grant_id);
         let path = format!("/api/v1/peers/grants/{grant_id}");
         let _: serde_json::Value = self
             .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
@@ -448,7 +624,7 @@ impl HubClient {
         scope: Option<&str>,
     ) -> Result<GroupListResponse, HubClientError> {
         let path = match scope.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => format!("/api/v1/groups?scope={s}"),
+            Some(s) => format!("/api/v1/groups?scope={}", encode_path_segment(s)),
             None => "/api/v1/groups".to_owned(),
         };
         self.send_signed::<(), GroupListResponse>(Method::GET, &path, None, false)
@@ -456,6 +632,7 @@ impl HubClient {
     }
 
     pub async fn get_group(&self, group_id: &str) -> Result<GroupView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}");
         self.send_signed::<(), GroupView>(Method::GET, &path, None, false)
             .await
@@ -466,12 +643,14 @@ impl HubClient {
         group_id: &str,
         req: &UpdateGroupRequest,
     ) -> Result<GroupView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}");
         self.send_signed(Method::PATCH, &path, Some(req), false)
             .await
     }
 
     pub async fn delete_group(&self, group_id: &str) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}");
         let _: Value = self
             .send_signed::<(), Value>(Method::DELETE, &path, None, false)
@@ -483,6 +662,7 @@ impl HubClient {
         &self,
         group_id: &str,
     ) -> Result<GroupMembersResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/members");
         self.send_signed::<(), GroupMembersResponse>(Method::GET, &path, None, false)
             .await
@@ -494,6 +674,8 @@ impl HubClient {
         node_id: &str,
         body: &UpdateGroupMemberBody,
     ) -> Result<GroupMemberView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/groups/{group_id}/members/{node_id}");
         self.send_signed(Method::PATCH, &path, Some(body), false)
             .await
@@ -504,6 +686,8 @@ impl HubClient {
         group_id: &str,
         node_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/groups/{group_id}/members/{node_id}");
         let _: serde_json::Value = self
             .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
@@ -515,6 +699,7 @@ impl HubClient {
         &self,
         group_id: &str,
     ) -> Result<GroupAgentsResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/agents");
         self.send_signed::<(), GroupAgentsResponse>(Method::GET, &path, None, false)
             .await
@@ -525,6 +710,7 @@ impl HubClient {
         group_id: &str,
         body: &AddGroupAgentRequest,
     ) -> Result<GroupAgentView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/agents");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -537,6 +723,9 @@ impl HubClient {
         agent_id: &str,
         body: &UpdateGroupAgentRequest,
     ) -> Result<GroupAgentView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
+        let agent_id = encode_path_segment(agent_id);
         let path = format!("/api/v1/groups/{group_id}/agents/{node_id}/{agent_id}");
         self.send_signed(Method::PATCH, &path, Some(body), false)
             .await
@@ -548,6 +737,9 @@ impl HubClient {
         node_id: &str,
         agent_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
+        let agent_id = encode_path_segment(agent_id);
         let path = format!("/api/v1/groups/{group_id}/agents/{node_id}/{agent_id}");
         let _: serde_json::Value = self
             .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
@@ -560,6 +752,7 @@ impl HubClient {
         group_id: &str,
         message: impl Into<String>,
     ) -> Result<JoinRequestView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/join-requests");
         let body = JoinGroupRequestBody {
             message: message.into(),
@@ -572,6 +765,7 @@ impl HubClient {
         &self,
         group_id: &str,
     ) -> Result<JoinRequestListResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/join-requests");
         self.send_signed::<(), JoinRequestListResponse>(Method::GET, &path, None, false)
             .await
@@ -583,6 +777,8 @@ impl HubClient {
         request_id: &str,
         body: &ReviewJoinRequestBody,
     ) -> Result<JoinRequestView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let request_id = encode_path_segment(request_id);
         let path = format!("/api/v1/groups/{group_id}/join-requests/{request_id}/review");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -605,6 +801,7 @@ impl HubClient {
         before_seq: Option<i64>,
         limit: u32,
     ) -> Result<GroupCatchupResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let mut path =
             format!("/api/v1/groups/{group_id}/events?after_seq={after_seq}&limit={limit}");
         if let Some(before) = before_seq {
@@ -619,6 +816,7 @@ impl HubClient {
         group_id: &str,
         body: &PostGroupEventRequest,
     ) -> Result<GroupEventView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/events");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -629,6 +827,7 @@ impl HubClient {
         group_id: &str,
         body: &PostGroupTypingRequest,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/typing");
         let _: serde_json::Value = self
             .send_signed(Method::POST, &path, Some(body), false)
@@ -641,6 +840,7 @@ impl HubClient {
         group_id: &str,
         body: &PostGroupSummaryRequest,
     ) -> Result<GroupSummaryView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/summaries");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -650,6 +850,7 @@ impl HubClient {
         &self,
         group_id: &str,
     ) -> Result<GroupTaskListResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/tasks");
         self.send_signed::<(), GroupTaskListResponse>(Method::GET, &path, None, false)
             .await
@@ -660,6 +861,7 @@ impl HubClient {
         group_id: &str,
         body: &CreateGroupTaskRequest,
     ) -> Result<GroupTaskView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/tasks");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -671,6 +873,8 @@ impl HubClient {
         task_id: &str,
         lease_secs: Option<i64>,
     ) -> Result<GroupTaskView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let task_id = encode_path_segment(task_id);
         let path = format!("/api/v1/groups/{group_id}/tasks/{task_id}/claim");
         let body = ClaimGroupTaskRequest { lease_secs };
         self.send_signed(Method::POST, &path, Some(&body), false)
@@ -683,6 +887,8 @@ impl HubClient {
         task_id: &str,
         body: &SubmitGroupTaskResultRequest,
     ) -> Result<GroupTaskView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let task_id = encode_path_segment(task_id);
         let path = format!("/api/v1/groups/{group_id}/tasks/{task_id}/submit");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -694,6 +900,8 @@ impl HubClient {
         task_id: &str,
         body: &ReviewGroupTaskRequest,
     ) -> Result<GroupTaskView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let task_id = encode_path_segment(task_id);
         let path = format!("/api/v1/groups/{group_id}/tasks/{task_id}/review");
         self.send_signed(Method::POST, &path, Some(body), false)
             .await
@@ -704,6 +912,7 @@ impl HubClient {
         group_id: &str,
         limit: u32,
     ) -> Result<GroupFilesResponse, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/files?limit={limit}");
         self.send_signed::<(), GroupFilesResponse>(Method::GET, &path, None, false)
             .await
@@ -715,6 +924,7 @@ impl HubClient {
         raw_bytes: Vec<u8>,
         meta: &UploadGroupFileMeta,
     ) -> Result<GroupFileView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/groups/{group_id}/files");
         let url = self.endpoint_url(&path)?;
         let path_and_query = match url.query() {
@@ -736,6 +946,7 @@ impl HubClient {
         let resp = self
             .http
             .post(url)
+            .timeout(FILE_TRANSFER_TIMEOUT)
             .header(HEADER_NODE_ID, signed.node_id)
             .header(HEADER_TIMESTAMP, signed.timestamp.to_string())
             .header(HEADER_NONCE, signed.nonce)
@@ -753,6 +964,8 @@ impl HubClient {
         group_id: &str,
         file_id: &str,
     ) -> Result<(Option<GroupFileView>, Vec<u8>), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let file_id = encode_path_segment(file_id);
         let path = format!("/api/v1/groups/{group_id}/files/{file_id}");
         let url = self.endpoint_url(&path)?;
         let path_and_query = match url.query() {
@@ -773,6 +986,7 @@ impl HubClient {
         let resp = self
             .http
             .get(url)
+            .timeout(FILE_TRANSFER_TIMEOUT)
             .header(HEADER_NODE_ID, signed.node_id)
             .header(HEADER_TIMESTAMP, signed.timestamp.to_string())
             .header(HEADER_NONCE, signed.nonce)
@@ -781,8 +995,10 @@ impl HubClient {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&text)
+            let err_bytes = Self::read_response_bytes_capped(resp, MAX_JSON_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
+            let message = serde_json::from_slice::<serde_json::Value>(&err_bytes)
                 .ok()
                 .and_then(|v| {
                     v.get("message")
@@ -790,7 +1006,7 @@ impl HubClient {
                         .and_then(|m| m.as_str())
                         .map(str::to_owned)
                 })
-                .unwrap_or(text);
+                .unwrap_or_else(|| String::from_utf8_lossy(&err_bytes).into_owned());
             return Err(HubClientError::Api { status, message });
         }
         let meta_view = resp
@@ -799,7 +1015,7 @@ impl HubClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|b64| B64_URL.decode(b64.trim()).ok())
             .and_then(|bytes| serde_json::from_slice::<GroupFileView>(&bytes).ok());
-        let bytes = resp.bytes().await?.to_vec();
+        let bytes = Self::read_response_bytes_capped(resp, MAX_FILE_DOWNLOAD_BYTES).await?;
         Ok((meta_view, bytes))
     }
 
@@ -808,6 +1024,8 @@ impl HubClient {
         group_id: &str,
         file_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let file_id = encode_path_segment(file_id);
         let path = format!("/api/v1/groups/{group_id}/files/{file_id}");
         let _: serde_json::Value = self
             .send_signed::<(), serde_json::Value>(Method::DELETE, &path, None, false)
@@ -843,6 +1061,7 @@ impl HubClient {
     }
 
     pub async fn get_mesh_group(&self, group_id: &str) -> Result<MeshGroupView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/mesh-groups/{group_id}");
         self.send_signed::<(), MeshGroupView>(Method::GET, &path, None, false)
             .await
@@ -853,12 +1072,14 @@ impl HubClient {
         group_id: &str,
         req: &UpdateMeshGroupRequest,
     ) -> Result<MeshGroupView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/mesh-groups/{group_id}");
         self.send_signed(Method::PATCH, &path, Some(req), false)
             .await
     }
 
     pub async fn delete_mesh_group(&self, group_id: &str) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/mesh-groups/{group_id}");
         let _: Value = self
             .send_signed::<(), Value>(Method::DELETE, &path, None, false)
@@ -871,6 +1092,7 @@ impl HubClient {
         group_id: &str,
         req: &CreateMeshGroupInviteRequest,
     ) -> Result<MeshGroupInviteView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/mesh-groups/{group_id}/invites");
         self.send_signed(Method::POST, &path, Some(req), false)
             .await
@@ -881,6 +1103,8 @@ impl HubClient {
         group_id: &str,
         invite_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let invite_id = encode_path_segment(invite_id);
         let path = format!("/api/v1/mesh-groups/{group_id}/invites/{invite_id}");
         let _: Value = self
             .send_signed::<(), Value>(Method::DELETE, &path, None, false)
@@ -902,6 +1126,8 @@ impl HubClient {
         node_id: &str,
         role: MeshGroupRole,
     ) -> Result<MeshGroupMemberView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/mesh-groups/{group_id}/members/{node_id}");
         let body = UpdateMeshGroupMemberRequest { role };
         self.send_signed(Method::PATCH, &path, Some(&body), false)
@@ -913,6 +1139,8 @@ impl HubClient {
         group_id: &str,
         node_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/mesh-groups/{group_id}/members/{node_id}");
         let _: Value = self
             .send_signed::<(), Value>(Method::DELETE, &path, None, false)
@@ -981,6 +1209,7 @@ impl HubClient {
     }
 
     pub async fn revoke_control_session(&self, session_id: &str) -> Result<(), HubClientError> {
+        let session_id = encode_path_segment(session_id);
         let path = format!("/api/v1/control/sessions/{session_id}");
         let _: Value = self
             .send_signed::<(), Value>(Method::DELETE, &path, None, false)
@@ -1025,6 +1254,7 @@ impl HubClient {
         node_id: &str,
         role: Option<MeshGroupRole>,
     ) -> Result<MeshGroupView, HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/admin/mesh-groups/{group_id}/members");
         let body = AdminAddMeshGroupMemberRequest {
             node_id: node_id.to_owned(),
@@ -1038,12 +1268,15 @@ impl HubClient {
         group_id: &str,
         node_id: &str,
     ) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
+        let node_id = encode_path_segment(node_id);
         let path = format!("/api/v1/admin/mesh-groups/{group_id}/members/{node_id}");
         let _: Value = self.send_admin::<(), Value>(Method::DELETE, &path, None).await?;
         Ok(())
     }
 
     pub async fn admin_delete_mesh_group(&self, group_id: &str) -> Result<(), HubClientError> {
+        let group_id = encode_path_segment(group_id);
         let path = format!("/api/v1/admin/mesh-groups/{group_id}");
         let _: Value = self.send_admin::<(), Value>(Method::DELETE, &path, None).await?;
         Ok(())
@@ -1084,6 +1317,7 @@ impl HubClient {
         &self,
         target_node_id: &str,
     ) -> Result<bool, HubClientError> {
+        let target_node_id = encode_path_segment(target_node_id);
         let path = format!("/api/v1/relays/authorize/{target_node_id}");
         let key = self.access_key();
         let resp: RelayPeerAuthorizeResponse = self
@@ -1096,5 +1330,125 @@ impl HubClient {
             )
             .await?;
         Ok(resp.active)
+    }
+
+    pub async fn list_domain_routes(&self) -> Result<DomainRouteListResponse, HubClientError> {
+        self.send_signed::<(), DomainRouteListResponse>(
+            Method::GET,
+            "/api/v1/domain-routes",
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_domain_route(
+        &self,
+        body: &CreateDomainRouteRequest,
+    ) -> Result<DomainRouteView, HubClientError> {
+        self.send_signed(Method::POST, "/api/v1/domain-routes", Some(body), false)
+            .await
+    }
+
+    pub async fn update_domain_route(
+        &self,
+        id: &str,
+        body: &UpdateDomainRouteRequest,
+    ) -> Result<DomainRouteView, HubClientError> {
+        let id = encode_path_segment(id);
+        let path = format!("/api/v1/domain-routes/{id}");
+        self.send_signed(Method::PATCH, &path, Some(body), false)
+            .await
+    }
+
+    pub async fn delete_domain_route(&self, id: &str) -> Result<(), HubClientError> {
+        let id = encode_path_segment(id);
+        let path = format!("/api/v1/domain-routes/{id}");
+        let _: Value = self
+            .send_signed::<(), Value>(Method::DELETE, &path, None, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Resolves an enabled public domain slug for an edge Ingress node.
+    pub async fn resolve_domain_route(
+        &self,
+        slug: &str,
+    ) -> Result<DomainRouteResolveResponse, HubClientError> {
+        let slug = encode_path_segment(slug);
+        let path = format!("/api/v1/domain-routes/resolve/{slug}");
+        let key = self.access_key();
+        self.send_signed_with_extra::<(), DomainRouteResolveResponse>(
+            Method::GET,
+            &path,
+            None,
+            false,
+            key.as_deref(),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_session_token_and_access_key() {
+        let client = HubClient::new(
+            Url::parse("https://hub.astmora.example").unwrap(),
+            SecretKey::generate(),
+        )
+        .unwrap();
+        client.set_session_token(Some("super-secret-session-token".into()));
+        client.set_access_key(Some("super-secret-hub-key".into()));
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("super-secret-session-token"));
+        assert!(!rendered.contains("super-secret-hub-key"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn encode_path_segment_and_endpoint_url_preserve_base_path() {
+        assert_eq!(encode_path_segment("abc-123_def.ghi~"), "abc-123_def.ghi~");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment("../admin?x=1#y"), "..%2Fadmin%3Fx%3D1%23y");
+
+        let root_client = HubClient::new(
+            Url::parse("https://hub.example.com").unwrap(),
+            SecretKey::generate(),
+        )
+        .unwrap();
+        assert_eq!(
+            root_client.endpoint_url("/api/v1/nodes").unwrap().as_str(),
+            "https://hub.example.com/api/v1/nodes"
+        );
+
+        let sub_no_slash = HubClient::new(
+            Url::parse("https://proxy.example.com/astmora").unwrap(),
+            SecretKey::generate(),
+        )
+        .unwrap();
+        assert_eq!(
+            sub_no_slash
+                .endpoint_url("/api/v1/nodes?limit=10")
+                .unwrap()
+                .as_str(),
+            "https://proxy.example.com/astmora/api/v1/nodes?limit=10"
+        );
+
+        let sub_with_slash = HubClient::new(
+            Url::parse("https://proxy.example.com/astmora/").unwrap(),
+            SecretKey::generate(),
+        )
+        .unwrap();
+        assert_eq!(
+            sub_with_slash
+                .endpoint_url("/api/v1/events")
+                .unwrap()
+                .as_str(),
+            "https://proxy.example.com/astmora/api/v1/events"
+        );
     }
 }

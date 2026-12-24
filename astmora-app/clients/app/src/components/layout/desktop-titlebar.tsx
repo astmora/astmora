@@ -31,6 +31,7 @@ import {
   Sun,
   Users,
   X,
+  Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -60,6 +61,7 @@ import {
   type WorkspaceTab,
 } from '@/lib/workspace-tabs-store'
 import { cleanAgentName } from '@/people'
+import { useDesktopWindowDrag } from '@/lib/window-drag'
 import { isTauriDesktop } from '@/server-base'
 import { isLightTheme, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
@@ -91,6 +93,7 @@ function routeIcon(pathname: string) {
   if (pathname.startsWith('/projects')) return FolderKanban
   if (pathname.startsWith('/library')) return BookOpen
   if (pathname.startsWith('/plugins')) return Puzzle
+  if (pathname.startsWith('/triggers')) return Zap
   if (pathname.startsWith('/credentials')) return KeyRound
   if (pathname.startsWith('/devices')) return Settings
   if (pathname.startsWith('/settings')) return Settings
@@ -151,6 +154,7 @@ function routeDisplayInfo(
   if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
   if (pathname.startsWith('/plugins')) return { title: '插件与能力' }
+  if (pathname.startsWith('/triggers')) return { title: '触发器' }
   if (pathname.startsWith('/credentials')) return { title: '凭证管理' }
   if (pathname.startsWith('/devices')) return { title: '设置 · 设备管理' }
   if (pathname.startsWith('/settings')) return { title: resolveSettingsTabTitle(search) }
@@ -400,16 +404,20 @@ export function DesktopTitlebar({
     window.history.forward()
   }
 
-  const handleDragMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDesktop || event.button !== 0) return
-    if (event.detail === 2) {
-      void invokeDesktopWindowControl<{ maximized?: boolean }>('toggle_maximize').then((res) => {
-        if (typeof res?.maximized === 'boolean') setMaximized(res.maximized)
-      })
-      return
-    }
+  const handleStartWindowDrag = useCallback(() => {
     void invokeDesktopWindowControl('start_dragging')
-  }
+  }, [])
+
+  const handleToggleWindowMaximize = useCallback(async () => {
+    const res = await invokeDesktopWindowControl<{ maximized?: boolean }>('toggle_maximize')
+    if (typeof res?.maximized === 'boolean') setMaximized(res.maximized)
+  }, [])
+
+  const titlebarDragHandlers = useDesktopWindowDrag({
+    enabled: isDesktop,
+    onStartDrag: handleStartWindowDrag,
+    onToggleMaximize: handleToggleWindowMaximize,
+  })
 
   const handleToggleRightWorkbench = () => {
     if (location.pathname !== '/' && location.pathname !== '') {
@@ -426,6 +434,7 @@ export function DesktopTitlebar({
 
   return (
     <header
+      {...titlebarDragHandlers}
       className="relative z-30 hidden h-9 w-full shrink-0 select-none items-center border-b border-border bg-sidebar text-sidebar-foreground md:flex"
       style={{ height: `${DESKTOP_TITLEBAR_HEIGHT_PX}px` }}
     >
@@ -471,6 +480,7 @@ export function DesktopTitlebar({
               role="menu"
               aria-label="主菜单"
               data-native-overlay="menu"
+              data-no-window-drag="true"
               onContextMenu={(event) => event.preventDefault()}
               className="absolute left-0 top-8 z-50 w-56 rounded-xl border border-border-accent/90 bg-popover p-1 text-popover-foreground shadow-[var(--shadow-popover)]"
             >
@@ -559,11 +569,7 @@ export function DesktopTitlebar({
       </div>
 
       {/* Subtle drag spacer between left controls and history nav */}
-      <div
-        data-tauri-drag-region={isDesktop ? '' : undefined}
-        onMouseDown={handleDragMouseDown}
-        className="h-full w-3 shrink-0"
-      />
+      <div className="h-full w-3 shrink-0" />
 
       {/* History back / forward */}
       <div className="flex h-full shrink-0 items-center gap-0.5 pr-1.5">
@@ -656,11 +662,7 @@ export function DesktopTitlebar({
         </button>
 
         {/* Empty drag region: drag window / double-click to maximize */}
-        <div
-          data-tauri-drag-region={isDesktop ? '' : undefined}
-          onMouseDown={handleDragMouseDown}
-          className="h-full min-w-[48px] flex-1"
-        />
+        <div className="h-full min-w-[48px] flex-1" />
       </div>
 
       {/* Right: Right workbench toggle + native desktop window controls */}

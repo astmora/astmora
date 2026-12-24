@@ -1,17 +1,19 @@
 use std::{collections::HashMap, sync::Arc};
 
 use astmora_mesh::proto::{
-    AuthRequest, AuthResponse, CreatePairInviteRequest, CreatePairInviteResponse, DeviceView,
-    HubInfoResponse, MeshPairUri, NodeAddrResponse, NodeListResponse, NodeSummary,
-    PairInviteMode, PatchDeviceRequest, PeerGrantView, PeerGrantsResponse, PeerRelation,
-    RedeemPairInviteRequest, RegisterDeviceRequest, RevokeDeviceResponse,
+    AuthProvidersInfo, AuthRequest, AuthResponse, CreatePairInviteRequest,
+    CreatePairInviteResponse, DeviceView, EmailCodeLoginRequest, HubInfoResponse, MeshPairUri,
+    NodeAddrResponse, NodeListResponse, NodeSummary, OAuthPollRequest, OAuthPollResponse,
+    OAuthStartRequest, OAuthStartResponse, PairInviteMode, PatchDeviceRequest, PeerGrantView,
+    PeerGrantsResponse, PeerRelation, RedeemPairInviteRequest, RegisterAccountRequest,
+    RegisterDeviceRequest, RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse,
     UpdateEndpointAddrRequest, HEADER_HUB_KEY, SCOPE_COMPUTE, SCOPE_CONTROL, SCOPE_GROUP,
     SCOPE_WORKBENCH, SCOPE_XFER,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -27,19 +29,55 @@ use crate::{
     admin_http,
     auth::{
         authenticate_device_signature, authenticate_session, constant_time_eq_secret,
-        extract_bearer_token, hash_password, sha256_hex, verify_password,
-        verify_unregistered_device_signature, AuthError, NonceReplayCache,
+        extract_bearer_token, hash_password_blocking, sha256_hex, verify_dummy_password_blocking,
+        verify_password_blocking, verify_unregistered_device_signature, AuthError, NonceReplayCache,
+        MAX_PASSWORD_BYTES,
     },
     blob_store::BlobStore,
+    domain_routes_http,
     events::EventBellHub,
     groups_http,
+    mailer::{EmailMailer, MailerError},
     mesh_groups_http::{self, InviteRateLimiter},
+    oauth::{render_oauth_callback_html, OAuthError, OAuthProvider, OAuthService},
     store::{
-        DeviceRecord, EnrollDeviceInput, HubStore, PeerGrantRecord, StoreError, UpsertDeviceInput,
+        AccountRecord, CreateAccountProfileInput, DeviceRecord, EnrollDeviceInput, HubStore,
+        OAuthUpsertAccountInput, PeerGrantRecord, StoreError, UpsertDeviceInput,
     },
 };
 
+const MAX_DIRECT_ADDRS: usize = 32;
+const MAX_RELAY_URL_LEN: usize = 512;
+
+pub struct ClientIp(pub String);
+
+pub(crate) fn client_ip_from_extensions(extensions: &axum::http::Extensions) -> String {
+    extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .or_else(|| {
+            extensions
+                .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0.ip().to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(client_ip_from_extensions(&parts.extensions)))
+    }
+}
+
 const SESSION_TTL_DAYS: i64 = 30;
+const EMAIL_CODE_TTL_SECS: u64 = 600;
+const EMAIL_CODE_COOLDOWN_SECS: u64 = 60;
+const EMAIL_CODE_MAX_ATTEMPTS: u32 = 5;
 const ALLOWED_SCOPES: &[&str] = &[
     SCOPE_WORKBENCH,
     SCOPE_XFER,
@@ -57,10 +95,14 @@ pub struct AppState {
     pub bell_hub: EventBellHub,
     pub signing_key: SecretKey,
     pub invite_rate_limiter: InviteRateLimiter,
+    pub mailer: Arc<EmailMailer>,
+    pub oauth: Arc<OAuthService>,
+    pub require_email_register: bool,
     pub relay_url: String,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_der_b64: Option<String>,
     pub public_hub_url: String,
+    pub public_domain_base: String,
     pub allow_register: bool,
     pub allow_anonymous_enroll: bool,
     pub access_key: Option<String>,
@@ -91,6 +133,8 @@ impl From<AuthError> for ApiError {
         match err {
             AuthError::Unauthorized(m) => Self::new(StatusCode::UNAUTHORIZED, m),
             AuthError::Forbidden(m) => Self::new(StatusCode::FORBIDDEN, m),
+            AuthError::BadRequest(m) => Self::new(StatusCode::BAD_REQUEST, m),
+            AuthError::TooManyRequests(m) => Self::new(StatusCode::TOO_MANY_REQUESTS, m),
             AuthError::Internal(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, m),
         }
     }
@@ -123,13 +167,29 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/",
+            get(|| async { axum::response::Redirect::temporary("/admin") }),
+        )
         .route("/health", get(health))
         .route("/admin", get(admin_http::serve_admin_ui))
         .route("/admin/", get(admin_http::serve_admin_ui))
+        .route("/admin/{*path}", get(admin_http::serve_admin_asset))
         .route("/api/v1/hub/info", get(hub_info))
         .route("/api/v1/auth/register", post(register_account))
         .route("/api/v1/auth/login", post(login_account))
         .route("/api/v1/auth/logout", post(logout_account))
+        .route("/api/v1/auth/email/send-code", post(send_email_code))
+        .route("/api/v1/auth/email/login", post(login_with_email_code))
+        .route(
+            "/api/v1/auth/oauth/{provider}/start",
+            post(oauth_start),
+        )
+        .route(
+            "/api/v1/auth/oauth/{provider}/callback",
+            get(oauth_callback),
+        )
+        .route("/api/v1/auth/oauth/poll", post(oauth_poll))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/enroll", post(enroll_device))
         .route(
@@ -269,6 +329,31 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/relays/authorize/{node_id}",
             get(mesh_groups_http::authorize_relay_peer),
         )
+        // Wildcard Public Domain Ingress Routes (`<slug>.<public_domain_base>`)
+        .route(
+            "/api/v1/domain-routes",
+            get(domain_routes_http::list_domain_routes)
+                .post(domain_routes_http::create_domain_route),
+        )
+        .route(
+            "/api/v1/domain-routes/{id}",
+            patch(domain_routes_http::update_domain_route)
+                .delete(domain_routes_http::delete_domain_route),
+        )
+        .route(
+            "/api/v1/domain-routes/resolve/{slug}",
+            get(domain_routes_http::resolve_domain_route),
+        )
+        .route(
+            "/api/v1/admin/domain-routes",
+            get(domain_routes_http::admin_list_domain_routes)
+                .post(domain_routes_http::admin_create_domain_route),
+        )
+        .route(
+            "/api/v1/admin/domain-routes/{id}",
+            patch(domain_routes_http::admin_update_domain_route)
+                .delete(domain_routes_http::admin_delete_domain_route),
+        )
         .route("/api/v1/peers/invites", post(create_pair_invite))
         .route("/api/v1/peers/invites/redeem", post(redeem_pair_invite))
         .route("/api/v1/peers/grants", get(list_grants))
@@ -361,6 +446,13 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         .list_global_relays(Utc::now())
         .await
         .unwrap_or_default();
+    let auth_providers = AuthProvidersInfo {
+        password: true,
+        email_code: state.mailer.is_configured(),
+        google: state.oauth.google_enabled(),
+        github: state.oauth.github_enabled(),
+        require_email_register: state.require_email_register,
+    };
     Json(HubInfoResponse {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         relay_url: state.relay_url,
@@ -374,6 +466,7 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         max_file_bytes: Some(state.max_file_bytes as u64),
         hub_signing_key: Some(state.signing_key.public().to_string()),
         extra_relays,
+        auth_providers,
     })
 }
 
@@ -393,6 +486,75 @@ fn normalize_handle(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed)
 }
 
+fn normalize_email(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() < 5 || trimmed.len() > 254 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入有效的邮箱地址",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "邮箱地址格式不正确",
+        ));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入有效的邮箱地址",
+        ));
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入有效的邮箱地址",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn normalize_email_code(raw: &str) -> Result<String, ApiError> {
+    let digits: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入 6 位数字邮箱验证码",
+        ));
+    }
+    Ok(digits)
+}
+
+fn generate_six_digit_code() -> String {
+    // Rejection sampling for uniform distribution over 0..1_000_000.
+    const BOUND: u32 = 1_000_000;
+    const LIMIT: u32 = u32::MAX - (u32::MAX % BOUND);
+    loop {
+        let mut bytes = [0u8; 4];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let n = u32::from_le_bytes(bytes);
+        if n < LIMIT {
+            return format!("{:06}", n % BOUND);
+        }
+    }
+}
+
+fn hash_email_code(email: &str, code: &str) -> String {
+    sha256_hex(&format!("astmora-email-code:v1:{email}:{code}"))
+}
+
 fn generate_random_token(prefix: &str) -> String {
     let mut bytes = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -402,9 +564,185 @@ fn generate_random_token(prefix: &str) -> String {
     )
 }
 
+async fn issue_session_response(
+    store: &dyn HubStore,
+    acc: AccountRecord,
+) -> Result<AuthResponse, ApiError> {
+    let token = generate_random_token("ahub_");
+    let exp = Utc::now() + Duration::days(SESSION_TTL_DAYS);
+    store
+        .create_session(&sha256_hex(&token), &acc.id, exp)
+        .await?;
+    Ok(AuthResponse {
+        account_id: acc.id,
+        handle: acc.handle,
+        email: acc.email,
+        display_name: acc.display_name,
+        avatar_url: acc.avatar_url,
+        session_token: token,
+        expires_at: exp.to_rfc3339(),
+    })
+}
+
+async fn send_email_code(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(body): Json<SendEmailCodeRequest>,
+) -> Result<Json<SendEmailCodeResponse>, ApiError> {
+    if !state.mailer.is_configured() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "当前 Hub 尚未配置邮箱发信服务（请配置 SMTP 或 Resend）",
+        ));
+    }
+    let email = normalize_email(&body.email)?;
+    let purpose = match body
+        .purpose
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("register") => "register",
+        _ => "login",
+    };
+
+    if state.invite_rate_limiter.check("email_code", &ip).is_err() {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "请求过于频繁，请稍后再试",
+        ));
+    }
+    state.invite_rate_limiter.record_failure("email_code", &ip);
+
+    if purpose == "register" && !state.allow_register {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前 Hub 已关闭新账号注册",
+        ));
+    }
+    if purpose == "register" && state.store.get_account_by_email(&email).await?.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "该邮箱已注册，请直接登录",
+        ));
+    }
+
+    let code = generate_six_digit_code();
+    let code_hash = hash_email_code(&email, &code);
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(EMAIL_CODE_TTL_SECS as i64);
+    if let Some(wait_secs) = state
+        .store
+        .create_email_verification_code(
+            &email,
+            purpose,
+            &code_hash,
+            now,
+            expires_at,
+            EMAIL_CODE_COOLDOWN_SECS,
+        )
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("验证码发送过于频繁，请在 {wait_secs} 秒后重试"),
+        ));
+    }
+
+    state
+        .mailer
+        .send_verification_code(&email, &code, purpose, EMAIL_CODE_TTL_SECS / 60)
+        .await
+        .map_err(|err| match err {
+            MailerError::NotConfigured => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "当前 Hub 尚未配置邮箱发信服务",
+            ),
+            MailerError::InvalidConfig(m) | MailerError::Delivery(m) => {
+                tracing::error!(email = %email, error = %m, "failed to deliver verification email");
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    format!("验证码邮件发送失败：{m}"),
+                )
+            }
+        })?;
+
+    Ok(Json(SendEmailCodeResponse {
+        ok: true,
+        expires_in_secs: EMAIL_CODE_TTL_SECS,
+        cooldown_secs: EMAIL_CODE_COOLDOWN_SECS,
+        debug_code: state.mailer.dev_echo_code().then_some(code),
+    }))
+}
+
+async fn login_with_email_code(
+    State(state): State<AppState>,
+    Json(body): Json<EmailCodeLoginRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let email = normalize_email(&body.email)?;
+    let code = normalize_email_code(&body.code)?;
+    let code_hash = hash_email_code(&email, &code);
+    let verified = state
+        .store
+        .verify_and_consume_email_code(
+            &email,
+            Some("login"),
+            &code_hash,
+            Utc::now(),
+            EMAIL_CODE_MAX_ATTEMPTS,
+        )
+        .await?;
+    if !verified {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "验证码无效或已过期，请重新获取",
+        ));
+    }
+
+    let preferred_handle = match body
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => Some(normalize_handle(h)?),
+        None => None,
+    };
+    let password_hash = match body.password.filter(|p| !p.is_empty()) {
+        Some(pw) => {
+            if pw.len() < 6 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "password must be at least 6 characters",
+                ));
+            }
+            if pw.len() > MAX_PASSWORD_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("password must be at most {MAX_PASSWORD_BYTES} bytes"),
+                ));
+            }
+            Some(hash_password_blocking(pw).await?)
+        }
+        None => None,
+    };
+
+    let acc = state
+        .store
+        .find_or_create_email_account(
+            &email,
+            preferred_handle,
+            password_hash,
+            state.allow_register,
+        )
+        .await?;
+    let resp = issue_session_response(state.store.as_ref(), acc).await?;
+    Ok(Json(resp))
+}
+
 async fn register_account(
     State(state): State<AppState>,
-    Json(body): Json<AuthRequest>,
+    Json(body): Json<RegisterAccountRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
     if !state.allow_register {
         return Err(ApiError::new(
@@ -412,65 +750,359 @@ async fn register_account(
             "account registration is disabled on this hub",
         ));
     }
-    let handle = normalize_handle(&body.handle)?;
     if body.password.len() < 6 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "password must be at least 6 characters",
         ));
     }
-    let id = format!("acc_{}", &Uuid::new_v4().simple().to_string()[..16]);
-    let pw_hash = hash_password(&body.password)?;
-    let acc = state.store.create_account(&id, &handle, &pw_hash).await?;
+    if body.password.len() > MAX_PASSWORD_BYTES {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("password must be at most {MAX_PASSWORD_BYTES} bytes"),
+        ));
+    }
 
-    let token = generate_random_token("ahub_");
-    let exp = Utc::now() + Duration::days(SESSION_TTL_DAYS);
-    state
+    let clean_email = match body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_email) => {
+            let email = normalize_email(raw_email)?;
+            let code_raw = body.code.as_deref().ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "请输入邮箱验证码")
+            })?;
+            let code = normalize_email_code(code_raw)?;
+            let code_hash = hash_email_code(&email, &code);
+            let verified = state
+                .store
+                .verify_and_consume_email_code(
+                    &email,
+                    None,
+                    &code_hash,
+                    Utc::now(),
+                    EMAIL_CODE_MAX_ATTEMPTS,
+                )
+                .await?;
+            if !verified {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "邮箱验证码无效或已过期，请重新获取",
+                ));
+            }
+            Some(email)
+        }
+        None => {
+            if state.require_email_register {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "请填写邮箱地址并通过邮箱验证码完成注册",
+                ));
+            }
+            None
+        }
+    };
+
+    let explicit_handle = match body
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => Some(normalize_handle(h)?),
+        None => {
+            if clean_email.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "请输入用户名或邮箱地址",
+                ));
+            }
+            None
+        }
+    };
+    let display_name = body
+        .display_name
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let id = format!("acc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let pw_hash = hash_password_blocking(body.password).await?;
+    let email_verified = clean_email.is_some();
+    let acc = state
         .store
-        .create_session(&sha256_hex(&token), &acc.id, exp)
+        .create_account_with_profile(CreateAccountProfileInput {
+            id,
+            handle: explicit_handle,
+            password_hash: pw_hash,
+            email: clean_email,
+            email_verified,
+            display_name,
+            avatar_url: None,
+        })
         .await?;
 
-    Ok(Json(AuthResponse {
-        account_id: acc.id,
-        handle: acc.handle,
-        session_token: token,
-        expires_at: exp.to_rfc3339(),
-    }))
+    let resp = issue_session_response(state.store.as_ref(), acc).await?;
+    Ok(Json(resp))
 }
 
 async fn login_account(
     State(state): State<AppState>,
     Json(body): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
-    let handle = normalize_handle(&body.handle)?;
-    let acc = state
-        .store
-        .get_account_by_handle(&handle)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
-    if acc.auth_kind != "password"
-        || acc.disabled_at.is_some()
-        || !verify_password(&body.password, &acc.password_hash)
-    {
+    let ident = body.handle.trim().to_ascii_lowercase();
+    if ident.is_empty() || ident.len() > 254 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid account handle or email",
+        ));
+    }
+    let acc_opt = state.store.get_account_by_handle_or_email(&ident).await?;
+    let Some(acc) = acc_opt else {
+        verify_dummy_password_blocking(body.password).await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid credentials",
+        ));
+    };
+    if acc.auth_kind != "password" || acc.disabled_at.is_some() {
+        verify_dummy_password_blocking(body.password).await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid credentials",
+        ));
+    }
+    if acc.password_hash.trim().is_empty() {
+        verify_dummy_password_blocking(body.password).await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "该账号未设置密码，请使用邮箱验证码或 Google / GitHub 登录",
+        ));
+    }
+    if !verify_password_blocking(body.password, acc.password_hash.clone()).await {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid credentials",
         ));
     }
 
-    let token = generate_random_token("ahub_");
-    let exp = Utc::now() + Duration::days(SESSION_TTL_DAYS);
-    state
-        .store
-        .create_session(&sha256_hex(&token), &acc.id, exp)
-        .await?;
+    let resp = issue_session_response(state.store.as_ref(), acc).await?;
+    Ok(Json(resp))
+}
 
-    Ok(Json(AuthResponse {
-        account_id: acc.id,
-        handle: acc.handle,
-        session_token: token,
-        expires_at: exp.to_rfc3339(),
-    }))
+async fn oauth_start(
+    State(state): State<AppState>,
+    Path(provider_raw): Path<String>,
+    body: Option<Json<OAuthStartRequest>>,
+) -> Result<Json<OAuthStartResponse>, ApiError> {
+    let _ = body;
+    let provider = OAuthProvider::parse(&provider_raw).map_err(|e| match e {
+        OAuthError::UnsupportedProvider(p) => {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("不支持的登录方式：{p}"))
+        }
+        other => ApiError::new(StatusCode::BAD_REQUEST, other.to_string()),
+    })?;
+    let started = state.oauth.start_flow(provider).map_err(|e| match e {
+        OAuthError::NotConfigured(p) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("当前 Hub 尚未配置 {p} OAuth 登录"),
+        ),
+        OAuthError::TooManyFlows => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "当前登录请求较多，请稍后再试",
+        ),
+        other => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    })?;
+    Ok(Json(started))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OAuthCallbackQuery {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+async fn oauth_callback(
+    State(state): State<AppState>,
+    Path(provider_raw): Path<String>,
+    Query(query): Query<OAuthCallbackQuery>,
+) -> (StatusCode, Html<String>) {
+    let Ok(provider) = OAuthProvider::parse(&provider_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_oauth_callback_html(
+                false,
+                "登录方式不受支持",
+                "请关闭此页面并返回 Astmora 客户端重试。",
+            )),
+        );
+    };
+    let Some(oauth_state) = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_oauth_callback_html(
+                false,
+                "缺少授权状态参数",
+                "此次登录请求已失效，请返回 Astmora 客户端重新发起登录。",
+            )),
+        );
+    };
+
+    let (poll_id, code_verifier) = match state.oauth.take_state_for_callback(provider, oauth_state) {
+        Ok(pair) => pair,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(render_oauth_callback_html(
+                    false,
+                    "登录会话已过期",
+                    "授权链接已过期或已被使用，请返回 Astmora 客户端重新发起登录。",
+                )),
+            );
+        }
+    };
+
+    if let Some(err) = query
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let desc = query
+            .error_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(err);
+        state
+            .oauth
+            .fail_flow(&poll_id, format!("授权被取消或拒绝：{desc}"));
+        return (
+            StatusCode::OK,
+            Html(render_oauth_callback_html(
+                false,
+                "授权未完成",
+                &format!("第三方授权返回错误：{desc}。你可以关闭此页面。"),
+            )),
+        );
+    }
+
+    let Some(code) = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        state.oauth.fail_flow(&poll_id, "第三方未返回授权码".into());
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_oauth_callback_html(
+                false,
+                "缺少授权码",
+                "请返回 Astmora 客户端重新发起登录。",
+            )),
+        );
+    };
+
+    let profile = match state
+        .oauth
+        .exchange_code_for_profile(provider, code, &code_verifier)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(provider = provider.as_str(), error = %err, "oauth callback exchange failed");
+            state.oauth.fail_flow(&poll_id, format!("获取第三方用户信息失败：{err}"));
+            return (
+                StatusCode::BAD_GATEWAY,
+                Html(render_oauth_callback_html(
+                    false,
+                    "登录失败",
+                    "无法从第三方平台验证身份，请返回 Astmora 客户端重试。",
+                )),
+            );
+        }
+    };
+
+    let acc = match state
+        .store
+        .find_or_create_oauth_account(OAuthUpsertAccountInput {
+            provider: profile.provider.as_str().to_owned(),
+            provider_user_id: profile.provider_user_id,
+            email: profile.email,
+            email_verified: profile.email_verified,
+            preferred_handle: profile.preferred_handle,
+            display_name: profile.display_name,
+            avatar_url: profile.avatar_url,
+            allow_register: state.allow_register,
+        })
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let msg = err.to_string();
+            state.oauth.fail_flow(&poll_id, msg.clone());
+            return (
+                StatusCode::FORBIDDEN,
+                Html(render_oauth_callback_html(
+                    false,
+                    "账号登录受限",
+                    &msg,
+                )),
+            );
+        }
+    };
+
+    match issue_session_response(state.store.as_ref(), acc.clone()).await {
+        Ok(auth_resp) => {
+            state.oauth.complete_flow(&poll_id, auth_resp);
+            (
+                StatusCode::OK,
+                Html(render_oauth_callback_html(
+                    true,
+                    "登录成功",
+                    &format!(
+                        "已登录账号 @{}，你可以关闭此页面并返回 Astmora 客户端。",
+                        acc.handle
+                    ),
+                )),
+            )
+        }
+        Err(err) => {
+            state.oauth.fail_flow(&poll_id, err.message.clone());
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_oauth_callback_html(
+                    false,
+                    "会话签发失败",
+                    "请返回 Astmora 客户端重试。",
+                )),
+            )
+        }
+    }
+}
+
+async fn oauth_poll(
+    State(state): State<AppState>,
+    Json(body): Json<OAuthPollRequest>,
+) -> Json<OAuthPollResponse> {
+    Json(
+        state
+            .oauth
+            .poll_flow(body.poll_id.trim(), body.poll_secret.trim()),
+    )
 }
 
 async fn logout_account(
@@ -513,6 +1145,8 @@ pub(crate) fn device_to_view(d: DeviceRecord) -> DeviceView {
     DeviceView {
         node_id: d.node_id,
         account_id: d.account_id,
+        account_handle: None,
+        account_auth_kind: None,
         name: d.name,
         mesh_ip: d.mesh_ip,
         legacy_device_id: d.legacy_device_id,
@@ -525,6 +1159,19 @@ pub(crate) fn device_to_view(d: DeviceRecord) -> DeviceView {
         created_at: d.created_at.to_rfc3339(),
         last_seen_at: d.last_seen_at.to_rfc3339(),
     }
+}
+
+pub(crate) async fn device_to_view_with_account(
+    store: &dyn HubStore,
+    d: DeviceRecord,
+) -> DeviceView {
+    let account = store.get_account_by_id(&d.account_id).await.ok().flatten();
+    let mut view = device_to_view(d);
+    if let Some(acc) = account {
+        view.account_handle = Some(acc.handle);
+        view.account_auth_kind = Some(acc.auth_kind);
+    }
+    view
 }
 
 fn grant_to_view(g: PeerGrantRecord) -> PeerGrantView {
@@ -588,34 +1235,21 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
         mesh_groups_http::notify_mesh_group_changed(&state, "", "account_device_joined", &targets);
     }
 
-    Ok(Json(device_to_view(device)))
+    let mut view = device_to_view(device);
+    view.account_handle = Some(account.handle);
+    view.account_auth_kind = Some(account.auth_kind);
+    Ok(Json(view))
 }
 
-/// Accountless device enrollment: authenticated purely by Ed25519 signature (+ optional Hub key).
+/// Device enrollment / Ed25519 reconnect:
+/// - Already-bound password-account devices can always refresh metadata & reconnect with their
+///   Ed25519 key (even after a 30-day login session expires or when anonymous enrollment is off).
+/// - Brand-new accountless enrollment (e.g. headless `astmora-node --join-code`) requires
+///   `allow_anonymous_enroll` (+ optional Hub access key).
 async fn enroll_device(State(state): State<AppState>, req: Request) -> Result<Json<DeviceView>, ApiError> {
-    if !state.allow_anonymous_enroll {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "anonymous device enrollment is disabled on this hub",
-        ));
-    }
     let method = req.method().as_str().to_owned();
     let pq = path_and_query_from_req(&req);
     let headers = req.headers().clone();
-
-    if let Some(ref expected_key) = state.access_key {
-        let provided = headers
-            .get(HEADER_HUB_KEY)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .unwrap_or("");
-        if provided.is_empty() || !constant_time_eq_secret(provided, expected_key) {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "missing or invalid X-Astmora-Hub-Key",
-            ));
-        }
-    }
 
     let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
         .await
@@ -628,6 +1262,54 @@ async fn enroll_device(State(state): State<AppState>, req: Request) -> Result<Js
         &headers,
         &bytes,
     )?;
+
+    let is_existing_password_device = if let Some(existing) =
+        state.store.get_device(&node_id.to_string()).await?
+    {
+        if existing.revoked_at.is_some() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "device has been revoked; generate a new device key",
+            ));
+        }
+        match state.store.get_account_by_id(&existing.account_id).await? {
+            Some(acc) if acc.auth_kind == "password" => {
+                if acc.disabled_at.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "account is disabled",
+                    ));
+                }
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if !is_existing_password_device {
+        if !state.allow_anonymous_enroll {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "anonymous device enrollment is disabled on this hub",
+            ));
+        }
+        if let Some(ref expected_key) = state.access_key {
+            let provided = headers
+                .get(HEADER_HUB_KEY)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if provided.is_empty() || !constant_time_eq_secret(provided, expected_key) {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "missing or invalid X-Astmora-Hub-Key",
+                ));
+            }
+        }
+    }
+
     let body: RegisterDeviceRequest = parse_json(&bytes)?;
     let clean_name = body.name.trim();
     if clean_name.is_empty() {
@@ -648,7 +1330,9 @@ async fn enroll_device(State(state): State<AppState>, req: Request) -> Result<Js
         })
         .await?;
 
-    Ok(Json(device_to_view(device)))
+    Ok(Json(
+        device_to_view_with_account(state.store.as_ref(), device).await,
+    ))
 }
 
 async fn list_nodes(State(state): State<AppState>, req: Request) -> Result<Json<NodeListResponse>, ApiError> {
@@ -839,10 +1523,23 @@ async fn publish_self_addr(
     )
     .await?;
     let body: UpdateEndpointAddrRequest = parse_json(&bytes)?;
+    if body.direct_addrs.len() > MAX_DIRECT_ADDRS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("direct_addrs exceeds maximum of {MAX_DIRECT_ADDRS} addresses"),
+        ));
+    }
     let relay_url = if body.relay_url.trim().is_empty() {
         state.relay_url.clone()
     } else {
-        body.relay_url.trim().to_owned()
+        let trimmed = body.relay_url.trim();
+        if trimmed.len() > MAX_RELAY_URL_LEN {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("relay_url exceeds {MAX_RELAY_URL_LEN} characters"),
+            ));
+        }
+        trimmed.to_owned()
     };
     let expires_at = Utc::now() + Duration::seconds(state.addr_ttl_secs.max(30));
 
@@ -890,12 +1587,14 @@ async fn resolve_node_addr(
         .get_device(&target_node_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "target node not found"))?;
-    if target.revoked_at.is_some() {
+    if target.revoked_at.is_some()
+        || state.store.is_account_disabled(&target.account_id).await?
+    {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "target device revoked"));
     }
 
     let same_account = requester.account_id == target.account_id;
-    let granted = if same_account {
+    let is_trusted_peer = if same_account {
         true
     } else if state
         .store
@@ -903,19 +1602,21 @@ async fn resolve_node_addr(
         .await?
     {
         true
-    } else if state
-        .store
-        .has_active_grant(&requester.node_id, &target.node_id)
-        .await?
-    {
-        true
+    } else {
+        state
+            .store
+            .has_active_grant(&requester.node_id, &target.node_id)
+            .await?
+    };
+    let is_group_only = if is_trusted_peer {
+        false
     } else {
         state
             .store
             .shares_active_group(&requester.node_id, &target.node_id)
             .await?
     };
-    if !granted {
+    if !is_trusted_peer && !is_group_only {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "not authorized to resolve target node address",
@@ -933,7 +1634,12 @@ async fn resolve_node_addr(
     Ok(Json(NodeAddrResponse {
         node_id: ep.node_id,
         relay_url: ep.relay_url,
-        direct_addrs: ep.direct_addrs,
+        // Privacy invariant: chat-group-only peers route over Relay and never receive LAN/WAN IPs.
+        direct_addrs: if is_group_only {
+            Vec::new()
+        } else {
+            ep.direct_addrs
+        },
         updated_at: ep.updated_at.to_rfc3339(),
         expires_at: ep.expires_at.to_rfc3339(),
     }))
@@ -1071,26 +1777,44 @@ async fn set_device_mesh_ip(
         )
         .await;
 
-    // Notify all nodes of this account so their TUN peer tables & self IP refresh immediately.
-    if let Ok(acct_nodes) = state
-        .store
-        .list_account_nodes(&actor_account_id, Utc::now())
-        .await
-    {
-        for item in acct_nodes {
-            state.bell_hub.notify_node(
-                &item.device.node_id,
-                astmora_mesh::proto::HubBellEvent::RelaysChanged {
-                    reason: "mesh_ip_updated".to_owned(),
-                },
-            );
-        }
+    // Notify both same-account nodes and peers in shared Mesh groups so their TUN IP tables refresh.
+    let mut seeds = vec![updated.node_id.clone()];
+    if let Some(ref s) = swapped {
+        seeds.push(s.node_id.clone());
     }
+    notify_account_and_mesh_peers(&state, &actor_account_id, &seeds, "mesh_ip_updated").await;
 
     Ok(Json(astmora_mesh::proto::SetDeviceMeshIpResponse {
         device: device_to_view(updated),
         swapped_device: swapped.map(device_to_view),
     }))
+}
+
+async fn notify_account_and_mesh_peers(
+    state: &AppState,
+    account_id: &str,
+    seed_nodes: &[String],
+    reason: &str,
+) {
+    let now = Utc::now();
+    let mut targets: Vec<String> = seed_nodes.to_vec();
+    let mut query_nodes: Vec<String> = seed_nodes.to_vec();
+    if let Ok(acct_nodes) = state.store.list_account_nodes(account_id, now).await {
+        for item in acct_nodes {
+            if !query_nodes.contains(&item.device.node_id) {
+                query_nodes.push(item.device.node_id.clone());
+            }
+            targets.push(item.device.node_id);
+        }
+    }
+    for nid in &query_nodes {
+        if let Ok(peers) = state.store.list_mesh_group_peer_nodes(nid, now).await {
+            for (peer, _) in peers {
+                targets.push(peer.device.node_id);
+            }
+        }
+    }
+    mesh_groups_http::notify_mesh_group_changed(state, "", reason, &targets);
 }
 
 async fn compact_mesh_ips(
@@ -1118,20 +1842,8 @@ async fn compact_mesh_ips(
                 json!({ "updated_count": changes.len() }),
             )
             .await;
-        if let Ok(acct_nodes) = state
-            .store
-            .list_account_nodes(&actor_account_id, Utc::now())
-            .await
-        {
-            for item in acct_nodes {
-                state.bell_hub.notify_node(
-                    &item.device.node_id,
-                    astmora_mesh::proto::HubBellEvent::RelaysChanged {
-                        reason: "mesh_ip_compacted".to_owned(),
-                    },
-                );
-            }
-        }
+        let seeds: Vec<String> = changes.iter().map(|c| c.node_id.clone()).collect();
+        notify_account_and_mesh_peers(&state, &actor_account_id, &seeds, "mesh_ip_compacted").await;
     }
 
     Ok(Json(astmora_mesh::proto::CompactMeshIpsResponse {

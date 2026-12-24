@@ -48,6 +48,10 @@ pub struct AdminAccountView {
     pub id: String,
     pub handle: String,
     pub auth_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<String>,
@@ -155,7 +159,7 @@ impl SqliteHubStore {
         self.run(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT a.id, a.handle, a.auth_kind, a.created_at, a.disabled_at,
+                    "SELECT a.id, a.handle, a.auth_kind, a.email, a.display_name, a.created_at, a.disabled_at,
                             (SELECT COUNT(*) FROM devices d
                              WHERE d.account_id = a.id AND d.revoked_at IS NULL) AS dev_cnt,
                             (SELECT COUNT(*) FROM devices d
@@ -173,17 +177,19 @@ impl SqliteHubStore {
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map(params![now_str], |r| {
-                    let dev_cnt: i64 = r.get(5)?;
-                    let online_cnt: i64 = r.get(6)?;
+                    let dev_cnt: i64 = r.get(7)?;
+                    let online_cnt: i64 = r.get(8)?;
                     Ok(AdminAccountView {
                         id: r.get(0)?,
                         handle: r.get(1)?,
                         auth_kind: r.get(2)?,
-                        created_at: r.get(3)?,
-                        disabled_at: r.get(4)?,
+                        email: r.get(3)?,
+                        display_name: r.get(4)?,
+                        created_at: r.get(5)?,
+                        disabled_at: r.get(6)?,
                         device_count: dev_cnt.max(0) as usize,
                         online_device_count: online_cnt.max(0) as usize,
-                        default_group_id: r.get(7)?,
+                        default_group_id: r.get(9)?,
                     })
                 })
                 .map_err(map_sqlite_err)?;
@@ -251,7 +257,7 @@ impl SqliteHubStore {
 
             let view = tx
                 .query_row(
-                    "SELECT a.id, a.handle, a.auth_kind, a.created_at, a.disabled_at,
+                    "SELECT a.id, a.handle, a.auth_kind, a.email, a.display_name, a.created_at, a.disabled_at,
                             (SELECT COUNT(*) FROM devices d
                              WHERE d.account_id = a.id AND d.revoked_at IS NULL),
                             (SELECT COUNT(*) FROM devices d
@@ -265,17 +271,19 @@ impl SqliteHubStore {
                      FROM accounts a WHERE a.id = ?1",
                     params![account_id, now_str],
                     |r| {
-                        let dev_cnt: i64 = r.get(5)?;
-                        let online_cnt: i64 = r.get(6)?;
+                        let dev_cnt: i64 = r.get(7)?;
+                        let online_cnt: i64 = r.get(8)?;
                         Ok(AdminAccountView {
                             id: r.get(0)?,
                             handle: r.get(1)?,
                             auth_kind: r.get(2)?,
-                            created_at: r.get(3)?,
-                            disabled_at: r.get(4)?,
+                            email: r.get(3)?,
+                            display_name: r.get(4)?,
+                            created_at: r.get(5)?,
+                            disabled_at: r.get(6)?,
                             device_count: dev_cnt.max(0) as usize,
                             online_device_count: online_cnt.max(0) as usize,
-                            default_group_id: r.get(7)?,
+                            default_group_id: r.get(9)?,
                         })
                     },
                 )
@@ -460,6 +468,19 @@ impl SqliteHubStore {
                 params![node_id],
             )
             .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE peer_grants SET revoked_at = COALESCE(revoked_at, ?2)
+                 WHERE owner_node_id = ?1 OR peer_node_id = ?1",
+                params![node_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE control_sessions
+                 SET status = 'revoked', closed_at = COALESCE(closed_at, ?2)
+                 WHERE (host_node_id = ?1 OR controller_node_id = ?1) AND status = 'active'",
+                params![node_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok((relay_peers, relay_scope.is_some()))
         })
@@ -558,6 +579,59 @@ impl SqliteHubStore {
             } else {
                 Vec::new()
             };
+
+            // Handle chat groups owned by this device so DELETE FROM devices never hits
+            // `groups.owner_node_id REFERENCES devices(node_id)` FK constraint failure.
+            let owned_chat_groups: Vec<String> = {
+                let mut cg_stmt = tx
+                    .prepare("SELECT id FROM groups WHERE owner_node_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = cg_stmt
+                    .query_map(params![node_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(map_sqlite_err)?);
+                }
+                out
+            };
+            let now_str = Utc::now().to_rfc3339();
+            for chat_gid in owned_chat_groups {
+                let next_owner: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT gm.node_id, d.account_id
+                         FROM group_members gm
+                         JOIN devices d ON d.node_id = gm.node_id
+                         WHERE gm.group_id = ?1
+                           AND gm.node_id != ?2
+                           AND d.revoked_at IS NULL
+                         ORDER BY CASE gm.role WHEN 'admin' THEN 0 ELSE 1 END ASC,
+                                  gm.joined_at ASC
+                         LIMIT 1",
+                        params![chat_gid, node_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if let Some((new_owner_node, new_owner_acct)) = next_owner {
+                    tx.execute(
+                        "UPDATE groups
+                         SET owner_node_id = ?2, owner_account_id = ?3, updated_at = ?4
+                         WHERE id = ?1",
+                        params![chat_gid, new_owner_node, new_owner_acct, now_str],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE group_members SET role = 'owner'
+                         WHERE group_id = ?1 AND node_id = ?2",
+                        params![chat_gid, new_owner_node],
+                    )
+                    .map_err(map_sqlite_err)?;
+                } else {
+                    tx.execute("DELETE FROM groups WHERE id = ?1", params![chat_gid])
+                        .map_err(map_sqlite_err)?;
+                }
+            }
 
             // Null out nullable references before DELETE CASCADE cleans child rows.
             tx.execute(

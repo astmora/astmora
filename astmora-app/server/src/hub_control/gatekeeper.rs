@@ -30,12 +30,11 @@ use crate::{
         ApprovalRequest, BroadcastEvent, ForkRunStatus, RiskLevel, Runtime, RuntimeEvent,
         ToolProvider, TurnOutcome, TurnRequest,
     },
-    triad::TriadService,
 };
 
 use super::directives::{
-    CreateDirectiveInput, DirectiveStatus, DirectiveStore, EnqueueMainEventInput,
-    HubDirectiveRecord, MainEventKind, MainEventRecord, MainEventSeverity,
+    CreateDirectiveInput, DirectiveReportTransition, DirectiveStatus, DirectiveStore,
+    EnqueueMainEventInput, HubDirectiveRecord, MainEventKind, MainEventRecord, MainEventSeverity,
 };
 use super::feedback::{
     severity_priority, FeedbackRecord, FeedbackStore, FeedbackSubmitOutcome, SubmitFeedbackInput,
@@ -96,6 +95,7 @@ fn is_silent_background_source(source: &str) -> bool {
         || s == "sensor_anomaly"
         || s == "hub_direct"
         || s == "feedback_group"
+        || s == "specialist_local_reflect"
 }
 
 fn resolve_directive_event_severity(
@@ -105,6 +105,13 @@ fn resolve_directive_event_severity(
 ) -> MainEventSeverity {
     if urgent || status == DirectiveStatus::WaitingDecision {
         MainEventSeverity::Urgent
+    } else if matches!(
+        directive_source.trim(),
+        "autonomy_evolution_patrol" | "specialist_local_reflect"
+    ) {
+        // Background self-evolution & local reflection stay completely non-intrusive even on
+        // transient timeout/failure (backoff handles retry without alerting front-brain).
+        MainEventSeverity::Silent
     } else if status == DirectiveStatus::Failed {
         MainEventSeverity::Normal
     } else if is_silent_background_source(directive_source) {
@@ -278,7 +285,6 @@ pub(super) struct HubControlInner {
     pub plugins: PluginRegistry,
     pub workspace_root: PathBuf,
     pub devices: DeviceHub,
-    pub triad: TriadService,
     pub(super) groups: RwLock<Option<crate::groups::GroupManager>>,
     pub(super) autonomy_kernel: RwLock<Option<crate::autonomy::AutonomyKernel>>,
     policy: RwLock<HubGatekeeperPolicy>,
@@ -333,6 +339,47 @@ impl Drop for DigestFlagGuard {
     }
 }
 
+struct HubControlRuntimeHook;
+
+#[async_trait::async_trait]
+impl astmora_core::runtime::RuntimeHook for HubControlRuntimeHook {
+    fn id(&self) -> &str {
+        "hub-control-runtime-hook"
+    }
+
+    fn session_plane_override(
+        &self,
+        agent: &astmora_core::domain::AgentConfig,
+        session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::SessionPlaneOverride> {
+        if agent.is_hub
+            && session.kind == astmora_core::domain::SessionKind::Background
+            && (session
+                .capability
+                .as_deref()
+                .is_some_and(|c| c.trim() == "hub_gatekeeper")
+                || session.id.starts_with("bg-gatekeeper-"))
+        {
+            Some(astmora_core::runtime::SessionPlaneOverride::Gatekeeper)
+        } else {
+            None
+        }
+    }
+
+    fn session_constitution(
+        &self,
+        agent: &astmora_core::domain::AgentConfig,
+        session_id: &str,
+        kind: astmora_core::domain::SessionKind,
+        workspace_root: &Path,
+    ) -> Option<astmora_core::runtime::SessionConstitution> {
+        if !agent.is_hub {
+            return None;
+        }
+        super::mind::load_hub_constitution_for_session(workspace_root, session_id, kind)
+    }
+}
+
 impl HubControlService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -343,14 +390,13 @@ impl HubControlService {
         plugins: PluginRegistry,
         workspace_root: PathBuf,
         devices: DeviceHub,
-        triad: TriadService,
     ) -> Result<Self, DomainError> {
         let decisions = HubDecisionStore::from_shared(db.clone())?;
         let directives = DirectiveStore::from_shared(db.clone())?;
         let feedback = FeedbackStore::from_shared(db)?;
         let initial_policy = HubDecisionStore::load_policy(&config);
         let initial_autonomy_policy = HubDecisionStore::load_autonomy_policy(&config);
-        triad.set_hub_only_orchestration(initial_autonomy_policy.hub_only_orchestration);
+        runtime.register_hook(Arc::new(HubControlRuntimeHook));
         Ok(Self(Arc::new(HubControlInner {
             runtime,
             bus,
@@ -361,7 +407,6 @@ impl HubControlService {
             plugins,
             workspace_root,
             devices,
-            triad,
             groups: RwLock::new(None),
             autonomy_kernel: RwLock::new(None),
             policy: RwLock::new(initial_policy),
@@ -428,6 +473,11 @@ impl HubControlService {
                 saved.allow_self_evolution,
                 saved.auto_promote_long_term,
             );
+            kernel.sync_patrol_policy(
+                saved.proactive_patrol_enabled,
+                saved.proactive_patrol_idle_mins,
+                saved.proactive_patrol_daily_cap,
+            );
         }
         {
             let mut guard = self
@@ -437,9 +487,6 @@ impl HubControlService {
                 .unwrap_or_else(|e| e.into_inner());
             *guard = saved.clone();
         }
-        self.0
-            .triad
-            .set_hub_only_orchestration(saved.hub_only_orchestration);
         if saved.fixed_brain_windows {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let svc = self.clone();
@@ -503,12 +550,53 @@ impl HubControlService {
             policy.allow_self_evolution,
             policy.auto_promote_long_term,
         );
+        kernel.sync_patrol_policy(
+            policy.proactive_patrol_enabled,
+            policy.proactive_patrol_idle_mins,
+            policy.proactive_patrol_daily_cap,
+        );
         kernel.attach_directive_dispatcher(self.directive_dispatcher());
         kernel.attach_router_quota_probe(self.router_quota_probe());
         kernel.attach_feedback_escalator(self.feedback_escalator());
+        kernel.attach_proposal_notifier(self.proposal_notifier());
         if let Ok(mut guard) = self.0.autonomy_kernel.write() {
             *guard = Some(kernel);
         }
+    }
+
+    /// Cycle-safe (`Weak`) callback used by `AutonomyKernel` to deliver newly filed back-brain
+    /// construction/improvement proposals into Hub's `MainEventInbox` so front-brain `main`
+    /// can present them naturally for owner approval.
+    pub fn proposal_notifier(&self) -> crate::autonomy::pump::ProposalNotifier {
+        let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
+        Arc::new(move |proposal| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let _ = inner.directives.enqueue_main_event(EnqueueMainEventInput {
+                agent_id: HUB_AGENT_ID.to_owned(),
+                kind: MainEventKind::DecisionNeeded,
+                source_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+                directive_id: proposal.id.clone(),
+                title: format!("后脑建设建议：[{}] {}", proposal.category, proposal.title),
+                summary: if proposal.expected_benefit.is_empty() {
+                    proposal.summary.clone()
+                } else {
+                    format!("{}（预期收益：{}）", proposal.summary, proposal.expected_benefit)
+                },
+                payload: json!({
+                    "proposal_id": proposal.id,
+                    "category": proposal.category,
+                    "target_agent_id": proposal.target_agent_id,
+                    "risk_level": proposal.risk_level,
+                    "expected_benefit": proposal.expected_benefit,
+                }),
+                // Keep proposal notifications silent so they never interrupt active focus or
+                // late-night rest; front-brain & Shaniu companion surface them gently in briefings.
+                severity: MainEventSeverity::Silent,
+            });
+            inner.bus.emit_gatekeeper_updated();
+        })
     }
 
     /// Cycle-safe (`Weak`) callback used by `AutonomyKernel` to escalate exhausted suspended jobs
@@ -1140,7 +1228,7 @@ impl HubControlService {
         })
     }
 
-    /// Pure 0-Token anomaly scan: inspects open Triad circuits, unreachable gateways, and repeated
+    /// Pure 0-Token anomaly scan: inspects unreachable gateways and repeated
     /// incident timeouts, dispatching a deduplicated `brain-ops` directive when real faults appear.
     pub fn scan_and_dispatch_anomalies_now(&self) -> Option<HubDirectiveRecord> {
         if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
@@ -1152,17 +1240,6 @@ impl HubControlService {
         }
         let sensor = self.sense_system_with_alerts();
         let mut anomalies: Vec<String> = Vec::new();
-        if !sensor.open_triad_circuits.is_empty()
-            && !sensor.llm_all_degraded
-            && policy.allow_auto_circuit_reset
-        {
-            for c in &sensor.open_triad_circuits {
-                anomalies.push(format!(
-                    "Triad 熔断打开：{}（{}，连续失败 {} 次）",
-                    c.agent_id, c.reason, c.consecutive_failures
-                ));
-            }
-        }
         for alert in &sensor.health_alerts {
             if alert.contains("LLM 网关不可达") {
                 anomalies.push(alert.clone());
@@ -1181,9 +1258,8 @@ impl HubControlService {
         let goal = format!(
             "0-Token 系统异常传感器检测到以下真实异常，请在 `brain-ops` 职责内开展核查与自愈：\n{}\n\n\
              执行要求：\n\
-             1. 若包含可恢复的 Triad 熔断且对应模型/网关已恢复，可用只读工具核查原因并视情调用 `hub_trigger_evolution(action=\"reset_circuit\", ...)` 复位；\n\
-             2. 若属于网关不可达或需人工介入的系统级阻塞，请勿盲目重试，直接通过 `directive_report(status=\"waiting_decision\", urgent=true, summary=...)` 上报主脑转交主人；\n\
-             3. 其余自愈处理完成后通过 `directive_report(status=\"done\", summary=...)` 收口。",
+             1. 若属于网关不可达或需人工介入的系统级阻塞，请勿盲目重试，直接通过 `directive_report(status=\"waiting_decision\", urgent=true, summary=...)` 上报主脑转交主人；\n\
+             2. 其余自愈处理完成后通过 `directive_report(status=\"done\", summary=...)` 收口。",
             anomalies
                 .iter()
                 .map(|a| format!("- {a}"))
@@ -1198,7 +1274,6 @@ impl HubControlService {
             goal,
             context: Some(json!({
                 "anomalies": anomalies,
-                "open_triad_circuits": sensor.open_triad_circuits.len(),
                 "recent_incident_timeouts": sensor.recent_incident_timeouts,
             })),
             priority: Some(85),
@@ -1396,20 +1471,37 @@ impl HubControlService {
                     .and_then(|map| map.get(&key).cloned())
             });
 
-        let (updated_dir, owner_agent_id, source_brain, title, dir_source) =
+        let (updated_dir, owner_agent_id, source_brain, title, dir_source, late_reconciled) =
             if let Some(ref did) = resolved_id {
                 let last_err = if status == DirectiveStatus::Failed {
                     Some(summary)
                 } else {
                     None
                 };
-                let rec = self.0.directives.mark_directive_reported(
+                let (rec, transition) = self.0.directives.mark_directive_reported_checked(
                     did,
                     status,
                     summary,
                     artifacts.clone(),
                     last_err,
                 )?;
+                if transition == DirectiveReportTransition::AlreadyTerminal {
+                    return Err(format!(
+                        "directive `{did}` is already in terminal status `{}`; duplicate/late report rejected",
+                        rec.status.as_str()
+                    ));
+                }
+                // Deterministic watermark advancement on `Done`, and exponential backoff on `Failed`
+                // so a timed-out patrol does not immediately spin every 15s.
+                if rec.source == "autonomy_evolution_patrol" {
+                    if let Some(kernel) = self.autonomy_kernel() {
+                        if status == DirectiveStatus::Done {
+                            kernel.settle_patrol_watermarks(&rec.context);
+                        } else if status == DirectiveStatus::Failed {
+                            kernel.note_patrol_failure();
+                        }
+                    }
+                }
                 let src = rec.source.clone();
                 (
                     Some(rec.clone()),
@@ -1417,6 +1509,7 @@ impl HubControlService {
                     rec.target_brain,
                     rec.title,
                     src,
+                    transition == DirectiveReportTransition::LateDeliveryAfterTimeout,
                 )
             } else {
                 let brain = HubBrainRole::from_session_id(caller_session_id)
@@ -1428,8 +1521,15 @@ impl HubControlService {
                     brain.to_owned(),
                     format!("{} 主动汇报", hub_mind_short_label(brain)),
                     String::new(),
+                    false,
                 )
             };
+
+        let effective_summary = if late_reconciled {
+            format!("[超时后迟到交付·已对账为 done] {}", summary.trim())
+        } else {
+            summary.trim().to_owned()
+        };
 
         let kind = match status {
             DirectiveStatus::Failed => MainEventKind::DirectiveFailed,
@@ -1453,11 +1553,12 @@ impl HubControlService {
             source_brain: source_brain.clone(),
             directive_id: resolved_id.clone().unwrap_or_default(),
             title: title.clone(),
-            summary: summary.trim().to_owned(),
+            summary: effective_summary.clone(),
             payload: json!({
                 "status": status.as_str(),
                 "artifacts": artifacts,
                 "source": dir_source,
+                "late_reconciled": late_reconciled,
             }),
             severity,
         })?;
@@ -1485,12 +1586,13 @@ impl HubControlService {
                 source_brain: format!("{owner_agent_id}:{source_brain}"),
                 directive_id: resolved_id.unwrap_or_default(),
                 title: format!("[{specialist_name} · 后脑直派] {title}"),
-                summary: summary.trim().to_owned(),
+                summary: effective_summary,
                 payload: json!({
                     "status": status.as_str(),
                     "artifacts": artifacts,
                     "target_agent_id": owner_agent_id,
                     "source": "hub_direct",
+                    "late_reconciled": late_reconciled,
                 }),
                 severity: hub_severity,
             });
@@ -1630,30 +1732,6 @@ impl HubControlService {
         if let Err(err) = self.0.decisions.record(rec) {
             tracing::warn!(%err, kind = rec.kind.as_str(), target_id = %rec.target_id, "failed recording hub decision");
         }
-    }
-
-    pub fn record_evolution_digest(
-        &self,
-        target_agent_id: &str,
-        run_id: &str,
-        status: &str,
-        summary: &str,
-    ) {
-        let rec = HubDecisionRecord::new(
-            HubDecisionKind::Evolution,
-            run_id,
-            target_agent_id,
-            summary,
-            HubDecisionStatus::AutoResolved,
-            json!({
-                "status": status,
-                "target_agent_id": target_agent_id,
-                "run_id": run_id,
-            }),
-            summary,
-            false,
-        );
-        self.record_decision(&rec);
     }
 
     pub fn clear_approval_reviewing(&self, approval_id: &str) {
@@ -2072,6 +2150,13 @@ impl HubControlService {
         } else {
             String::new()
         };
+        let is_feedback_fix = !is_hub
+            && dir.source == "hub_direct"
+            && dir
+                .context
+                .get("feedback_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
         let prompt = if is_hub {
             format!(
                 "[主脑调度指令 · `{}`]\n\
@@ -2083,13 +2168,8 @@ impl HubControlService {
             )
         } else {
             let origin_note = if dir.source == "hub_direct" {
-                let is_feedback_fix = dir
-                    .context
-                    .get("feedback_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
                 if is_feedback_fix {
-                    "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请优先在独立隔离分支/worktree 修改代码并跑通聚焦单测验证，**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、实测命令与结果摘要，系统将自动回群结案并通知主人验收上线。"
+                    "本任务由智能中枢从「问题与优化反馈群」分诊后直派到你的后脑行动台。请高效率收敛：前 8~10 轮并行批量读完关键代码即进入修改，优先在独立隔离分支/worktree 修改代码并只跑聚焦 crate/模块单测验证（避免全仓库反复重编），**严禁未经主人确认直接重启生产服务或执行 `git push`**；完成后通过 `directive_report` 提交精确改文件列表、实测命令与结果摘要，系统将自动回群结案并通知主人验收上线。"
                 } else {
                     "本任务由智能中枢直接指派到你的后脑行动台，跳过前脑对话窗；完成后调用 `directive_report` 汇报，结果将自动回流中枢汇总。"
                 }
@@ -2106,13 +2186,12 @@ impl HubControlService {
                 dir.id, dir.title, dir.goal, ctx_block, front_ctx, dir.id
             )
         };
-        // Hub back brain handles lightweight ops/triage (`cycle_timeout_secs`, default 300s);
-        // specialist back brains run builds/tests/renders so they receive a wider budget (min 600s, max 1200s).
-        let timeout_secs = if is_hub {
-            policy.cycle_timeout_secs.clamp(60, 900)
-        } else {
-            policy.cycle_timeout_secs.max(600).clamp(180, 1200)
-        };
+        let timeout_secs = resolve_directive_timeout_secs(
+            policy.cycle_timeout_secs,
+            is_hub,
+            &dir.source,
+            is_feedback_fix,
+        );
         let req = TurnRequest {
             agent_id: dir.agent_id.clone(),
             session_id: dir.target_brain.clone(),
@@ -2408,7 +2487,7 @@ impl HubControlService {
              以下 {} 项后台执行脑结果待你向主人消化汇报：\n\
              {}{silent_block}\n\n\
              要求：\n\
-             1. 以{voice_identity}，提炼关键结果、结论与下一步建议自然告知主人（同批多项合并成一条清晰简报，禁止罗列工程噪音）；\n\
+             1. 以{voice_identity}，用 3~6 行简洁自然的人话提炼关键结论与下一步（同批多项合并成一条简报；严禁堆砌 `fb_`/`dir_`/`sched_` 内部单号、代码行号、sha256 或“这条回执我已报过”等工程噪音）；\n\
              2. 若包含待拍板（`waiting_decision` / `decision_needed`）事项，清晰列出核心选项方便主人确认（或直接调 `ask_choice`）。",
             events.len(),
             lines.join("\n")
@@ -3550,7 +3629,7 @@ mod tests {
         assert_eq!(
             is_non_triageable_incident(
                 "llm_error",
-                "Triad 失败",
+                "进化周期失败",
                 "已达到 Token Plan 用量上限 (2056)"
             ),
             Some("upstream_llm_outage_or_quota")
@@ -3565,8 +3644,8 @@ mod tests {
         );
         assert_eq!(
             is_non_triageable_incident(
-                "triad_drop",
-                "Triad aborted",
+                "evolution_drop",
+                "后台任务重启中断",
                 "step aborted_on_restart during deploy-dev"
             ),
             Some("cancelled_or_restart")
@@ -3751,5 +3830,56 @@ mod tests {
             mk(102, "user", "[事件 · 执行脑回报汇总]\n超时残留2"),
         ];
         assert_eq!(super::select_unanswered_main_digest_seqs(&rows_stale, 0), vec![102, 101]);
+    }
+
+    #[test]
+    fn resolve_directive_timeout_secs_grants_adequate_budgets() {
+        // Default policy cycle_timeout_secs = 300s
+        assert_eq!(super::resolve_directive_timeout_secs(300, true, "main", false), 300);
+        assert_eq!(
+            super::resolve_directive_timeout_secs(300, true, "feedback_group", false),
+            480
+        );
+        assert_eq!(
+            super::resolve_directive_timeout_secs(300, false, "main", false),
+            600
+        );
+        assert_eq!(
+            super::resolve_directive_timeout_secs(300, false, "hub_direct", true),
+            1200
+        );
+        // High custom policy still clamps within safe upper bounds
+        assert_eq!(
+            super::resolve_directive_timeout_secs(2400, false, "hub_direct", true),
+            1800
+        );
+        assert_eq!(
+            super::resolve_directive_timeout_secs(1200, true, "feedback_group", false),
+            900
+        );
+    }
+}
+
+/// Computes the execution timeout budget for a claimed back-brain directive:
+/// - Hub general ops/patrol: `policy_timeout_secs` clamped to `[60, 900]`
+/// - Hub `feedback_group` triage: floor `480s` (survives LLM failover rounds without aborting triage)
+/// - Specialist `hub_direct` feedback-fix code jobs: floor `1200s`, ceiling `1800s` (multi-file Rust/Android edits + focused tests)
+/// - Other specialist directives: floor `600s`, ceiling `1200s`
+fn resolve_directive_timeout_secs(
+    policy_timeout_secs: u64,
+    is_hub: bool,
+    source: &str,
+    is_feedback_fix: bool,
+) -> u64 {
+    if is_hub {
+        if source.trim() == "feedback_group" {
+            policy_timeout_secs.max(480).clamp(180, 900)
+        } else {
+            policy_timeout_secs.clamp(60, 900)
+        }
+    } else if is_feedback_fix {
+        policy_timeout_secs.max(1200).clamp(600, 1800)
+    } else {
+        policy_timeout_secs.max(600).clamp(180, 1200)
     }
 }

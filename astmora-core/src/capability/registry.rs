@@ -14,63 +14,14 @@ use super::{
 
 const AUTO_INLINE_SKILL_BODY_BYTES: usize = 4_000;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PluginPermissions {
-    #[serde(default)]
-    pub network_domains: Vec<String>,
-    #[serde(default)]
-    pub filesystem_write: String,
-    #[serde(default)]
-    pub exec_scripts: Option<bool>,
-    /// Allowed Astmora Vault credential kinds this plugin may resolve via host-authorized API
-    /// (e.g. `["database"]`, `["api_key"]`). Empty means only plugin-owned credentials (`plugin:<id>`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub credential_kinds: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RuntimeBinDep {
-    pub name: String,
-    #[serde(default)]
-    pub check: String,
-    #[serde(default)]
-    pub min_version: String,
-    #[serde(default)]
-    pub install_hint: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EnvKeyDep {
-    pub name: String,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub purpose: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PluginDependsOn {
-    #[serde(default)]
-    pub runtime_bins: Vec<RuntimeBinDep>,
-    #[serde(default)]
-    pub env_keys: Vec<EnvKeyDep>,
-    #[serde(default)]
-    pub model_capabilities: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PluginCompatibility {
-    #[serde(default)]
-    pub min_core_version: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PluginEvalConfig {
-    #[serde(default)]
-    pub suite: String,
-    #[serde(default)]
-    pub min_pass_rate: Option<f64>,
-}
+pub use astmora_plugin_spec::{
+    DeclarativeMcpServerSpec, EnvKeyDep, PluginActionSpec, PluginBrainScope,
+    PluginCommandContribution, PluginCompatibility, PluginComposerActionContribution,
+    PluginContributes, PluginDependsOn, PluginEvalConfig, PluginPermissions, PluginRuntimeSpec,
+    PluginSlashCommandContribution, PluginStatusBarContribution,
+    PluginWorkbenchPanelContribution, RuntimeBinDep, ALLOWED_PLUGIN_ACTION_TYPES,
+    ALLOWED_PLUGIN_BRIDGE_SCOPES,
+};
 
 /// Declarative hook entry declared in `PLUGIN.yaml`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -108,222 +59,12 @@ pub struct ResolvedPluginHook {
     pub spec: DeclarativeHookSpec,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct DeclarativeMcpServerSpec {
-    pub name: String,
-    #[serde(default)]
-    pub transport: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub env_keys: Vec<String>,
-}
-
-/// Canonical allowlist of `window.astmora` HTML sandbox bridge permission scopes.
-/// Shared as the single source of truth across `astmora-core` and upper host applications.
-pub const ALLOWED_PLUGIN_BRIDGE_SCOPES: &[&str] = &[
-    "storage",
-    "agents:read",
-    "queues:read",
-    "queues:write",
-    "board:read",
-    "events:emit",
-    "rpc",
-    "chat:compose",
-    "ui:statusbar",
-    "workspace:read",
-    "net:fetch",
-    "credentials:read",
-    "credentials:write",
-    "mesh:read",
-];
-
-/// Canonical allowlist of declarative action types supported by workbench contribution points.
-pub const ALLOWED_PLUGIN_ACTION_TYPES: &[&str] = &[
-    "open_ui",
-    "open_panel",
-    "run_prompt",
-    "emit_event",
-    "rpc",
-    "open_url",
-];
-
-fn default_true_flag() -> bool {
-    true
-}
-
-/// Declarative action triggered by a command, slash command, status bar item, or composer button.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginActionSpec {
-    /// `"open_ui"` | `"open_panel"` | `"run_prompt"` | `"emit_event"` | `"rpc"` | `"open_url"`
-    #[serde(rename = "type", alias = "action_type", default)]
-    pub action_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submit: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-/// Command Palette (`Cmd/Ctrl+K`) contribution declared by a plugin.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginCommandContribution {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shortcut: Option<String>,
-    #[serde(default)]
-    pub action: PluginActionSpec,
-}
-
-/// Chat composer `/command` contribution declared by a plugin.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginSlashCommandContribution {
-    /// Slash command identifier without leading `/` (e.g. `"board"`, `"pm"`).
-    pub name: String,
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arg_hint: Option<String>,
-    #[serde(default)]
-    pub action: PluginActionSpec,
-}
-
-/// Right-side workbench tab contribution declared by a plugin.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginWorkbenchPanelContribution {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui_module: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub html_entry: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bridge_scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_width: Option<u32>,
-}
-
-/// Bottom desktop status-bar contribution declared by a plugin.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginStatusBarContribution {
-    pub id: String,
-    /// `"left"` | `"right"`
-    #[serde(default = "default_status_bar_side")]
-    pub side: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<i32>,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-    /// `"default"` | `"brand"` | `"ok"` | `"warn"` | `"danger"`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-}
-
-fn default_status_bar_side() -> String {
-    "right".to_owned()
-}
-
-/// Quick toolbar action contributed to the chat composer bar.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginComposerActionContribution {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<PluginActionSpec>,
-}
-
-/// Unified declarative VS Code-style contribution points for any Astmora plugin.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginContributes {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<PluginCommandContribution>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slash_commands: Vec<PluginSlashCommandContribution>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workbench_panels: Vec<PluginWorkbenchPanelContribution>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub status_bar: Vec<PluginStatusBarContribution>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub composer_actions: Vec<PluginComposerActionContribution>,
-}
-
-impl PluginContributes {
-    pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
-            && self.slash_commands.is_empty()
-            && self.workbench_panels.is_empty()
-            && self.status_bar.is_empty()
-            && self.composer_actions.is_empty()
-    }
-}
-
-/// Generic managed backend runtime specification declared in `PLUGIN.yaml`.
-/// Supports managed HTTP/MCP services, stdio MCP servers, and on-demand script RPC backends.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginRuntimeSpec {
-    /// `"http_service"` | `"stdio_mcp"` | `"script_rpc"`
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rpc_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rpc_script: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui_path: Option<String>,
-    #[serde(default = "default_true_flag")]
-    pub auto_start: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<u64>,
-}
-
 fn default_manifest_schema() -> u32 {
     2
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -338,6 +79,12 @@ pub struct PluginManifest {
     /// `engineering` | `operations` | `life` | `meta`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    #[serde(default, skip_serializing_if = "PluginBrainScope::is_all")]
+    pub brain_scope: PluginBrainScope,
+    /// When `true` alongside `brain_scope: back_brain`, automatically mounts into
+    /// `intelligence-hub`'s back-brain (`brain-ops`) unless globally disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default_back_brain_mount: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -547,7 +294,6 @@ pub fn infer_capability_category(id: &str, name: &str, description: &str) -> Str
         || text.contains("personal")
         || text.contains("device")
         || text.contains("calendar")
-        || text.contains("wecom")
     {
         "life".to_owned()
     } else if text.contains("code")
@@ -892,6 +638,10 @@ impl CapabilityRegistry {
             #[serde(default)]
             category: String,
             #[serde(default)]
+            brain_scope: PluginBrainScope,
+            #[serde(default)]
+            default_back_brain_mount: bool,
+            #[serde(default)]
             tags: Vec<String>,
             #[serde(default)]
             license: String,
@@ -1002,6 +752,8 @@ impl CapabilityRegistry {
             name,
             version: provisional_version,
             category,
+            brain_scope: parsed_yaml.brain_scope,
+            default_back_brain_mount: parsed_yaml.default_back_brain_mount,
             tags: parsed_yaml.tags,
             license: parsed_yaml.license,
             authors: parsed_yaml.authors,
@@ -1205,6 +957,65 @@ impl CapabilityRegistry {
         )
     }
 
+    /// Returns `(brain_scope, default_back_brain_mount)` declared by `plugin_id`'s `PLUGIN.yaml`.
+    pub fn plugin_brain_scope(&self, plugin_id: &str) -> (PluginBrainScope, bool) {
+        let trimmed = parse_capability_id(plugin_id)
+            .unwrap_or(plugin_id)
+            .trim();
+        if trimmed.is_empty() {
+            return (PluginBrainScope::All, false);
+        }
+        match self.load_plugin_for_model(trimmed, None) {
+            Ok(Some(plugin)) => (
+                plugin.manifest.brain_scope,
+                plugin.manifest.default_back_brain_mount,
+            ),
+            _ => (PluginBrainScope::All, false),
+        }
+    }
+
+    /// Lists all discovered non-disabled plugin IDs that opt into default Hub back-brain mounting
+    /// (`brain_scope: back_brain` + `default_back_brain_mount: true`).
+    pub fn list_default_back_brain_plugins(
+        &self,
+        disabled_plugins: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        for root in self.all_roots() {
+            let dir = root.join("plugins");
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(id) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                if disabled_plugins.contains(id)
+                    || disabled_plugins.contains(&id.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                if let Ok(Some(plugin)) = self.load_plugin_for_model(id, None) {
+                    if plugin.manifest.brain_scope == PluginBrainScope::BackBrain
+                        && plugin.manifest.default_back_brain_mount
+                    {
+                        ids.push(plugin.manifest.id);
+                    }
+                }
+            }
+        }
+        ids.sort();
+        ids
+    }
+
     pub fn render_scoped_skills_for_window(
         &self,
         data_paths: &DataPaths,
@@ -1213,6 +1024,28 @@ impl CapabilityRegistry {
         disabled_plugins: &HashSet<String>,
         include_host_paths: bool,
         include_agent_plugins: bool,
+    ) -> Result<String, DomainError> {
+        self.render_scoped_skills_for_session(
+            data_paths,
+            agent,
+            kind,
+            disabled_plugins,
+            include_host_paths,
+            include_agent_plugins,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scoped_skills_for_session(
+        &self,
+        data_paths: &DataPaths,
+        agent: &AgentConfig,
+        kind: SessionKind,
+        disabled_plugins: &HashSet<String>,
+        include_host_paths: bool,
+        include_agent_plugins: bool,
+        is_back_brain: bool,
     ) -> Result<String, DomainError> {
         if kind == SessionKind::Compact {
             return Ok(String::new());
@@ -1243,6 +1076,10 @@ impl CapabilityRegistry {
             if trimmed.is_empty() || disabled_plugins.contains(&trimmed.to_ascii_lowercase()) {
                 continue;
             }
+            let (scope, _) = self.plugin_brain_scope(trimmed);
+            if !scope.matches_session(is_back_brain) {
+                continue;
+            }
             if let Ok(Some(doc)) = self.find_skill_anywhere(trimmed) {
                 if seen_paths.insert(doc.source_path.clone()) {
                     scoped.push(("extra".to_owned(), doc));
@@ -1251,14 +1088,34 @@ impl CapabilityRegistry {
         }
 
         if include_agent_plugins {
-            for plugin_id in &agent.plugins {
+            let mut candidate_plugins: Vec<String> = agent.plugins.clone();
+            if is_back_brain && agent.is_hub {
+                for default_pid in self.list_default_back_brain_plugins(disabled_plugins) {
+                    if !candidate_plugins
+                        .iter()
+                        .any(|p| p.trim().eq_ignore_ascii_case(&default_pid))
+                    {
+                        candidate_plugins.push(default_pid);
+                    }
+                }
+            }
+            for plugin_id in candidate_plugins {
                 let trimmed = plugin_id.trim();
                 if trimmed.is_empty() || disabled_plugins.contains(&trimmed.to_ascii_lowercase()) {
                     continue;
                 }
+                let (scope, _) = self.plugin_brain_scope(trimmed);
+                if !scope.matches_session(is_back_brain) {
+                    continue;
+                }
                 if let Ok(Some(doc)) = self.find_skill_anywhere(trimmed) {
                     if seen_paths.insert(doc.source_path.clone()) {
-                        scoped.push(("plugin".to_owned(), doc));
+                        let label = if scope == PluginBrainScope::BackBrain {
+                            "back-brain-plugin"
+                        } else {
+                            "plugin"
+                        };
+                        scoped.push((label.to_owned(), doc));
                     }
                 }
             }
@@ -1268,31 +1125,51 @@ impl CapabilityRegistry {
             return Ok(String::new());
         }
 
-        let total_body_bytes: usize = scoped.iter().map(|(_, d)| d.body.len()).sum();
-        let expand_inline =
-            kind != SessionKind::Main && total_body_bytes <= AUTO_INLINE_SKILL_BODY_BYTES;
+        // Partition dedicated `back-brain-plugin` skills so they are ALWAYS inlined in `brain-ops`
+        // even when an agent (such as live `intelligence-hub`) mounts 15+ regular plugins whose
+        // combined bodies exceed `AUTO_INLINE_SKILL_BODY_BYTES`.
+        let mut back_brain_docs: Vec<(&str, &SkillDoc)> = Vec::new();
+        let mut other_docs: Vec<(&str, &SkillDoc)> = Vec::new();
+        for (origin, doc) in &scoped {
+            if is_back_brain && kind != SessionKind::Main && origin == "back-brain-plugin" {
+                back_brain_docs.push((origin.as_str(), doc));
+            } else {
+                other_docs.push((origin.as_str(), doc));
+            }
+        }
+
+        let other_body_bytes: usize = other_docs.iter().map(|(_, d)| d.body.len()).sum();
+        let expand_other_inline =
+            kind != SessionKind::Main && other_body_bytes <= AUTO_INLINE_SKILL_BODY_BYTES;
 
         let mut parts = vec![
             "## Additional Scoped Skills & Mounted Plugins (Domain / Agent / Plugin)".to_owned(),
         ];
-        if expand_inline {
-            for (origin, doc) in &scoped {
-                let mut block = format_skill_full_doc_with_paths(doc, include_host_paths);
-                block = block.replacen("### Skill:", &format!("### Skill [{origin}]:"), 1);
-                parts.push(block);
+        for (origin, doc) in &back_brain_docs {
+            let mut block = format_skill_full_doc_with_paths(doc, include_host_paths);
+            block = block.replacen("### Skill:", &format!("### Skill [{origin}]:"), 1);
+            parts.push(block);
+        }
+        if !other_docs.is_empty() {
+            if expand_other_inline {
+                for (origin, doc) in &other_docs {
+                    let mut block = format_skill_full_doc_with_paths(doc, include_host_paths);
+                    block = block.replacen("### Skill:", &format!("### Skill [{origin}]:"), 1);
+                    parts.push(block);
+                }
+            } else {
+                let lines: Vec<String> = other_docs
+                    .iter()
+                    .map(|(origin, doc)| {
+                        format_skill_index_line_with_paths(doc, include_host_paths).replacen(
+                            "- `",
+                            &format!("- [{origin}] `"),
+                            1,
+                        )
+                    })
+                    .collect();
+                parts.push(lines.join("\n"));
             }
-        } else {
-            let lines: Vec<String> = scoped
-                .iter()
-                .map(|(origin, doc)| {
-                    format_skill_index_line_with_paths(doc, include_host_paths).replacen(
-                        "- `",
-                        &format!("- [{origin}] `"),
-                        1,
-                    )
-                })
-                .collect();
-            parts.push(lines.join("\n"));
         }
 
         Ok(parts.join("\n\n"))

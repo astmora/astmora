@@ -13,6 +13,7 @@ import {
   Home,
   KeyRound,
   LayoutGrid,
+  LogOut,
   MessageSquare,
   Monitor,
   MonitorPlay,
@@ -79,7 +80,11 @@ import {
   type SidebarPluginNavItem,
 } from '@/lib/sidebar-nav'
 import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
-import { SPACE_SWITCHED_EVENT } from '@/server-base'
+import {
+  fetchAccountAuthStatus,
+  logoutMeshHub,
+  SPACE_SWITCHED_EVENT,
+} from '@/server-base'
 import { WORKBENCH_THEMES, isLightTheme, nextCycleTheme, useTheme, type Theme } from '@/theme'
 
 function nextTheme(theme: Theme): Theme {
@@ -141,6 +146,24 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }, [])
 
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, staleTime: 15_000 })
+  const authStatusQuery = useQuery({
+    queryKey: ['account-auth-status'],
+    queryFn: fetchAccountAuthStatus,
+    staleTime: 30_000,
+    retry: false,
+  })
+  const [accountMenuPoint, setAccountMenuPoint] = useState<{ x: number; y: number } | null>(null)
+  const [loggingOut, setLoggingOut] = useState(false)
+
+  const handleLogoutAccount = async () => {
+    setLoggingOut(true)
+    try {
+      await logoutMeshHub()
+      setAccountMenuPoint(null)
+    } finally {
+      setLoggingOut(false)
+    }
+  }
   const serviceNotices = useQuery({
     queryKey: ['service-notices'],
     queryFn: () => listServiceNotices(150),
@@ -698,6 +721,18 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           >
             <ThemeIcon size={15} strokeWidth={1.5} />
           </button>
+          {authStatusQuery.data?.authenticated && (
+            <button
+              type="button"
+              aria-label="退出登录"
+              title={`退出登录（@${authStatusQuery.data.account_handle || ''}）`}
+              disabled={loggingOut}
+              onClick={() => void handleLogoutAccount()}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
+            >
+              <LogOut size={15} strokeWidth={1.5} />
+            </button>
+          )}
         </div>
         {sidebarModals}
       </Sidebar>
@@ -1003,8 +1038,78 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               openBuiltinContextMenu(e, { label: '设置', to: '/settings' })
             }
           />
+
+          {authStatusQuery.data?.authenticated && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`账号：@${authStatusQuery.data.account_handle || 'user'}`}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    setAccountMenuPoint({ x: rect.right + 8, y: rect.bottom - 10 })
+                  }}
+                  className="inline-flex size-8 items-center justify-center overflow-hidden rounded-full border border-brand/30 bg-brand/12 text-[11px] font-semibold text-brand transition-colors hover:bg-brand/20 dark:text-brand-bright"
+                >
+                  {authStatusQuery.data.account_avatar_url ? (
+                    <img
+                      src={authStatusQuery.data.account_avatar_url}
+                      alt=""
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    (
+                      authStatusQuery.data.account_display_name ||
+                      authStatusQuery.data.account_handle ||
+                      'A'
+                    )
+                      .slice(0, 1)
+                      .toUpperCase()
+                  )}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right" sideOffset={8}>
+                @{authStatusQuery.data.account_handle}
+                {authStatusQuery.data.account_email
+                  ? ` · ${authStatusQuery.data.account_email}`
+                  : ''}
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
       </div>
+
+      {accountMenuPoint && authStatusQuery.data?.authenticated && (
+        <ContextMenuSurface
+          point={accountMenuPoint}
+          ariaLabel="账号菜单"
+          onClose={() => setAccountMenuPoint(null)}
+          className="w-56 p-1.5"
+        >
+          <div className="space-y-0.5 px-2.5 py-1.5">
+            <div className="truncate text-xs font-medium text-foreground">
+              {authStatusQuery.data.account_display_name ||
+                `@${authStatusQuery.data.account_handle}`}
+            </div>
+            <div className="truncate text-[11px] text-muted-foreground">
+              @{authStatusQuery.data.account_handle}
+              {authStatusQuery.data.account_email
+                ? ` · ${authStatusQuery.data.account_email}`
+                : ''}
+            </div>
+          </div>
+          <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            disabled={loggingOut}
+            onClick={() => void handleLogoutAccount()}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-destructive hover:bg-destructive/12 disabled:opacity-50"
+          >
+            <LogOut size={13} />
+            <span>{loggingOut ? '正在退出…' : '退出登录'}</span>
+          </button>
+        </ContextMenuSurface>
+      )}
 
       {/* Unified Right-Click Context Menus */}
       {contextMenu?.kind === 'ext' && (() => {

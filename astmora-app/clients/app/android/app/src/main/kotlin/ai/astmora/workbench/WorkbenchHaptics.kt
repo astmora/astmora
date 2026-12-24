@@ -492,8 +492,8 @@ internal fun rememberVoiceDictation(
                     active = false
                     transcribing = false
                     rmsLevel = 0f
-                    preferSystemSpeech = true
                     if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                        preferSystemSpeech = true
                         latestNotice("服务端未启用 ASR，已切回系统语音识别")
                         launchSystemSpeech()
                     } else {

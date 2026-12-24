@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::{
     error::LlmError,
+    oauth::ProviderOAuthRecord,
     types::{
         CallLogEntry, CallLogRow, FallbackPolicy, ModelConfig, ModelGroupConfig, ModelRoute,
         Protocol, ProviderConfig,
@@ -77,6 +78,26 @@ CREATE TABLE IF NOT EXISTS llm_call_logs (
 
 CREATE INDEX IF NOT EXISTS idx_llm_call_logs_created ON llm_call_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_call_logs_agent ON llm_call_logs (agent_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS llm_provider_oauth (
+    provider_id   TEXT PRIMARY KEY,
+    vendor        TEXT NOT NULL DEFAULT 'openai',
+    client_id     TEXT NOT NULL,
+    access_token  TEXT NOT NULL,
+    refresh_token TEXT NOT NULL DEFAULT '',
+    expires_at    TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT '',
+    account_email TEXT,
+    account_name  TEXT,
+    account_sub   TEXT,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_oauth_meta (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 /// Lightweight, zero-ops SQLite persistence for LLM providers, model routes, and call logs.
@@ -261,8 +282,170 @@ impl LlmStore {
 
     pub fn delete_provider(&self, id: &str) -> Result<bool, LlmError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "DELETE FROM llm_provider_oauth WHERE provider_id = ?1",
+            params![id],
+        );
         let affected = conn
             .execute("DELETE FROM llm_providers WHERE id = ?1", params![id])
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn get_or_create_oauth_host_id(&self) -> Result<String, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT value FROM llm_oauth_meta WHERE key = 'openai_ext_agent_host_id'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| LlmError::Storage(e.to_string()))?
+        {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+        let host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO llm_oauth_meta (key, value, updated_at)
+             VALUES ('openai_ext_agent_host_id', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![host_id, now],
+        )
+        .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(host_id)
+    }
+
+    pub fn upsert_provider_oauth(&self, rec: &ProviderOAuthRecord) -> Result<(), LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO llm_provider_oauth
+                (provider_id, vendor, client_id, access_token, refresh_token, expires_at,
+                 scope, account_email, account_name, account_sub, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(provider_id) DO UPDATE SET
+                vendor = excluded.vendor,
+                client_id = excluded.client_id,
+                access_token = excluded.access_token,
+                refresh_token = excluded.refresh_token,
+                expires_at = excluded.expires_at,
+                scope = excluded.scope,
+                account_email = excluded.account_email,
+                account_name = excluded.account_name,
+                account_sub = excluded.account_sub,
+                updated_at = excluded.updated_at",
+            params![
+                rec.provider_id,
+                rec.vendor,
+                rec.client_id,
+                rec.access_token,
+                rec.refresh_token,
+                rec.expires_at.to_rfc3339(),
+                rec.scope,
+                rec.account_email,
+                rec.account_name,
+                rec.account_sub,
+                rec.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_provider_oauth(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<ProviderOAuthRecord>, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT provider_id, vendor, client_id, access_token, refresh_token, expires_at,
+                        scope, account_email, account_name, account_sub, updated_at
+                 FROM llm_provider_oauth
+                 WHERE provider_id = ?1",
+                params![provider_id],
+                |row| {
+                    let expires_raw: String = row.get(5)?;
+                    let updated_raw: String = row.get(10)?;
+                    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    Ok(ProviderOAuthRecord {
+                        provider_id: row.get(0)?,
+                        vendor: row.get(1)?,
+                        client_id: row.get(2)?,
+                        access_token: row.get(3)?,
+                        refresh_token: row.get(4)?,
+                        expires_at,
+                        scope: row.get(6)?,
+                        account_email: row.get(7)?,
+                        account_name: row.get(8)?,
+                        account_sub: row.get(9)?,
+                        updated_at,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        Ok(row)
+    }
+
+    pub fn list_provider_oauth(&self) -> Result<Vec<ProviderOAuthRecord>, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT provider_id, vendor, client_id, access_token, refresh_token, expires_at,
+                        scope, account_email, account_name, account_sub, updated_at
+                 FROM llm_provider_oauth
+                 ORDER BY provider_id",
+            )
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let expires_raw: String = row.get(5)?;
+                let updated_raw: String = row.get(10)?;
+                let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(ProviderOAuthRecord {
+                    provider_id: row.get(0)?,
+                    vendor: row.get(1)?,
+                    client_id: row.get(2)?,
+                    access_token: row.get(3)?,
+                    refresh_token: row.get(4)?,
+                    expires_at,
+                    scope: row.get(6)?,
+                    account_email: row.get(7)?,
+                    account_name: row.get(8)?,
+                    account_sub: row.get(9)?,
+                    updated_at,
+                })
+            })
+            .map_err(|e| LlmError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| LlmError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_provider_oauth(&self, provider_id: &str) -> Result<bool, LlmError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let affected = conn
+            .execute(
+                "DELETE FROM llm_provider_oauth WHERE provider_id = ?1",
+                params![provider_id],
+            )
             .map_err(|e| LlmError::Storage(e.to_string()))?;
         Ok(affected > 0)
     }

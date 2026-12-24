@@ -14,7 +14,9 @@ use crate::{
     },
     events::EventBellHub,
     http::{build_router, AppState},
+    mailer::{EmailMailer, MailerConfig},
     mesh_groups_http::InviteRateLimiter,
+    oauth::{OAuthConfig, OAuthService},
     relay::{EmbeddedRelay, RelayError},
     store::{sqlite::SqliteHubStore, HubStore, StoreError},
 };
@@ -106,11 +108,7 @@ impl HubServer {
         max_file_bytes: usize,
         admin_key: Option<String>,
     ) -> Result<Self, ServerError> {
-        let cert_dir = config
-            .db_path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty());
+        let cert_dir = resolve_cert_dir(config.db_path.as_deref());
         let signing_key = load_or_create_hub_signing_key(cert_dir)?;
 
         let sqlite = match config.db_path.as_deref() {
@@ -149,6 +147,14 @@ impl HubServer {
             None => Url::parse(&format!("http://{http_addr}")).expect("valid http url"),
         };
 
+        let public_hub_url = http_url.as_str().trim_end_matches('/').to_owned();
+        let mailer = Arc::new(EmailMailer::new(MailerConfig::from_env()));
+        let oauth = Arc::new(OAuthService::new(OAuthConfig::from_env(&public_hub_url)));
+        let require_email_register = std::env::var("ASTMORA_HUB_REQUIRE_EMAIL_REGISTER")
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
         let app_state = AppState {
             store: store.clone(),
             blobs,
@@ -157,10 +163,18 @@ impl HubServer {
             bell_hub: EventBellHub::new(),
             signing_key,
             invite_rate_limiter: InviteRateLimiter::new(),
+            mailer,
+            oauth,
+            require_email_register,
             relay_url: relay.public_url().to_string(),
             relay_quic_port: relay.quic_addr().map(|a| a.port()),
             relay_quic_cert_der_b64: relay.quic_cert_der_b64().map(str::to_owned),
-            public_hub_url: http_url.as_str().trim_end_matches('/').to_owned(),
+            public_hub_url,
+            public_domain_base: std::env::var("ASTMORA_HUB_PUBLIC_DOMAIN")
+                .ok()
+                .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| astmora_mesh::proto::DEFAULT_PUBLIC_DOMAIN_BASE.to_owned()),
             allow_register: config.allow_register,
             allow_anonymous_enroll: config.allow_anonymous_enroll,
             access_key: config.access_key.and_then(|k| {
@@ -177,11 +191,14 @@ impl HubServer {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
         });
 
         Ok(Self {
@@ -252,11 +269,79 @@ fn load_or_create_hub_signing_key(
     }
     let key = SecretKey::generate();
     let encoded = B64_STD.encode(key.to_bytes());
-    std::fs::write(&key_path, encoded)?;
+    write_secret_file(&key_path, encoded.as_bytes())?;
+    Ok(key)
+}
+
+fn write_secret_file(path: &std::path::Path, data: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write as _;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
     }
-    Ok(key)
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+fn resolve_cert_dir(db_path: Option<&std::path::Path>) -> Option<&std::path::Path> {
+    db_path.map(|p| match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn resolve_cert_dir_handles_bare_filename_and_in_memory() {
+        assert_eq!(resolve_cert_dir(None), None);
+        assert_eq!(
+            resolve_cert_dir(Some(Path::new("astmora-hub.db"))),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            resolve_cert_dir(Some(Path::new("/var/lib/astmora/hub.db"))),
+            Some(Path::new("/var/lib/astmora"))
+        );
+    }
+
+    #[test]
+    fn signing_key_persists_with_0600_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let k1 = load_or_create_hub_signing_key(Some(dir.path())).expect("create key");
+        let k2 = load_or_create_hub_signing_key(Some(dir.path())).expect("reload key");
+        assert_eq!(k1.public(), k2.public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.path().join("hub-signing.key"))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 }

@@ -1,13 +1,10 @@
 mod diff_viewer;
-mod editor;
-mod highlight;
-mod history;
-mod markdown;
 mod modals;
 mod sidebar;
 mod sub_dock;
-mod theme;
 mod transcript;
+
+pub(crate) use astmora_tui_kit::{editor, highlight, history, markdown, theme};
 
 use std::{
     collections::{HashMap, HashSet},

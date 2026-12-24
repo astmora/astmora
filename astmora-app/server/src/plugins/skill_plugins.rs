@@ -2017,6 +2017,11 @@ impl SkillPluginManager {
                 has_native_ui: item.has_native_ui,
                 has_bundled_ui: item.has_bundled_ui,
                 has_managed_runtime,
+                runtime_location: item
+                    .runtime_spec
+                    .as_ref()
+                    .and_then(|r| r.runtime_location)
+                    .unwrap_or_default(),
                 has_rpc,
                 declared_mcp_count,
                 contributes,

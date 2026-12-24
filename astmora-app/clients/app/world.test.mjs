@@ -96,7 +96,7 @@ test('buildLiveWorldSnapshot partitions rooms, binds approvals, tags tool risks,
           active_sessions: [{ id: 'brain-dispatch', goal: '交付调度' }],
         },
       ],
-      triad: { last_24h: { promoted: 4 } },
+      evolution: { last_24h: { committed: 4 } },
       llm_health: { models: [{ total_24h: 320 }, { total_24h: 180 }] },
       activity_feed: [
         { id: 'ev-1', kind: 'issue_event', actor: '体验官', verb: '通过验收', title: '#88', tone: 'ok' },
@@ -134,7 +134,7 @@ test('buildLiveWorldSnapshot partitions rooms, binds approvals, tags tool risks,
   assert.ok(approvedWorker.liveToolRisks?.some((r) => r.kind === 'git_history'))
 
   assert.equal(snapshot.telemetry.approvalCount, 1)
-  assert.equal(snapshot.telemetry.triadPromoted24h, 4)
+  assert.equal(snapshot.telemetry.evolutionCommitted24h, 4)
   assert.equal(snapshot.telemetry.totalModelCalls24h, 500)
   assert.ok(snapshot.links.length >= 2)
   assertNoOverlaps(snapshot)

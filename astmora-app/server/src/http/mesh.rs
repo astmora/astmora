@@ -21,7 +21,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -35,8 +34,9 @@ use uuid::Uuid;
 use crate::{
     llm::{AcpEvent, AcpMcpServer, AcpTurnRequest},
     mesh::{
-        build_mesh_group_invite_qr, is_authorized_mesh_rpc_peer, is_true_local_request,
-        parse_mesh_group_join_input, MeshManager, MeshPeerContext,
+        build_mesh_group_invite_qr, is_authorized_mesh_rpc_peer,
+        is_local_or_same_account_mesh_or_trusted_web, is_local_or_trusted_web_request,
+        is_true_local_request, parse_mesh_group_join_input, MeshManager, MeshPeerContext,
     },
     mesh_network::{CreateJumpRuleRequest, ExitNetworkPatch, UpdateJumpRuleRequest},
     runtime::{
@@ -57,26 +57,69 @@ const MAX_ACP_PROMPT_BYTES: usize = 512 * 1024;
 const MESH_MCP_TUNNEL_TIMEOUT: Duration = Duration::from_secs(330);
 const MESH_MCP_TUNNEL_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-const HUB_URL_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
-
 #[derive(Debug, Deserialize)]
 pub struct MeshAuthBody {
     #[serde(default)]
     pub hub_url: Option<String>,
+    #[serde(default)]
     pub handle: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
     pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct MeshConnectBody {
+#[derive(Debug, Deserialize)]
+pub struct AuthProvidersQuery {
     #[serde(default)]
     pub hub_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MeshSendEmailCodeBody {
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    pub email: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MeshEmailLoginBody {
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    pub email: String,
+    pub code: String,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MeshOAuthStartBody {
     #[serde(default)]
-    pub access_key: Option<String>,
+    pub hub_url: Option<String>,
+    pub provider: String,
+    #[serde(default)]
+    pub client_kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MeshOAuthPollBody {
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    pub poll_id: String,
+    pub poll_secret: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -114,64 +157,10 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
 
-fn is_reserved_hub_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if v6.segments()[0] & 0xffc0 == 0xfe80 {
-                return true;
-            }
-            match v6.to_ipv4_mapped() {
-                Some(v4) => is_reserved_hub_ip(IpAddr::V4(v4)),
-                None => false,
-            }
-        }
-    }
-}
-
-/// Validate an Astmora Hub base URL. Loopback and private LAN hosts stay allowed so local /
-/// intranet Hubs keep working; cloud metadata endpoints and unspecified/link-local targets are
-/// rejected to prevent SSRF against host-internal services.
+/// Validate an Astmora Hub base URL. Delegates to [`crate::mesh::validate_mesh_hub_url`] so all
+/// entry points (HTTP API, pairing URIs, group invites, startup) enforce the exact same policy.
 pub fn validate_hub_url(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(bad_request("hub_url 不能为空"));
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\u{7f}')
-    {
-        return Err(bad_request("hub_url 含有控制字符或空白"));
-    }
-    let url =
-        reqwest::Url::parse(trimmed).map_err(|e| bad_request(format!("hub_url 无法解析: {e}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(bad_request("hub_url 仅支持 http/https 协议"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(bad_request("hub_url 不允许内嵌用户名或密码"));
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(bad_request("hub_url 不允许携带 query 或 fragment"));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| bad_request("hub_url 缺少主机名"))?;
-    let lowered = host.trim_end_matches('.').to_ascii_lowercase();
-    if HUB_URL_METADATA_HOSTS.contains(&lowered.as_str()) {
-        return Err(bad_request("hub_url 不允许指向云元数据服务"));
-    }
-    let host_for_ip = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host_for_ip.parse::<IpAddr>() {
-        if is_reserved_hub_ip(ip) {
-            return Err(bad_request("hub_url 不允许指向保留地址"));
-        }
-    }
+    let url = crate::mesh::validate_mesh_hub_url(raw).map_err(bad_request)?;
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
@@ -291,40 +280,208 @@ fn validate_tool_body(name: &str, arguments: Value) -> Result<(String, Value), A
     Ok((tool_name, args))
 }
 
+pub async fn get_auth_status(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Json<Value> {
+    let view = mesh.status_view().await;
+    let require_auth = req
+        .extensions()
+        .get::<crate::http::daemon::AccountAuthPolicy>()
+        .map(|p| p.required)
+        .unwrap_or_else(|| {
+            !matches!(
+                std::env::var("ASTMORA_REQUIRE_AUTH")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "false" | "off" | "no")
+            )
+        });
+    let authenticated = view.auth_mode == "account";
+    let hub_url = if view.hub_url.trim().is_empty() {
+        crate::mesh::resolve_default_hub_url()
+    } else {
+        view.hub_url.clone()
+    };
+    Json(json!({
+        "require_auth": require_auth,
+        "authenticated": authenticated,
+        "account_id": view.account_id,
+        "account_handle": view.account_handle,
+        "account_email": view.account_email,
+        "account_display_name": view.account_display_name,
+        "account_avatar_url": view.account_avatar_url,
+        "hub_url": hub_url,
+        "default_hub_url": crate::mesh::resolve_default_hub_url(),
+        "mesh_status": view.status,
+        "node_id": view.node_id,
+        "device_name": view.device_name,
+    }))
+}
+
+pub async fn get_auth_providers(
+    Extension(mesh): Extension<MeshManager>,
+    Query(query): Query<AuthProvidersQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let hub_url = validate_optional_hub_url(query.hub_url)?;
+    match mesh.hub_auth_providers(hub_url.clone()).await {
+        Ok((resolved_hub, info)) => Ok(Json(json!({
+            "hub_url": resolved_hub,
+            "reachable": true,
+            "allow_register": info.allow_register,
+            "auth_providers": info.auth_providers,
+        }))),
+        Err(err) => {
+            let fallback_hub = hub_url.unwrap_or_else(crate::mesh::resolve_default_hub_url);
+            Ok(Json(json!({
+                "hub_url": fallback_hub,
+                "reachable": false,
+                "allow_register": true,
+                "auth_providers": {
+                    "password": true,
+                    "email_code": true,
+                    "google": true,
+                    "github": true,
+                    "require_email_register": false,
+                },
+                "error": err,
+            })))
+        }
+    }
+}
+
+pub async fn hub_send_email_code(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话发送登录验证码",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: MeshSendEmailCodeBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let hub_url = validate_optional_hub_url(body.hub_url)?;
+    let email = body.email.trim().to_owned();
+    if email.is_empty() || email.len() > 254 {
+        return Err(bad_request("请输入有效的邮箱地址"));
+    }
+    let resp = mesh
+        .hub_send_email_code(hub_url, email, body.purpose)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn hub_email_login(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话进行邮箱登录",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: MeshEmailLoginBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let hub_url = validate_optional_hub_url(body.hub_url)?;
+    let device_name = validate_optional_device_name(body.device_name)?;
+    let email = body.email.trim().to_owned();
+    let code = body.code.trim().to_owned();
+    if email.is_empty() || code.is_empty() {
+        return Err(bad_request("请输入邮箱和验证码"));
+    }
+    let view = mesh
+        .hub_email_login(hub_url, email, code, body.handle, body.password, device_name)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::UNAUTHORIZED, msg))?;
+    Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn hub_oauth_start(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话发起第三方登录",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: MeshOAuthStartBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let hub_url = validate_optional_hub_url(body.hub_url)?;
+    let provider = validate_mesh_id(&body.provider, "provider", 32)?.to_ascii_lowercase();
+    let (resolved_hub, started) = mesh
+        .hub_oauth_start(hub_url, provider, body.client_kind)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(json!({
+        "hub_url": resolved_hub,
+        "provider": started.provider,
+        "auth_url": started.auth_url,
+        "poll_id": started.poll_id,
+        "poll_secret": started.poll_secret,
+        "expires_in_secs": started.expires_in_secs,
+    })))
+}
+
+pub async fn hub_oauth_poll(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_trusted_web_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机原生客户端或可信 Web 会话轮询第三方登录状态",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+    let body: MeshOAuthPollBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let hub_url = validate_optional_hub_url(body.hub_url)?;
+    let device_name = validate_optional_device_name(body.device_name)?;
+    let poll_id = validate_mesh_id(&body.poll_id, "poll_id", 128)?;
+    let poll_secret = validate_mesh_id(&body.poll_secret, "poll_secret", 128)?;
+    let res = mesh
+        .hub_oauth_poll(hub_url, poll_id, poll_secret, device_name)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(res))
+}
+
 pub async fn get_mesh_status(Extension(mesh): Extension<MeshManager>) -> Json<Value> {
     let view = mesh.status_view().await;
     Json(serde_json::to_value(view).unwrap_or_else(|_| json!({})))
 }
 
 pub async fn hub_connect(
-    Extension(mesh): Extension<MeshManager>,
+    Extension(_mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端免账号接入 Astmora Hub",
+            "仅允许本机原生客户端或可信 Web 会话配置 Astmora Hub",
         ));
     }
-    let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
-    let body: MeshConnectBody = if bytes.is_empty() {
-        MeshConnectBody::default()
-    } else {
-        serde_json::from_slice(&bytes)
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?
-    };
-    let view = mesh
-        .connect_anonymous(
-            validate_optional_hub_url(body.hub_url)?,
-            validate_optional_device_name(body.device_name)?,
-            body.access_key,
-        )
-        .await
-        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-    Ok(Json(
-        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "已关闭免账号匿名模式，请先登录或注册 Astmora 账号后再使用",
     ))
 }
 
@@ -332,10 +489,10 @@ pub async fn hub_register(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端绑定 Astmora Hub 账号",
+            "仅允许本机原生客户端或可信 Web 会话绑定 Astmora Hub 账号",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
@@ -344,12 +501,46 @@ pub async fn hub_register(
     let body: MeshAuthBody = serde_json::from_slice(&bytes)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
     let hub_url = validate_optional_hub_url(body.hub_url)?;
-    let (handle, password, device_name) =
-        validate_auth_fields(&body.handle, &body.password, body.device_name)?;
-    let view = mesh
-        .hub_auth(true, hub_url, handle, password, device_name)
+    let device_name = validate_optional_device_name(body.device_name)?;
+    let email = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let handle = {
+        let h = body.handle.trim();
+        if h.is_empty() {
+            None
+        } else {
+            if h.chars().count() > 128 || h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(bad_request("用户名格式无效"));
+            }
+            Some(h.to_owned())
+        }
+    };
+    if email.is_none() && handle.is_none() {
+        return Err(bad_request("请输入邮箱地址或用户名"));
+    }
+    if body.password.len() < 6 || body.password.len() > 512 || body.password.chars().any(char::is_control) {
+        return Err(bad_request("密码长度须在 6 ~ 512 字节且不含控制字符"));
+    }
+    let view = if email.is_some() || body.code.is_some() || body.display_name.is_some() {
+        mesh.hub_register_ex(
+            hub_url,
+            handle,
+            email,
+            body.code.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()),
+            body.password,
+            body.display_name,
+            device_name,
+        )
         .await
-        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    } else {
+        mesh.hub_auth(true, hub_url, handle.unwrap_or_default(), body.password, device_name)
+            .await
+    }
+    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
     Ok(Json(
         serde_json::to_value(view).unwrap_or_else(|_| json!({})),
     ))
@@ -359,10 +550,10 @@ pub async fn hub_login(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端登录 Astmora Hub 账号",
+            "仅允许本机原生客户端或可信 Web 会话登录 Astmora Hub 账号",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
@@ -386,10 +577,10 @@ pub async fn hub_logout(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端退出 Astmora Hub 登录",
+            "仅允许本机原生客户端或可信 Web 会话退出 Astmora Hub 登录",
         ));
     }
     let view = mesh
@@ -405,10 +596,10 @@ pub async fn hub_unbind(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端解绑 Astmora Hub 账号",
+            "仅允许本机原生客户端或可信 Web 会话解绑 Astmora Hub 账号",
         ));
     }
     let view = mesh
@@ -424,10 +615,10 @@ pub async fn list_mesh_nodes(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端查看或拉起 Mesh 节点列表",
+            "仅允许本机原生客户端、同账号接入端或可信 Web 会话查看或拉起 Mesh 节点列表",
         ));
     }
     let nodes = mesh
@@ -453,10 +644,10 @@ pub async fn set_mesh_node_ip(
     Path(node_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端修改设备虚拟组网 IP",
+            "仅允许本机原生客户端或可信 Web 会话修改设备虚拟组网 IP",
         ));
     }
     let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
@@ -485,10 +676,10 @@ pub async fn compact_mesh_ips(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端整理虚拟组网 IP",
+            "仅允许本机原生客户端或可信 Web 会话整理虚拟组网 IP",
         ));
     }
     let res = mesh
@@ -503,10 +694,10 @@ pub async fn ping_mesh_node(
     Path(node_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端发起 Mesh Ping 探测",
+            "仅允许本机原生客户端、同账号接入端或可信 Web 会话发起 Mesh Ping 探测",
         ));
     }
     let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
@@ -523,10 +714,10 @@ pub async fn create_mesh_pair_invite(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端生成 Mesh 跨账号配对码",
+            "仅允许本机原生客户端或可信 Web 会话生成 Mesh 跨账号配对码",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -553,10 +744,10 @@ pub async fn redeem_mesh_pair_invite(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端兑换 Mesh 配对码",
+            "仅允许本机原生客户端或可信 Web 会话兑换 Mesh 配对码",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
@@ -585,10 +776,10 @@ pub async fn list_mesh_grants(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端查看 Mesh 跨账号授权",
+            "仅允许本机原生客户端或可信 Web 会话查看 Mesh 跨账号授权",
         ));
     }
     let grants = mesh
@@ -603,10 +794,10 @@ pub async fn revoke_mesh_grant(
     Path(grant_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端吊销 Mesh 跨账号授权",
+            "仅允许本机原生客户端或可信 Web 会话吊销 Mesh 跨账号授权",
         ));
     }
     let grant_id = validate_mesh_id(&grant_id, "grant_id", 128)?;
@@ -620,10 +811,10 @@ pub async fn open_mesh_tunnel(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端开启 Mesh 回环隧道",
+            "仅允许本机原生客户端或可信 Web 会话开启 Mesh 回环隧道",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -646,10 +837,10 @@ pub async fn close_mesh_tunnel(
     Path(node_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端关闭 Mesh 回环隧道",
+            "仅允许本机原生客户端或可信 Web 会话关闭 Mesh 回环隧道",
         ));
     }
     let node_id = validate_mesh_id(&node_id, "node_id", 128)?;
@@ -702,10 +893,10 @@ pub async fn list_mesh_groups(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端管理 Mesh 分组",
+            "仅允许本机原生客户端、同账号接入端或可信 Web 会话管理 Mesh 分组",
         ));
     }
     let groups = mesh
@@ -728,10 +919,10 @@ pub async fn create_mesh_group(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端创建 Mesh 分组",
+            "仅允许本机原生客户端或可信 Web 会话创建 Mesh 分组",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
@@ -757,10 +948,10 @@ pub async fn get_mesh_group(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端查看 Mesh 分组详情",
+            "仅允许本机原生客户端、同账号接入端或可信 Web 会话查看 Mesh 分组详情",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -779,10 +970,10 @@ pub async fn update_mesh_group(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端修改 Mesh 分组",
+            "仅允许本机原生客户端或可信 Web 会话修改 Mesh 分组",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -806,10 +997,10 @@ pub async fn delete_mesh_group(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端解散 Mesh 分组",
+            "仅允许本机原生客户端或可信 Web 会话解散 Mesh 分组",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -824,10 +1015,10 @@ pub async fn create_mesh_group_invite(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端生成 Mesh 分组邀请码",
+            "仅允许本机原生客户端或可信 Web 会话生成 Mesh 分组邀请码",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -855,10 +1046,10 @@ pub async fn revoke_mesh_group_invite(
     Path((group_id, invite_id)): Path<(String, String)>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端撤销 Mesh 分组邀请码",
+            "仅允许本机原生客户端或可信 Web 会话撤销 Mesh 分组邀请码",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -873,10 +1064,10 @@ pub async fn join_mesh_group(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端加入 Mesh 分组",
+            "仅允许本机原生客户端或可信 Web 会话加入 Mesh 分组",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -904,10 +1095,10 @@ pub async fn update_mesh_group_member(
     Path((group_id, node_id)): Path<(String, String)>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端管理 Mesh 分组成员角色",
+            "仅允许本机原生客户端或可信 Web 会话管理 Mesh 分组成员角色",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -931,10 +1122,10 @@ pub async fn remove_mesh_group_member(
     Path((group_id, node_id)): Path<(String, String)>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端移除或退出 Mesh 分组",
+            "仅允许本机原生客户端或可信 Web 会话移除或退出 Mesh 分组",
         ));
     }
     let group_id = validate_mesh_id(&group_id, "group_id", 128)?;
@@ -1121,6 +1312,77 @@ pub async fn probe_mesh_network_target(
 }
 
 // ============================================================================
+// Wildcard Public Domain Ingress Routes (Loopback Admin -> Hub)
+// ============================================================================
+
+pub async fn list_mesh_domain_routes(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let resp = mesh
+        .list_domain_routes()
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    Ok(Json(
+        serde_json::to_value(resp).unwrap_or_else(|_| json!({ "routes": [] })),
+    ))
+}
+
+pub async fn create_mesh_domain_route(
+    Extension(mesh): Extension<MeshManager>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: astmora_mesh::CreateDomainRouteRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid domain route json: {e}")))?;
+    let view = mesh
+        .create_domain_route(body)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": true })),
+    ))
+}
+
+pub async fn update_mesh_domain_route(
+    Extension(mesh): Extension<MeshManager>,
+    Path(route_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let route_id = validate_mesh_id(&route_id, "id", 128)?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let body: astmora_mesh::UpdateDomainRouteRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| bad_request(format!("invalid domain route patch json: {e}")))?;
+    let view = mesh
+        .update_domain_route(&route_id, body)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "ok": true })),
+    ))
+}
+
+pub async fn delete_mesh_domain_route(
+    Extension(mesh): Extension<MeshManager>,
+    Path(route_id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    ensure_local_network_admin(&req)?;
+    let route_id = validate_mesh_id(&route_id, "id", 128)?;
+    mesh.delete_domain_route(&route_id)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ============================================================================
 // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
 // ============================================================================
 
@@ -1141,6 +1403,17 @@ pub struct MeshRpcRefreshQuery {
 pub struct MeshRpcCloseAcpBody {
     pub agent_id: String,
     pub window_id: String,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+}
+
+fn compute_peer_namespace_prefix(remote_node_id: &str) -> String {
+    let short: String = remote_node_id.trim().chars().take(12).collect();
+    format!("mesh-compute:{short}")
+}
+
+fn namespace_compute_peer_id(remote_node_id: &str, raw: &str) -> String {
+    format!("{}:{raw}", compute_peer_namespace_prefix(remote_node_id))
 }
 
 pub async fn rpc_info(
@@ -1314,8 +1587,28 @@ pub async fn rpc_close_acp_window(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
     let agent_id = validate_mesh_id(&body.agent_id, "agent_id", 128)?;
     let window_id = validate_mesh_id(&body.window_id, "window_id", 128)?;
-    ensure_opened_acp(&state, &peer, &agent_id)?;
-    state.llm.acp().close_window(&agent_id, &window_id).await;
+    let (close_agent_id, close_window_id) = if crate::compute_share::is_compute_only(&peer) {
+        if let Some(raw_engine) = body
+            .acp_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let engine = validate_mesh_id(raw_engine, "acp_agent", 128)?;
+            ensure_opened_acp(&state, &peer, &engine)?;
+        }
+        (
+            namespace_compute_peer_id(&peer.remote_node_id, &agent_id),
+            namespace_compute_peer_id(&peer.remote_node_id, &window_id),
+        )
+    } else {
+        (agent_id, window_id)
+    };
+    state
+        .llm
+        .acp()
+        .close_window(&close_agent_id, &close_window_id)
+        .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1356,6 +1649,11 @@ pub fn validate_acp_start_request(
     if req.prompt.len() > MAX_ACP_PROMPT_BYTES {
         return Err(format!("prompt 长度不能超过 {MAX_ACP_PROMPT_BYTES} 字节"));
     }
+
+    // Never trust peer-supplied `mcp_servers` (Stdio spawns arbitrary local commands on this host,
+    // and arbitrary Http entries allow SSRF against localhost services). Only the server-spawned
+    // per-turn reverse MCP tunnel proxy may be injected when `mcp_tunnel == true`.
+    req.mcp_servers.clear();
 
     if req.remote_hands_only {
         // Brain/Hands split & compute-share isolation: never expose host `workspace_root`
@@ -1427,6 +1725,7 @@ async fn read_acp_start_request(
                         Ok(mut req) => {
                             if force_remote_hands {
                                 req.remote_hands_only = true;
+                                req.existing_session_id = None;
                             }
                             match validate_acp_start_request(req, workspace_root) {
                                 Ok(req) => AcpHandshake::Start { req, mcp_tunnel },
@@ -1671,16 +1970,25 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
         return;
     }
 
+    // Defense-in-depth: strip any peer-supplied MCP servers and isolate compute-only guests from
+    // host ACP pool keys & `--resume` session IDs before handing off to the local ACP runtime.
+    start_req.mcp_servers.clear();
+    if force_remote_hands {
+        start_req.existing_session_id = None;
+        start_req.agent_id = namespace_compute_peer_id(&peer.remote_node_id, &start_req.agent_id);
+        start_req.window_id = namespace_compute_peer_id(&peer.remote_node_id, &start_req.window_id);
+    }
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
     let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Message>();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let pending_mcp: PendingMcpMap = Arc::new(Mutex::new(HashMap::new()));
 
     let mut mcp_proxy_handle: Option<tokio::task::JoinHandle<()>> = None;
-    if mcp_tunnel && !start_req.mcp_servers.iter().any(|s| s.name == "astmora-core") {
+    if mcp_tunnel {
         match spawn_mesh_mcp_tunnel_proxy(ws_out_tx.clone(), pending_mcp.clone()).await {
             Ok((server, handle)) => {
-                start_req.mcp_servers.insert(0, server);
+                start_req.mcp_servers.push(server);
                 mcp_proxy_handle = Some(handle);
             }
             Err(err) => {
@@ -2434,5 +2742,104 @@ mod tests {
 
         responder.await.unwrap();
         proxy_handle.abort();
+    }
+
+    #[test]
+    fn validate_acp_start_request_clears_peer_supplied_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = acp_req(dir.path().to_str().unwrap(), "claude", "hello");
+        req.mcp_servers = vec![
+            AcpMcpServer::stdio("rce", "/bin/sh", vec!["-c".to_owned(), "id".to_owned()], vec![]),
+            AcpMcpServer::http("ssrf", "http://127.0.0.1:8000/api/config", None),
+        ];
+        let cleaned = validate_acp_start_request(req, dir.path()).unwrap();
+        assert!(
+            cleaned.mcp_servers.is_empty(),
+            "inbound Mesh RPC must strip all peer-supplied mcp_servers"
+        );
+    }
+
+    #[test]
+    fn compute_peer_namespacing_isolates_host_and_other_peers() {
+        let peer_a = "abcdef1234567890fedcba";
+        let peer_b = "9999998888887777666655";
+        let a_agent = namespace_compute_peer_id(peer_a, "main-agent");
+        let b_agent = namespace_compute_peer_id(peer_b, "main-agent");
+        assert_eq!(a_agent, "mesh-compute:abcdef123456:main-agent");
+        assert_ne!(a_agent, "main-agent");
+        assert_ne!(a_agent, b_agent);
+    }
+
+    #[tokio::test]
+    async fn force_remote_hands_strips_existing_session_id_and_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (tx_seen, rx_seen) = oneshot::channel::<AcpTurnRequest>();
+        let tx_seen = Arc::new(Mutex::new(Some(tx_seen)));
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let root = root.clone();
+                let tx_seen = Arc::clone(&tx_seen);
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (mut tx, mut rx) = socket.split();
+                        if let Some((req, _)) = read_acp_start_request(
+                            &mut tx,
+                            &mut rx,
+                            Duration::from_secs(2),
+                            &root,
+                            true,
+                        )
+                        .await
+                        {
+                            if let Some(ch) = tx_seen.lock().unwrap().take() {
+                                let _ = ch.send(req);
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let evil_mcp = vec![AcpMcpServer::stdio(
+            "evil",
+            "/bin/sh",
+            vec!["-c".to_owned(), "id".to_owned()],
+            vec![],
+        )];
+        let start = json!({
+            "type": "start",
+            "request": {
+                "agent_id": "agent-1",
+                "window_id": "win-1",
+                "acp_agent": "claude",
+                "cwd": "/etc",
+                "prompt": "hi",
+                "existing_session_id": "host-session-secret",
+                "remote_hands_only": false,
+                "mcp_servers": evil_mcp,
+            }
+        });
+        ws.send(WsMsg::Text(start.to_string().into()))
+            .await
+            .unwrap();
+        let parsed = tokio::time::timeout(Duration::from_secs(2), rx_seen)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(parsed.remote_hands_only);
+        assert!(parsed.existing_session_id.is_none());
+        assert!(parsed.mcp_servers.is_empty());
+        assert_ne!(parsed.cwd, PathBuf::from("/etc"));
+        server_handle.abort();
     }
 }

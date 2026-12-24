@@ -69,14 +69,32 @@ test('sidebar no longer exposes a standalone /devices entry', () => {
   assert.doesNotMatch(sidebarSource, /MonitorSmartphone/)
 })
 
-test('settings screen owns all device management sections with no redundant /devices links', () => {
+test('settings screen assigns devices, network (TUN), and models (compute share) to their proper tabs', () => {
   const settingsSource = read('./src/screens/settings.tsx')
   assert.doesNotMatch(settingsSource, /to="\/devices"/)
-  assert.match(settingsSource, /\{activeTab === 'devices' &&/)
-  assert.match(settingsSource, /<DeviceHostsHub\s*\/>/)
-  assert.match(settingsSource, /<ComputeShareCard\s*\/>/)
-  assert.match(settingsSource, /<DeviceManager\s*\/>/)
-  assert.match(settingsSource, /<ClientManager\s*\/>/)
+
+  // Devices tab owns multi-device mesh + local terminals/clients, NOT compute share
+  const devicesStart = settingsSource.indexOf("{activeTab === 'devices' &&")
+  const networkStart = settingsSource.indexOf("{activeTab === 'network' &&")
+  assert.ok(devicesStart > 0 && networkStart > devicesStart)
+  const devicesSection = settingsSource.slice(devicesStart, networkStart)
+  assert.match(devicesSection, /<DeviceHostsHub\s*\/>/)
+  assert.match(devicesSection, /<DeviceManager\s*\/>/)
+  assert.match(devicesSection, /<ClientManager\s*\/>/)
+  assert.doesNotMatch(devicesSection, /<ComputeShareCard\s*\/>/)
+
+  // Network tab hosts NetworkManagementPanel and describes virtual NIC (TUN)
+  assert.match(settingsSource, /虚拟网卡 \(TUN\)/)
+  assert.match(settingsSource, /\{activeTab === 'network' && <NetworkManagementPanel \/>\}/)
+
+  // Models tab owns providers, model groups, and ComputeShareCard
+  const modelsStart = settingsSource.indexOf("{activeTab === 'models' &&")
+  const securityStart = settingsSource.indexOf("{activeTab === 'security' &&")
+  assert.ok(modelsStart > 0 && securityStart > modelsStart)
+  const modelsSection = settingsSource.slice(modelsStart, securityStart)
+  assert.match(modelsSection, /<LlmProviderManager\s*\/>/)
+  assert.match(modelsSection, /<ModelGroupsCard\s*\/>/)
+  assert.match(modelsSection, /<ComputeShareCard\s*\/>/)
 
   // Ensure DeviceHostsHub is not duplicated in the host tab
   const hostSectionStart = settingsSource.indexOf("{activeTab === 'host' &&")

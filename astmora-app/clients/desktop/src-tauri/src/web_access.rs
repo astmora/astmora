@@ -1057,6 +1057,7 @@ pub fn is_loopback_http_url(base: &str) -> bool {
 fn loopback_http_client(timeout_ms: u64) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_millis(timeout_ms.min(250)))
         .timeout(Duration::from_millis(timeout_ms))
         .build()
         .ok()
@@ -1143,6 +1144,7 @@ pub async fn resolve_live_workbench_url(backend_base_url: &str) -> Option<tauri:
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(200))
         .timeout(Duration::from_millis(600))
         .build()
         .ok()?;

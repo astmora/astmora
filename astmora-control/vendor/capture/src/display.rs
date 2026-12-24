@@ -868,6 +868,10 @@ fn is_virtual_output_name(name: &str) -> bool {
     lower.starts_with("virtual-") || lower.starts_with("headless-")
 }
 
+pub fn is_virtual_head(name: &str, description: &str) -> bool {
+    is_virtual_output_name(name) || description.to_ascii_lowercase().contains("moradesk vdd")
+}
+
 /// 生成标准 VESA EDID 1.4（128 字节），首选 `1920x1080@60Hz` 并附带 `2560x1440@60Hz` 与常用 16:9/16:10 时序。
 pub(crate) fn build_virtual_edid_128(serial_idx: u32) -> [u8; 128] {
     let mut e = [0u8; 128];
@@ -1528,7 +1532,81 @@ impl Drop for VirtualTopologyGuard {
 pub struct VirtualDisplaySession {
     pub assigned_displays: Vec<String>,
     pub created_virtual_displays: Vec<String>,
-    pub guard: Option<VirtualTopologyGuard>,
+    pub guard: std::sync::Mutex<Option<VirtualTopologyGuard>>,
+}
+
+impl VirtualDisplaySession {
+    pub fn is_active(&self) -> bool {
+        let g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().is_some_and(|inner| !inner.restored)
+    }
+
+    pub fn force_restore(&self) -> bool {
+        let taken = {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.take()
+        };
+        if let Some(mut inner) = taken {
+            inner.restore();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Remove any orphaned DRM virtual displays (`MoraDesk VDD` / `headless-*` / `Virtual-*`)
+/// still connected in `/sys/class/drm` after a prior session or crash.
+pub fn cleanup_orphan_drm_virtual_displays() -> usize {
+    let displays = capture_displays().unwrap_or_default();
+    let drm_root = Path::new("/sys/class/drm");
+    let entries: Vec<_> = std::fs::read_dir(drm_root)
+        .ok()
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+
+    let mut created = Vec::new();
+    for d in displays {
+        if !is_virtual_head(&d.name, &d.description) {
+            continue;
+        }
+        let suffix = format!("-{}", d.name);
+        for entry in &entries {
+            let conn = entry.file_name().to_string_lossy().into_owned();
+            if !conn.ends_with(&suffix) {
+                continue;
+            }
+            let Some(rest) = conn.strip_prefix("card") else {
+                continue;
+            };
+            let Some((card_num, head_part)) = rest.split_once('-') else {
+                continue;
+            };
+            if card_num.is_empty() || !card_num.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !head_part.eq_ignore_ascii_case(&d.name) {
+                continue;
+            }
+            let status_path = entry.path().join("status");
+            if !status_path.exists() {
+                continue;
+            }
+            let debugfs_dir = PathBuf::from(format!("/sys/kernel/debug/dri/{card_num}/{}", d.name));
+            created.push(CreatedOutput::Drm {
+                head_name: d.name.clone(),
+                card_conn: conn,
+                sysfs_status: status_path,
+                edid_override: Some(debugfs_dir.join("edid_override")),
+                trigger_hotplug: Some(debugfs_dir.join("trigger_hotplug")),
+            });
+            break;
+        }
+    }
+    if !created.is_empty() {
+        destroy_created_virtual_outputs(&created);
+    }
+    created.len()
 }
 
 fn restore_head_layouts(originals: &[SavedHeadLayout]) -> Result<()> {
@@ -1925,29 +2003,6 @@ pub fn setup_virtual_display_session(
         return Ok(VirtualDisplaySession::default());
     }
     let req = usize::from(requested_count.clamp(1, 4));
-    let existing = capture_displays()?;
-    if mode == VirtualDisplayMode::Extend && existing.len() >= req {
-        let info: Vec<session::control::DisplayInfo> = existing
-            .into_iter()
-            .map(|d| session::control::DisplayInfo {
-                name: d.name,
-                width: d.width,
-                height: d.height,
-                hz: d.hz,
-                primary: d.primary,
-            })
-            .collect();
-        let assigned = session::control::ordered_displays(&info)
-            .into_iter()
-            .take(req)
-            .map(|d| d.name.clone())
-            .collect();
-        return Ok(VirtualDisplaySession {
-            assigned_displays: assigned,
-            created_virtual_displays: Vec::new(),
-            guard: None,
-        });
-    }
 
     let wayland_info = discover_wayland_socket();
     let (_conn, _queue, _qh, state) = connect_outputs()?;
@@ -1980,7 +2035,7 @@ pub fn setup_virtual_display_session(
     let pre_virtual_heads: Vec<String> = state
         .heads
         .iter()
-        .filter(|h| !h.finished && is_virtual_output_name(&h.name))
+        .filter(|h| !h.finished && is_virtual_head(&h.name, &h.description))
         .map(|h| h.name.clone())
         .collect();
     let active_names: Vec<String> = state
@@ -2002,11 +2057,16 @@ pub fn setup_virtual_display_session(
         }
         VirtualDisplayMode::Extend => {
             let base = active_names.clone();
-            let missing = req.saturating_sub(base.len());
+            let existing_active_virtual = state
+                .heads
+                .iter()
+                .filter(|h| !h.finished && h.enabled && is_virtual_head(&h.name, &h.description))
+                .count();
+            let missing = req.saturating_sub(existing_active_virtual);
             let chosen: Vec<String> = state
                 .heads
                 .iter()
-                .filter(|h| !h.finished && !h.enabled && is_virtual_output_name(&h.name))
+                .filter(|h| !h.finished && !h.enabled && is_virtual_head(&h.name, &h.description))
                 .take(missing)
                 .map(|h| h.name.clone())
                 .collect();
@@ -2123,7 +2183,7 @@ pub fn setup_virtual_display_session(
     Ok(VirtualDisplaySession {
         assigned_displays,
         created_virtual_displays,
-        guard: Some(guard),
+        guard: std::sync::Mutex::new(Some(guard)),
     })
 }
 
@@ -2210,5 +2270,23 @@ mod tests {
         sort_drm_candidates(&mut list, &HashSet::new());
         let order: Vec<&str> = list.iter().map(|c| c.head_name.as_str()).collect();
         assert_eq!(order, vec!["DP-8", "DP-7", "DP-1", "HDMI-A-1"]);
+    }
+
+    #[test]
+    fn recognizes_moradesk_vdd_virtual_heads_across_restarts() {
+        assert!(is_virtual_head(
+            "DP-5",
+            "MicroDisplay Corporation - MoraDesk VDD - DP-5"
+        ));
+        assert!(is_virtual_head("headless-1", ""));
+        assert!(!is_virtual_head("DP-3", "Technical Concepts Ltd R27U91"));
+    }
+
+    #[test]
+    fn virtual_display_session_force_restore_is_idempotent() {
+        let sess = VirtualDisplaySession::default();
+        assert!(!sess.is_active());
+        assert!(!sess.force_restore());
+        assert!(!sess.force_restore());
     }
 }

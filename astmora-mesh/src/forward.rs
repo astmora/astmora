@@ -3,7 +3,7 @@
 //!
 //! Zero-root, zero-TUN, cross-platform (Linux / Windows / macOS).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::alpn::PeerAuthInfo;
 use crate::bypass::{
-    domain_matches_suffix, is_force_exit_domain, is_local_domain, is_routable_public_ipv4,
+    is_domestic_cn_domain, is_force_exit_domain, is_local_domain, is_routable_public_ipv4,
     ExitBypassPolicy, Ipv4Cidr,
 };
 use crate::endpoint::{ForwardStreamHandler, MeshNode};
@@ -40,26 +40,114 @@ pub type ForwardDialFn = Arc<
         + Sync,
 >;
 
+/// Non-destructive retirement hook bound to the exact pooled QUIC connection that produced a
+/// forward stream. Invoked when the remote peer stalls during the `/astmora/fwd/1` handshake so
+/// subsequent flows redial immediately without disturbing healthy connections or newly-dialed
+/// replacements.
+pub type ForwardRetireFn = Box<dyn FnOnce() + Send + 'static>;
+
+/// Variant of [`ForwardDialFn`] that also returns a per-connection [`ForwardRetireFn`].
+pub type ForwardDialWithRetireFn = Arc<
+    dyn Fn(
+            EndpointId,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(SendStream, RecvStream, ForwardRetireFn), String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+fn wrap_plain_dial_fn(dial: ForwardDialFn) -> ForwardDialWithRetireFn {
+    Arc::new(move |peer: EndpointId| {
+        let dial = Arc::clone(&dial);
+        Box::pin(async move {
+            let (send, recv) = (dial)(peer).await?;
+            let noop: ForwardRetireFn = Box::new(|| {});
+            Ok((send, recv, noop))
+        })
+    })
+}
+
 const MAX_FWD_HEADER_BYTES: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Remote DNS lookup budget on the exit/jump node. Paired with `EXIT_DIAL_BUDGET` (8s) so
+/// `DNS + dial <= 12s` stays within the client's `FWD_RESPONSE_TIMEOUT` wait (12s).
+pub const EXIT_DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const TCP_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total exit-side budget for connecting to the resolved target addresses. Deliberately shorter
-/// than the client-side wait (`CONNECT_TIMEOUT + 2s`) so the exit node never keeps dialing — and
-/// holding tasks/sockets — after the client already gave up.
-const EXIT_DIAL_BUDGET: Duration = Duration::from_secs(8);
+/// than the client-side wait (`FWD_RESPONSE_TIMEOUT = 12s`) so the exit node never keeps dialing —
+/// and holding tasks/sockets — after the client already gave up.
+pub const EXIT_DIAL_BUDGET: Duration = Duration::from_secs(8);
 /// Happy-eyeballs stagger between consecutive address attempts.
 const EXIT_DIAL_STAGGER: Duration = Duration::from_millis(250);
 /// Deadline for reading / writing the small `/astmora/fwd/1` JSON header frames.
-const FWD_HEADER_TIMEOUT: Duration = Duration::from_secs(12);
+pub const FWD_HEADER_TIMEOUT: Duration = Duration::from_secs(12);
+/// Client-side deadline waiting for the exit/jump peer's `ForwardConnectResponse` header.
+pub const FWD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
 /// A bridged flow is torn down after this long without a single byte moving in either direction,
 /// so a flow abandoned after a NAT drop cannot pin its upstream socket forever.
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Process-wide cap on concurrently served inbound `/astmora/fwd/1` streams.
 const MAX_CONCURRENT_EXIT_STREAMS: usize = 512;
+/// Per-listener cap on concurrently accepted local proxy / port-forward clients.
+const MAX_CONCURRENT_PROXY_CLIENTS: usize = 512;
+/// Timeout covering the entire SOCKS5 greeting + connect handshake.
+const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-line cap for HTTP proxy request / header lines (the aggregate 32 KB cap still applies).
 const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
 const EXIT_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const EXIT_DNS_CACHE_MAX_ENTRIES: usize = 2048;
+
+/// Process-wide registry of local loopback TCP ports that `ForwardPurpose::Jump` must NEVER
+/// dial (even for same-account peers), preventing Mesh Jump from looping into the local daemon
+/// management API or Android embedded HTTP API and bypassing `is_true_local_request()`.
+fn blocked_local_jump_ports() -> &'static RwLock<HashSet<u16>> {
+    static PORTS: std::sync::OnceLock<RwLock<HashSet<u16>>> = std::sync::OnceLock::new();
+    PORTS.get_or_init(|| {
+        let mut set = HashSet::new();
+        set.insert(3000);
+        set.insert(8000);
+        set.insert(18765);
+        if let Ok(raw) = std::env::var("ASTMORA_DAEMON_PORT") {
+            if let Ok(port) = raw.trim().parse::<u16>() {
+                if port != 0 {
+                    set.insert(port);
+                }
+            }
+        }
+        RwLock::new(set)
+    })
+}
+
+/// Registers a local TCP port that incoming `ForwardPurpose::Jump` requests must never dial
+/// on loopback addresses (`127.0.0.0/8`, `::1`, or IPv4-mapped equivalents).
+pub fn register_blocked_local_jump_port(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let mut guard = blocked_local_jump_ports()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(port);
+}
+
+/// Unregisters a previously registered local TCP port from the Jump loopback blocklist.
+pub fn unregister_blocked_local_jump_port(port: u16) {
+    let mut guard = blocked_local_jump_ports()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&port);
+}
+
+/// Returns `true` if `port` is blocked for incoming `ForwardPurpose::Jump` loopback dials.
+pub fn is_blocked_local_jump_port(port: u16) -> bool {
+    let guard = blocked_local_jump_ports()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.contains(&port)
+}
 
 /// Global admission control for inbound `/astmora/fwd/1` streams. It is process-wide because QUIC
 /// only bounds streams per connection, not per handler instance.
@@ -149,7 +237,7 @@ async fn resolve_forward_target_addrs(host: &str, port: u16) -> Result<Vec<Socke
     }
 
     let addrs: Vec<SocketAddr> = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        EXIT_DNS_TIMEOUT,
         tokio::net::lookup_host((host, port)),
     )
     .await
@@ -197,6 +285,10 @@ pub enum ForwardPurpose {
     /// less restricted Jump semantics.
     #[default]
     Exit,
+    /// Trusted edge Ingress node forwarding public wildcard-domain HTTP/WS traffic to THIS host's
+    /// token-protected `ServerWebAccess` Web UI port (`ForwardServerPolicy::web_ui_ingress_port`).
+    /// Ignores caller-supplied host/port so it can never reach local management APIs (`8000`).
+    Ingress,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,6 +317,9 @@ pub struct ForwardServerPolicy {
     pub allow_jump_lan: bool,
     /// Advertised LAN subnets (explicitly permitted even for Exit-mode clients).
     pub advertise_routes: Vec<Ipv4Cidr>,
+    /// Local loopback port of the token-protected `ServerWebAccess` Web UI listener when public
+    /// wildcard-domain Ingress (`ForwardPurpose::Ingress`) is allowed. `None` fails closed.
+    pub web_ui_ingress_port: Option<u16>,
 }
 
 impl Default for ForwardServerPolicy {
@@ -233,6 +328,7 @@ impl Default for ForwardServerPolicy {
             advertise_exit: false,
             allow_jump_lan: true,
             advertise_routes: Vec::new(),
+            web_ui_ingress_port: None,
         }
     }
 }
@@ -385,6 +481,51 @@ where
     }
 }
 
+#[cfg(unix)]
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let enable: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&enable as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let idle: libc::c_int = 60;
+        let intvl: libc::c_int = 15;
+        let cnt: libc::c_int = 4;
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&idle as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&intvl as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            (&cnt as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn enable_tcp_keepalive(_stream: &TcpStream) {}
+
 async fn bridge_counted(
     tcp: TcpStream,
     mut quic_send: SendStream,
@@ -392,6 +533,7 @@ async fn bridge_counted(
     counters: Arc<TrafficCounters>,
 ) {
     let _ = tcp.set_nodelay(true);
+    enable_tcp_keepalive(&tcp);
     counters.active_connections.fetch_add(1, Ordering::Relaxed);
     counters.total_connections.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveConnGuard(Arc::clone(&counters));
@@ -481,6 +623,8 @@ async fn bridge_direct_tcp(
 ) {
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
+    enable_tcp_keepalive(&client);
+    enable_tcp_keepalive(&upstream);
     counters.active_connections.fetch_add(1, Ordering::Relaxed);
     counters.total_connections.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveConnGuard(Arc::clone(&counters));
@@ -489,19 +633,31 @@ async fn bridge_direct_tcp(
     let (mut ur, mut uw) = upstream.into_split();
     let c_tx = Arc::clone(&counters);
     let c_rx = Arc::clone(&counters);
+    let clock: ActivityClock = Arc::new(Mutex::new(Instant::now()));
+    let clock_tx = Arc::clone(&clock);
+    let clock_rx = Arc::clone(&clock);
 
     let a = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            match cr.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if uw.write_all(&buf[..n]).await.is_err() {
-                        break;
+            match await_idle(&clock_tx, BRIDGE_IDLE_TIMEOUT, cr.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    match await_idle(
+                        &clock_tx,
+                        BRIDGE_IDLE_TIMEOUT,
+                        uw.write_all(&buf[..n]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            c_tx.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+                            touch_activity(&clock_tx);
+                        }
+                        _ => break,
                     }
-                    c_tx.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(()) => break,
             }
         }
         let _ = uw.shutdown().await;
@@ -509,15 +665,24 @@ async fn bridge_direct_tcp(
     let b = async {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            match ur.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if cw.write_all(&buf[..n]).await.is_err() {
-                        break;
+            match await_idle(&clock_rx, BRIDGE_IDLE_TIMEOUT, ur.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    match await_idle(
+                        &clock_rx,
+                        BRIDGE_IDLE_TIMEOUT,
+                        cw.write_all(&buf[..n]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            c_rx.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+                            touch_activity(&clock_rx);
+                        }
+                        _ => break,
                     }
-                    c_rx.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(()) => break,
             }
         }
         let _ = cw.shutdown().await;
@@ -539,6 +704,76 @@ fn validate_target_host(host: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
+/// Returns `true` for addresses that must NEVER be dialed via Jump or non-loopback proxy
+/// Direct connections: cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`), unspecified
+/// (`0.0.0.0/8`, `::`), multicast, broadcast, and IPv6 transition prefixes embedding IPv4
+/// (handling IPv4-mapped IPv6 via `.to_canonical()`).
+fn is_always_blocked_ssrf_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // IPv4-compatible `::/96` (excluding `::1` which is checked by the loopback rule).
+            let ipv4_compatible = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && !v6.is_loopback();
+            let nat64_wk = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            let nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            // SIIT `::ffff:0:0/96` (distinct from IPv4-mapped `::ffff:0:0/96` -> `0:0:0:0:0:ffff::`).
+            let siit = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0;
+            v6.is_unspecified()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || ipv4_compatible
+                || nat64_wk
+                || nat64_local
+                || siit
+        }
+    }
+}
+
+/// Evaluates whether an incoming `ForwardPurpose::Jump` dial to `sa` must be rejected.
+///
+/// Unconditionally rejects cloud metadata / link-local / unspecified / IPv6 transition ranges for
+/// every caller, blocks all loopback targets for callers outside the trusted mesh ring, and blocks
+/// protected local management / Web Access / embedded-API / tunnel ports on loopback for ALL
+/// callers (preventing `is_true_local_request()` bypass via Jump).
+fn is_jump_target_blocked(sa: SocketAddr, is_trusted_mesh: bool) -> bool {
+    let canonical = sa.ip().to_canonical();
+    if is_always_blocked_ssrf_ip(canonical) {
+        return true;
+    }
+    if canonical.is_loopback() {
+        if !is_trusted_mesh {
+            return true;
+        }
+        if is_blocked_local_jump_port(sa.port()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_exit_ssrf_blocked(ip: IpAddr, advertised: &[Ipv4Cidr]) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -557,34 +792,79 @@ fn is_exit_ssrf_blocked(ip: IpAddr, advertised: &[Ipv4Cidr]) -> bool {
                 return is_exit_ssrf_blocked(IpAddr::V4(v4), advertised);
             }
             let seg = v6.segments();
-            // IPv4-compatible `::/96` (e.g. `::127.0.0.1`) — low 32 bits are an IPv4 target.
-            let ipv4_compatible =
-                seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
-            // NAT64 well-known prefix `64:ff9b::/96` (e.g. `64:ff9b::7f00:1` = 127.0.0.1).
-            let nat64 = seg[0] == 0x0064
+            // Only Global Unicast (`2000::/3`) may ever be dialed by Exit; everything outside
+            // (including `::`, `::1`, `::/96`, `::ffff:0:0/96` SIIT, `64:ff9b::/96`,
+            // `64:ff9b:1::/48`, `100::/64`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`)
+            // is blocked unconditionally.
+            let non_global_unicast = (seg[0] & 0xe000) != 0x2000;
+            // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+            let nat64_wk = seg[0] == 0x0064
                 && seg[1] == 0xff9b
                 && seg[2] == 0
                 && seg[3] == 0
                 && seg[4] == 0
                 && seg[5] == 0;
+            let nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            // SIIT `::ffff:0:0/96` (RFC 2765 / RFC 6052).
+            let siit = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0;
             // 6to4 `2002::/16` embeds an IPv4 address in bits 16..48 (e.g. `2002:7f00:1::`).
             let six_to_four = seg[0] == 0x2002;
             // Teredo `2001::/32`.
             let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
-            // Deprecated site-local `fec0::/10`.
-            let site_local = (seg[0] & 0xffc0) == 0xfec0;
+            // Benchmarking `2001:2::/48` (RFC 5180).
+            let benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+            // ORCHID `2001:10::/28` (RFC 4843).
+            let orchid = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010;
+            // Documentation `2001:db8::/32` (RFC 3849).
+            let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
 
-            v6.is_loopback()
+            non_global_unicast
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || site_local
-                || ipv4_compatible
-                || nat64
+                || nat64_wk
+                || nat64_local
+                || siit
                 || six_to_four
                 || teredo
+                || benchmarking
+                || orchid
+                || documentation
         }
+    }
+}
+
+/// Dials a direct outbound TCP socket, applying `SO_MARK = LINUX_EXIT_BYPASS_SOCKET_MARK`
+/// best-effort on Linux (ignoring `EPERM` when unprivileged) so outbound direct sockets never
+/// loop back into `astmora0` when Linux transparent exit is enabled.
+async fn connect_tcp_with_bypass_mark(sa: SocketAddr) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let sock = match sa {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        let mark: libc::c_uint = crate::tun::LINUX_EXIT_BYPASS_SOCKET_MARK;
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const libc::c_uint).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+        return sock.connect(sa).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TcpStream::connect(sa).await
     }
 }
 
@@ -634,12 +914,12 @@ where
     }
 }
 
-/// Production entry point: races real `TcpStream::connect` attempts under `budget`.
+/// Production entry point: races real `TcpStream` connect attempts (with Linux bypass mark) under `budget`.
 async fn dial_addrs_happy_eyeballs(
     addrs: &[SocketAddr],
     budget: Duration,
 ) -> Result<(TcpStream, SocketAddr), String> {
-    dial_addrs_with(addrs, budget, |addr: SocketAddr| TcpStream::connect(addr)).await
+    dial_addrs_with(addrs, budget, connect_tcp_with_bypass_mark).await
 }
 
 fn describe_send_stopped(res: Result<Option<VarInt>, StoppedError>) -> String {
@@ -750,78 +1030,32 @@ pub async fn handle_mesh_forward_stream(
         }
     };
 
-            let host = match validate_target_host(&req.host) {
-                Ok(h) => h,
-                Err(err) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &ForwardConnectResponse {
-                            ok: false,
-                            resolved_addr: None,
-                            error: Some(err),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    return;
-                }
-            };
-            if req.port == 0 {
-                let _ = write_json_frame(
-                    &mut send,
-                    &ForwardConnectResponse {
-                        ok: false,
-                        resolved_addr: None,
-                        error: Some("目标端口无效（不能为 0）".to_owned()),
-                    },
-                )
-                .await;
-                let _ = send.finish();
-                return;
-            }
-
             let pol = policy.read().unwrap_or_else(|e| e.into_inner()).clone();
-            match req.purpose {
-                ForwardPurpose::Exit => {
-                    if !pol.advertise_exit {
+            let (ordered, target_label): (Vec<SocketAddr>, String) =
+                if req.purpose == ForwardPurpose::Ingress {
+                    let Some(port) = pol.web_ui_ingress_port.filter(|&p| p > 0) else {
                         let _ = write_json_frame(
                             &mut send,
                             &ForwardConnectResponse {
                                 ok: false,
                                 resolved_addr: None,
                                 error: Some(
-                                    "目标节点尚未开启「作为出口节点（Exit Server）」".to_owned(),
+                                    "目标节点未启用受口令保护的 Web 工作台入口（请先开启 Web 访问并启用访问口令保护）"
+                                        .to_owned(),
                                 ),
                             },
                         )
                         .await;
                         let _ = send.finish();
                         return;
-                    }
-                }
-                ForwardPurpose::Jump => {
-                    if !pol.allow_jump_lan {
-                        let _ = write_json_frame(
-                            &mut send,
-                            &ForwardConnectResponse {
-                                ok: false,
-                                resolved_addr: None,
-                                error: Some("目标节点已关闭内网跳板转发".to_owned()),
-                            },
-                        )
-                        .await;
-                        let _ = send.finish();
-                        return;
-                    }
-                }
-            }
-
-            // Resolve DNS on the jump/exit node (with 60s in-process cache for musl Exit Nodes)
-            // so internal hostnames work and overseas domains avoid client-side DNS poisoning.
-            // Abort immediately if the client already abandoned the stream.
-            let addrs: Vec<SocketAddr> = tokio::select! {
-                resolved = resolve_forward_target_addrs(&host, req.port) => match resolved {
-                    Ok(list) => list,
+                    };
+                    (
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+                        format!("web_ui(127.0.0.1:{port})"),
+                    )
+                } else {
+                let host = match validate_target_host(&req.host) {
+                    Ok(h) => h,
                     Err(err) => {
                         let _ = write_json_frame(
                             &mut send,
@@ -835,55 +1069,170 @@ pub async fn handle_mesh_forward_stream(
                         let _ = send.finish();
                         return;
                     }
-                },
-                gone = wait_client_gone(&send, &mut recv) => {
-                    debug!(
-                        remote_peer = %peer_auth.remote_node_id,
-                        reason = %gone,
-                        "client abandoned /astmora/fwd/1 stream during remote DNS resolution"
-                    );
+                };
+                if req.port == 0 {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ForwardConnectResponse {
+                            ok: false,
+                            resolved_addr: None,
+                            error: Some("目标端口无效（不能为 0）".to_owned()),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
                     return;
                 }
+
+                match req.purpose {
+                    ForwardPurpose::Exit => {
+                        if !pol.advertise_exit {
+                            let _ = write_json_frame(
+                                &mut send,
+                                &ForwardConnectResponse {
+                                    ok: false,
+                                    resolved_addr: None,
+                                    error: Some(
+                                        "目标节点尚未开启「作为出口节点（Exit Server）」"
+                                            .to_owned(),
+                                    ),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    }
+                    ForwardPurpose::Jump => {
+                        if !pol.allow_jump_lan {
+                            let _ = write_json_frame(
+                                &mut send,
+                                &ForwardConnectResponse {
+                                    ok: false,
+                                    resolved_addr: None,
+                                    error: Some("目标节点已关闭内网跳板转发".to_owned()),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    }
+                    ForwardPurpose::Ingress => unreachable!(),
+                }
+
+                // Resolve DNS on the jump/exit node (with 60s in-process cache for musl Exit Nodes)
+                // so internal hostnames work and overseas domains avoid client-side DNS poisoning.
+                // Abort immediately if the client already abandoned the stream.
+                let addrs: Vec<SocketAddr> = tokio::select! {
+                    resolved = resolve_forward_target_addrs(&host, req.port) => match resolved {
+                        Ok(list) => list,
+                        Err(err) => {
+                            let _ = write_json_frame(
+                                &mut send,
+                                &ForwardConnectResponse {
+                                    ok: false,
+                                    resolved_addr: None,
+                                    error: Some(err),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    },
+                    gone = wait_client_gone(&send, &mut recv) => {
+                        debug!(
+                            remote_peer = %peer_auth.remote_node_id,
+                            reason = %gone,
+                            "client abandoned /astmora/fwd/1 stream during remote DNS resolution"
+                        );
+                        return;
+                    }
+                };
+
+                if addrs.is_empty() {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ForwardConnectResponse {
+                            ok: false,
+                            resolved_addr: None,
+                            error: Some(format!("未解析到有效目标地址 ({host})")),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                if req.purpose == ForwardPurpose::Exit
+                    && addrs
+                        .iter()
+                        .all(|sa| is_exit_ssrf_blocked(sa.ip(), &pol.advertise_routes))
+                {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ForwardConnectResponse {
+                            ok: false,
+                            resolved_addr: None,
+                            error: Some(
+                                "出口模式拒绝访问目标节点本机回环或未宣告的私网地址".to_owned(),
+                            ),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                if req.purpose == ForwardPurpose::Jump
+                    && addrs
+                        .iter()
+                        .all(|sa| is_jump_target_blocked(*sa, peer_auth.is_trusted_mesh()))
+                {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ForwardConnectResponse {
+                            ok: false,
+                            resolved_addr: None,
+                            error: Some(
+                                "跳板模式拒绝访问目标节点受保护的本机管理端口、跨账号回环或保留/元数据地址"
+                                    .to_owned(),
+                            ),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                // Prefer IPv4 addresses first for reliable LAN/internet dialing, filtered by SSRF check.
+                let mut ordered = addrs;
+                ordered.sort_by_key(|sa| if sa.is_ipv4() { 0 } else { 1 });
+                match req.purpose {
+                    ForwardPurpose::Exit => {
+                        ordered.retain(|sa| !is_exit_ssrf_blocked(sa.ip(), &pol.advertise_routes));
+                    }
+                    ForwardPurpose::Jump => {
+                        ordered.retain(|sa| !is_jump_target_blocked(*sa, peer_auth.is_trusted_mesh()));
+                    }
+                    ForwardPurpose::Ingress => unreachable!(),
+                }
+                if ordered.is_empty() {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ForwardConnectResponse {
+                            ok: false,
+                            resolved_addr: None,
+                            error: Some("没有通过安全策略校验的目标地址".to_owned()),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+                (ordered, format!("{host}:{}", req.port))
             };
-
-            if addrs.is_empty() {
-                let _ = write_json_frame(
-                    &mut send,
-                    &ForwardConnectResponse {
-                        ok: false,
-                        resolved_addr: None,
-                        error: Some(format!("未解析到有效目标地址 ({host})")),
-                    },
-                )
-                .await;
-                let _ = send.finish();
-                return;
-            }
-
-            if req.purpose == ForwardPurpose::Exit
-                && addrs
-                    .iter()
-                    .all(|sa| is_exit_ssrf_blocked(sa.ip(), &pol.advertise_routes))
-            {
-                let _ = write_json_frame(
-                    &mut send,
-                    &ForwardConnectResponse {
-                        ok: false,
-                        resolved_addr: None,
-                        error: Some("出口模式拒绝访问目标节点本机回环或未宣告的私网地址".to_owned()),
-                    },
-                )
-                .await;
-                let _ = send.finish();
-                return;
-            }
-
-            // Prefer IPv4 addresses first for reliable LAN/internet dialing, filtered by SSRF check.
-            let mut ordered = addrs;
-            ordered.sort_by_key(|sa| if sa.is_ipv4() { 0 } else { 1 });
-            if req.purpose == ForwardPurpose::Exit {
-                ordered.retain(|sa| !is_exit_ssrf_blocked(sa.ip(), &pol.advertise_routes));
-            }
 
             // Race the remaining addresses under a total budget that is shorter than the client's
             // own wait, and stop immediately once the client abandons the stream.
@@ -907,7 +1256,7 @@ pub async fn handle_mesh_forward_stream(
                         &ForwardConnectResponse {
                             ok: false,
                             resolved_addr: None,
-                            error: Some(format!("远端连接 {host}:{} 失败：{last_err}", req.port)),
+                            error: Some(format!("远端连接 {target_label} 失败：{last_err}")),
                         },
                     )
                     .await;
@@ -933,7 +1282,7 @@ pub async fn handle_mesh_forward_stream(
             debug!(
                 remote_peer = %peer_auth.remote_node_id,
                 purpose = ?req.purpose,
-                target = %format!("{host}:{}", req.port),
+                target = %target_label,
                 resolved = %peer_addr,
                 "accepted /astmora/fwd/1 stream"
             );
@@ -952,9 +1301,26 @@ pub async fn open_forward_stream_pipelined(
     purpose: ForwardPurpose,
     early_data: &[u8],
 ) -> Result<(SendStream, RecvStream), String> {
+    let (send, recv, _) =
+        open_forward_stream_pipelined_with_conn(node, peer, host, port, purpose, early_data)
+            .await?;
+    Ok((send, recv))
+}
+
+/// Same as [`open_forward_stream_pipelined`], also returning the underlying pooled QUIC
+/// [`iroh::endpoint::Connection`] so callers can retire it via [`MeshNode::retire_forward_conn`]
+/// if [`await_forward_response`] times out on a silently black-holed connection.
+pub async fn open_forward_stream_pipelined_with_conn(
+    node: &MeshNode,
+    peer: EndpointId,
+    host: &str,
+    port: u16,
+    purpose: ForwardPurpose,
+    early_data: &[u8],
+) -> Result<(SendStream, RecvStream, iroh::endpoint::Connection), String> {
     let clean_host = validate_target_host(host)?;
-    let (mut send, recv) = node
-        .open_forward_stream(peer)
+    let (mut send, recv, conn) = node
+        .open_forward_stream_with_conn(peer)
         .await
         .map_err(|e| format!("连接跳板节点失败：{e}"))?;
     let header_bytes = serde_json::to_vec(&ForwardConnectRequest {
@@ -972,17 +1338,22 @@ pub async fn open_forward_stream_pipelined(
     if !early_data.is_empty() {
         framed.extend_from_slice(early_data);
     }
-    send.write_all(&framed)
+    if let Err(err) = tokio::time::timeout(FWD_HEADER_TIMEOUT, send.write_all(&framed))
         .await
-        .map_err(|e| format!("write forward header: {e}"))?;
-    Ok((send, recv))
+        .map_err(|_| "write forward header: timeout".to_owned())
+        .and_then(|r| r.map_err(|e| format!("write forward header: {e}")))
+    {
+        node.retire_forward_conn(peer, &conn);
+        return Err(err);
+    }
+    Ok((send, recv, conn))
 }
 
 /// Reads and validates the `ForwardConnectResponse` header for a stream opened via
 /// [`open_forward_stream_pipelined`].
 pub async fn await_forward_response(recv: &mut RecvStream) -> Result<Option<String>, String> {
     let resp = tokio::time::timeout(
-        CONNECT_TIMEOUT + Duration::from_secs(2),
+        FWD_RESPONSE_TIMEOUT,
         read_json_frame::<ForwardConnectResponse>(recv),
     )
     .await
@@ -1001,21 +1372,31 @@ pub async fn dial_via_mesh_peer(
     port: u16,
     purpose: ForwardPurpose,
 ) -> Result<(SendStream, RecvStream, Option<String>), String> {
-    let (send, mut recv) = open_forward_stream_pipelined(node, peer, host, port, purpose, &[]).await?;
-    let resolved = await_forward_response(&mut recv).await?;
+    let (send, mut recv, conn) =
+        open_forward_stream_pipelined_with_conn(node, peer, host, port, purpose, &[]).await?;
+    let resolved = match await_forward_response(&mut recv).await {
+        Ok(r) => r,
+        Err(err) => {
+            if err.contains("超时") {
+                node.retire_forward_conn(peer, &conn);
+            }
+            return Err(err);
+        }
+    };
     Ok((send, recv, resolved))
 }
 
 async fn dial_via_fn(
-    dial: &ForwardDialFn,
+    dial: &ForwardDialWithRetireFn,
     peer: EndpointId,
     host: &str,
     port: u16,
     purpose: ForwardPurpose,
 ) -> Result<(SendStream, RecvStream, Option<String>), String> {
     let clean_host = validate_target_host(host)?;
-    let (mut send, mut recv) = (dial)(peer).await?;
-    write_json_frame(
+    let (mut send, mut recv, retire) = (dial)(peer).await?;
+    let mut retire = Some(retire);
+    if let Err(err) = write_json_frame(
         &mut send,
         &ForwardConnectRequest {
             host: clean_host,
@@ -1023,13 +1404,28 @@ async fn dial_via_fn(
             purpose,
         },
     )
-    .await?;
-    let resp = tokio::time::timeout(
-        CONNECT_TIMEOUT + Duration::from_secs(2),
+    .await
+    {
+        if let Some(cb) = retire.take() {
+            cb();
+        }
+        return Err(err);
+    }
+    let resp = match tokio::time::timeout(
+        FWD_RESPONSE_TIMEOUT,
         read_json_frame::<ForwardConnectResponse>(&mut recv),
     )
     .await
-    .map_err(|_| "等待跳板节点连接应答超时".to_owned())??;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            if let Some(cb) = retire.take() {
+                cb();
+            }
+            return Err("等待跳板节点连接应答超时".to_owned());
+        }
+    };
     if !resp.ok {
         return Err(resp.error.unwrap_or_else(|| "跳板节点拒绝转发".to_owned()));
     }
@@ -1070,6 +1466,23 @@ impl TcpForwardProxy {
         remote_host: String,
         remote_port: u16,
     ) -> Result<Self, String> {
+        Self::start_with_retire(
+            wrap_plain_dial_fn(dial),
+            jump_peer,
+            bind_addr,
+            remote_host,
+            remote_port,
+        )
+        .await
+    }
+
+    pub async fn start_with_retire(
+        dial: ForwardDialWithRetireFn,
+        jump_peer: EndpointId,
+        bind_addr: &str,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<Self, String> {
         let remote_host = validate_target_host(&remote_host)?;
         if remote_port == 0 {
             return Err("远端目标端口不能为 0".to_owned());
@@ -1092,6 +1505,7 @@ impl TcpForwardProxy {
         );
 
         let task = tokio::spawn(async move {
+            let client_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CLIENTS));
             let mut backoff = ACCEPT_RETRY_BACKOFF_MIN;
             loop {
                 // `wait_for` only resolves once the stop flag is actually set (or the sender is
@@ -1106,10 +1520,18 @@ impl TcpForwardProxy {
                 match accepted {
                     Ok((tcp, _)) => {
                         backoff = ACCEPT_RETRY_BACKOFF_MIN;
+                        let Ok(permit) = Arc::clone(&client_limiter).try_acquire_owned() else {
+                            counters_loop.record_error(format!(
+                                "本地端口转发并发连接已达上限（{MAX_CONCURRENT_PROXY_CLIENTS}）"
+                            ));
+                            drop(tcp);
+                            continue;
+                        };
                         let dial_c = Arc::clone(&dial);
                         let host_c = remote_host.clone();
                         let counters_c = Arc::clone(&counters_loop);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             match dial_via_fn(
                                 &dial_c,
                                 jump_peer,
@@ -1259,71 +1681,6 @@ enum ProxyRouteDecision {
     Rejected(String),
 }
 
-/// Well-known domestic China domain suffixes routed Direct when `bypass_china_ips` is enabled.
-/// Mirrors `exit_stack::DOMESTIC_CN_DOMAIN_SUFFIXES`, which is only reachable under the
-/// non-default `exit-stack` feature; this module is compiled with default features.
-const DOMESTIC_CN_DOMAIN_SUFFIXES: &[&str] = &[
-    ".cn",
-    "qq.com",
-    "wechat.com",
-    "weixin.com",
-    "gtimg.com",
-    "qpic.cn",
-    "baidu.com",
-    "bdstatic.com",
-    "bcebos.com",
-    "taobao.com",
-    "tmall.com",
-    "alicdn.com",
-    "alipay.com",
-    "alibaba.com",
-    "aliyun.com",
-    "jd.com",
-    "360buyimg.com",
-    "bilibili.com",
-    "hdslb.com",
-    "douyin.com",
-    "bytedance.com",
-    "toutiao.com",
-    "zhihu.com",
-    "meituan.com",
-    "dianping.com",
-    "xiaomi.com",
-    "mi.com",
-    "miui.com",
-    "163.com",
-    "126.com",
-    "netease.com",
-    "weibo.com",
-    "sina.com",
-    "pinduoduo.com",
-    "ctrip.com",
-    "amap.com",
-    "dingtalk.com",
-    "feishu.cn",
-    "wps.cn",
-    "csdn.net",
-    "gitee.com",
-    "huawei.com",
-    "oppo.com",
-    "vivo.com",
-];
-
-/// Pure-string domestic-China domain check (no DNS lookup).
-fn is_domestic_cn_domain(domain_lc: &str) -> bool {
-    let clean = domain_lc.trim().trim_end_matches('.');
-    if clean.is_empty() {
-        return false;
-    }
-    DOMESTIC_CN_DOMAIN_SUFFIXES.iter().any(|suffix| {
-        if let Some(tld) = suffix.strip_prefix('.') {
-            clean == tld || clean.ends_with(suffix)
-        } else {
-            clean == *suffix || clean.ends_with(&format!(".{suffix}"))
-        }
-    })
-}
-
 /// Pure (lookup-free) routing class for a mixed-proxy target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProxyTargetClass {
@@ -1377,7 +1734,7 @@ fn classify_proxy_target(bypass: &ExitBypassPolicy, trimmed: &str) -> ProxyTarge
     if is_force_exit_domain(&lower) {
         return ProxyTargetClass::ForceExit;
     }
-    if domain_matches_suffix(&lower, &bypass.exclude_domains) {
+    if bypass.matches_excluded_domain(&lower) {
         return ProxyTargetClass::Direct;
     }
     if bypass.bypass_china_ips && is_domestic_cn_domain(&lower) {
@@ -1420,21 +1777,27 @@ fn resolve_proxy_route(mode: &MixedProxyMode, host: &str, port: u16) -> ProxyRou
         MixedProxyMode::SmartExit { router } => {
             let snap = router.read().unwrap_or_else(|e| e.into_inner()).clone();
 
-            // 1. Named Mesh peer (`<name>.astmora` or exact peer name)
+            // 1. Named Mesh peer (`<name>.astmora` only; bare hostnames must never be hijacked
+            //    by peer names such as "github.com" or "localhost").
             let lower = trimmed.to_ascii_lowercase();
-            let canonical = lower.strip_suffix(".astmora").unwrap_or(&lower);
-            if let Some(&peer) = snap.peer_names.get(canonical) {
-                return ProxyRouteDecision::MeshPeer {
-                    peer,
-                    host: "127.0.0.1".to_owned(),
-                    port,
-                    purpose: ForwardPurpose::Jump,
-                };
+            if let Some(canonical) = lower.strip_suffix(".astmora") {
+                if !canonical.is_empty() && !canonical.contains('.') {
+                    if let Some(&peer) = snap.peer_names.get(canonical) {
+                        return ProxyRouteDecision::MeshPeer {
+                            peer,
+                            host: "127.0.0.1".to_owned(),
+                            port,
+                            purpose: ForwardPurpose::Jump,
+                        };
+                    }
+                }
             }
 
             // 2. Remote advertised SD-WAN LAN subnet (takes precedence over local LAN bypass,
             //    unless a more specific local rule wins the longest-prefix comparison).
-            if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+            //    Canonicalize IPv4-mapped IPv6 literals (`::ffff:a.b.c.d`) so they cannot bypass
+            //    subnet routing or policy precedence.
+            if let Ok(IpAddr::V4(ip)) = trimmed.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
                 if !snap.local_bypass_beats_remote_subnet(ip) {
                     for &(cidr, peer) in &snap.subnet_routes {
                         if cidr.contains(ip) {
@@ -1489,6 +1852,14 @@ impl MixedSocksHttpProxy {
         bind_addr: &str,
         mode: MixedProxyMode,
     ) -> Result<Self, String> {
+        Self::start_with_retire(wrap_plain_dial_fn(dial), bind_addr, mode).await
+    }
+
+    pub async fn start_with_retire(
+        dial: ForwardDialWithRetireFn,
+        bind_addr: &str,
+        mode: MixedProxyMode,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|e| format!("监听代理地址 {bind_addr} 失败：{e}"))?;
@@ -1502,6 +1873,7 @@ impl MixedSocksHttpProxy {
         info!(%local_addr, "started mixed SOCKS5 + HTTP Mesh proxy");
 
         let task = tokio::spawn(async move {
+            let client_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CLIENTS));
             let mut backoff = ACCEPT_RETRY_BACKOFF_MIN;
             loop {
                 // See `TcpForwardProxy::start`: keep the `match` outside the `select!` so the
@@ -1511,13 +1883,22 @@ impl MixedSocksHttpProxy {
                     accepted = listener.accept() => accepted,
                 };
                 match accepted {
-                    Ok((tcp, _)) => {
+                    Ok((tcp, client_peer_addr)) => {
                         backoff = ACCEPT_RETRY_BACKOFF_MIN;
+                        let Ok(permit) = Arc::clone(&client_limiter).try_acquire_owned() else {
+                            counters_loop.record_error(format!(
+                                "混合代理并发连接已达上限（{MAX_CONCURRENT_PROXY_CLIENTS}）"
+                            ));
+                            drop(tcp);
+                            continue;
+                        };
                         let dial_c = Arc::clone(&dial);
                         let mode_c = mode.clone();
                         let counters_c = Arc::clone(&counters_loop);
                         tokio::spawn(async move {
-                            handle_mixed_client(tcp, dial_c, mode_c, counters_c).await;
+                            let _permit = permit;
+                            handle_mixed_client(tcp, client_peer_addr, dial_c, mode_c, counters_c)
+                                .await;
                         });
                     }
                     Err(err) => {
@@ -1551,10 +1932,30 @@ impl MixedSocksHttpProxy {
         preferred_port: u16,
         mode: MixedProxyMode,
     ) -> Result<Self, String> {
+        Self::start_with_fallback_ports_with_retire(
+            wrap_plain_dial_fn(dial),
+            bind_host,
+            preferred_port,
+            mode,
+        )
+        .await
+    }
+
+    /// Same as [`Self::start_with_fallback_ports`], accepting a [`ForwardDialWithRetireFn`] so
+    /// stalled pooled `/astmora/fwd/1` connections are retired immediately on handshake timeout.
+    pub async fn start_with_fallback_ports_with_retire(
+        dial: ForwardDialWithRetireFn,
+        bind_host: &str,
+        preferred_port: u16,
+        mode: MixedProxyMode,
+    ) -> Result<Self, String> {
         if preferred_port != 0 {
-            if let Ok(p) =
-                Self::start(Arc::clone(&dial), &format!("{bind_host}:{preferred_port}"), mode.clone())
-                    .await
+            if let Ok(p) = Self::start_with_retire(
+                Arc::clone(&dial),
+                &format!("{bind_host}:{preferred_port}"),
+                mode.clone(),
+            )
+            .await
             {
                 return Ok(p);
             }
@@ -1569,13 +1970,17 @@ impl MixedSocksHttpProxy {
             if port == 0 {
                 continue;
             }
-            if let Ok(p) =
-                Self::start(Arc::clone(&dial), &format!("{bind_host}:{port}"), mode.clone()).await
+            if let Ok(p) = Self::start_with_retire(
+                Arc::clone(&dial),
+                &format!("{bind_host}:{port}"),
+                mode.clone(),
+            )
+            .await
             {
                 return Ok(p);
             }
         }
-        Self::start(dial, &format!("{bind_host}:0"), mode).await
+        Self::start_with_retire(dial, &format!("{bind_host}:0"), mode).await
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -1608,9 +2013,121 @@ impl Drop for MixedSocksHttpProxy {
     }
 }
 
+fn is_loopback_target_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn is_non_loopback_direct_target_blocked(host: &str) -> bool {
+    if is_loopback_target_host(host) {
+        return true;
+    }
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    trimmed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| is_always_blocked_ssrf_ip(ip))
+}
+
+/// Enforces non-loopback client safety when the mixed proxy is bound on a LAN / `0.0.0.0`
+/// interface: remote LAN clients cannot use the proxy to reach this host's loopback,
+/// link-local / cloud metadata, unspecified addresses, or `Jump` to `127.0.0.1` on peers.
+fn enforce_client_locality_policy(
+    decision: ProxyRouteDecision,
+    client_peer_addr: SocketAddr,
+) -> ProxyRouteDecision {
+    if client_peer_addr.ip().to_canonical().is_loopback() {
+        return decision;
+    }
+    match decision {
+        ProxyRouteDecision::Direct { ref host, .. }
+            if is_non_loopback_direct_target_blocked(host) =>
+        {
+            ProxyRouteDecision::Rejected(
+                "非本机代理客户端禁止直连本机回环、未指定或链路本地/元数据地址".to_owned(),
+            )
+        }
+        ProxyRouteDecision::MeshPeer {
+            ref host,
+            purpose: ForwardPurpose::Jump,
+            ..
+        } if is_loopback_target_host(host) => ProxyRouteDecision::Rejected(
+            "非本机代理客户端禁止通过跳板代理访问目标节点回环地址".to_owned(),
+        ),
+        other => other,
+    }
+}
+
+fn resolve_proxy_route_for_client(
+    mode: &MixedProxyMode,
+    host: &str,
+    port: u16,
+    client_peer_addr: SocketAddr,
+) -> ProxyRouteDecision {
+    let decision = resolve_proxy_route(mode, host, port);
+    enforce_client_locality_policy(decision, client_peer_addr)
+}
+
+/// Dials a `Direct` target for `MixedSocksHttpProxy`, applying the Linux bypass `SO_MARK`
+/// and rejecting resolved loopback / metadata / link-local / unspecified IPs when the proxy
+/// client is non-loopback (preventing DNS-rebinding SSRF from LAN clients).
+async fn connect_proxy_direct(
+    target_host: &str,
+    target_port: u16,
+    client_peer_addr: SocketAddr,
+) -> Result<TcpStream, String> {
+    let client_is_loopback = client_peer_addr.ip().to_canonical().is_loopback();
+    if !client_is_loopback && is_non_loopback_direct_target_blocked(target_host) {
+        return Err("非本机代理客户端禁止直连回环或保留/元数据地址".to_owned());
+    }
+    let mut addrs: Vec<SocketAddr> = if let Ok(ip) = target_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, target_port)]
+    } else {
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((target_host, target_port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(err)) => return Err(format!("直连域名解析失败 ({target_host}): {err}")),
+            Err(_) => return Err(format!("直连域名解析超时 ({target_host})")),
+        }
+    };
+    if !client_is_loopback {
+        addrs.retain(|sa| {
+            let ip = sa.ip().to_canonical();
+            !ip.is_loopback() && !is_always_blocked_ssrf_ip(ip)
+        });
+        if addrs.is_empty() {
+            return Err("非本机代理客户端目标解析为禁止访问的回环或元数据地址".to_owned());
+        }
+    }
+    if addrs.is_empty() {
+        return Err(format!("未解析到有效直连地址 ({target_host})"));
+    }
+    addrs.sort_by_key(|sa| if sa.is_ipv4() { 0 } else { 1 });
+    let (stream, _) = dial_addrs_happy_eyeballs(&addrs, CONNECT_TIMEOUT).await?;
+    Ok(stream)
+}
+
 async fn handle_mixed_client(
     tcp: TcpStream,
-    dial: ForwardDialFn,
+    client_peer_addr: SocketAddr,
+    dial: ForwardDialWithRetireFn,
     mode: MixedProxyMode,
     counters: Arc<TrafficCounters>,
 ) {
@@ -1621,9 +2138,9 @@ async fn handle_mixed_client(
         _ => return,
     }
     if peek[0] == 0x05 {
-        handle_socks5_client(tcp, dial, mode, counters).await;
+        handle_socks5_client(tcp, client_peer_addr, dial, mode, counters).await;
     } else {
-        handle_http_client(tcp, dial, mode, counters).await;
+        handle_http_client(tcp, client_peer_addr, dial, mode, counters).await;
     }
 }
 
@@ -1632,84 +2149,94 @@ async fn send_socks5_reply(tcp: &mut TcpStream, code: u8) {
     let _ = tcp.write_all(&reply).await;
 }
 
-async fn handle_socks5_client(
-    mut tcp: TcpStream,
-    dial: ForwardDialFn,
-    mode: MixedProxyMode,
-    counters: Arc<TrafficCounters>,
-) {
+async fn read_socks5_handshake(tcp: &mut TcpStream) -> Option<(String, u16)> {
     // 1. Greeting: VER(1) | NMETHODS(1) | METHODS(N)
     let mut hdr = [0u8; 2];
     if tcp.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-        return;
+        return None;
     }
     let nmethods = usize::from(hdr[1]);
     let mut methods = vec![0u8; nmethods];
     if nmethods > 0 && tcp.read_exact(&mut methods).await.is_err() {
-        return;
+        return None;
     }
     if !methods.contains(&0x00) {
         let _ = tcp.write_all(&[0x05, 0xFF]).await;
-        return;
+        return None;
     }
     if tcp.write_all(&[0x05, 0x00]).await.is_err() {
-        return;
+        return None;
     }
 
     // 2. Request: VER(1) | CMD(1) | RSV(1) | ATYP(1) | DST.ADDR | DST.PORT(2)
     let mut req_hdr = [0u8; 4];
     if tcp.read_exact(&mut req_hdr).await.is_err() || req_hdr[0] != 0x05 {
-        return;
+        return None;
     }
     if req_hdr[1] != 0x01 {
         // Only CONNECT (0x01) is supported
-        send_socks5_reply(&mut tcp, 0x07).await;
-        return;
+        send_socks5_reply(tcp, 0x07).await;
+        return None;
     }
     let host = match req_hdr[3] {
         0x01 => {
             let mut oct = [0u8; 4];
             if tcp.read_exact(&mut oct).await.is_err() {
-                return;
+                return None;
             }
             Ipv4Addr::from(oct).to_string()
         }
         0x03 => {
             let mut len_b = [0u8; 1];
             if tcp.read_exact(&mut len_b).await.is_err() {
-                return;
+                return None;
             }
             let mut dom = vec![0u8; usize::from(len_b[0])];
             if tcp.read_exact(&mut dom).await.is_err() {
-                return;
+                return None;
             }
             match String::from_utf8(dom) {
                 Ok(s) => s,
                 Err(_) => {
-                    send_socks5_reply(&mut tcp, 0x08).await;
-                    return;
+                    send_socks5_reply(tcp, 0x08).await;
+                    return None;
                 }
             }
         }
         0x04 => {
             let mut oct = [0u8; 16];
             if tcp.read_exact(&mut oct).await.is_err() {
-                return;
+                return None;
             }
             Ipv6Addr::from(oct).to_string()
         }
         _ => {
-            send_socks5_reply(&mut tcp, 0x08).await;
-            return;
+            send_socks5_reply(tcp, 0x08).await;
+            return None;
         }
     };
     let mut port_b = [0u8; 2];
     if tcp.read_exact(&mut port_b).await.is_err() {
-        return;
+        return None;
     }
     let port = u16::from_be_bytes(port_b);
+    Some((host, port))
+}
 
-    match resolve_proxy_route(&mode, &host, port) {
+async fn handle_socks5_client(
+    mut tcp: TcpStream,
+    client_peer_addr: SocketAddr,
+    dial: ForwardDialWithRetireFn,
+    mode: MixedProxyMode,
+    counters: Arc<TrafficCounters>,
+) {
+    let Ok(Some((host, port))) =
+        tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, read_socks5_handshake(&mut tcp)).await
+    else {
+        return;
+    };
+
+    match resolve_proxy_route_for_client(&mode, &host, port, client_peer_addr) {
         ProxyRouteDecision::MeshPeer {
             peer,
             host: target_host,
@@ -1729,12 +2256,12 @@ async fn handle_socks5_client(
         ProxyRouteDecision::Direct {
             host: target_host,
             port: target_port,
-        } => match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((target_host.as_str(), target_port))).await {
-            Ok(Ok(upstream)) => {
+        } => match connect_proxy_direct(&target_host, target_port, client_peer_addr).await {
+            Ok(upstream) => {
                 send_socks5_reply(&mut tcp, 0x00).await;
                 bridge_direct_tcp(tcp, upstream, counters).await;
             }
-            _ => {
+            Err(_) => {
                 send_socks5_reply(&mut tcp, 0x05).await;
             }
         },
@@ -1778,9 +2305,56 @@ where
     limited.read_line(out).await
 }
 
+/// Reconstructs an origin-form HTTP/1.x request for single-request forwarding, stripping
+/// hop-by-hop persistence headers (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+/// `Proxy-Authorization`) and injecting `Connection: close` so an HTTP/1.1 client cannot
+/// send a second request for a different host down the same upstream TCP socket.
+fn build_forwarded_http_request(
+    method: &str,
+    origin_path: &str,
+    version: &str,
+    host: &str,
+    port: u16,
+    headers: &[String],
+    buffered_tail: &[u8],
+    cap_hint: usize,
+) -> Vec<u8> {
+    let mut forwarded = Vec::with_capacity(cap_hint + 96);
+    forwarded.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
+    let mut has_host = false;
+    for h in headers {
+        if let Some((k, _)) = h.split_once(':') {
+            let kl = k.trim();
+            if kl.eq_ignore_ascii_case("proxy-connection")
+                || kl.eq_ignore_ascii_case("proxy-authorization")
+                || kl.eq_ignore_ascii_case("connection")
+                || kl.eq_ignore_ascii_case("keep-alive")
+            {
+                continue;
+            }
+            if kl.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+        }
+        forwarded.extend_from_slice(h.as_bytes());
+    }
+    if !has_host {
+        let host_line = if port == 80 {
+            format!("Host: {host}\r\n")
+        } else {
+            format!("Host: {host}:{port}\r\n")
+        };
+        forwarded.extend_from_slice(host_line.as_bytes());
+    }
+    forwarded.extend_from_slice(b"Connection: close\r\n\r\n");
+    forwarded.extend_from_slice(buffered_tail);
+    forwarded
+}
+
 async fn handle_http_client(
     tcp: TcpStream,
-    dial: ForwardDialFn,
+    client_peer_addr: SocketAddr,
+    dial: ForwardDialWithRetireFn,
     mode: MixedProxyMode,
     counters: Arc<TrafficCounters>,
 ) {
@@ -1833,15 +2407,18 @@ async fn handle_http_client(
             let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         };
+        // Preserve any bytes already read into BufReader beyond the CONNECT header (e.g. a
+        // pipelined TLS ClientHello) BEFORE unwrapping the inner TcpStream.
+        let buffered_tail = reader.buffer().to_vec();
         let mut tcp = reader.into_inner();
-        match resolve_proxy_route(&mode, &host, port) {
+        match resolve_proxy_route_for_client(&mode, &host, port, client_peer_addr) {
             ProxyRouteDecision::MeshPeer {
                 peer,
                 host: target_host,
                 port: target_port,
                 purpose,
             } => match dial_via_fn(&dial, peer, &target_host, target_port, purpose).await {
-                Ok((send, recv, _)) => {
+                Ok((mut send, recv, _)) => {
                     counters.clear_error();
                     if tcp
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1849,6 +2426,14 @@ async fn handle_http_client(
                         .is_err()
                     {
                         return;
+                    }
+                    if !buffered_tail.is_empty() {
+                        if send.write_all(&buffered_tail).await.is_err() {
+                            return;
+                        }
+                        counters
+                            .bytes_tx
+                            .fetch_add(buffered_tail.len() as u64, Ordering::Relaxed);
                     }
                     bridge_counted(tcp, send, recv, counters).await;
                 }
@@ -1861,13 +2446,8 @@ async fn handle_http_client(
             ProxyRouteDecision::Direct {
                 host: target_host,
                 port: target_port,
-            } => match tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                TcpStream::connect((target_host.as_str(), target_port)),
-            )
-            .await
-            {
-                Ok(Ok(upstream)) => {
+            } => match connect_proxy_direct(&target_host, target_port, client_peer_addr).await {
+                Ok(mut upstream) => {
                     if tcp
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await
@@ -1875,9 +2455,17 @@ async fn handle_http_client(
                     {
                         return;
                     }
+                    if !buffered_tail.is_empty() {
+                        if upstream.write_all(&buffered_tail).await.is_err() {
+                            return;
+                        }
+                        counters
+                            .bytes_tx
+                            .fetch_add(buffered_tail.len() as u64, Ordering::Relaxed);
+                    }
                     bridge_direct_tcp(tcp, upstream, counters).await;
                 }
-                _ => {
+                Err(_) => {
                     let _ = tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                 }
             },
@@ -1925,37 +2513,20 @@ async fn handle_http_client(
     };
 
     // Reconstruct origin-form HTTP request + any buffered body prefix.
-    let mut forwarded = Vec::with_capacity(total_bytes + 64);
-    forwarded.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
-    let mut has_host = false;
-    for h in &headers {
-        if let Some((k, _)) = h.split_once(':') {
-            let kl = k.trim();
-            if kl.eq_ignore_ascii_case("proxy-connection")
-                || kl.eq_ignore_ascii_case("proxy-authorization")
-            {
-                continue;
-            }
-            if kl.eq_ignore_ascii_case("host") {
-                has_host = true;
-            }
-        }
-        forwarded.extend_from_slice(h.as_bytes());
-    }
-    if !has_host {
-        let host_line = if port == 80 {
-            format!("Host: {host}\r\n")
-        } else {
-            format!("Host: {host}:{port}\r\n")
-        };
-        forwarded.extend_from_slice(host_line.as_bytes());
-    }
-    forwarded.extend_from_slice(b"\r\n");
     let buffered_tail = reader.buffer().to_vec();
-    forwarded.extend_from_slice(&buffered_tail);
+    let forwarded = build_forwarded_http_request(
+        method,
+        &origin_path,
+        version,
+        &host,
+        port,
+        &headers,
+        &buffered_tail,
+        total_bytes,
+    );
     let mut tcp = reader.into_inner();
 
-    match resolve_proxy_route(&mode, &host, port) {
+    match resolve_proxy_route_for_client(&mode, &host, port, client_peer_addr) {
         ProxyRouteDecision::MeshPeer {
             peer,
             host: target_host,
@@ -1981,13 +2552,8 @@ async fn handle_http_client(
         ProxyRouteDecision::Direct {
             host: target_host,
             port: target_port,
-        } => match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            TcpStream::connect((target_host.as_str(), target_port)),
-        )
-        .await
-        {
-            Ok(Ok(mut upstream)) => {
+        } => match connect_proxy_direct(&target_host, target_port, client_peer_addr).await {
+            Ok(mut upstream) => {
                 if upstream.write_all(&forwarded).await.is_err() {
                     return;
                 }
@@ -1996,7 +2562,7 @@ async fn handle_http_client(
                     .fetch_add(forwarded.len() as u64, Ordering::Relaxed);
                 bridge_direct_tcp(tcp, upstream, counters).await;
             }
-            _ => {
+            Err(_) => {
                 let _ = tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             }
         },
@@ -2538,5 +3104,222 @@ mod tests {
             .await
             .expect("dropping MixedSocksHttpProxy must terminate accept loop and free port");
         drop(rebound_mixed);
+    }
+
+    #[test]
+    fn jump_ssrf_guard_blocks_metadata_cross_account_loopback_and_daemon_ports() {
+        // Pre-seeded daemon & Android embedded HTTP API ports are always blocked on loopback,
+        // even for same-account peers.
+        assert!(is_blocked_local_jump_port(8000));
+        assert!(is_blocked_local_jump_port(18765));
+        assert!(is_jump_target_blocked("127.0.0.1:8000".parse().unwrap(), true));
+        assert!(is_jump_target_blocked("127.0.0.1:18765".parse().unwrap(), true));
+        assert!(is_jump_target_blocked("[::1]:8000".parse().unwrap(), true));
+        assert!(is_jump_target_blocked("[::ffff:127.0.0.1]:8000".parse().unwrap(), true));
+
+        // Dynamic registration / unregistration works cleanly.
+        register_blocked_local_jump_port(29123);
+        assert!(is_jump_target_blocked("127.0.0.1:29123".parse().unwrap(), true));
+        unregister_blocked_local_jump_port(29123);
+        assert!(!is_jump_target_blocked("127.0.0.1:29123".parse().unwrap(), true));
+
+        // Same-account peer can jump to non-blocked loopback services (e.g. SSH).
+        assert!(!is_jump_target_blocked("127.0.0.1:22".parse().unwrap(), true));
+        assert!(!is_jump_target_blocked("[::1]:22".parse().unwrap(), true));
+
+        // Cross-account Mesh Group peer can NEVER dial peer localhost.
+        assert!(is_jump_target_blocked("127.0.0.1:22".parse().unwrap(), false));
+        assert!(is_jump_target_blocked("[::1]:22".parse().unwrap(), false));
+        assert!(is_jump_target_blocked("[::ffff:127.0.0.1]:22".parse().unwrap(), false));
+        // ...but may still jump to LAN addresses when allowed.
+        assert!(!is_jump_target_blocked("192.168.1.10:22".parse().unwrap(), false));
+
+        // Cloud metadata, link-local, unspecified, and IPv4-mapped equivalents are ALWAYS blocked.
+        for addr in [
+            "169.254.169.254:80",
+            "[::ffff:169.254.169.254]:80",
+            "[fe80::1]:80",
+            "0.0.0.0:22",
+            "[::]:22",
+            "[::ffff:0.0.0.0]:22",
+        ] {
+            let sa: SocketAddr = addr.parse().unwrap();
+            assert!(is_jump_target_blocked(sa, true), "{addr} must be blocked for same-account");
+            assert!(is_jump_target_blocked(sa, false), "{addr} must be blocked for cross-account");
+        }
+    }
+
+    #[test]
+    fn peer_names_require_astmora_suffix_and_never_hijack_bare_domains() {
+        let peer_a = crate::identity::DeviceKeypair::generate("peer-hijack").node_id();
+        let peer_exit = crate::identity::DeviceKeypair::generate("peer-exit-h").node_id();
+        let mut r = ExitProxyRouter {
+            exit_peer: Some(peer_exit),
+            bypass: ExitBypassPolicy::default(),
+            ..Default::default()
+        };
+        r.peer_names.insert("github.com".to_owned(), peer_a);
+        r.peer_names.insert("localhost".to_owned(), peer_a);
+        r.peer_names.insert("desktop-a".to_owned(), peer_a);
+        r.peer_names.insert("a.b".to_owned(), peer_a);
+        let mode = MixedProxyMode::SmartExit {
+            router: Arc::new(RwLock::new(r)),
+        };
+
+        // Bare domain / localhost / bare peer name must NOT be hijacked by peer_names.
+        assert!(matches!(
+            resolve_proxy_route(&mode, "github.com", 443),
+            ProxyRouteDecision::MeshPeer {
+                peer,
+                purpose: ForwardPurpose::Exit,
+                ..
+            } if peer == peer_exit
+        ));
+        assert!(matches!(
+            resolve_proxy_route(&mode, "localhost", 8080),
+            ProxyRouteDecision::Direct { .. }
+        ));
+        assert!(matches!(
+            resolve_proxy_route(&mode, "desktop-a", 3389),
+            ProxyRouteDecision::Direct { .. }
+        ));
+        // Multi-label `<a.b>.astmora` must NOT match peer_names either.
+        assert!(matches!(
+            resolve_proxy_route(&mode, "a.b.astmora", 443),
+            ProxyRouteDecision::MeshPeer {
+                peer,
+                purpose: ForwardPurpose::Exit,
+                ..
+            } if peer == peer_exit
+        ));
+        // Single-label `<name>.astmora` still resolves to the peer.
+        assert!(matches!(
+            resolve_proxy_route(&mode, "desktop-a.astmora", 3389),
+            ProxyRouteDecision::MeshPeer {
+                peer,
+                purpose: ForwardPurpose::Jump,
+                ..
+            } if peer == peer_a
+        ));
+    }
+
+    #[test]
+    fn exit_ssrf_guard_blocks_extended_ipv6_special_and_non_global_ranges() {
+        let advertised: Vec<Ipv4Cidr> = Vec::new();
+        for ip in [
+            "64:ff9b:1::1",
+            "::ffff:0:127.0.0.1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
+            "100::1",
+            "4000::1",
+        ] {
+            let parsed: IpAddr = ip.parse().unwrap_or_else(|_| panic!("parse {ip}"));
+            assert!(is_exit_ssrf_blocked(parsed, &advertised), "{ip} must be blocked");
+        }
+        // IPv4-mapped IPv6 still goes through the IPv4 check (including advertised subnets).
+        let adv = vec!["192.168.2.0/24".parse::<Ipv4Cidr>().unwrap()];
+        assert!(!is_exit_ssrf_blocked("::ffff:192.168.2.50".parse().unwrap(), &adv));
+        assert!(is_exit_ssrf_blocked("::ffff:192.168.3.50".parse().unwrap(), &adv));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_hits_remote_subnet_routes() {
+        let peer_a = crate::identity::DeviceKeypair::generate("peer-mapped").node_id();
+        let peer_exit = crate::identity::DeviceKeypair::generate("peer-exit-m").node_id();
+        let mut r = ExitProxyRouter {
+            exit_peer: Some(peer_exit),
+            bypass: ExitBypassPolicy::default(),
+            ..Default::default()
+        };
+        r.set_subnet_routes(vec![("192.168.2.0/24".parse().unwrap(), peer_a)]);
+        let mode = MixedProxyMode::SmartExit {
+            router: Arc::new(RwLock::new(r)),
+        };
+
+        match resolve_proxy_route(&mode, "::ffff:192.168.2.50", 22) {
+            ProxyRouteDecision::MeshPeer {
+                peer,
+                host,
+                port,
+                purpose,
+            } => {
+                assert_eq!(peer, peer_a);
+                assert_eq!(host, "192.168.2.50");
+                assert_eq!(port, 22);
+                assert_eq!(purpose, ForwardPurpose::Jump);
+            }
+            _ => panic!("expected ::ffff:192.168.2.50 to match subnet_routes"),
+        }
+    }
+
+    #[test]
+    fn non_loopback_proxy_client_cannot_reach_loopback_or_metadata() {
+        let peer_a = crate::identity::DeviceKeypair::generate("peer-lan-cli").node_id();
+        let mut r = ExitProxyRouter {
+            exit_peer: None,
+            bypass: ExitBypassPolicy::default(),
+            ..Default::default()
+        };
+        r.peer_names.insert("desktop-a".to_owned(), peer_a);
+        let mode = MixedProxyMode::SmartExit {
+            router: Arc::new(RwLock::new(r)),
+        };
+        let lan_client: SocketAddr = "192.168.1.50:54321".parse().unwrap();
+        let lo_client: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+
+        for blocked in ["127.0.0.1", "::1", "localhost", "169.254.169.254", "0.0.0.0", "desktop-a.astmora"] {
+            assert!(
+                matches!(
+                    resolve_proxy_route_for_client(&mode, blocked, 8000, lan_client),
+                    ProxyRouteDecision::Rejected(_)
+                ),
+                "LAN client must be blocked from {blocked}"
+            );
+        }
+        assert!(matches!(
+            resolve_proxy_route_for_client(&mode, "127.0.0.1", 8000, lo_client),
+            ProxyRouteDecision::Direct { .. }
+        ));
+        assert!(matches!(
+            resolve_proxy_route_for_client(&mode, "desktop-a.astmora", 3389, lo_client),
+            ProxyRouteDecision::MeshPeer { .. }
+        ));
+    }
+
+    #[test]
+    fn forwarded_http_request_strips_keep_alive_and_injects_connection_close() {
+        let req = build_forwarded_http_request(
+            "GET",
+            "/index.html",
+            "HTTP/1.1",
+            "example.com",
+            80,
+            &[
+                "Host: example.com\r\n".to_owned(),
+                "Connection: keep-alive\r\n".to_owned(),
+                "Keep-Alive: timeout=30\r\n".to_owned(),
+                "Proxy-Connection: keep-alive\r\n".to_owned(),
+                "Proxy-Authorization: Basic secret\r\n".to_owned(),
+                "User-Agent: test\r\n".to_owned(),
+            ],
+            b"tail",
+            128,
+        );
+        let text = String::from_utf8(req).unwrap();
+        assert!(text.starts_with("GET /index.html HTTP/1.1\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("keep-alive"));
+        assert!(!text.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!text.to_ascii_lowercase().contains("proxy-authorization"));
+        assert!(text.contains("Connection: close\r\n\r\ntail"));
+    }
+
+    #[test]
+    fn forward_timeout_budget_fits_within_client_response_wait() {
+        assert!(
+            EXIT_DNS_TIMEOUT + EXIT_DIAL_BUDGET <= FWD_RESPONSE_TIMEOUT,
+            "exit-side DNS ({EXIT_DNS_TIMEOUT:?}) + dial ({EXIT_DIAL_BUDGET:?}) must fit within client response wait ({FWD_RESPONSE_TIMEOUT:?})"
+        );
     }
 }

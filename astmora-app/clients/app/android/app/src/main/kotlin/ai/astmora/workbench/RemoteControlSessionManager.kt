@@ -587,8 +587,29 @@ internal object RemoteControlSessionManager {
         }
     }
 
+    private var lastNotificationSignature: String? = null
+    private var lastNotificationPostedAtMs: Long = 0L
+
     private fun postNotificationLocked(context: Context, snapshot: RemoteSessionSnapshot) {
         runCatching {
+            val modeDesc = when {
+                snapshot.inSystemPip -> "画中画运行中"
+                snapshot.miniMode == RemoteMiniMode.PREVIEW -> "小窗后台运行中"
+                else -> "后台挂起中"
+            }
+            val stateDesc = when (snapshot.status) {
+                RemoteStreamStatus.Live -> "连接已保持 · 点击立即回到全屏操控"
+                RemoteStreamStatus.WaitingApproval -> "等待对方点击确认远程控制授权…"
+                RemoteStreamStatus.Connecting -> "正在重连中 · 点击查看画面"
+                RemoteStreamStatus.Error -> snapshot.statusMessage.ifBlank { "连接波动 · 正在自动重连" }
+                RemoteStreamStatus.Closed -> "连接已结束"
+            }
+            val title = "${snapshot.spec.deviceName} · $modeDesc"
+            val sig = "$title\u0000$stateDesc"
+            val nowMs = System.currentTimeMillis()
+            if (sig == lastNotificationSignature) return
+            if (nowMs - lastNotificationPostedAtMs < 2_000L && lastNotificationSignature != null) return
+
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val existing = nm.getNotificationChannel(CHANNEL_ID)
@@ -623,22 +644,9 @@ internal object RemoteControlSessionManager {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-            val modeDesc = when {
-                snapshot.inSystemPip -> "画中画运行中"
-                snapshot.miniMode == RemoteMiniMode.PREVIEW -> "小窗后台运行中"
-                else -> "后台挂起中"
-            }
-            val stateDesc = when (snapshot.status) {
-                RemoteStreamStatus.Live -> "连接已保持 · 点击立即回到全屏操控"
-                RemoteStreamStatus.WaitingApproval -> "等待对方点击确认远程控制授权…"
-                RemoteStreamStatus.Connecting -> "正在重连中 · 点击查看画面"
-                RemoteStreamStatus.Error -> snapshot.statusMessage.ifBlank { "连接波动 · 正在自动重连" }
-                RemoteStreamStatus.Closed -> "连接已结束"
-            }
-
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_astmora)
-                .setContentTitle("${snapshot.spec.deviceName} · $modeDesc")
+                .setContentTitle(title)
                 .setContentText(stateDesc)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -650,10 +658,14 @@ internal object RemoteControlSessionManager {
                 .build()
 
             nm.notify(NOTIFICATION_ID, notification)
+            lastNotificationSignature = sig
+            lastNotificationPostedAtMs = nowMs
         }
     }
 
     private fun cancelNotificationLocked(context: Context) {
+        lastNotificationSignature = null
+        lastNotificationPostedAtMs = 0L
         runCatching {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm?.cancel(NOTIFICATION_ID)

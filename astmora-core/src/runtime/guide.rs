@@ -19,8 +19,6 @@ use crate::llm::MessageRole;
 
 /// Hard safety cap on a single `GUIDE.md` file loaded into the system prompt.
 pub const MAX_GUIDE_CHARS: usize = 8_000;
-const MAX_COMPANION_MEMORY_CHARS: usize = 3_000;
-const MAX_VISION_CHARTER_CHARS: usize = 1_800;
 
 /// Managed evolution section heading inside every `GUIDE.md`. Autonomous evolution may ONLY
 /// edit bullets inside this section; everything above it (redlines, permissions, role core)
@@ -175,83 +173,6 @@ pub fn load_agent_guide(
     None
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}\n...(truncated at {max_chars} chars)")
-    } else {
-        head
-    }
-}
-
-/// Extract the top charter section (`## 0. ...` before `## 1.`) from `VISION_ROADMAP.md`
-/// (or its first `MAX_VISION_CHARTER_CHARS` if no `## 1.` heading exists).
-fn extract_vision_charter_section(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let slice = if let Some(idx) = trimmed.find("\n## 1.") {
-        &trimmed[..idx]
-    } else if let Some(idx) = trimmed.find("\n## 1 ") {
-        &trimmed[..idx]
-    } else {
-        trimmed
-    };
-    truncate_chars(slice, MAX_VISION_CHARTER_CHARS)
-}
-
-/// Hot-load the Hub's living constitution (`COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter)
-/// from `<workspace_root>/_ai/hub-mind/`. Used for `intelligence-hub/main`.
-pub fn load_hub_constitution(workspace_root: &Path) -> Option<String> {
-    load_hub_constitution_inner(workspace_root, true)
-}
-
-/// Scoped hub constitution loader:
-/// - `main` (`SessionKind::Main`): loads `COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter.
-/// - `brain-ops`: loads ONLY `VISION_ROADMAP.md` Charter (keeps companion persona out of ops).
-/// - All other hub sessions (`Fork`, `bg-evolve-*`, `bg-gatekeeper-*`, `bg-companion-*`,
-///   `Compact`, `Review`): returns `None` (`bg-companion-*` injects `COMPANION_MEMORY.md` itself).
-pub fn load_hub_constitution_for_session(
-    workspace_root: &Path,
-    session_id: &str,
-    session_kind: SessionKind,
-) -> Option<String> {
-    if session_kind == SessionKind::Main && session_id == crate::domain::MAIN_SESSION_ID {
-        load_hub_constitution_inner(workspace_root, true)
-    } else if crate::domain::is_hub_mind_session_id(session_id) {
-        load_hub_constitution_inner(workspace_root, false)
-    } else {
-        None
-    }
-}
-
-fn load_hub_constitution_inner(workspace_root: &Path, include_companion: bool) -> Option<String> {
-    let hub_mind_dir = workspace_root.join("_ai").join("hub-mind");
-    let mut sections = Vec::new();
-    if include_companion {
-        if let Ok(raw) = std::fs::read_to_string(hub_mind_dir.join("COMPANION_MEMORY.md")) {
-            let t = raw.trim();
-            if !t.is_empty() {
-                sections.push(truncate_chars(t, MAX_COMPANION_MEMORY_CHARS));
-            }
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string(hub_mind_dir.join("VISION_ROADMAP.md")) {
-        let charter = extract_vision_charter_section(&raw);
-        if !charter.is_empty() {
-            sections.push(charter);
-        }
-    }
-    if sections.is_empty() {
-        None
-    } else {
-        Some(sections.join("\n\n---\n\n"))
-    }
-}
-
 fn short_sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     let mut hex = String::with_capacity(16);
@@ -262,28 +183,24 @@ fn short_sha256_hex(text: &str) -> String {
     hex
 }
 
-/// Build a deterministic `(hash, markdown_bundle)` representing the agent's live persona name,
-/// `GUIDE.md`, and (for `intelligence-hub`) its companion memory + vision charter.
-///
-/// Used by ACP resumed sessions to hot-sync any guide/name/constitution changes on the very next
-/// turn without restarting the ACP session — achieving 100% parity with API turns.
+/// Build a deterministic `(hash, markdown_bundle)` representing the agent's live persona name
+/// and `GUIDE.md` (without host-injected constitution).
 pub fn build_live_guide_sync_bundle(
     agent: &AgentConfig,
     workspace_root: &Path,
 ) -> Option<(String, String)> {
-    build_live_guide_sync_bundle_for_session(
-        agent,
-        workspace_root,
-        crate::domain::MAIN_SESSION_ID,
-        SessionKind::Main,
-    )
+    build_live_guide_sync_bundle_with_constitution(agent, workspace_root, None)
 }
 
-pub fn build_live_guide_sync_bundle_for_session(
+/// Build a deterministic `(hash, markdown_bundle)` representing the agent's live persona name,
+/// `GUIDE.md`, and optional host-supplied [`crate::runtime::SessionConstitution`].
+///
+/// Used by ACP resumed sessions to hot-sync any guide/name/constitution changes on the very next
+/// turn without restarting the ACP session — achieving 100% parity with API turns.
+pub fn build_live_guide_sync_bundle_with_constitution(
     agent: &AgentConfig,
     workspace_root: &Path,
-    session_id: &str,
-    session_kind: SessionKind,
+    constitution: Option<&crate::runtime::SessionConstitution>,
 ) -> Option<(String, String)> {
     let legacy_empty = agent
         .system_prompt
@@ -292,12 +209,8 @@ pub fn build_live_guide_sync_bundle_for_session(
         .filter(|s| !s.is_empty())
         .is_none();
     let guide = load_agent_guide(workspace_root, &agent.id, legacy_empty);
-    let hub_constitution = if agent.is_hub {
-        load_hub_constitution_for_session(workspace_root, session_id, session_kind)
-    } else {
-        None
-    };
-    if guide.is_none() && hub_constitution.is_none() {
+    let constitution = constitution.filter(|c| !c.content.trim().is_empty());
+    if guide.is_none() && constitution.is_none() {
         return None;
     }
     let mut parts = vec![format!(
@@ -308,10 +221,14 @@ pub fn build_live_guide_sync_bundle_for_session(
     if let Some(g) = guide {
         parts.push(format!("### Active Work Guide (GUIDE.md)\n{}", g.content));
     }
-    if let Some(c) = hub_constitution {
-        parts.push(format!(
-            "### Active Companion Memory & Charter (陪伴记忆与宪章)\n{c}"
-        ));
+    if let Some(c) = constitution {
+        let heading = c.heading.trim().trim_start_matches('#').trim();
+        let label = if heading.is_empty() {
+            "Active Constitution"
+        } else {
+            heading
+        };
+        parts.push(format!("### {label}\n{}", c.content.trim()));
     }
     let bundle = parts.join("\n\n");
     let hash = short_sha256_hex(&bundle);
@@ -1036,26 +953,60 @@ mod tests {
     #[test]
     fn hub_constitution_loads_into_prompt_and_live_acp_sync_hash_tracks_changes() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let hub_mind = tmp.path().join("_ai").join("hub-mind");
-        std::fs::create_dir_all(&hub_mind).expect("mkdir hub-mind");
-        std::fs::write(
-            hub_mind.join("COMPANION_MEMORY.md"),
-            "# 傻妞记忆本\n- 称呼老板：老板~\n",
-        )
-        .expect("write companion");
-        std::fs::write(
-            hub_mind.join("VISION_ROADMAP.md"),
-            "# 路线图\n\n## 0. 老板当前 4 大关注方向\n1. Astmora 内核稳定性\n\n## 1. 历史归档\nOLD_ARCHIVE_SHOULD_NOT_LOAD\n",
-        )
-        .expect("write vision");
+        let constitution = crate::runtime::SessionConstitution {
+            heading: "## Companion Memory & Charter (陪伴记忆与宪章)".into(),
+            content: "# 傻妞记忆本\n- 称呼老板：老板~\n\n---\n\n## 0. 关注方向\n1. Astmora 内核稳定性".into(),
+        };
         write_agent_guide(tmp.path(), "intelligence-hub", "# 傻妞工作指南\n称呼老板~").expect("guide");
 
         let mut hub = AgentConfig::default_hub();
         hub.name = "傻妞".into();
         let session = make_session(vec![]);
 
-        // 1. API & ACP bootstrap prompt both include GUIDE.md + Companion Memory + Vision Charter (without archive)
-        let compiled = crate::runtime::prompt::compile_system_prompt(
+        // 1. API prompt includes GUIDE.md + host-supplied SessionConstitution
+        let compiled = crate::runtime::prompt::compile_system_prompt_with_constitution(
+            &hub,
+            &session,
+            "",
+            tmp.path(),
+            &[],
+            None,
+            crate::runtime::RuntimeMode::Standalone,
+            true,
+            None,
+            crate::runtime::tool_defs::ToolSurfaceMode::Full,
+            Some(&constitution),
+        );
+        assert!(compiled.static_prefix.contains("傻妞工作指南"));
+        assert!(compiled.static_prefix.contains("Companion Memory & Charter"));
+        assert!(compiled.static_prefix.contains("称呼老板：老板~"));
+        assert!(compiled.static_prefix.contains("Astmora 内核稳定性"));
+
+        // 2. Live ACP sync bundle fingerprint changes when name or constitution changes
+        let (h1, b1) =
+            build_live_guide_sync_bundle_with_constitution(&hub, tmp.path(), Some(&constitution))
+                .expect("bundle1");
+        assert!(b1.contains("傻妞"));
+        assert!(b1.contains("Astmora 内核稳定性"));
+
+        hub.name = "小妞".into();
+        let (h2, _) =
+            build_live_guide_sync_bundle_with_constitution(&hub, tmp.path(), Some(&constitution))
+                .expect("bundle2");
+        assert_ne!(h1, h2, "rename must invalidate ACP synced guide hash");
+
+        let mut updated_constitution = constitution.clone();
+        updated_constitution.content.push_str("\n- 2026-12-11：新增偏好");
+        let (h3, _) = build_live_guide_sync_bundle_with_constitution(
+            &hub,
+            tmp.path(),
+            Some(&updated_constitution),
+        )
+        .expect("bundle3");
+        assert_ne!(h2, h3, "constitution edit must invalidate ACP synced guide hash");
+
+        // 3. Without a host constitution hook, compiled prompt carries only GUIDE.md.
+        let plain = crate::runtime::prompt::compile_system_prompt(
             &hub,
             &session,
             "",
@@ -1063,63 +1014,7 @@ mod tests {
             &[],
             None,
         );
-        assert!(compiled.static_prefix.contains("傻妞工作指南"));
-        assert!(compiled.static_prefix.contains("Companion Memory & Charter"));
-        assert!(compiled.static_prefix.contains("称呼老板：老板~"));
-        assert!(compiled.static_prefix.contains("Astmora 内核稳定性"));
-        assert!(!compiled.static_prefix.contains("OLD_ARCHIVE_SHOULD_NOT_LOAD"));
-
-        // 2. Live ACP sync bundle fingerprint changes when name or constitution changes
-        let (h1, b1) = build_live_guide_sync_bundle(&hub, tmp.path()).expect("bundle1");
-        assert!(b1.contains("傻妞"));
-        assert!(b1.contains("Astmora 内核稳定性"));
-
-        hub.name = "小妞".into();
-        let (h2, _) = build_live_guide_sync_bundle(&hub, tmp.path()).expect("bundle2");
-        assert_ne!(h1, h2, "rename must invalidate ACP synced guide hash");
-
-        std::fs::write(
-            hub_mind.join("COMPANION_MEMORY.md"),
-            "# 傻妞记忆本\n- 称呼老板：老板~\n- 2026-12-11：新增偏好\n",
-        )
-        .expect("update companion");
-        let (h3, _) = build_live_guide_sync_bundle(&hub, tmp.path()).expect("bundle3");
-        assert_ne!(h2, h3, "constitution edit must invalidate ACP synced guide hash");
-
-        // 3. Companion memory MUST stay scoped to `main` and NEVER leak into `brain-ops`,
-        //    ephemeral `bg-*` windows, or Hub `Fork` branches.
-        let mut ops_session = make_session(vec![]);
-        ops_session.id = crate::domain::BRAIN_OPS_SESSION_ID.to_owned();
-        ops_session.kind = SessionKind::Background;
-        let ops_compiled = crate::runtime::prompt::compile_system_prompt(
-            &hub,
-            &ops_session,
-            "",
-            tmp.path(),
-            &[],
-            None,
-        );
-        assert!(
-            !ops_compiled.static_prefix.contains("称呼老板：老板~"),
-            "brain-ops must not load COMPANION_MEMORY.md"
-        );
-        assert!(
-            ops_compiled.static_prefix.contains("Astmora 内核稳定性"),
-            "brain-ops keeps VISION_ROADMAP charter"
-        );
-
-        let mut evolve_session = make_session(vec![]);
-        evolve_session.id = "bg-evolve-proposer-12345678".to_owned();
-        evolve_session.kind = SessionKind::Background;
-        let evolve_compiled = crate::runtime::prompt::compile_system_prompt(
-            &hub,
-            &evolve_session,
-            "",
-            tmp.path(),
-            &[],
-            None,
-        );
-        assert!(!evolve_compiled.static_prefix.contains("称呼老板：老板~"));
-        assert!(!evolve_compiled.static_prefix.contains("Astmora 内核稳定性"));
+        assert!(plain.static_prefix.contains("傻妞工作指南"));
+        assert!(!plain.static_prefix.contains("称呼老板：老板~"));
     }
 }

@@ -543,7 +543,9 @@ pub struct PreparedProcessCredentials {
     pub credential_ids: Vec<String>,
 }
 
-/// Extract credential IDs referenced by a tool call (`credential`, `bash`, `pty`, `browser_control`).
+/// Extract credential IDs referenced by a built-in kernel tool call (`credential`, `bash`, `pty`).
+/// Upper-layer `ToolProvider` tools declare their own referenced credential IDs via
+/// `ToolProvider::referenced_credential_ids`.
 pub fn extract_referenced_credential_ids(tool_name: &str, args: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     match tool_name {
@@ -585,16 +587,6 @@ pub fn extract_referenced_credential_ids(tool_name: &str, args: &Value) -> Vec<S
                 .filter(|s| !s.is_empty())
             {
                 ids.push(single.to_owned());
-            }
-        }
-        "browser_control" => {
-            if let Some(id) = args
-                .get("credential_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                ids.push(id.to_owned());
             }
         }
         _ => {}

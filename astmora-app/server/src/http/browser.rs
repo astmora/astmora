@@ -992,6 +992,12 @@ async fn proxy_localhost_inner(
     rest: String,
     req: Request,
 ) -> Result<Response, ApiError> {
+    if !crate::mesh::is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "localhost preview proxy is only available to direct local clients",
+        ));
+    }
     // Recursive self-proxy loop guard: a proxied upstream that points back at this endpoint must not recurse.
     if req.headers().contains_key(PREVIEW_PROXY_HOP_HEADER) {
         return Err(ApiError::new(
@@ -1004,6 +1010,31 @@ async fn proxy_localhost_inner(
             StatusCode::BAD_REQUEST,
             "localhost preview proxy only allows non-privileged ports (>= 1024)",
         ));
+    }
+    let env_daemon_port = std::env::var("ASTMORA_DAEMON_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok());
+    let live_daemon_port = req
+        .extensions()
+        .get::<crate::daemon::DaemonManager>()
+        .map(crate::daemon::DaemonManager::loopback_port);
+    if port == 18765
+        || port == crate::mesh_network::local_daemon_port()
+        || env_daemon_port == Some(port)
+        || live_daemon_port == Some(port)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "localhost preview proxy cannot target Astmora internal daemon ports",
+        ));
+    }
+    if let Some(mesh) = req.extensions().get::<crate::mesh::MeshManager>().cloned() {
+        if mesh.active_tunnel_ports().await.contains(&port) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "localhost preview proxy cannot target active Mesh tunnel ports",
+            ));
+        }
     }
     let query = req
         .uri()
@@ -1069,6 +1100,7 @@ fn preview_proxy_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1713,5 +1745,70 @@ mod tests {
         mailbox.notified().await;
         assert_eq!(mailbox.take(), Some(Bytes::from_static(b"frame-3")));
         assert_eq!(mailbox.take(), None);
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_non_local_and_internal_ports() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        // Mesh peer request must be rejected with 403.
+        let mut req_mesh = Request::builder()
+            .uri("/api/preview/proxy/5173")
+            .body(Body::empty())
+            .unwrap();
+        req_mesh.extensions_mut().insert(crate::mesh::MeshPeerContext {
+            remote_node_id: "peer-1".to_owned(),
+            account_id: "acct".to_owned(),
+            is_same_account: true,
+            is_same_mesh_group: false,
+            scopes: vec!["workbench".to_owned()],
+        });
+        let err = proxy_localhost_inner(5173, String::new(), req_mesh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Forwarded Web Access request must be rejected with 403.
+        let mut req_web = Request::builder()
+            .uri("/api/preview/proxy/5173")
+            .body(Body::empty())
+            .unwrap();
+        req_web
+            .extensions_mut()
+            .insert(crate::mesh::ForwardedWebAccessRequest);
+        let err = proxy_localhost_inner(5173, String::new(), req_web)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Non-loopback LAN peer must be rejected with 403.
+        let mut req_lan = Request::builder()
+            .uri("/api/preview/proxy/5173")
+            .body(Body::empty())
+            .unwrap();
+        req_lan
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 54321))));
+        let err = proxy_localhost_inner(5173, String::new(), req_lan)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Internal daemon ports (daemon listen port & 18765) must be rejected with 403 even locally.
+        for blocked_port in [crate::mesh_network::local_daemon_port(), 18765u16] {
+            let req_local = Request::builder()
+                .uri(format!("/api/preview/proxy/{blocked_port}"))
+                .body(Body::empty())
+                .unwrap();
+            let err = proxy_localhost_inner(blocked_port, String::new(), req_local)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.status,
+                StatusCode::FORBIDDEN,
+                "port {blocked_port} must be blocked"
+            );
+        }
     }
 }

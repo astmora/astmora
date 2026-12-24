@@ -2,13 +2,8 @@ mod cli;
 mod control_ctl;
 mod daemon_ctl;
 mod doctor;
-mod editor;
 mod group_ctl;
-mod hands;
-mod highlight;
-mod history;
 mod hosts;
-mod markdown;
 mod mesh_ctl;
 mod modals;
 #[cfg(unix)]
@@ -18,9 +13,9 @@ mod shell;
 #[path = "shell_other.rs"]
 mod shell;
 mod skill_ctl;
-mod theme;
-mod tool_work;
 mod tui;
+
+pub(crate) use astmora_tui_kit::{editor, highlight, history, markdown, theme};
 
 fn main() {
     if let Some(res) = astmora_control::maybe_run_display_watchdog_from_env() {

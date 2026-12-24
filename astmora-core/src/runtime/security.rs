@@ -622,12 +622,7 @@ pub fn evaluate_tool_security(
     workspace_root: &Path,
     runtime_data_dir: &Path,
 ) -> GuardVerdict {
-    if policy.disable_network
-        && matches!(
-            tool_name,
-            "web_search" | "web_fetch" | "browser_control" | "workbench_browser"
-        )
-    {
+    if policy.disable_network && matches!(tool_name, "web_search" | "web_fetch" | "workbench_browser") {
         return GuardVerdict::Deny {
             risk: RiskLevel::High,
             reason: format!("tool `{tool_name}` is blocked because network access is disabled"),

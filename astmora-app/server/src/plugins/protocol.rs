@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use astmora_core::capability::{
+pub use astmora_plugin_spec::{
     DeclarativeMcpServerSpec, PluginActionSpec, PluginCommandContribution,
-    PluginComposerActionContribution, PluginContributes, PluginPermissions, PluginRuntimeSpec,
-    PluginSlashCommandContribution, PluginStatusBarContribution, PluginWorkbenchPanelContribution,
-    ALLOWED_PLUGIN_ACTION_TYPES, ALLOWED_PLUGIN_BRIDGE_SCOPES as ALLOWED_BRIDGE_SCOPES,
+    PluginComposerActionContribution, PluginContributes, PluginPermissions, PluginRuntimeLocation,
+    PluginRuntimeSpec, PluginSlashCommandContribution, PluginStatusBarContribution,
+    PluginWorkbenchPanelContribution, ALLOWED_PLUGIN_ACTION_TYPES,
+    ALLOWED_PLUGIN_BRIDGE_SCOPES as ALLOWED_BRIDGE_SCOPES,
 };
 
 pub const PLUGIN_PROTOCOL_SCHEMA_VERSION: u32 = 1;
@@ -634,6 +635,8 @@ pub struct PluginManifest {
     pub has_bundled_ui: bool,
     #[serde(default)]
     pub has_managed_runtime: bool,
+    #[serde(default)]
+    pub runtime_location: PluginRuntimeLocation,
     #[serde(default)]
     pub has_rpc: bool,
     #[serde(default)]

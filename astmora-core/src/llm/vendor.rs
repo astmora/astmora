@@ -171,20 +171,28 @@ impl Vendor {
         let effort = normalize_effort(req.reasoning_effort.as_deref());
 
         if let Some(temp) = req.temperature {
-            payload.insert("temperature".into(), json!(temp));
+            let omit_temp = self == Self::OpenAi && is_openai_fixed_temperature_model(upstream_model);
+            if !omit_temp {
+                payload.insert("temperature".into(), json!(temp));
+            }
         }
 
         match self {
             Self::MiniMax => {
                 // MiniMax splits thinking into `delta.reasoning_content` when `reasoning_split` is true.
-                payload.insert("reasoning_effort".into(), json!(effort.unwrap_or("low")));
+                // MiniMax does not accept "none"; clamp to "low".
+                let eff = match effort {
+                    Some("none") | None => "low",
+                    Some(other) => other,
+                };
+                payload.insert("reasoning_effort".into(), json!(eff));
                 payload.insert("reasoning_split".into(), json!(true));
                 if let Some(max_tokens) = req.max_output_tokens {
                     payload.insert("max_completion_tokens".into(), json!(max_tokens));
                 }
             }
             Self::Glm => {
-                // GLM-5.x defaults to max reasoning when omitted; only honors `max_tokens`.
+                // GLM-5.x defaults to max reasoning when omitted; honors "none" to disable thinking.
                 payload.insert("reasoning_effort".into(), json!(effort.unwrap_or("low")));
                 if let Some(max_tokens) = req.max_output_tokens {
                     payload.insert("max_tokens".into(), json!(max_tokens));
@@ -237,7 +245,10 @@ impl Vendor {
             payload.insert("max_output_tokens".into(), json!(max_tokens));
         }
         if let Some(temp) = req.temperature {
-            payload.insert("temperature".into(), json!(temp));
+            let omit_temp = self == Self::OpenAi && is_openai_fixed_temperature_model(upstream_model);
+            if !omit_temp {
+                payload.insert("temperature".into(), json!(temp));
+            }
         }
 
         let effort = normalize_effort(req.reasoning_effort.as_deref());
@@ -246,22 +257,28 @@ impl Vendor {
                 // Kimi highspeed rejects `reasoning.effort`; K3 / K2.8 accept low/medium/high/max.
                 let is_highspeed = upstream_model.to_ascii_lowercase().contains("highspeed");
                 if !is_highspeed {
-                    if let Some(effort) = effort {
+                    if let Some(effort) = effort.filter(|e| *e != "none") {
                         payload.insert("reasoning".into(), json!({ "effort": effort }));
                     }
                 }
             }
             Self::MiniMax => {
-                payload.insert(
-                    "reasoning".into(),
-                    json!({ "effort": effort.unwrap_or("low") }),
-                );
+                let eff = match effort {
+                    Some("none") | None => "low",
+                    Some(other) => other,
+                };
+                payload.insert("reasoning".into(), json!({ "effort": eff }));
             }
             Self::Glm => {
-                payload.insert(
-                    "reasoning".into(),
-                    json!({ "effort": effort.unwrap_or("low"), "summary": "auto" }),
-                );
+                let eff = effort.unwrap_or("low");
+                if eff == "none" {
+                    payload.insert("reasoning".into(), json!({ "effort": "none" }));
+                } else {
+                    payload.insert(
+                        "reasoning".into(),
+                        json!({ "effort": eff, "summary": "auto" }),
+                    );
+                }
             }
             Self::VolcArk | Self::OpenAi | Self::DeepSeek | Self::Anthropic => {
                 if let Some(effort) = effort {
@@ -324,6 +341,7 @@ impl Vendor {
 
 fn normalize_effort(raw: Option<&str>) -> Option<&'static str> {
     match raw?.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some("none"),
         "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
@@ -331,6 +349,15 @@ fn normalize_effort(raw: Option<&str>) -> Option<&'static str> {
         "max" => Some("max"),
         _ => None,
     }
+}
+
+fn is_openai_fixed_temperature_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-5")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("codex")
 }
 
 #[cfg(test)]
@@ -403,5 +430,18 @@ mod tests {
             payload["reasoning"],
             json!({ "effort": "low", "summary": "auto" })
         );
+    }
+
+    #[test]
+    fn glm_responses_payload_honors_reasoning_effort_none() {
+        let mut payload = Map::new();
+        let req = CompletionRequest {
+            model: "glm-5.3".into(),
+            reasoning_effort: Some("none".into()),
+            max_output_tokens: Some(1024),
+            ..Default::default()
+        };
+        Vendor::Glm.adapt_responses_payload(&mut payload, &req, "glm-5.3");
+        assert_eq!(payload["reasoning"], json!({ "effort": "none" }));
     }
 }

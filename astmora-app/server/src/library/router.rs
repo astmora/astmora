@@ -21,9 +21,8 @@ use astmora_core::{
         MemoryEmbedder, MemoryKind, MemoryScope, MemoryStore, MemoryTier, MemoryWriteOptions,
     },
     runtime::{
-        EpisodeIngestPayload, KnowledgeCapabilities, KnowledgeSearchRequest,
-        KnowledgeSectionRequest, KnowledgeTreeRequest, MemoryCapabilities, MemoryRecallRequest,
-        MemoryScopeContext, MemoryWriteRequest, PreTurnRecallRequest,
+        KnowledgeCapabilities, KnowledgeSearchRequest, KnowledgeSectionRequest,
+        KnowledgeTreeRequest, MemoryScopeContext, PreTurnRecallRequest,
     },
 };
 
@@ -31,6 +30,9 @@ use super::{
     agents::{MindAgentTeam, MindChatRequest},
     doc_vault,
     evals::run_eval_suite,
+    schema::{
+        EpisodeIngestPayload, MemoryCapabilities, MemoryRecallRequest, MemoryWriteRequest,
+    },
     experiences::{
         ExperienceFilter, ExperienceRecallQuery, ExperienceService, UpsertExperienceReq,
     },

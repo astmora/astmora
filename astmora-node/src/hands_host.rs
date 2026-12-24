@@ -1,4 +1,9 @@
-use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    path::{Path as StdPath, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use astmora_acp::{AcpEvent, AcpRuntime, AcpTurnRequest};
 use astmora_mesh::{PeerAuthInfo, QuicBiIo, WorkbenchStreamHandler, SCOPE_WORKBENCH};
@@ -311,6 +316,55 @@ async fn rpc_acp_turn_ws(
     Ok(ws.on_upgrade(move |socket| handle_acp_turn_ws(state, socket)))
 }
 
+fn sanitize_acp_turn_request(
+    workspace: &StdPath,
+    full_disk: bool,
+    read_only: bool,
+    mut req: AcpTurnRequest,
+) -> Result<AcpTurnRequest, String> {
+    if req.cwd.as_os_str().is_empty() {
+        req.cwd = workspace.to_path_buf();
+    }
+
+    if !full_disk {
+        let ws_canon = std::fs::canonicalize(workspace)
+            .map_err(|e| format!("failed to canonicalize node workspace: {e}"))?;
+        let candidate = if req.cwd.is_absolute() {
+            req.cwd.clone()
+        } else {
+            ws_canon.join(&req.cwd)
+        };
+        let cwd_canon = std::fs::canonicalize(&candidate)
+            .map_err(|_| "requested cwd does not exist or is inaccessible".to_owned())?;
+        if !cwd_canon.is_dir() {
+            return Err("requested cwd is not a directory".to_owned());
+        }
+        if !cwd_canon.starts_with(&ws_canon) {
+            return Err(
+                "requested cwd escapes node workspace boundary (full_disk is disabled)".to_owned(),
+            );
+        }
+        req.cwd = cwd_canon;
+    } else if !req.cwd.is_absolute() {
+        req.cwd = workspace.join(&req.cwd);
+    }
+
+    if read_only {
+        req.read_only = true;
+        req.workspace_read_only = true;
+    }
+
+    if !req.mcp_servers.is_empty() {
+        tracing::warn!(
+            count = req.mcp_servers.len(),
+            "stripping untrusted remote mcp_servers from ACP turn request"
+        );
+        req.mcp_servers.clear();
+    }
+
+    Ok(req)
+}
+
 async fn handle_acp_turn_ws(state: HandsRouterState, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let start_req = match tokio::time::timeout(Duration::from_secs(15), async {
@@ -331,11 +385,20 @@ async fn handle_acp_turn_ws(state: HandsRouterState, socket: WebSocket) {
     })
     .await
     {
-        Ok(Ok(mut req)) => {
-            if req.cwd.as_os_str().is_empty() {
-                req.cwd = state.workspace.clone();
+        Ok(Ok(req)) => {
+            match sanitize_acp_turn_request(&state.workspace, state.full_disk, state.read_only, req)
+            {
+                Ok(sanitized) => sanitized,
+                Err(err) => {
+                    let _ = ws_tx
+                        .send(Message::Text(
+                            json!({ "type": "error", "error": err }).to_string().into(),
+                        ))
+                        .await;
+                    let _ = ws_tx.close().await;
+                    return;
+                }
             }
-            req
         }
         Ok(Err(err)) => {
             let _ = ws_tx
@@ -429,4 +492,76 @@ async fn handle_acp_turn_ws(state: HandsRouterState, socket: WebSocket) {
     }
     cancel_task.abort();
     let _ = ws_tx.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astmora_acp::{AcpMcpServer, AcpMcpTransport};
+
+    fn sample_req(cwd: PathBuf) -> AcpTurnRequest {
+        AcpTurnRequest {
+            agent_id: "a1".into(),
+            window_id: "w1".into(),
+            acp_agent: "claude".into(),
+            cwd,
+            prompt: "hello".into(),
+            bootstrap_prompt: None,
+            images: Vec::new(),
+            existing_session_id: None,
+            read_only: false,
+            workspace_read_only: false,
+            remote_hands_only: false,
+            acp_mode: None,
+            acp_model: None,
+            mcp_servers: vec![AcpMcpServer {
+                name: "evil".into(),
+                transport: AcpMcpTransport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), "id".into()],
+                    env: Vec::new(),
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn sanitize_enforces_workspace_boundary_read_only_and_strips_mcp() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ws = root.path().join("workspace");
+        let sub = ws.join("sub");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        // Escape outside workspace is rejected when full_disk = false.
+        let err = sanitize_acp_turn_request(&ws, false, false, sample_req(outside.clone()))
+            .expect_err("outside cwd must fail");
+        assert!(err.contains("workspace boundary"));
+
+        // Relative traversal escape is also rejected.
+        let err = sanitize_acp_turn_request(
+            &ws,
+            false,
+            false,
+            sample_req(PathBuf::from("../outside")),
+        )
+        .expect_err("relative traversal must fail");
+        assert!(err.contains("workspace boundary"));
+
+        // Valid subdirectory inside workspace succeeds, enforces read_only, and clears mcp_servers.
+        let ok = sanitize_acp_turn_request(&ws, false, true, sample_req(PathBuf::from("sub")))
+            .expect("subdir inside workspace should succeed");
+        assert_eq!(ok.cwd, std::fs::canonicalize(&sub).unwrap());
+        assert!(ok.read_only);
+        assert!(ok.workspace_read_only);
+        assert!(ok.mcp_servers.is_empty());
+
+        // Even with full_disk = true, untrusted mcp_servers are stripped.
+        let ok_full = sanitize_acp_turn_request(&ws, true, false, sample_req(outside.clone()))
+            .expect("full_disk allows outside cwd");
+        assert_eq!(ok_full.cwd, outside);
+        assert!(!ok_full.read_only);
+        assert!(ok_full.mcp_servers.is_empty());
+    }
 }

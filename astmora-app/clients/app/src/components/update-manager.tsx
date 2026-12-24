@@ -15,7 +15,7 @@ import { apiUrl, isTauriDesktop } from '@/server-base'
 
 export const OPEN_UPDATE_DIALOG_EVENT = 'astmora:check-for-updates'
 export const UPDATE_AVAILABLE_EVENT = 'astmora:update-available'
-const DEFAULT_RELEASE_PAGE_URL = ''
+const DEFAULT_RELEASE_PAGE_URL = 'https://dl.astmora.ai/apps/astmora'
 
 export type DesktopAppVersion = {
   version_name: string

@@ -6,16 +6,17 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "1.0.20261204.6".to_string());
+        .unwrap_or_else(|| "1.0.20261224.20".to_string());
     let version_code = std::env::var("ASTMORA_DESKTOP_VERSION_CODE")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "2026120406".to_string());
+        .unwrap_or_else(|| "2026122420".to_string());
     let releases_url = std::env::var("ASTMORA_BUILD_RELEASES_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://dl.astmora.ai".to_string());
     println!("cargo:rustc-env=ASTMORA_DESKTOP_VERSION_NAME={version_name}");
     println!("cargo:rustc-env=ASTMORA_DESKTOP_VERSION_CODE={version_code}");
     println!("cargo:rustc-env=ASTMORA_BUILD_RELEASES_URL={releases_url}");
@@ -30,6 +31,8 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "desktop_pet_control",
+            "get_desktop_pet_state",
+            "set_desktop_pet_enabled",
             "desktop_panel_browser",
             "list_local_desktop_apps",
             "launch_local_app",
@@ -48,6 +51,12 @@ fn main() {
             "desktop_window_control",
             "open_remote_control_window",
             "resize_remote_control_window",
+            "open_live_session",
+            "toggle_live_hud",
+            "set_live_hud_height",
+            "trigger_live_voice",
+            "close_live_session",
+            "trigger_live_emergency_stop",
             "list_group_screen_displays",
             "start_group_screen_share",
             "stop_group_screen_share",

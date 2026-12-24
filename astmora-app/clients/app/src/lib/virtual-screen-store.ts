@@ -208,7 +208,7 @@ export function normalizeVirtualSession(raw: unknown): AndroidVirtualSession | n
   const displayId = typeof rawId === 'number' ? rawId : Number(rawId)
   if (!Number.isInteger(displayId) || displayId < 0) return null
   const pkg = String(obj.pkg ?? obj.packageName ?? obj.package ?? '').trim()
-  const label = String(obj.label ?? obj.appName ?? obj.name ?? (pkg || `虚拟屏 #${displayId}`)).trim()
+  const label = String(obj.label ?? obj.appName ?? obj.name ?? (pkg || `隔离屏 #${displayId}`)).trim()
   const muted = typeof obj.muted === 'boolean' ? obj.muted : Boolean(obj.audioMuted)
   return { displayId, pkg, label, muted }
 }
@@ -545,6 +545,7 @@ async function tryOpenNativeRemoteWindow(opts: {
   displayId?: number
   alwaysOnTop?: boolean
   focus?: boolean
+  compactPip?: boolean
 }): Promise<boolean> {
   if (!isTauriNativeWindowSupported() || !opts.assetId.trim()) return false
   const win = window as unknown as {
@@ -564,6 +565,7 @@ async function tryOpenNativeRemoteWindow(opts: {
       displayId: typeof opts.displayId === 'number' ? opts.displayId : null,
       alwaysOnTop: typeof opts.alwaysOnTop === 'boolean' ? opts.alwaysOnTop : null,
       focus: typeof opts.focus === 'boolean' ? opts.focus : null,
+      compactPip: typeof opts.compactPip === 'boolean' ? opts.compactPip : null,
     })
     return true
   } catch {
@@ -582,6 +584,8 @@ export function openVirtualScreenPip(opts?: {
   forceInlinePip?: boolean
   alwaysOnTop?: boolean
   focus?: boolean
+  compactPip?: boolean
+  interactive?: boolean
 }) {
   const targetAssetId = opts?.assetId ?? storeState.assetId
   if (!opts?.forceInlinePip && targetAssetId && isTauriNativeWindowSupported()) {
@@ -603,8 +607,12 @@ export function openVirtualScreenPip(opts?: {
       displayId: opts?.displayId,
       alwaysOnTop: opts?.alwaysOnTop,
       focus: opts?.focus,
+      compactPip: opts?.compactPip,
     }).then((opened) => {
       if (!opened) {
+        if (typeof opts?.interactive === 'boolean') {
+          updateVirtualScreenPrefs({ interactive: opts.interactive })
+        }
         openInlineVirtualScreenPip({
           assetId: targetAssetId,
           name: opts?.name,
@@ -617,6 +625,9 @@ export function openVirtualScreenPip(opts?: {
       }
     })
     return
+  }
+  if (typeof opts?.interactive === 'boolean') {
+    updateVirtualScreenPrefs({ interactive: opts.interactive })
   }
   if (!opts?.forceInlinePip && targetAssetId) {
     const openedWeb = tryOpenWebRemoteWindow({

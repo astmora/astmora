@@ -243,81 +243,105 @@ async fn main() {
         "-h" | "--help" | "help" => {
             usage();
         }
-        "kernel-bench" => match astmora_core::runtime::run_sealed_kernel_bench().await {
-            Ok(report) => {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                if !report.all_passed {
+        "kernel-bench" => {
+            #[cfg(feature = "evals")]
+            match astmora_core::runtime::run_sealed_kernel_bench().await {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if !report.all_passed {
+                        std::process::exit(1);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("kernel-bench error: {err}");
                     std::process::exit(1);
                 }
             }
-            Err(err) => {
-                eprintln!("kernel-bench error: {err}");
-                std::process::exit(1);
+            #[cfg(not(feature = "evals"))]
+            {
+                eprintln!("astmora-core was compiled without the `evals` feature.");
+                std::process::exit(2);
             }
-        },
+        }
         "harness-eval" => {
-            let code = handle_harness_eval_command(&args).await;
-            if code != 0 {
-                std::process::exit(code);
+            #[cfg(feature = "evals")]
+            {
+                let code = handle_harness_eval_command(&args).await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            #[cfg(not(feature = "evals"))]
+            {
+                eprintln!("astmora-core was compiled without the `evals` feature.");
+                std::process::exit(2);
             }
         }
         "memory-bench" => {
-            let mut cfg = astmora_core::runtime::MemoryBenchConfig::default();
-            let mut live_mode = false;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--live" => {
-                        live_mode = true;
-                        i += 1;
-                    }
-                    "--scale" if i + 1 < args.len() => {
-                        if let Ok(v) = args[i + 1].parse::<usize>() {
-                            cfg.scale_records = v.clamp(200, 50_000);
+            #[cfg(feature = "evals")]
+            {
+                let mut cfg = astmora_core::runtime::MemoryBenchConfig::default();
+                let mut live_mode = false;
+                let mut i = 1usize;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--live" => {
+                            live_mode = true;
+                            i += 1;
                         }
-                        i += 2;
-                    }
-                    "--queries" if i + 1 < args.len() => {
-                        if let Ok(v) = args[i + 1].parse::<usize>() {
-                            cfg.query_iterations = v.clamp(20, 2_000);
+                        "--scale" if i + 1 < args.len() => {
+                            if let Ok(v) = args[i + 1].parse::<usize>() {
+                                cfg.scale_records = v.clamp(200, 50_000);
+                            }
+                            i += 2;
                         }
-                        i += 2;
-                    }
-                    "--churn" if i + 1 < args.len() => {
-                        if let Ok(v) = args[i + 1].parse::<usize>() {
-                            cfg.session_churn = v.clamp(20, 5_000);
+                        "--queries" if i + 1 < args.len() => {
+                            if let Ok(v) = args[i + 1].parse::<usize>() {
+                                cfg.query_iterations = v.clamp(20, 2_000);
+                            }
+                            i += 2;
                         }
-                        i += 2;
+                        "--churn" if i + 1 < args.len() => {
+                            if let Ok(v) = args[i + 1].parse::<usize>() {
+                                cfg.session_churn = v.clamp(20, 5_000);
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
                     }
-                    _ => i += 1,
+                }
+                if live_mode {
+                    match astmora_core::runtime::run_live_memory_cognitive_bench().await {
+                        Ok(report) => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                            if !report.all_passed {
+                                std::process::exit(1);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("memory-bench --live error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    match astmora_core::runtime::run_memory_endurance_bench(cfg).await {
+                        Ok(report) => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                            if !report.all_passed {
+                                std::process::exit(1);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("memory-bench error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
-            if live_mode {
-                match astmora_core::runtime::run_live_memory_cognitive_bench().await {
-                    Ok(report) => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                        if !report.all_passed {
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("memory-bench --live error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                match astmora_core::runtime::run_memory_endurance_bench(cfg).await {
-                    Ok(report) => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                        if !report.all_passed {
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("memory-bench error: {err}");
-                        std::process::exit(1);
-                    }
-                }
+            #[cfg(not(feature = "evals"))]
+            {
+                eprintln!("astmora-core was compiled without the `evals` feature.");
+                std::process::exit(2);
             }
         }
         "kernel-diagnose" => {
@@ -442,7 +466,7 @@ async fn main() {
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (agent_id, model_override);
+                let _ = (agent_id, model_override, perm_override);
                 eprintln!("astmora-core was compiled without the `tui` feature.");
                 std::process::exit(2);
             }
@@ -1825,6 +1849,7 @@ fn handle_trace_command(args: &[String], boot: &CoreBootstrap) -> i32 {
     }
 }
 
+#[cfg(feature = "evals")]
 async fn handle_harness_eval_command(args: &[String]) -> i32 {
     use astmora_core::runtime::{
         run_harness_eval, EvalSuiteScope, HarnessEvalOptions, ToolSurfaceMode,

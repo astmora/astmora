@@ -21,6 +21,7 @@ import { ClientManager } from '@/components/client-manager'
 import { ComputeShareCard } from '@/components/compute-share-card'
 import { ConfigCenter } from '@/components/config-center'
 import { DeviceHostsHub } from '@/components/device-hosts-hub'
+import { DesktopPetCard } from '@/components/desktop-pet-card'
 import { DeviceManager } from '@/components/device-manager'
 import { LlmProviderManager } from '@/components/llm-provider-manager'
 import { ModelGroupsCard } from '@/components/model-groups-card'
@@ -53,13 +54,13 @@ const SETTINGS_TABS: Array<{
   {
     id: 'devices',
     label: SETTINGS_TAB_LABELS.devices,
-    desc: '多设备添加与切换接入、算力分享、在线终端与工作客户端',
+    desc: '多设备添加与切换接入、在线终端与工作客户端',
     icon: MonitorSmartphone,
   },
   {
     id: 'network',
     label: SETTINGS_TAB_LABELS.network,
-    desc: '出口节点、智能分流代理、子网跳板与端口转发',
+    desc: '虚拟网卡 (TUN)、出口节点、智能分流代理、子网跳板与端口转发',
     icon: Network,
   },
   {
@@ -77,7 +78,7 @@ const SETTINGS_TABS: Array<{
   {
     id: 'models',
     label: SETTINGS_TAB_LABELS.models,
-    desc: 'LLM API 渠道、模型路由与本地 ACP 引擎',
+    desc: 'LLM API 渠道、模型路由、本地 ACP 引擎与算力分享',
     icon: Cpu,
   },
   {
@@ -89,7 +90,7 @@ const SETTINGS_TABS: Array<{
   {
     id: 'general',
     label: SETTINGS_TAB_LABELS.general,
-    desc: '主题配色、软件更新与插件能力',
+    desc: '悬浮机器人、主题配色、软件更新与插件能力',
     icon: Sun,
   },
   {
@@ -264,7 +265,6 @@ export function Settings() {
               {activeTab === 'devices' && (
                 <div className="space-y-6">
                   <DeviceHostsHub />
-                  <ComputeShareCard />
                   <Separator />
                   <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
                     <section className="space-y-2.5" aria-label="在线终端与手脚客户端">
@@ -297,6 +297,7 @@ export function Settings() {
                 <div className="space-y-6">
                   <LlmProviderManager />
                   <ModelGroupsCard />
+                  <ComputeShareCard />
                 </div>
               )}
 
@@ -320,6 +321,7 @@ export function Settings() {
 
               {activeTab === 'general' && (
                 <div className="space-y-6">
+                  <DesktopPetCard />
                   <AppearanceSection />
                   <AppUpdateCard />
                   <SettingsGroup

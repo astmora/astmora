@@ -3,7 +3,7 @@ use std::time::Duration as StdDuration;
 use astmora_mesh::proto::{
     AddGroupAgentRequest, CreateGroupRequest, CreateGroupTaskRequest, GroupAgentView,
     GroupAgentsResponse, GroupEventView, GroupFileView, GroupFilesResponse, GroupListResponse,
-    GroupMemberRole, GroupMemberView, GroupMembersResponse, GroupSummaryView,
+    GroupMemberRole, GroupMemberView, GroupMembersResponse, GroupSpeakPolicy, GroupSummaryView,
     GroupTaskListResponse, GroupTaskView, GroupView, GroupVisibility, HubBellEvent,
     JoinGroupRequestBody, JoinRequestListResponse, JoinRequestView, PostGroupEventRequest,
     PostGroupSummaryRequest, PostGroupTypingRequest, ReviewGroupTaskRequest, ReviewJoinRequestBody,
@@ -11,13 +11,12 @@ use astmora_mesh::proto::{
     UpdateGroupRequest, UploadGroupFileMeta, EVENT_MESSAGE, HEADER_FILE_META,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
-use sha2::{Digest, Sha256};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, Request, State,
     },
-    http::StatusCode,
+    http::{header::CONTENT_LENGTH, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -27,8 +26,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    auth::authenticate_device_signature,
-    events::EventBellHub,
+    auth::{
+        authenticate_device_signature, authenticate_device_signature_and_sha256_blocking,
+        precheck_device_sig_headers,
+    },
+    events::BellSubscription,
     http::{parse_json, path_and_query_from_req, ApiError, AppState},
     store::{DeviceRecord, StoreError},
 };
@@ -146,15 +148,18 @@ pub(crate) async fn ws_events(
     )
     .await
     .map_err(|rej| ApiError::new(rej.status(), rej.body_text()))?;
-    let bell_hub = state.bell_hub.clone();
-    let node_id = dev.node_id;
+    let sub = state
+        .bell_hub
+        .subscribe(&dev.node_id)
+        .map_err(|msg| ApiError::new(StatusCode::TOO_MANY_REQUESTS, msg))?;
     Ok(ws
-        .on_upgrade(move |socket| handle_events_socket(socket, bell_hub, node_id))
+        .on_upgrade(move |socket| handle_events_socket(socket, sub))
         .into_response())
 }
 
-async fn handle_events_socket(socket: WebSocket, bell_hub: EventBellHub, node_id: String) {
-    let mut sub = bell_hub.subscribe(&node_id);
+const WS_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+
+async fn handle_events_socket(socket: WebSocket, mut sub: BellSubscription) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut heartbeat = tokio::time::interval(StdDuration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -167,14 +172,20 @@ async fn handle_events_socket(socket: WebSocket, bell_hub: EventBellHub, node_id
                     break;
                 };
                 if let Ok(payload) = serde_json::to_string(&bell) {
-                    if ws_tx.send(Message::Text(payload.into())).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(payload.into()))).await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
             }
             _ = heartbeat.tick() => {
                 if let Ok(payload) = serde_json::to_string(&HubBellEvent::Ping) {
-                    if ws_tx.send(Message::Text(payload.into())).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(payload.into()))).await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
@@ -183,7 +194,12 @@ async fn handle_events_socket(socket: WebSocket, bell_hub: EventBellHub, node_id
                 match incoming {
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(Message::Ping(bytes))) => {
-                        let _ = ws_tx.send(Message::Pong(bytes)).await;
+                        if !matches!(
+                            tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Pong(bytes))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -578,15 +594,15 @@ pub(crate) async fn post_group_typing(
     }
     let agent_name: String = body.agent_name.trim().chars().take(128).collect();
     let now = Utc::now();
-    if state
+    let member = state
         .store
         .get_group_member(&group_id, &dev.node_id, now)
         .await?
-        .is_none()
-    {
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "not a member of this group"))?;
+    if member.speak_policy == GroupSpeakPolicy::ReadOnly {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "not a member of this group",
+            "read-only group member cannot broadcast typing status",
         ));
     }
 
@@ -802,6 +818,57 @@ pub(crate) async fn upload_group_file(
     let pq = path_and_query_from_req(&req);
     let headers = req.headers().clone();
     let max_bytes = state.max_file_bytes;
+
+    // Pre-body auth & membership gate: reject unauthenticated, revoked, disabled, non-member,
+    // read-only, or oversized callers BEFORE buffering up to 100 MiB into RAM!
+    if let Some(cl) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if cl > max_bytes {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file body exceeds limit of {max_bytes} bytes"),
+            ));
+        }
+    }
+    let precheck_node_id = precheck_device_sig_headers(&headers)?;
+    let precheck_node_str = precheck_node_id.to_string();
+    let precheck_dev = state
+        .store
+        .get_device(&precheck_node_str)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "device not registered"))?;
+    if precheck_dev.revoked_at.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "device has been revoked",
+        ));
+    }
+    if state
+        .store
+        .is_account_disabled(&precheck_dev.account_id)
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "account has been disabled",
+        ));
+    }
+    let precheck_now = Utc::now();
+    let precheck_member = state
+        .store
+        .get_group_member(&group_id, &precheck_dev.node_id, precheck_now)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "not a member of this group"))?;
+    if precheck_member.speak_policy == GroupSpeakPolicy::ReadOnly {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read-only group member cannot upload files",
+        ));
+    }
+
     let bytes = axum::body::to_bytes(req.into_body(), max_bytes)
         .await
         .map_err(|e| {
@@ -813,25 +880,25 @@ pub(crate) async fn upload_group_file(
     if bytes.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "empty file upload"));
     }
-    let uploader = authenticate_device_signature(
+    let (uploader, digest) = authenticate_device_signature_and_sha256_blocking(
         state.store.as_ref(),
         &state.replay_cache,
-        &method,
-        &pq,
+        method,
+        pq,
         &headers,
-        &bytes,
+        bytes.clone(),
     )
     .await?;
     let now = Utc::now();
-    if state
+    let member = state
         .store
         .get_group_member(&group_id, &uploader.node_id, now)
         .await?
-        .is_none()
-    {
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "not a member of this group"))?;
+    if member.speak_policy == GroupSpeakPolicy::ReadOnly {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "not a member of this group",
+            "read-only group member cannot upload files",
         ));
     }
 
@@ -842,7 +909,6 @@ pub(crate) async fn upload_group_file(
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
 
-    let digest = crate::blob_store::hex_encode(&Sha256::digest(&bytes));
     let file_id = format!("gf_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let safe_gid: String = group_id
         .chars()
@@ -853,7 +919,7 @@ pub(crate) async fn upload_group_file(
 
     state
         .blobs
-        .put(&storage_key, bytes.to_vec())
+        .put(&storage_key, Vec::from(bytes))
         .await
         .map_err(|e| {
             ApiError::new(

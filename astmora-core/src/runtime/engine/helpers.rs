@@ -314,12 +314,7 @@ pub(super) fn resolve_max_output_tokens() -> u32 {
 
 pub(super) fn resolve_max_tool_rounds(kind: SessionKind, is_hub: bool) -> usize {
     match kind {
-        SessionKind::Review => std::env::var("ASTMORA_TRIAD_MAX_TOOL_ROUNDS")
-            .or_else(|_| std::env::var("ASTMORA_COACH_MAX_TOOL_ROUNDS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(6, 36))
-            .unwrap_or(24),
+        SessionKind::Review => 24,
         SessionKind::Fork | SessionKind::Background => {
             std::env::var("ASTMORA_FORK_MAX_TOOL_ROUNDS")
                 .or_else(|_| std::env::var("ASTMORA_MAX_TOOL_ROUNDS"))

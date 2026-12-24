@@ -127,6 +127,12 @@ fn is_benchmarking_v4(ip: Ipv4Addr) -> bool {
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
 }
 
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    // RFC 6598 Shared Address Space / CGNAT (100.64.0.0/10), also used by Tailscale & overlays.
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 fn is_usable_public_v4(ip: Ipv4Addr, overlay_filter: &OverlayFilter) -> bool {
     if ip.is_private()
         || ip.is_loopback()
@@ -136,12 +142,8 @@ fn is_usable_public_v4(ip: Ipv4Addr, overlay_filter: &OverlayFilter) -> bool {
         || ip.is_unspecified()
         || ip.is_multicast()
         || is_benchmarking_v4(ip)
+        || is_cgnat_v4(ip)
     {
-        return false;
-    }
-    // Exclude RFC 6598 CGNAT inner space (100.64.0.0/10)
-    let octets = ip.octets();
-    if octets[0] == 100 && (64..=127).contains(&octets[1]) {
         return false;
     }
     !overlay_filter.is_excluded_ip(IpAddr::V4(ip))
@@ -155,6 +157,7 @@ fn is_usable_local_bind_v4(ip: Ipv4Addr, overlay_filter: &OverlayFilter) -> bool
         || ip.is_documentation()
         || ip.is_multicast()
         || is_benchmarking_v4(ip)
+        || is_cgnat_v4(ip)
     {
         return false;
     }
@@ -242,6 +245,7 @@ pub async fn probe_external_v4(
     let mut grace_deadline: Option<Instant> = None;
     let mut responses: Vec<(SocketAddr, SocketAddrV4)> = Vec::new();
     let mut buf = [0u8; 512];
+    let mut consecutive_recv_errs: u32 = 0;
 
     while responses.len() < txids.len() {
         let now = Instant::now();
@@ -252,6 +256,7 @@ pub async fn probe_external_v4(
         let remain = active_deadline - now;
         match tokio::time::timeout(remain, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
+                consecutive_recv_errs = 0;
                 for (txid, srv) in &txids {
                     if responses.iter().any(|(seen_srv, _)| seen_srv == srv) {
                         continue;
@@ -268,55 +273,66 @@ pub async fn probe_external_v4(
                     }
                 }
             }
-            _ => break,
+            Ok(Err(err)) => {
+                // Transient socket/ICMP errors (e.g. WSAECONNRESET / ConnectionReset from one
+                // unreachable STUN server) must not abort collecting replies from healthy servers.
+                consecutive_recv_errs += 1;
+                trace!(%err, consecutive_recv_errs, "transient UDP recv error during STUN probe");
+                if consecutive_recv_errs >= 16 {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
         }
     }
 
     drop(sock);
 
-    let mut valid_mapped: Vec<SocketAddrV4> = responses
+    let valid_mapped: Vec<SocketAddrV4> = responses
         .into_iter()
         .map(|(_, m)| m)
         .filter(|m| is_usable_public_v4(*m.ip(), overlay_filter))
         .collect();
-    if valid_mapped.is_empty() {
+    let external_addrs = select_consistent_stun_addrs(&valid_mapped, local_port);
+    if external_addrs.is_empty() {
+        if !valid_mapped.is_empty() {
+            debug!(local_port, ?valid_mapped, "STUN detected symmetric port-varying NAT; skipping static external_addr");
+        }
         return None;
     }
 
-    let mut selected: BTreeSet<SocketAddr> = BTreeSet::new();
-
-    // 1. Prefer port-preserving mappings (`mapped.port() == local_port`), collecting ALL distinct
-    //    egress IPs (handles multi-IP CGNAT pools such as `.49` + `.50`).
-    for m in &valid_mapped {
-        if m.port() == local_port {
-            selected.insert(SocketAddr::V4(*m));
-        }
-    }
-
-    // 2. If not port-preserving, check for consistent Cone NAT mapping (`mapped.port()` identical
-    //    across >= 2 distinct STUN servers).
-    if selected.is_empty() && valid_mapped.len() >= 2 {
-        valid_mapped.sort_by_key(|m| m.port());
-        let first_port = valid_mapped[0].port();
-        if valid_mapped.iter().all(|m| m.port() == first_port) {
-            for m in &valid_mapped {
-                selected.insert(SocketAddr::V4(*m));
-            }
-        }
-    }
-
-    if selected.is_empty() {
-        debug!(local_port, ?valid_mapped, "STUN detected symmetric port-varying NAT; skipping static external_addr");
-        return None;
-    }
-
-    let external_addrs: Vec<SocketAddr> = selected.into_iter().collect();
     debug!(%bind_ip, local_port, ?external_addrs, "domestic STUN discovered external IPv4 addresses");
     Some(StunProbeResult {
         bind_ip,
         local_port,
         external_addrs,
     })
+}
+
+/// Selects consistent reflexive external addresses from STUN responses.
+///
+/// - When 2+ STUN servers answered, ALL responses MUST agree on the exact same external port
+///   (proving endpoint-independent Cone NAT mapping, even across multi-IP CGNAT pools). If one
+///   server happened to echo `local_port` while another observed a different port, the NAT is
+///   symmetric and no static external address may be advertised.
+/// - When only 1 STUN server answered, accept it only if the port was preserved (`== local_port`).
+fn select_consistent_stun_addrs(valid_mapped: &[SocketAddrV4], local_port: u16) -> Vec<SocketAddr> {
+    if valid_mapped.is_empty() {
+        return Vec::new();
+    }
+    let mut selected: BTreeSet<SocketAddr> = BTreeSet::new();
+    if valid_mapped.len() >= 2 {
+        let first_port = valid_mapped[0].port();
+        if valid_mapped.iter().all(|m| m.port() == first_port) {
+            for m in valid_mapped {
+                selected.insert(SocketAddr::V4(*m));
+            }
+        }
+    } else if valid_mapped[0].port() == local_port {
+        selected.insert(SocketAddr::V4(valid_mapped[0]));
+    }
+    selected.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -406,9 +422,55 @@ mod tests {
             &filter
         ));
         assert!(!is_usable_local_bind_v4(
+            Ipv4Addr::new(100, 64, 1, 2),
+            &filter
+        ));
+        assert!(!is_usable_local_bind_v4(
+            Ipv4Addr::new(100, 127, 255, 254),
+            &filter
+        ));
+        assert!(!is_usable_local_bind_v4(
             Ipv4Addr::new(127, 0, 0, 1),
             &filter
         ));
         assert!(!is_usable_local_bind_v4(Ipv4Addr::UNSPECIFIED, &filter));
+    }
+
+    #[test]
+    fn stun_port_consistency_rejects_symmetric_nat_even_when_one_matches_local_port() {
+        let local_port = 41234;
+        // Symmetric NAT: server 1 saw local_port, server 2 saw a different port -> MUST reject!
+        let symmetric = vec![
+            SocketAddrV4::new(Ipv4Addr::new(183, 23, 96, 181), local_port),
+            SocketAddrV4::new(Ipv4Addr::new(183, 23, 96, 181), local_port + 1),
+        ];
+        assert!(
+            select_consistent_stun_addrs(&symmetric, local_port).is_empty(),
+            "mixed mapped ports prove symmetric NAT even if one equals local_port"
+        );
+
+        // Multi-IP CGNAT with consistent port -> accept all distinct egress IPs.
+        let consistent_cgnat = vec![
+            SocketAddrV4::new(Ipv4Addr::new(116, 30, 193, 49), local_port),
+            SocketAddrV4::new(Ipv4Addr::new(116, 30, 193, 50), local_port),
+        ];
+        assert_eq!(
+            select_consistent_stun_addrs(&consistent_cgnat, local_port).len(),
+            2
+        );
+
+        // Port-translating Cone NAT with 2 consistent replies -> accept.
+        let cone_translated = vec![
+            SocketAddrV4::new(Ipv4Addr::new(183, 23, 96, 181), 55000),
+            SocketAddrV4::new(Ipv4Addr::new(183, 23, 96, 181), 55000),
+        ];
+        assert_eq!(
+            select_consistent_stun_addrs(&cone_translated, local_port),
+            vec!["183.23.96.181:55000".parse::<SocketAddr>().unwrap()]
+        );
+
+        // Single non-port-preserving reply cannot prove Cone NAT -> reject.
+        let single_translated = vec![SocketAddrV4::new(Ipv4Addr::new(183, 23, 96, 181), 55000)];
+        assert!(select_consistent_stun_addrs(&single_translated, local_port).is_empty());
     }
 }

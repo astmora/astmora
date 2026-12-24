@@ -28,6 +28,9 @@ struct Args {
     public_hub_url: Option<Url>,
     #[arg(long, env = "ASTMORA_HUB_PUBLIC_RELAY_URL")]
     public_relay_url: Option<Url>,
+    /// Base wildcard domain for public Ingress routes (default `astmora.ai`, e.g. `*.astmora.ai`)
+    #[arg(long, env = "ASTMORA_HUB_PUBLIC_DOMAIN", default_value = "astmora.ai")]
+    public_domain_base: String,
     #[arg(long, env = "ASTMORA_HUB_DB", default_value = "astmora-hub.db")]
     db_path: PathBuf,
     #[arg(long, env = "ASTMORA_HUB_ALLOW_REGISTER", default_value_t = true)]
@@ -82,6 +85,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    if !args.public_domain_base.trim().is_empty() {
+        // Propagate CLI flag to `HubServer` without changing `HubConfig`'s public struct layout.
+        std::env::set_var("ASTMORA_HUB_PUBLIC_DOMAIN", args.public_domain_base.trim());
+    }
     let local_dir = args
         .blob_dir
         .clone()

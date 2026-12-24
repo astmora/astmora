@@ -518,6 +518,14 @@ internal class RemoteScreenStreamClient(
             try {
                 val obj = OrgJsonObject(text)
                 when (obj.optString("type", "")) {
+                    "projection_required" -> {
+                        val msg = obj.optString("message", "请在被控手机上点击「立即开始」授权 60fps 流畅投屏…")
+                        onStatus(RemoteStreamStatus.WaitingApproval, msg)
+                    }
+                    "projection_ready" -> {
+                        val msg = obj.optString("message", "已获得手机投屏授权，正在建立 60fps H.264 画面…")
+                        onStatus(RemoteStreamStatus.Connecting, msg)
+                    }
                     "approval_pending" -> {
                         val msg = obj.optString("message", "已向对方发送跨组远程控制请求，等待对方点击确认授权…")
                         onStatus(RemoteStreamStatus.WaitingApproval, msg)
@@ -566,7 +574,7 @@ internal class RemoteScreenStreamClient(
                                 val did = s.optInt("displayId", s.optInt("display_id", 0))
                                 if (did <= 0) continue
                                 val pkg = s.optString("pkg", "")
-                                val label = s.optString("label", pkg).ifBlank { "虚拟屏 #$did" }
+                                val label = s.optString("label", pkg).ifBlank { "隔离屏 #$did" }
                                 sessions.add(
                                     RemoteVirtualSession(
                                         displayId = did,
@@ -626,8 +634,8 @@ internal class RemoteScreenStreamClient(
             val h = d.optInt("height", 0)
             val shortName = name.removePrefix("\\\\.\\")
             val label = when {
-                isVirtual -> "虚拟屏"
-                primary -> "主屏 ($shortName)"
+                isVirtual -> "隔离屏"
+                primary -> "主屏幕 ($shortName)"
                 else -> shortName
             }
             out.add(ControlDisplayOption(name = name, label = label, width = w, height = h, primary = primary))

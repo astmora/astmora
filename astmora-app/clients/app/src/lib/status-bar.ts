@@ -276,7 +276,7 @@ export function summarizeStatusBarMesh(
     return {
       online: false,
       label: 'Mesh 未连接',
-      title: '点击进入设备管理配置组网与算力分享',
+      title: '尚未连接 Mesh 组网',
       tone: 'default',
     }
   }
@@ -295,7 +295,7 @@ export function summarizeStatusBarMesh(
   return {
     online: ready,
     label: parts.join(' · ') || 'Mesh',
-    title: detailParts.length > 0 ? `${detailParts.join(' · ')}（点击管理）` : '点击管理组网与算力分享',
+    title: detailParts.length > 0 ? detailParts.join(' · ') : 'Mesh 组网在线',
     tone: peers.length > 0 || sharedOut > 0 ? 'ok' : 'default',
   }
 }

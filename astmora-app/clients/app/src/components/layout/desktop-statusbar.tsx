@@ -355,13 +355,13 @@ export function DesktopStatusBar() {
   const computeShareQuery = useQuery({
     queryKey: ['statusbar-compute-share'],
     queryFn: () => getComputeShare().catch(() => null),
-    enabled: visible,
+    enabled: visible && meshQuery.isFetched,
     refetchInterval: 30_000,
     staleTime: 20_000,
     retry: false,
   })
   const runtimeQuery = useQuery({
-    queryKey: ['statusbar-runtime'],
+    queryKey: ['runtime-overview'],
     queryFn: () => fetchRuntimeOverview().catch(() => null),
     enabled: visible,
     refetchInterval: 8_000,
@@ -718,6 +718,16 @@ export function DesktopStatusBar() {
                     type="button"
                     onClick={() => {
                       setDevicesOpen(false)
+                      void navigate({ to: '/settings', search: { tab: 'models' } })
+                    }}
+                    className="text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    算力分享
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDevicesOpen(false)
                       void navigate({ to: '/settings', search: { tab: 'devices' } })
                     }}
                     className="text-[11px] text-muted-foreground transition-colors hover:text-foreground"
@@ -880,7 +890,7 @@ export function DesktopStatusBar() {
             <span className="hidden h-3 w-px shrink-0 bg-border/80 lg:inline-block" aria-hidden />
             <button
               type="button"
-              title={`默认模型：${runtimeSummary.defaultModel}（点击管理模型与渠道）`}
+              title={`默认模型：${runtimeSummary.defaultModel}（点击管理模型、渠道与算力分享）`}
               onClick={() => {
                 void navigate({ to: '/settings', search: { tab: 'models' } })
               }}
@@ -1014,7 +1024,7 @@ export function DesktopStatusBar() {
         {showDockedPip ? (
           <div
             className="inline-flex h-5 items-center gap-1 rounded border border-border/80 bg-background/80 pl-1.5 pr-0.5 text-[11px] leading-none text-foreground"
-            aria-label="底栏停靠的虚拟屏"
+            aria-label="底栏停靠的隔离屏"
           >
             <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
             {virtualScreen.displayId > 0 ? (
@@ -1022,13 +1032,13 @@ export function DesktopStatusBar() {
             ) : (
               <Laptop size={11} className="shrink-0 text-muted-foreground" />
             )}
-            <span className="max-w-[90px] truncate">虚拟屏</span>
+            <span className="max-w-[90px] truncate">隔离屏</span>
             <span className="rounded bg-muted px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground">
               {pipTargetLabel}
             </span>
             <button
               type="button"
-              title="展开虚拟屏小窗"
+              title="展开隔离屏小窗"
               onClick={() => setVirtualScreenPipMinimized(false)}
               className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
             >
@@ -1044,7 +1054,7 @@ export function DesktopStatusBar() {
             </button>
             <button
               type="button"
-              title="关闭虚拟屏小窗"
+              title="关闭隔离屏小窗"
               onClick={() => closeVirtualScreenPip()}
               className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
             >

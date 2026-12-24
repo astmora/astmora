@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    domain::{AgentConfig, SessionKind},
+    domain::{AgentConfig, HotSession, SessionKind},
     llm::{AcpAgentInfo, AcpError, AcpEvent, AcpTurnOutcome, AcpTurnRequest, ToolDefinition},
 };
 use tokio::sync::{mpsc, watch};
@@ -90,6 +90,23 @@ impl std::ops::BitOr for HubToolScope {
     }
 }
 
+/// Declarative progressive-loading policy for an external tool owned by a [`ToolProvider`].
+///
+/// Replaces hardcoded upper-layer tool names inside `astmora-core`'s context assembler: each host
+/// provider declares whether a tool is mounted immediately at Round 0 or deferred under an
+/// activation group (`activate_tools`) while preserving KV-cache prefix invariance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolActivationPolicy {
+    /// Mounted immediately at Round 0 whenever returned by `tools_for_session_with_id`.
+    Resident,
+    /// Deferred on lean surfaces until the named group (e.g. `"browser"`, `"device"`, `"memory"`,
+    /// `"orchestration"`, `"group"`) is baseline-active or explicitly activated via `activate_tools`.
+    DeferredGroup {
+        group: &'static str,
+        network_gated: bool,
+    },
+}
+
 /// Extension socket for host applications to register native domain tools
 /// (e.g. Android device autopilot, WeChat channel tools, `ask_choice` interactive cards)
 /// directly into `astmora-core` without modifying kernel source code.
@@ -119,6 +136,32 @@ pub trait ToolProvider: Send + Sync {
     /// (or to defer to the kernel's default surface rules).
     fn hub_tool_scope(&self, _name: &str) -> Option<HubToolScope> {
         None
+    }
+
+    /// Optional progressive-activation policy for a tool owned by this provider.
+    ///
+    /// Return `Some(policy)` for tools owned by this provider so `astmora-core` can defer and
+    /// tail-append them under `activate_tools` without hardcoding host tool names.
+    /// Return `None` for tools not owned by this provider (unresolved tools default to `Resident`).
+    fn tool_activation_policy(
+        &self,
+        _name: &str,
+        _agent: &AgentConfig,
+        _session: &HotSession,
+    ) -> Option<ToolActivationPolicy> {
+        None
+    }
+
+    /// Return `true` when executing `name` requires outbound network access and must therefore be
+    /// blocked when `SecurityPolicy::disable_network` is active.
+    fn requires_network(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Extract vault credential IDs referenced by a call to `name` so the kernel enforces
+    /// per-credential `require_approval` policies uniformly for host-provided tools too.
+    fn referenced_credential_ids(&self, _name: &str, _arguments: &Value) -> Vec<String> {
+        Vec::new()
     }
 
     /// Concurrency & speculative pre-execution safety class for a custom tool.
@@ -169,6 +212,27 @@ pub enum ToolHookDecision {
     Deny(String),
 }
 
+/// Optional session-level execution plane override declared by a host [`RuntimeHook`]
+/// (e.g. zero-tool background text jobs or confined gatekeeper review windows) without
+/// hardcoding upper-layer session ID prefixes inside `astmora-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionPlaneOverride {
+    /// Expose zero tools (e.g. pure text-generation background jobs).
+    ZeroTools,
+    /// Confine the background session to the `HubToolScope::GATEKEEPER` plane.
+    Gatekeeper,
+    /// Confine the background session to the `HubToolScope::OPS_BRAIN` plane.
+    OpsBrain,
+}
+
+/// Host-supplied living constitution section injected into both API system prompts and
+/// ACP live guide sync bundles without hardcoding product markdown paths inside `astmora-core`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionConstitution {
+    pub heading: String,
+    pub content: String,
+}
+
 /// Extension socket for host applications to intercept runtime lifecycle & tool execution
 /// (approval gates, OS sandbox checks, audit logging, custom prompt overlays, post-processing).
 #[async_trait]
@@ -190,6 +254,27 @@ pub trait RuntimeHook: Send + Sync {
         _session_id: &str,
     ) -> Option<String> {
         self.extra_system_prompt(agent, kind)
+    }
+
+    /// Optional session-level execution plane override for host-managed background sessions.
+    fn session_plane_override(
+        &self,
+        _agent: &AgentConfig,
+        _session: &HotSession,
+    ) -> Option<SessionPlaneOverride> {
+        None
+    }
+
+    /// Optional living constitution section (heading + markdown body) hot-loaded for a session
+    /// across both API prompts and ACP live sync bundles.
+    fn session_constitution(
+        &self,
+        _agent: &AgentConfig,
+        _session_id: &str,
+        _kind: SessionKind,
+        _workspace_root: &Path,
+    ) -> Option<SessionConstitution> {
+        None
     }
 
     /// Intercept right before any built-in or external tool runs.
@@ -269,26 +354,8 @@ pub trait RemoteAcpExecutor: Send + Sync {
 }
 
 // ============================================================================
-// Pluggable Memory & Knowledge Base SPI (MemoryProvider / KnowledgeProvider)
+// Pluggable Knowledge Base SPI (`KnowledgeProvider`)
 // ============================================================================
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MemoryCapabilities {
-    #[serde(default)]
-    pub supports_vector: bool,
-    #[serde(default)]
-    pub supports_graph: bool,
-    #[serde(default)]
-    pub supports_temporal: bool,
-    #[serde(default)]
-    pub supports_deep_recall: bool,
-    #[serde(default)]
-    pub supports_kb_loop: bool,
-    #[serde(default)]
-    pub supports_manage: bool,
-    #[serde(default)]
-    pub supports_export: bool,
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KnowledgeCapabilities {
@@ -304,7 +371,7 @@ pub struct KnowledgeCapabilities {
     pub supports_memory_loop: bool,
 }
 
-/// Scope envelope describing the active agent, workspace, and session for Memory / KB routing.
+/// Scope envelope describing the active agent, workspace, and session for Knowledge Base routing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MemoryScopeContext {
     pub agent_id: String,
@@ -338,144 +405,6 @@ fn default_pre_turn_memory_limit() -> usize {
 
 fn default_pre_turn_kb_limit() -> usize {
     2
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RecalledMemoryItem {
-    pub id: String,
-    pub kind: String,
-    pub scope: String,
-    #[serde(default)]
-    pub origin: String,
-    #[serde(default)]
-    pub confidence: f32,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub l0_summary: String,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_quote: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_to: Option<String>,
-    #[serde(default)]
-    pub score: f32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MemoryRecallRequest {
-    pub scope: MemoryScopeContext,
-    pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_scope: Option<String>,
-    #[serde(default)]
-    pub include_historical: bool,
-    #[serde(default = "default_recall_limit")]
-    pub limit: usize,
-}
-
-fn default_recall_limit() -> usize {
-    8
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MemoryWriteRequest {
-    pub scope: MemoryScopeContext,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_scope: Option<String>,
-    #[serde(default = "default_memory_kind")]
-    pub kind: String,
-    pub content: String,
-    #[serde(default = "default_memory_origin")]
-    pub origin: String,
-    #[serde(default = "default_memory_tier")]
-    pub tier: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_quote: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<bool>,
-}
-
-fn default_memory_kind() -> String {
-    "semantic".to_owned()
-}
-
-fn default_memory_origin() -> String {
-    "user_explicit".to_owned()
-}
-
-fn default_memory_tier() -> String {
-    "hot".to_owned()
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MemoryWriteResult {
-    /// Reconciliation verdict: `ADD` | `MERGE` | `SUPERSEDE` | `NOOP`.
-    pub action: String,
-    pub item_id: String,
-    pub scope: String,
-    pub kind: String,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superseded_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EpisodeToolObservation {
-    pub tool_name: String,
-    pub ok: bool,
-    pub summary: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EpisodeIngestPayload {
-    pub agent_id: String,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<String>,
-    #[serde(default)]
-    pub owned_projects: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    pub user_text: String,
-    pub assistant_text: String,
-    #[serde(default)]
-    pub tool_observations: Vec<EpisodeToolObservation>,
-}
-
-/// Pluggable persistent memory engine SPI (implemented by `astmora-mind` or any 3rd-party adapter).
-#[async_trait]
-pub trait MemoryProvider: Send + Sync {
-    fn id(&self) -> &str;
-
-    fn capabilities(&self) -> MemoryCapabilities {
-        MemoryCapabilities::default()
-    }
-
-    /// Compact pinned core memory block injected into System Prompt prefix (stable across turns).
-    async fn core_block(&self, scope: &MemoryScopeContext) -> Result<String, String>;
-
-    /// Fast (<200ms) per-turn recall appended to the current user turn tail (preserves KV cache).
-    async fn pre_turn_recall(
-        &self,
-        req: &PreTurnRecallRequest,
-    ) -> Result<Vec<RecalledMemoryItem>, String>;
-
-    /// Explicit tool-driven memory recall (`memory_recall`).
-    async fn recall(&self, req: &MemoryRecallRequest) -> Result<Vec<RecalledMemoryItem>, String>;
-
-    /// Optional multi-hop retrospective recall synthesized by memory agents (`memory_deep_recall`).
-    async fn deep_recall(&self, _req: &MemoryRecallRequest) -> Result<String, String> {
-        Err("deep_recall is not supported by the active memory provider".to_owned())
-    }
-
-    /// Explicit fast-path write (`memory_write`), reconciled via ADD/MERGE/SUPERSEDE/NOOP.
-    async fn write(&self, req: &MemoryWriteRequest) -> Result<MemoryWriteResult, String>;
-
-    /// Fire-and-forget post-turn episode ingestion for background extraction & consolidation.
-    async fn ingest_episode(&self, episode: EpisodeIngestPayload) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -619,7 +548,6 @@ struct ExtensionRegistryInner {
     hooks: Vec<Arc<dyn RuntimeHook>>,
     remote_workspace: Option<Arc<dyn RemoteWorkspaceExecutor>>,
     remote_acp: Option<Arc<dyn RemoteAcpExecutor>>,
-    memory_provider: Option<Arc<dyn MemoryProvider>>,
     knowledge_provider: Option<Arc<dyn KnowledgeProvider>>,
 }
 
@@ -691,16 +619,6 @@ impl ExtensionRegistry {
         guard.remote_acp.clone()
     }
 
-    pub fn set_memory_provider(&self, provider: Option<Arc<dyn MemoryProvider>>) {
-        let mut guard = self.inner.write().expect("extension registry poisoned");
-        guard.memory_provider = provider;
-    }
-
-    pub fn memory_provider(&self) -> Option<Arc<dyn MemoryProvider>> {
-        let guard = self.inner.read().expect("extension registry poisoned");
-        guard.memory_provider.clone()
-    }
-
     pub fn set_knowledge_provider(&self, provider: Option<Arc<dyn KnowledgeProvider>>) {
         let mut guard = self.inner.write().expect("extension registry poisoned");
         guard.knowledge_provider = provider;
@@ -767,6 +685,40 @@ impl ExtensionRegistry {
         None
     }
 
+    pub fn resolve_tool_activation_policy(
+        &self,
+        name: &str,
+        agent: &AgentConfig,
+        session: &HotSession,
+    ) -> ToolActivationPolicy {
+        let providers = self.snapshot_providers();
+        for provider in providers {
+            if let Some(policy) = provider.tool_activation_policy(name, agent, session) {
+                return policy;
+            }
+        }
+        ToolActivationPolicy::Resident
+    }
+
+    pub fn tool_requires_network(&self, name: &str) -> bool {
+        let providers = self.snapshot_providers();
+        providers.iter().any(|p| p.requires_network(name))
+    }
+
+    pub fn collect_referenced_credential_ids(&self, name: &str, arguments: &Value) -> Vec<String> {
+        let providers = self.snapshot_providers();
+        let mut ids = Vec::new();
+        for provider in providers {
+            for id in provider.referenced_credential_ids(name, arguments) {
+                let clean = id.trim();
+                if !clean.is_empty() && !ids.iter().any(|x| x == clean) {
+                    ids.push(clean.to_owned());
+                }
+            }
+        }
+        ids
+    }
+
     pub fn classify_external_tool_safety(
         &self,
         name: &str,
@@ -806,6 +758,40 @@ impl ExtensionRegistry {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    pub fn resolve_session_plane_override(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+    ) -> Option<SessionPlaneOverride> {
+        let hooks = self.snapshot_hooks();
+        for hook in hooks {
+            if let Some(plane) = hook.session_plane_override(agent, session) {
+                return Some(plane);
+            }
+        }
+        None
+    }
+
+    pub fn resolve_session_constitution(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        kind: SessionKind,
+        workspace_root: &Path,
+    ) -> Option<SessionConstitution> {
+        let hooks = self.snapshot_hooks();
+        for hook in hooks {
+            if let Some(constitution) =
+                hook.session_constitution(agent, session_id, kind, workspace_root)
+            {
+                if !constitution.content.trim().is_empty() {
+                    return Some(constitution);
+                }
+            }
+        }
+        None
     }
 
     pub async fn run_before_tool_hooks(

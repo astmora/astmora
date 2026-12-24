@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod client;
 pub mod error;
+pub mod oauth;
 pub mod protocol;
 pub mod store;
 pub mod transport;
@@ -16,11 +17,17 @@ pub use acp::{
     AcpPromptBlock, AcpRuntime, AcpTransport, AcpTurnOutcome, AcpTurnRequest, AcpUsage,
 };
 pub use client::{
-    ApiLlmClient, EventSink, LlmClient, ProviderScanReport, ProviderTestReport,
     find_group_of_model, is_failover_eligible_error, route_supports_request,
+    sanitize_openai_oauth_responses_payload, ApiLlmClient, EventSink, LlmClient,
+    ProviderScanReport, ProviderTestReport,
 };
 pub use error::{
     is_network_connect_text, is_quota_billing_text, is_router_error_text, AcpError, LlmError,
+};
+pub use oauth::{
+    OAuthFlowSnapshot, OAuthFlowStatus, OpenAiOAuthEndpoints, OpenAiOAuthManager,
+    ProviderOAuthRecord, PublicOAuthSummary, StartOpenAiOAuthRequest, StartOpenAiOAuthResult,
+    OPENAI_API_RESOURCE, OPENAI_DIRECT_USAGE_SCOPE, OPENAI_OAUTH_VENDOR,
 };
 pub use protocol::{build_upstream_payload, SseDecoder};
 pub use store::{LlmFileConfig, LlmLogPruneReport, LlmStore};
@@ -37,6 +44,8 @@ pub struct LlmCatalogSnapshot {
     pub default_model: String,
     pub api_models: Vec<ModelConfig>,
     pub acp_agents: Vec<AcpAgentInfo>,
+    #[serde(default)]
+    pub scanning: bool,
 }
 
 /// Unified model & external-agent execution hub owning both native API routing (`ApiLlmClient`)
@@ -67,10 +76,13 @@ impl LlmHub {
     }
 
     pub async fn catalog_snapshot(&self, force_refresh: bool) -> LlmCatalogSnapshot {
+        let api_models = self.api.catalog_models_nonblocking(force_refresh).await;
+        let scanning = !force_refresh && self.api.is_upstream_scan_in_flight();
         LlmCatalogSnapshot {
             default_model: self.api.default_model(),
-            api_models: self.api.catalog_models(force_refresh).await,
+            api_models,
             acp_agents: self.acp.list_agents(),
+            scanning,
         }
     }
 

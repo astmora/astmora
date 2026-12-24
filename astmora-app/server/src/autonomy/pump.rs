@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -33,6 +33,10 @@ use super::{
     evolution::{self, EvolutionRunRecord},
     fitness::{FitnessDailySnapshot, GeneStore},
     jobs::{JobFilter, JobLane, JobRecord, JobStatus, JobStore},
+    proposals::{
+        resolve_proposal_target_agent_with_hint, EvolutionProposalRecord, ProposalStore,
+        SubmitProposalInput,
+    },
     schema::hmac_sha256_hex,
     sensor::{
         collect_sensor_snapshot, count_git_dirty_files, AutonomySensorSnapshot, EnergyState,
@@ -44,7 +48,21 @@ const MAX_CONCURRENT_JOBS: usize = 4;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 420;
 const SLOW_TICK_INTERVAL: Duration = Duration::from_secs(15);
 const SYSTEMIC_FEEDBACK_SCAN_INTERVAL: Duration = Duration::from_secs(600);
+const STARTUP_EVOLUTION_GRACE: Duration = Duration::from_secs(45);
+const SPECIALIST_REFLECT_GLOBAL_SPACING: Duration = Duration::from_secs(120);
 const MAX_OPS_HEAL_ATTEMPTS_PER_JOB: u32 = 2;
+const COMPANION_FAIL_BACKOFF_BASE_SECS: u64 = 300;
+const COMPANION_FAIL_BACKOFF_MAX_SECS: u64 = 3600;
+
+fn companion_failure_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let exp = consecutive_failures.saturating_sub(1).min(4);
+    COMPANION_FAIL_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << exp)
+        .min(COMPANION_FAIL_BACKOFF_MAX_SECS)
+}
 
 pub type DirectiveDispatcher = Arc<
     dyn Fn(
@@ -59,6 +77,8 @@ pub type RouterQuotaProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type FeedbackEscalator =
     Arc<dyn Fn(crate::hub_control::SubmitFeedbackInput) + Send + Sync>;
 
+pub type ProposalNotifier = Arc<dyn Fn(&EvolutionProposalRecord) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AutonomyKernel {
     inner: Arc<AutonomyInner>,
@@ -68,6 +88,7 @@ struct AutonomyInner {
     db: SharedSqlite,
     jobs: JobStore,
     fitness: GeneStore,
+    proposals: ProposalStore,
     runtime: Runtime,
     experiences: ExperienceService,
     bus: AttentionBus,
@@ -85,6 +106,10 @@ struct AutonomyInner {
     /// Default-off mirror of `HubAutonomyPolicy::auto_promote_long_term`. Pump 4c only
     /// wakes `brain-ops` to promote `long_term` jobs when this is explicitly `true`.
     auto_promote_long_term: AtomicBool,
+    /// Mirror of `HubAutonomyPolicy::proactive_patrol_*` governing idle back-brain evolution patrols.
+    proactive_patrol_enabled: AtomicBool,
+    proactive_patrol_idle_mins: AtomicU64,
+    proactive_patrol_daily_cap: AtomicU32,
     busy_agents: Mutex<HashSet<String>>,
     busy_keys: Mutex<HashSet<String>>,
     last_ops_wake: Mutex<Option<Instant>>,
@@ -92,6 +117,10 @@ struct AutonomyInner {
     last_evolve_wake: Mutex<Option<Instant>>,
     last_slow_tick: Mutex<Option<Instant>>,
     last_feedback_scan: Mutex<Option<Instant>>,
+    last_specialist_reflect_global: Mutex<Option<Instant>>,
+    last_companion_failure: Mutex<Option<Instant>>,
+    companion_consecutive_failures: AtomicU32,
+    started_at: Instant,
     /// Tracks L2 self-heal dispatch count & last wake timestamp per suspended `job_id`.
     ops_heal_state: Mutex<HashMap<String, (u32, Instant)>>,
     /// Suspended jobs already escalated to human via L2 AttentionBus notice (deduped).
@@ -100,6 +129,7 @@ struct AutonomyInner {
     directive_dispatcher: std::sync::RwLock<Option<DirectiveDispatcher>>,
     router_quota_probe: std::sync::RwLock<Option<RouterQuotaProbe>>,
     feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
+    proposal_notifier: std::sync::RwLock<Option<ProposalNotifier>>,
 }
 
 struct JobLeaseGuard {
@@ -138,6 +168,7 @@ impl AutonomyKernel {
     ) -> Result<Self, String> {
         let jobs = JobStore::from_shared(db.clone())?;
         let fitness = GeneStore::open(db.clone())?;
+        let proposals = ProposalStore::open(db.clone())?;
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
@@ -148,6 +179,7 @@ impl AutonomyKernel {
                 db,
                 jobs,
                 fitness,
+                proposals,
                 runtime,
                 experiences,
                 bus,
@@ -161,6 +193,9 @@ impl AutonomyKernel {
                 autonomy_enabled: AtomicBool::new(true),
                 allow_self_evolution: AtomicBool::new(true),
                 auto_promote_long_term: AtomicBool::new(false),
+                proactive_patrol_enabled: AtomicBool::new(true),
+                proactive_patrol_idle_mins: AtomicU64::new(30),
+                proactive_patrol_daily_cap: AtomicU32::new(2),
                 busy_agents: Mutex::new(HashSet::new()),
                 busy_keys: Mutex::new(HashSet::new()),
                 last_ops_wake: Mutex::new(None),
@@ -168,14 +203,382 @@ impl AutonomyKernel {
                 last_evolve_wake: Mutex::new(None),
                 last_slow_tick: Mutex::new(None),
                 last_feedback_scan: Mutex::new(None),
+                last_specialist_reflect_global: Mutex::new(None),
+                last_companion_failure: Mutex::new(None),
+                companion_consecutive_failures: AtomicU32::new(0),
+                started_at: Instant::now(),
                 ops_heal_state: Mutex::new(HashMap::new()),
                 escalated_suspended_jobs: Mutex::new(HashSet::new()),
                 evolve_consecutive_failures: AtomicU32::new(0),
                 directive_dispatcher: std::sync::RwLock::new(None),
                 router_quota_probe: std::sync::RwLock::new(None),
                 feedback_escalator: std::sync::RwLock::new(None),
+                proposal_notifier: std::sync::RwLock::new(None),
             }),
         })
+    }
+
+    pub fn proposals(&self) -> &ProposalStore {
+        &self.inner.proposals
+    }
+
+    pub fn attach_proposal_notifier(&self, notifier: ProposalNotifier) {
+        if let Ok(mut guard) = self.inner.proposal_notifier.write() {
+            *guard = Some(notifier);
+        }
+    }
+
+    /// Submit a construction/improvement proposal (resolving a real target agent)
+    /// and notify front-brain `MainEventInbox` silently when new.
+    pub fn submit_proposal(
+        &self,
+        mut input: SubmitProposalInput,
+    ) -> Result<(EvolutionProposalRecord, bool), String> {
+        let hint = format!(
+            "{}\n{}\n{}",
+            input.title,
+            input.summary.as_deref().unwrap_or(""),
+            input.action_plan.as_deref().unwrap_or("")
+        );
+        let resolved_agent = resolve_proposal_target_agent_with_hint(
+            &self.inner.runtime,
+            input.target_agent_id.as_deref(),
+            input.work_dir.as_deref(),
+            Some(&hint),
+        );
+        input.target_agent_id = Some(resolved_agent);
+        let (rec, deduped) = self.inner.proposals.submit(input)?;
+        if !deduped {
+            if let Ok(guard) = self.inner.proposal_notifier.read() {
+                if let Some(ref notify) = *guard {
+                    notify(&rec);
+                }
+            }
+        }
+        Ok((rec, deduped))
+    }
+
+    /// Approve a proposal, ensuring its execution job targets a real existing agent.
+    pub fn approve_proposal(
+        &self,
+        id: &str,
+        note: Option<&str>,
+    ) -> Result<(EvolutionProposalRecord, JobRecord), String> {
+        let existing = self
+            .inner
+            .proposals
+            .get(id)?
+            .ok_or_else(|| format!("proposal not found: {id}"))?;
+        let hint = format!(
+            "{}\n{}\n{}",
+            existing.title, existing.summary, existing.action_plan
+        );
+        let resolved_agent = resolve_proposal_target_agent_with_hint(
+            &self.inner.runtime,
+            Some(&existing.target_agent_id),
+            Some(&existing.work_dir),
+            Some(&hint),
+        );
+        self.inner
+            .proposals
+            .approve_with_agent(id, &self.inner.jobs, &resolved_agent, note)
+    }
+
+    /// Deterministic watermark settlement invoked by the kernel when a back-brain evolution
+    /// patrol finishes (`Done`), eliminating any dependency on the LLM remembering to call
+    /// `advance_watermarks`.
+    pub fn settle_patrol_watermarks(&self, context: &Value) {
+        let max_span = context
+            .get("max_harvested_span_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let max_chat = context
+            .get("max_harvested_chat_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let golden_ids: Vec<String> = context
+            .get("golden_job_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if max_span > 0 || max_chat > 0 || !golden_ids.is_empty() {
+            let _ = evolution::advance_evolution_watermarks(
+                &self.inner.db,
+                &self.inner.jobs,
+                max_span,
+                max_chat,
+                &golden_ids,
+            );
+        }
+        self.inner
+            .evolve_consecutive_failures
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Applies exponential backoff when an `autonomy_evolution_patrol` directive fails or times
+    /// out so the pump does not immediately re-dispatch a heavy patrol every 15s.
+    pub fn note_patrol_failure(&self) {
+        let streak = self
+            .inner
+            .evolve_consecutive_failures
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if let Ok(mut g) = self.inner.last_evolve_wake.lock() {
+            *g = Some(Instant::now());
+        }
+        tracing::warn!(
+            consecutive_failures = streak,
+            "autonomy_evolution_patrol failed/timed out; backing off next automatic patrol"
+        );
+    }
+
+    fn specialist_reflect_in_cooldown(&self, agent_id: &str) -> bool {
+        let key = format!("specialist_reflect_cooldown:{agent_id}");
+        let Ok(conn) = self.inner.db.lock() else {
+            return true;
+        };
+        let ts = conn
+            .query_row(
+                "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+                rusqlite::params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        let Some(ts_str) = ts else {
+            return false;
+        };
+        chrono::DateTime::parse_from_rfc3339(&ts_str)
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() < 7200)
+            .unwrap_or(false)
+    }
+
+    fn mark_specialist_reflect_cooldown(&self, agent_id: &str) {
+        let key = format!("specialist_reflect_cooldown:{agent_id}");
+        let now = Utc::now().to_rfc3339();
+        if let Ok(conn) = self.inner.db.lock() {
+            let _ = conn.execute(
+                "INSERT INTO autonomy_watermarks (key, value, updated_at)
+                 VALUES (?1, ?2, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![key, now],
+            );
+        }
+    }
+
+    pub fn sync_patrol_policy(&self, enabled: bool, idle_mins: u64, daily_cap: u32) {
+        self.inner
+            .proactive_patrol_enabled
+            .store(enabled, Ordering::SeqCst);
+        self.inner
+            .proactive_patrol_idle_mins
+            .store(idle_mins.clamp(5, 1_440), Ordering::SeqCst);
+        self.inner
+            .proactive_patrol_daily_cap
+            .store(daily_cap.clamp(1, 12), Ordering::SeqCst);
+    }
+
+    pub fn proactive_patrol_enabled(&self) -> bool {
+        self.inner.proactive_patrol_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn proactive_patrol_idle_mins(&self) -> u64 {
+        self.inner.proactive_patrol_idle_mins.load(Ordering::SeqCst)
+    }
+
+    pub fn proactive_patrol_daily_cap(&self) -> u32 {
+        self.inner.proactive_patrol_daily_cap.load(Ordering::SeqCst)
+    }
+
+    fn read_today_patrol_count(&self) -> u32 {
+        let key = format!("proactive_patrol_count_{}", Utc::now().format("%Y-%m-%d"));
+        let Ok(conn) = self.inner.db.lock() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+            rusqlite::params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+    }
+
+    fn read_last_patrol_at(&self) -> Option<String> {
+        let Ok(conn) = self.inner.db.lock() else {
+            return None;
+        };
+        conn.query_row(
+            "SELECT value FROM autonomy_watermarks WHERE key = 'proactive_patrol_last_at'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    fn bump_today_patrol_count(&self, count_towards_quota: bool) {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let Ok(conn) = self.inner.db.lock() else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO autonomy_watermarks (key, value, updated_at)
+             VALUES ('proactive_patrol_last_at', ?1, ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![now_str],
+        );
+        if count_towards_quota {
+            let key = format!("proactive_patrol_count_{}", now.format("%Y-%m-%d"));
+            let prev: u32 = conn
+                .query_row(
+                    "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+                    rusqlite::params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let next = (prev + 1).to_string();
+            let _ = conn.execute(
+                "INSERT INTO autonomy_watermarks (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![key, next, now_str],
+            );
+        }
+    }
+
+    pub fn patrol_stats(&self) -> Value {
+        json!({
+            "enabled": self.proactive_patrol_enabled(),
+            "idle_mins": self.proactive_patrol_idle_mins(),
+            "daily_cap": self.proactive_patrol_daily_cap(),
+            "today_count": self.read_today_patrol_count(),
+            "last_patrol_at": self.read_last_patrol_at(),
+        })
+    }
+
+    fn has_directive_dispatcher(&self) -> bool {
+        self.inner
+            .directive_dispatcher
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+
+    /// Dispatches a dynamic evolution / experience-summary / proposal patrol to `intelligence-hub/brain-ops`,
+    /// where the mounted `backbrain-evolution` plugin + real inspection tools decide what to do.
+    pub async fn trigger_backbrain_patrol(
+        &self,
+        trigger_reason: &str,
+        force: bool,
+    ) -> Result<Value, String> {
+        let opportunities = evolution::scan_proactive_opportunities(
+            &self.inner.db,
+            &self.inner.jobs,
+            &self.inner.fitness,
+            &self.inner.proposals,
+        )?;
+        if !force && !opportunities.has_any_opportunity {
+            return Ok(json!({
+                "ok": true,
+                "dispatched": false,
+                "reason": "no_opportunities",
+                "trigger_reason": trigger_reason,
+            }));
+        }
+
+        let summary_json = json!({
+            "trigger_reason": trigger_reason,
+            "golden_samples_count": opportunities.base_digest.golden_samples.len(),
+            "repeated_failures_count": opportunities.base_digest.repeated_failures.len(),
+            "chat_tool_frictions_count": opportunities.base_digest.chat_tool_frictions.len(),
+            "user_corrections_count": opportunities.base_digest.user_corrections.len(),
+            "cross_agent_systemic_count": opportunities.base_digest.cross_agent_systemic_frictions.len(),
+            "slow_or_bloated_turns_count": opportunities.slow_or_bloated_turns.len(),
+            "high_value_sessions_count": opportunities.high_value_completed_sessions.len(),
+            "stale_active_genes_count": opportunities.stale_active_genes.len(),
+            "pending_proposals_count": opportunities.pending_proposals.len(),
+            "recently_executed_proposals_count": opportunities.recently_executed_proposals.len(),
+            "max_harvested_span_id": opportunities.base_digest.max_harvested_span_id,
+            "max_harvested_chat_seq": opportunities.base_digest.max_harvested_chat_seq,
+            "golden_job_ids": opportunities.base_digest.golden_job_ids,
+        });
+
+        let goal = format!(
+            r#"你是 Astmora 智能中枢的后脑 (`brain-ops`)，已装配 `backbrain-evolution` 进化插件。
+触发原因：`{trigger_reason}`。以下是本轮 0-Token 多维机会快照：
+
+```json
+{}
+```
+
+请你作为有工具、有独立判断力的后脑，按以下原则**快查快决、动态自主决策**（可以做 0 项，或聚焦 1~2 个最高杠杆项；严格控制在 **≤ 6~8 轮工具调用**内收口，禁止无边界翻目录或超时）：
+1. **精准查证（拒盲猜、拒用 `bash grep`）**：先调 `hub_evolve(action="scan_opportunities")` 获取明细；只挑最值得深挖的 1~2 个会话/痛点，用 `hub_evolve(action="inspect_session", ...)` 或原生 `read`/`grep` 查证（不要用 `bash` 跑 `grep` 触发策略拒绝）；若某痛点已被既有活跃基因覆盖则直接跳过。
+2. **落地验收闭环（优先）**：若 `recently_executed_proposals` 非空，对照其 `expected_benefit` 与近期轨迹核验落地效果，调用 `hub_evolve(action="verify_proposal", proposal_id=..., verified=true|false, note=...)` 闭环记录。
+3. **经验总结与减法代谢**：对高价值会话/黄金样本，先 `experience_recall` / `memory_recall` 查重，有复用价值再沉淀；对失效或长期零命中基因用 `hub_evolve(action="rollback_gene")` 做减法。
+4. **即时软进化**：单智能体（含 `intelligence-hub`）反复摩擦或主人纠偏，用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（避开 `guide_cooldown_agents`）。
+5. **主动建设建议（禁止巡检内调 `report_feedback` 给自己回派）**：若发现跨智能体工具缺陷、慢链路或可自动化的高频操作，避开 `recently_dismissed_proposals` 后直接调用 `hub_evolve(action="submit_proposal", ...)` 提交结构化建议（若取代某临时 L1 基因请填 `supersedes_gene_id`；新建议静默入箱，绝不打断主人）。
+6. **快速收尾**：完成决策后立即调用 `directive_report(status="done", summary=...)` 输出简洁结论（内核会在 `done` 时自动推进本轮快照水位线）。"#,
+            serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
+        );
+
+        let is_auto_idle = trigger_reason == "idle_proactive_patrol";
+        if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+            agent_id: Some(HUB_AGENT_ID.to_owned()),
+            target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+            title: format!("后脑动态进化与巡检（{trigger_reason}）"),
+            goal: goal.clone(),
+            context: Some(summary_json.clone()),
+            priority: Some(if force { 55 } else { 35 }),
+            source: Some("autonomy_evolution_patrol".to_owned()),
+        }) {
+            return match bus_res {
+                Ok(Some(rec)) => {
+                    self.bump_today_patrol_count(is_auto_idle);
+                    Ok(json!({
+                        "ok": true,
+                        "dispatched": true,
+                        "mode": "directive_bus",
+                        "directive_id": rec.id,
+                        "trigger_reason": trigger_reason,
+                        "summary": summary_json,
+                    }))
+                }
+                Ok(None) => Ok(json!({
+                    "ok": true,
+                    "dispatched": false,
+                    "reason": "brain_ops_busy",
+                    "trigger_reason": trigger_reason,
+                })),
+                Err(err) => Err(err),
+            };
+        }
+
+        // Standalone fallback when no DirectiveBus is attached.
+        let reply = self
+            .run_hub_mind_turn(
+                BRAIN_OPS_SESSION_ID,
+                &format!("Back-Brain Evolution Patrol: {trigger_reason}"),
+                goal,
+                Duration::from_secs(180),
+            )
+            .await?;
+        self.settle_patrol_watermarks(&summary_json);
+        self.bump_today_patrol_count(is_auto_idle);
+        Ok(json!({
+            "ok": true,
+            "dispatched": true,
+            "mode": "direct_brain_ops",
+            "trigger_reason": trigger_reason,
+            "reply": reply,
+        }))
     }
 
     pub fn attach_directive_dispatcher(&self, dispatcher: DirectiveDispatcher) {
@@ -231,6 +634,10 @@ impl AutonomyKernel {
     /// cancelled running job does not keep burning an LLM turn after cancellation.
     pub fn cancel_job(&self, job_id: &str, reason: &str) -> Result<JobRecord, String> {
         let job = self.inner.jobs.cancel(job_id, reason)?;
+        let _ = self
+            .inner
+            .proposals
+            .mark_failed_by_job(&job.id, &format!("cancelled: {reason}"));
         if let Some(sid) = job.session_id.as_deref() {
             if !sid.is_empty() && self.inner.runtime.is_session_active(&job.agent_id, sid) {
                 let stopped = self.inner.runtime.stop(&job.agent_id, sid);
@@ -544,10 +951,49 @@ impl AutonomyKernel {
 
         if run_slow_tick {
             let k_slow = self.clone();
-            let check_chat_signals = self.allow_self_evolution()
+            let past_startup_grace = self.inner.started_at.elapsed() >= STARTUP_EVOLUTION_GRACE;
+            let hub_brain_ops_busy = self
+                .inner
+                .runtime
+                .is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID);
+            let check_chat_signals = past_startup_grace
+                && self.allow_self_evolution()
                 && sensor.energy == EnergyState::Green
-                && sensor.queues.golden_unharvested == 0;
+                && sensor.queues.golden_unharvested == 0
+                && !(self.has_directive_dispatcher() && hub_brain_ops_busy);
+            let can_global_specialist_reflect = self
+                .inner
+                .last_specialist_reflect_global
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.map(|t| t.elapsed() >= SPECIALIST_REFLECT_GLOBAL_SPACING)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            let check_specialist_reflect = past_startup_grace
+                && self.allow_self_evolution()
+                && sensor.energy == EnergyState::Green
+                && self.has_directive_dispatcher()
+                && can_global_specialist_reflect
+                && self.inner.runtime.active_turn_count() == 0;
+            let companion_in_backoff = {
+                let failures = self
+                    .inner
+                    .companion_consecutive_failures
+                    .load(Ordering::Relaxed);
+                let backoff_secs = companion_failure_backoff_secs(failures);
+                backoff_secs > 0
+                    && self
+                        .inner
+                        .last_companion_failure
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(backoff_secs))
+            };
             let check_companion = sensor.energy == EnergyState::Green
+                && !companion_in_backoff
                 && !self.inner.companion_in_flight.load(Ordering::SeqCst)
                 && !self
                     .inner
@@ -582,6 +1028,8 @@ impl AutonomyKernel {
                 has_chat_signals,
                 companion_moment,
                 systemic_candidates,
+                specialist_reflect_candidates,
+                specialist_reflect_max_seen,
             )) = tokio::task::spawn_blocking(move || {
                 let unblocked = k_slow.reconcile_dirty_repo_blocked_jobs();
                 let orphans = k_slow.reconcile_orphaned_running_jobs(now_utc);
@@ -612,7 +1060,21 @@ impl AutonomyKernel {
                 } else {
                     Vec::new()
                 };
-                (unblocked, orphans, rolled_back, chat_sig, moment, fb_candidates)
+                let (spec_candidates, spec_max_seen) = if check_specialist_reflect {
+                    evolution::find_specialist_reflection_candidates(&k_slow.inner.db)
+                } else {
+                    (Vec::new(), 0)
+                };
+                (
+                    unblocked,
+                    orphans,
+                    rolled_back,
+                    chat_sig,
+                    moment,
+                    fb_candidates,
+                    spec_candidates,
+                    spec_max_seen,
+                )
             })
             .await
             {
@@ -647,12 +1109,18 @@ impl AutonomyKernel {
                         "autonomy v3 auto-rolled back regressed GUIDE.md gene(s)"
                     );
                 }
-                // 4b. Self-Evolution: when enabled & GREEN and unharvested golden_samples OR chat
-                // frictions/corrections exist, run Hub 2-Step Evolution.
+                // 4b. Dynamic Back-Brain Evolution & Proactive Idle Patrol:
+                // - When reactive signals exist (`golden_unharvested` or chat friction/corrections),
+                //   dispatch dynamic evolution to `brain-ops` (equipped with `backbrain-evolution`
+                //   plugin + real inspection tools) when DirectiveBus is attached, or fall back to
+                //   the fast 2-step cycle in standalone mode.
+                // - When the system is idle (`GREEN`, empty immediate queue, owner idle >= N mins,
+                //   under daily patrol cap), proactively wake `brain-ops` to audit slow turns,
+                //   summarize high-value sessions, clean stale genes, and submit proposals.
                 let has_job_golden = sensor.queues.golden_unharvested > 0;
-                if self.allow_self_evolution()
+                if past_startup_grace
+                    && self.allow_self_evolution()
                     && sensor.energy == EnergyState::Green
-                    && (has_job_golden || has_chat_signals)
                 {
                     let fail_streak =
                         self.inner.evolve_consecutive_failures.load(Ordering::Relaxed);
@@ -666,7 +1134,12 @@ impl AutonomyKernel {
                         .ok()
                         .map(|g| g.map(|t| t.elapsed() >= effective_cooldown).unwrap_or(true))
                         .unwrap_or(false);
-                    if can_evolve && !self.inner.evolution_in_flight.load(Ordering::SeqCst) {
+
+                    if (has_job_golden || has_chat_signals)
+                        && can_evolve
+                        && !self.inner.evolution_in_flight.load(Ordering::SeqCst)
+                        && !(self.has_directive_dispatcher() && hub_brain_ops_busy)
+                    {
                         if let Ok(mut g) = self.inner.last_evolve_wake.lock() {
                             *g = Some(Instant::now());
                         }
@@ -676,48 +1149,233 @@ impl AutonomyKernel {
                             "chat_friction_harvest"
                         };
                         let k = self.clone();
-                        tokio::spawn(async move {
-                            let res = k.run_evolution_cycle(trigger).await;
-                            if let Ok(mut g) = k.inner.last_evolve_wake.lock() {
-                                *g = Some(Instant::now());
-                            }
-                            match res {
-                                Ok(run) => {
-                                    k.inner
-                                        .evolve_consecutive_failures
-                                        .store(0, Ordering::Relaxed);
-                                    if run.status == "noop" {
-                                        tracing::debug!(
-                                            run_id = %run.id,
-                                            trigger,
-                                            status = %run.status,
-                                            "autonomy v3 hub evolution cycle settled with noop"
-                                        );
-                                    } else {
+                        if self.has_directive_dispatcher() {
+                            tokio::spawn(async move {
+                                match k.trigger_backbrain_patrol(trigger, false).await {
+                                    Ok(res) => {
+                                        k.inner
+                                            .evolve_consecutive_failures
+                                            .store(0, Ordering::Relaxed);
                                         tracing::info!(
-                                            run_id = %run.id,
                                             trigger,
-                                            status = %run.status,
-                                            gene_id = ?run.gene_id,
-                                            "autonomy v3 hub evolution cycle completed"
+                                            dispatched = res
+                                                .get("dispatched")
+                                                .and_then(serde_json::Value::as_bool)
+                                                .unwrap_or(false),
+                                            "autonomy v3 dispatched dynamic evolution to back-brain"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let streak = k
+                                            .inner
+                                            .evolve_consecutive_failures
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1;
+                                        tracing::warn!(
+                                            error = %err,
+                                            trigger,
+                                            consecutive_failures = streak,
+                                            "autonomy v3 back-brain evolution dispatch failed (backing off)"
                                         );
                                     }
                                 }
-                                Err(err) => {
-                                    let streak = k
-                                        .inner
-                                        .evolve_consecutive_failures
-                                        .fetch_add(1, Ordering::Relaxed)
-                                        + 1;
-                                    tracing::warn!(
-                                        error = %err,
-                                        trigger,
-                                        consecutive_failures = streak,
-                                        "autonomy v3 hub evolution cycle failed (backing off)"
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let res = k.run_evolution_cycle(trigger).await;
+                                if let Ok(mut g) = k.inner.last_evolve_wake.lock() {
+                                    *g = Some(Instant::now());
+                                }
+                                match res {
+                                    Ok(run) => {
+                                        k.inner
+                                            .evolve_consecutive_failures
+                                            .store(0, Ordering::Relaxed);
+                                        if run.status == "noop" {
+                                            tracing::debug!(
+                                                run_id = %run.id,
+                                                trigger,
+                                                status = %run.status,
+                                                "autonomy v3 hub evolution cycle settled with noop"
+                                            );
+                                        } else {
+                                            tracing::info!(
+                                                run_id = %run.id,
+                                                trigger,
+                                                status = %run.status,
+                                                gene_id = ?run.gene_id,
+                                                "autonomy v3 hub evolution cycle completed"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let streak = k
+                                            .inner
+                                            .evolve_consecutive_failures
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1;
+                                        tracing::warn!(
+                                            error = %err,
+                                            trigger,
+                                            consecutive_failures = streak,
+                                            "autonomy v3 hub evolution cycle failed (backing off)"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    } else if self.proactive_patrol_enabled()
+                        && can_evolve
+                        && sensor.queues.immediate_queued == 0
+                        && sensor.queues.running == 0
+                        && sensor.queues.verifying == 0
+                        && !self.inner.evolution_in_flight.load(Ordering::SeqCst)
+                        && !self
+                            .inner
+                            .runtime
+                            .is_session_active(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+                        && self.read_today_patrol_count() < self.proactive_patrol_daily_cap()
+                    {
+                        let idle_threshold_secs =
+                            (self.proactive_patrol_idle_mins().max(5) * 60) as i64;
+                        let k = self.clone();
+                        tokio::spawn(async move {
+                            let should_patrol = tokio::task::spawn_blocking({
+                                let k2 = k.clone();
+                                move || {
+                                    let now_utc = Utc::now();
+                                    let tz = companion::resolve_owner_tz_offset_for_workspace(
+                                        &k2.inner.workspace_root,
                                     );
+                                    let activity = companion::collect_owner_activity_with_tz(
+                                        &k2.inner.db,
+                                        now_utc,
+                                        tz,
+                                    );
+                                    let owner_idle_ok = activity
+                                        .last_user_msg_at
+                                        .map(|ts| (now_utc - ts).num_seconds() >= idle_threshold_secs)
+                                        .unwrap_or(false);
+                                    if !owner_idle_ok {
+                                        return false;
+                                    }
+                                    if let Some(last_at) = k2.read_last_patrol_at() {
+                                        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&last_at) {
+                                            if (now_utc - parsed.with_timezone(&Utc)).num_seconds() < 3600 {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    evolution::scan_proactive_opportunities(
+                                        &k2.inner.db,
+                                        &k2.inner.jobs,
+                                        &k2.inner.fitness,
+                                        &k2.inner.proposals,
+                                    )
+                                    .map(|d| d.has_any_opportunity)
+                                    .unwrap_or(false)
+                                }
+                            })
+                            .await
+                            .unwrap_or(false);
+
+                            if should_patrol {
+                                if let Ok(mut g) = k.inner.last_evolve_wake.lock() {
+                                    *g = Some(Instant::now());
+                                }
+                                match k.trigger_backbrain_patrol("idle_proactive_patrol", false).await {
+                                    Ok(res) => tracing::info!(
+                                        dispatched = res
+                                            .get("dispatched")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false),
+                                        "autonomy v3 idle proactive back-brain patrol triggered"
+                                    ),
+                                    Err(err) => tracing::warn!(
+                                        error = %err,
+                                        "autonomy v3 idle proactive back-brain patrol failed"
+                                    ),
                                 }
                             }
                         });
+                    }
+                }
+
+                // 4b-local. Dual-level evolution (staggered 1-at-a-time): wake at most ONE
+                // specialist's OWN `brain-ops` per global 120s idle window to distill
+                // codebase-specific experience locally without causing upstream LLM bursts.
+                if check_specialist_reflect {
+                    let mut dispatched_any = false;
+                    let mut advanced_span_id: i64 = 0;
+                    for (span_id, spec_agent_id, spec_session_id, tool_calls, tool_errors) in
+                        specialist_reflect_candidates
+                    {
+                        let Ok(agent) = self.inner.runtime.agents().get(&spec_agent_id) else {
+                            advanced_span_id = advanced_span_id.max(span_id);
+                            continue;
+                        };
+                        if agent.is_hub
+                            || self
+                                .inner
+                                .runtime
+                                .is_session_active(&spec_agent_id, BRAIN_OPS_SESSION_ID)
+                            || self.specialist_reflect_in_cooldown(&spec_agent_id)
+                        {
+                            advanced_span_id = advanced_span_id.max(span_id);
+                            continue;
+                        }
+                        let goal = format!(
+                            "你是「{}」(`{}`) 的专属后脑 (`brain-ops`)。\n\
+                             刚刚在会话 `{}` 中完成了一轮高复杂度交互（工具调用 {} 次，其中报错 {} 次）。\n\
+                             请静默开展局部复盘（不打扰主人，控制在 4~6 轮内快速收口）：\n\
+                             1. 先检索既有经验（`memory_recall` / `experience_recall`）并按需查看本次改动/上下文；\n\
+                             2. 若提炼出本项目长期可复用的踩坑经验、契约约束或调试 SOP（禁止记录一次性临时文件名/日期），用 `memory_write` 或 `experience_write` 记入本智能体作用域；\n\
+                             3. 若发现底层平台工具/运行时通用缺陷，调用 `report_feedback` 上报中枢；\n\
+                             4. 若无高复用价值内容，无需强行写入，直接调用 `directive_report(status=\"done\", summary=\"局部复盘完成，无需新增经验\")` 静默收口。",
+                            agent.name, spec_agent_id, spec_session_id, tool_calls, tool_errors
+                        );
+                        if let Some(Ok(Some(rec))) =
+                            self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
+                                agent_id: Some(spec_agent_id.clone()),
+                                target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+                                title: format!("专家局部复盘（{}）", agent.name),
+                                goal,
+                                context: Some(json!({
+                                    "session_id": spec_session_id,
+                                    "tool_calls": tool_calls,
+                                    "tool_errors": tool_errors,
+                                })),
+                                priority: Some(25),
+                                source: Some("specialist_local_reflect".to_owned()),
+                            })
+                        {
+                            self.mark_specialist_reflect_cooldown(&spec_agent_id);
+                            if let Ok(mut g) = self.inner.last_specialist_reflect_global.lock() {
+                                *g = Some(Instant::now());
+                            }
+                            advanced_span_id = advanced_span_id.max(span_id);
+                            dispatched_any = true;
+                            tracing::info!(
+                                agent_id = %spec_agent_id,
+                                directive_id = %rec.id,
+                                tool_calls,
+                                tool_errors,
+                                "dispatched staggered silent specialist_local_reflect directive"
+                            );
+                            // Strictly 1 specialist per global window to avoid LLM router bursts.
+                            break;
+                        }
+                    }
+                    if dispatched_any {
+                        evolution::advance_specialist_reflect_watermark(
+                            &self.inner.db,
+                            advanced_span_id,
+                        );
+                    } else if specialist_reflect_max_seen > 0 {
+                        evolution::advance_specialist_reflect_watermark(
+                            &self.inner.db,
+                            specialist_reflect_max_seen,
+                        );
                     }
                 }
 
@@ -727,6 +1385,12 @@ impl AutonomyKernel {
                     tokio::spawn(async move {
                         match k.trigger_companion_outreach(moment, None).await {
                             Ok(res) => {
+                                k.inner
+                                    .companion_consecutive_failures
+                                    .store(0, Ordering::Relaxed);
+                                if let Ok(mut g) = k.inner.last_companion_failure.lock() {
+                                    *g = None;
+                                }
                                 tracing::info!(
                                     moment = %res.moment,
                                     seq = res.assistant_seq,
@@ -734,7 +1398,21 @@ impl AutonomyKernel {
                                 );
                             }
                             Err(err) => {
-                                tracing::warn!(error = %err, "shaniu companion outreach failed");
+                                let failures = k
+                                    .inner
+                                    .companion_consecutive_failures
+                                    .fetch_add(1, Ordering::Relaxed)
+                                    .saturating_add(1);
+                                if let Ok(mut g) = k.inner.last_companion_failure.lock() {
+                                    *g = Some(Instant::now());
+                                }
+                                let backoff_secs = companion_failure_backoff_secs(failures);
+                                tracing::warn!(
+                                    error = %err,
+                                    consecutive_failures = failures,
+                                    backoff_secs,
+                                    "shaniu companion outreach failed; backing off"
+                                );
                             }
                         }
                     });
@@ -878,7 +1556,7 @@ impl AutonomyKernel {
 
         let resolved_work_dir = resolve_job_work_dir(&self.inner.workspace_root, &job.work_dir);
 
-        // Dirty-repo guard ONLY for low-priority autonomous background tasks from brain-dispatch
+        // Dirty-repo guard ONLY for low-priority autonomous background tasks from hub strategy/evolution
         if job.priority < 50
             && job.source.starts_with("hub_strategy")
             && !job.work_dir.trim().is_empty()
@@ -932,7 +1610,7 @@ impl AutonomyKernel {
             acp_mode: None,
             acp_model: None,
             acp_usage: None,
-            parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
+            parent_session_id: Some(BRAIN_OPS_SESSION_ID.to_owned()),
             goal: Some(job.title.clone()),
             cwd: Some(resolved_work_dir.to_string_lossy().to_string()),
             capability: Some("autonomy_job".to_owned()),
@@ -1013,6 +1691,37 @@ impl AutonomyKernel {
                                 golden_sample = done_job.golden_sample,
                                 "autonomy job verified and marked done"
                             );
+                            // Close approved proposal lifecycle & auto-retire superseded L1 patch gene.
+                            if let Ok(Some(exec_prop)) = self
+                                .inner
+                                .proposals
+                                .mark_executed_by_job(&done_job.id, &done_job.result_summary)
+                            {
+                                tracing::info!(
+                                    proposal_id = %exec_prop.id,
+                                    job_id = %done_job.id,
+                                    "approved evolution proposal transitioned to executed"
+                                );
+                                if let Some(ref old_gene_id) = exec_prop.supersedes_gene_id {
+                                    match self.inner.fitness.rollback_gene(
+                                        old_gene_id,
+                                        &self.inner.runtime,
+                                        &self.inner.experiences,
+                                    ) {
+                                        Ok(_) => tracing::info!(
+                                            proposal_id = %exec_prop.id,
+                                            retired_gene_id = %old_gene_id,
+                                            "auto-retired temporary L1 gene superseded by executed proposal"
+                                        ),
+                                        Err(err) => tracing::warn!(
+                                            proposal_id = %exec_prop.id,
+                                            retired_gene_id = %old_gene_id,
+                                            error = %err,
+                                            "failed to auto-retire superseded gene"
+                                        ),
+                                    }
+                                }
+                            }
                             if !done_job.callback_url.trim().is_empty() {
                                 self.deliver_callback_webhook(&done_job, "job.done").await;
                             }
@@ -1055,6 +1764,10 @@ impl AutonomyKernel {
                             &verify.output,
                         ) {
                             let _ = self.inner.fitness.compute_and_store_daily_fitness();
+                            let _ = self
+                                .inner
+                                .proposals
+                                .mark_failed_by_job(&susp_job.id, &susp_job.last_error);
                             tracing::warn!(
                                 job_id = %susp_job.id,
                                 failure_class = %fc.as_str(),
@@ -1114,6 +1827,20 @@ impl AutonomyKernel {
                     .await;
             }
         }
+
+        // Ephemeral autonomy job sessions are one-shot attempts; always reclaim the hot session
+        // file after completion/failure/timeout so finished retries never pile up as dead active
+        // child windows in the UI (full transcripts remain permanently archived in `chat_history`).
+        let _ = self
+            .inner
+            .runtime
+            .clear_window_attention(&job.agent_id, &session_id, None);
+        let _ = self
+            .inner
+            .runtime
+            .sessions()
+            .close_and_remove(&job.agent_id, &session_id)
+            .await;
     }
 
     async fn handle_runtime_failure(
@@ -1164,6 +1891,10 @@ impl AutonomyKernel {
                     .mark_suspended(&job.id, fc.as_str(), sig, err_str, "")
                 {
                     let _ = self.inner.fitness.compute_and_store_daily_fitness();
+                    let _ = self
+                        .inner
+                        .proposals
+                        .mark_failed_by_job(&susp_job.id, &susp_job.last_error);
                     tracing::warn!(
                         job_id = %susp_job.id,
                         failure_class = %fc.as_str(),
@@ -2100,5 +2831,16 @@ mod tests {
         assert_eq!(recovered, vec![target_orphan_id.clone()]);
         let reloaded_orp = kernel.jobs().get(&target_orphan_id).unwrap().unwrap();
         assert_eq!(reloaded_orp.status, JobStatus::Queued);
+    }
+
+    #[test]
+    fn companion_failure_backoff_scales_exponentially_and_caps() {
+        assert_eq!(companion_failure_backoff_secs(0), 0);
+        assert_eq!(companion_failure_backoff_secs(1), 300);
+        assert_eq!(companion_failure_backoff_secs(2), 600);
+        assert_eq!(companion_failure_backoff_secs(3), 1200);
+        assert_eq!(companion_failure_backoff_secs(4), 2400);
+        assert_eq!(companion_failure_backoff_secs(5), 3600);
+        assert_eq!(companion_failure_backoff_secs(12), 3600);
     }
 }

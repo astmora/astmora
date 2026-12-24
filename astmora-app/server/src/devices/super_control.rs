@@ -88,6 +88,42 @@ pub fn lookup_cached_mark(device_id: &str, display_id: i32, mark_id: u32) -> Opt
         .and_then(|c| c.marks.get(&mark_id).cloned())
 }
 
+pub fn cached_marks_for_device(device_id: &str, display_id: i32) -> Vec<SomMark> {
+    let guard = OBS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut marks: Vec<SomMark> = guard
+        .get(&cache_key(device_id, display_id))
+        .map(|c| c.marks.values().cloned().collect())
+        .unwrap_or_default();
+    marks.sort_by_key(|m| m.id);
+    marks
+}
+
+pub fn find_cached_mark_by_label(device_id: &str, display_id: i32, query: &str) -> Option<SomMark> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let marks = cached_marks_for_device(device_id, display_id);
+    marks
+        .iter()
+        .find(|m| m.label.to_ascii_lowercase() == q)
+        .or_else(|| {
+            marks
+                .iter()
+                .find(|m| m.label.to_ascii_lowercase().contains(&q))
+        })
+        .cloned()
+}
+
+pub fn cached_legend_for_device(device_id: &str, display_id: i32) -> String {
+    let marks = cached_marks_for_device(device_id, display_id);
+    if marks.is_empty() {
+        String::new()
+    } else {
+        format_som_legend(&marks)
+    }
+}
+
 fn store_observation(
     device_id: &str,
     display_id: i32,
@@ -174,7 +210,7 @@ pub fn compute_diff_percent(before: &[u8; THUMB_PIXELS], after: &[u8; THUMB_PIXE
     ((changed as f32) * 100.0 / (THUMB_PIXELS as f32) * 100.0).round() / 100.0
 }
 
-fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+pub fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(32 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality.clamp(35, 95));
     enc.encode_image(&DynamicImage::ImageRgb8(rgb.clone()))
@@ -182,7 +218,7 @@ fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn extract_image_from_capture(val: &Value) -> Result<(Vec<u8>, u32, u32), String> {
+pub(crate) fn extract_image_from_capture(val: &Value) -> Result<(Vec<u8>, u32, u32), String> {
     let b64 = val
         .get("image_b64")
         .or_else(|| val.get("imageBase64"))
@@ -768,6 +804,15 @@ where
         "marks": marks,
         "elapsed_ms": started.elapsed().as_millis() as u64,
     });
+    if let Some(ref ui) = ui_opt {
+        for key in ["window", "app_id", "focused_window", "windows"] {
+            if let Some(val) = ui.get(key) {
+                if !val.is_null() {
+                    result[key] = val.clone();
+                }
+            }
+        }
+    }
     if let Some(crop) = crop_spec {
         result["crop"] = Value::Object(crop.clone());
     }
@@ -1427,6 +1472,20 @@ fn save_macros(map: &HashMap<String, ControlMacroRecord>) -> Result<(), String> 
     }
     let body = serde_json::to_string_pretty(map).map_err(|e| format!("序列化宏失败: {e}"))?;
     std::fs::write(&path, body).map_err(|e| format!("写入宏文件失败: {e}"))
+}
+
+pub fn list_macro_records() -> Vec<ControlMacroRecord> {
+    load_macros().into_values().collect()
+}
+
+pub fn get_macro_record(name: &str) -> Option<ControlMacroRecord> {
+    load_macros().get(name.trim()).cloned()
+}
+
+pub fn upsert_macro_record(rec: ControlMacroRecord) -> Result<(), String> {
+    let mut macros = load_macros();
+    macros.insert(rec.name.clone(), rec);
+    save_macros(&macros)
 }
 
 fn substitute_vars(val: &Value, vars: &serde_json::Map<String, Value>) -> Value {

@@ -11,9 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 astmora-control = { path = "../../../astmora-control", default-features = false }
-astmora-hands = { path = "../../crates/hands" }
+astmora-hands = { path = "../../../astmora-hands" }
 astmora-mesh = { path = "../../../astmora-mesh" }
 astmora-server = { path = "../../server" }
+astmora-tui-kit = { path = "../../../astmora-tui-kit" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = { version = "0.29", features = ["event-stream"] }

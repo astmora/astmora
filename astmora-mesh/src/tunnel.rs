@@ -2,7 +2,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -11,7 +11,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{watch, Mutex, RwLock},
+    sync::{watch, Mutex},
     task::JoinHandle,
 };
 use tracing::{debug, info, warn};
@@ -24,6 +24,10 @@ use crate::forward::{
 /// Hard deadline for opening a QUIC bi-stream: without it, an exhausted peer stream limit pins the
 /// task and its already-accepted TCP socket forever.
 const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard deadline for connecting to a local upstream TCP target in [`tcp_upstream_handler`].
+const TCP_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard deadline for re-establishing a dead QUIC connection in [`LoopbackTunnel`].
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Combined `AsyncRead + AsyncWrite` adapter over a QUIC `(SendStream, RecvStream)` pair,
 /// suitable for embedding into `hyper` / `tokio_util` HTTP+WebSocket servers directly in-process.
@@ -91,37 +95,63 @@ pub async fn bridge_tcp_and_quic(
     // Disable Nagle's algorithm so interactive mouse/keyboard/WS control frames flush immediately.
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let client_to_peer = async {
-        let res = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
-        let _ = quic_send.finish();
-        res
+    let res = {
+        let client_to_peer = async {
+            let r = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
+            if r.is_ok() {
+                let _ = quic_send.finish();
+            }
+            r
+        };
+        let peer_to_client = async {
+            let r = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
+            if r.is_ok() {
+                let _ = tcp_write.shutdown().await;
+            }
+            r
+        };
+        tokio::try_join!(client_to_peer, peer_to_client)
     };
-    let peer_to_client = async {
-        let res = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
-        let _ = tcp_write.shutdown().await;
-        res
-    };
-    let (r1, r2) = tokio::join!(client_to_peer, peer_to_client);
-    r1?;
-    r2?;
-    Ok(())
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let _ = quic_send.reset(0u32.into());
+            let _ = quic_recv.stop(0u32.into());
+            drop(tcp_read);
+            drop(tcp_write);
+            Err(err)
+        }
+    }
 }
 
 /// Helper handler that forwards incoming `/astmora/workbench/1` streams to a dedicated upstream
 /// TCP socket (used in standalone tunnel mode and tests; `astmora-server` uses an in-process
 /// router handler to preserve `MeshPeerContext`).
 pub fn tcp_upstream_handler(upstream_addr: SocketAddr) -> WorkbenchStreamHandler {
-    Arc::new(move |_peer, mut quic_send, quic_recv| {
+    Arc::new(move |_peer, mut quic_send, mut quic_recv| {
         Box::pin(async move {
-            match TcpStream::connect(upstream_addr).await {
-                Ok(tcp) => {
+            match tokio::time::timeout(
+                TCP_UPSTREAM_CONNECT_TIMEOUT,
+                TcpStream::connect(upstream_addr),
+            )
+            .await
+            {
+                Ok(Ok(tcp)) => {
                     if let Err(err) = bridge_tcp_and_quic(tcp, quic_send, quic_recv).await {
                         debug!("workbench upstream stream closed with error: {err}");
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     warn!("failed to connect workbench upstream {upstream_addr}: {err}");
                     let _ = quic_send.reset(502u32.into());
+                    let _ = quic_recv.stop(502u32.into());
+                }
+                Err(_) => {
+                    warn!(
+                        "connecting workbench upstream {upstream_addr} timed out after {TCP_UPSTREAM_CONNECT_TIMEOUT:?}"
+                    );
+                    let _ = quic_send.reset(504u32.into());
+                    let _ = quic_recv.stop(504u32.into());
                 }
             }
         })
@@ -139,6 +169,7 @@ pub type TunnelReconnectFn = Arc<
 /// accepted TCP connection over a dedicated `/astmora/workbench/1` QUIC bi-stream.
 pub struct LoopbackTunnel {
     local_addr: std::net::SocketAddr,
+    conn_slot: Arc<RwLock<Connection>>,
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -154,8 +185,10 @@ impl LoopbackTunnel {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
+        crate::forward::register_blocked_local_jump_port(local_addr.port());
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let conn_slot = Arc::new(RwLock::new(conn));
+        let conn_slot_task = conn_slot.clone();
         let reconnect_lock = Arc::new(Mutex::new(()));
 
         let task = tokio::spawn(async move {
@@ -175,7 +208,7 @@ impl LoopbackTunnel {
                 match accepted {
                     Ok((tcp, _peer)) => {
                         backoff = ACCEPT_RETRY_BACKOFF_MIN;
-                        let conn_slot_c = conn_slot.clone();
+                        let conn_slot_c = conn_slot_task.clone();
                         let reconnect_c = reconnect.clone();
                         let reconnect_lock_c = reconnect_lock.clone();
                         tokio::spawn(async move {
@@ -208,6 +241,7 @@ impl LoopbackTunnel {
 
         Ok(Self {
             local_addr,
+            conn_slot,
             stop_tx,
             task: Some(task),
         })
@@ -240,14 +274,31 @@ impl LoopbackTunnel {
             task.abort();
             let _ = task.await;
         }
+        let conn = self
+            .conn_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if conn.close_reason().is_none() {
+            conn.close(0u32.into(), b"tunnel shutdown");
+        }
     }
 }
 
 impl Drop for LoopbackTunnel {
     fn drop(&mut self) {
+        crate::forward::unregister_blocked_local_jump_port(self.local_addr.port());
         let _ = self.stop_tx.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        let conn = self
+            .conn_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if conn.close_reason().is_none() {
+            conn.close(0u32.into(), b"tunnel dropped");
         }
     }
 }
@@ -267,7 +318,7 @@ async fn open_bi_with_reconnect(
     reconnect: Option<&TunnelReconnectFn>,
     reconnect_lock: &Mutex<()>,
 ) -> Option<(SendStream, RecvStream)> {
-    let cur = conn_slot.read().await.clone();
+    let cur = conn_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
     let failed_id = cur.stable_id();
     if cur.close_reason().is_none() {
         match open_bi_within(&cur).await {
@@ -280,20 +331,30 @@ async fn open_bi_with_reconnect(
 
     let reconnect_fn = reconnect?;
     let _guard = reconnect_lock.lock().await;
-    let latest = conn_slot.read().await.clone();
+    let latest = conn_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
     if latest.stable_id() != failed_id && latest.close_reason().is_none() {
         if let Ok(pair) = open_bi_within(&latest).await {
             return Some(pair);
         }
     }
 
-    match reconnect_fn().await {
+    let reconnect_res = match tokio::time::timeout(RECONNECT_TIMEOUT, reconnect_fn()).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("reconnect timed out after {RECONNECT_TIMEOUT:?}")),
+    };
+    match reconnect_res {
         Ok(fresh) => {
             info!(
                 remote = %fresh.remote_id(),
                 "loopback workbench tunnel self-healed QUIC connection"
             );
-            *conn_slot.write().await = fresh.clone();
+            let old = {
+                let mut guard = conn_slot.write().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, fresh.clone())
+            };
+            if old.stable_id() != fresh.stable_id() && old.close_reason().is_none() {
+                old.close(0u32.into(), b"tunnel reconnected");
+            }
             match open_bi_within(&fresh).await {
                 Ok(pair) => Some(pair),
                 Err(err) => {

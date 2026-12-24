@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use astmora_core::runtime::{
-    KnowledgeSearchRequest, KnowledgeSectionRequest, MemoryRecallRequest, MemoryScopeContext,
-    MemoryWriteRequest,
+    KnowledgeSearchRequest, KnowledgeSectionRequest, MemoryScopeContext,
 };
 
-use super::{embedding::Embedder, store::MindStore};
+use super::{
+    embedding::Embedder,
+    schema::{MemoryRecallRequest, MemoryWriteRequest},
+    store::MindStore,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvalGateResult {

@@ -12,7 +12,13 @@ export type ConnectionProfile = {
   meshHubUrl?: string
 }
 
-export const DEFAULT_MESH_HUB_URL = ''
+export const DEFAULT_MESH_HUB_URL = 'https://hub.astmora.ai'
+export const AUTH_STATE_CHANGED_EVENT = 'astmora:auth-state-changed'
+
+export function notifyAuthStateChanged() {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(AUTH_STATE_CHANGED_EVENT))
+}
 
 const PROFILE_STORAGE_KEY = 'astmora.connection-profile'
 const DEFAULT_LOCAL_URL = 'http://127.0.0.1:8000'
@@ -46,6 +52,7 @@ function isAuthorizedDesktopLabel(label: string): boolean {
 }
 
 let desktopCommandsDenied = false
+let cachedDesktopLocalServerReady: boolean | null = null
 
 /** 桥是否存在（不保证命令被授权）。 */
 export function isTauriBridgePresent(): boolean {
@@ -101,6 +108,30 @@ export function isDesktopCommandsDenied(): boolean {
 /** 仅供测试 / 重新连接宿主时复位授权缓存。 */
 export function resetDesktopAuthCache() {
   desktopCommandsDenied = false
+  cachedDesktopLocalServerReady = null
+}
+
+/** 标记本机桌面端后台服务已就绪（由 `desktop://local-server-ready` 或 IPC 状态更新）。 */
+export function markDesktopLocalServerReady() {
+  cachedDesktopLocalServerReady = true
+}
+
+/** 返回本机桌面端后台服务是否已确认就绪（旧版桌面端未上报该字段时默认视为就绪）。 */
+export function isDesktopLocalServerReady(): boolean {
+  return cachedDesktopLocalServerReady !== false
+}
+
+/**
+ * 在原生桌面端启动早期，如果当前连接依赖本机 daemon（主机模式或 Mesh 回环隧道）且
+ * Rust 侧明确报告 `local_server_ready === false`，前端应短暂等待就绪事件 / IPC，
+ * 避免在 Windows 端口尚未监听时并发发出 15+ 请求撞上 2s/次的 TCP 连接拒绝队列风暴。
+ */
+export function shouldWaitForLocalDesktopServer(): boolean {
+  if (!isTauriDesktop()) return false
+  if (cachedDesktopLocalServerReady !== false) return false
+  const profile = getConnectionProfile()
+  if (!profile || profile.mode === 'local') return true
+  return Boolean(resolveActiveMeshTarget())
 }
 
 /**
@@ -171,7 +202,17 @@ export class DesktopCommandDeniedError extends Error {
   }
 }
 
-const ACL_DENIED_PATTERN = /not allowed by ACL|not allowed on any window|Command .* not allowed/i
+export class DesktopCommandUnsupportedError extends Error {
+  readonly code = 'desktop-command-unsupported'
+
+  constructor(message = '当前桌面客户端版本暂不支持该功能，请更新桌面端后重试') {
+    super(message)
+    this.name = 'DesktopCommandUnsupportedError'
+  }
+}
+
+const ACL_DENIED_PATTERN =
+  /not allowed by ACL|not allowed on any window|not allowed on window|not allowed on origin|Command .* not allowed|not allowed\.\s*Command not found/i
 
 export function errorText(caught: unknown): string {
   if (typeof caught === 'string') return caught
@@ -185,7 +226,12 @@ export function errorText(caught: unknown): string {
 /** 错误是否属于「命令未被授权」（ACL 拒绝 / 受限上下文短路）。 */
 export function isDesktopCommandDenied(caught: unknown): boolean {
   if (caught instanceof DesktopCommandDeniedError) return true
+  if (caught instanceof DesktopCommandUnsupportedError) return false
   return ACL_DENIED_PATTERN.test(errorText(caught))
+}
+
+export function isDesktopCommandUnsupported(caught: unknown): boolean {
+  return caught instanceof DesktopCommandUnsupportedError
 }
 
 const INTERNAL_NOISE_PATTERNS: RegExp[] = [
@@ -329,24 +375,82 @@ export function hasLocalDaemonEndpoint(): boolean {
 }
 
 /**
- * Local-First Plugin Execution:
- * Whenever this computer runs a local Astmora daemon (Desktop app or loopback browser),
- * plugins (both UI and managed runtimes like `ops-studio` / `astmora-studio`) ALWAYS
- * execute locally on this computer so "直连" uses this machine's real network & IP,
- * while plugin code packs, Vault credentials, KV, and `${DATA_DIR}` sync bidirectionally
- * with the active remote Host A over P2P.
- * Pure remote Web / mobile clients without a local daemon fall back seamlessly to Host A.
+ * Dual-Track Plugin Execution (`server_proxied` default vs `client_local` opt-in):
+ * - In pure Local mode, plugins run on the local daemon as usual.
+ * - In Attach / Server mode (`isConnectedToRemoteHost()`), plugins default to `server_proxied`
+ *   (stateless frontend + backend proxied through the connected Host Server with cookie/WS/SSE
+ *   rewriting so attached clients need zero local Python/Node deps and avoid SQLite conflicts).
+ * - Individual plugins explicitly marked `client_local` (e.g. direct-LAN ops tools) execute on
+ *   the local daemon and sync state/files via `Astmora Sync Protocol v1`.
  */
-export function shouldRunPluginsLocally(): boolean {
-  return hasLocalDaemonEndpoint()
+export type PluginRuntimeLocation = 'server_proxied' | 'client_local'
+
+const pluginRuntimeLocationMap = new Map<string, PluginRuntimeLocation>()
+
+export function syncPluginRuntimeLocations(
+  plugins: Array<{
+    manifest?: { id?: string; runtime_location?: string }
+    runtime_location?: string
+  }>,
+): void {
+  for (const item of plugins) {
+    const id = item.manifest?.id?.trim()
+    if (!id) continue
+    const raw = (item.runtime_location || item.manifest?.runtime_location || '').trim().toLowerCase()
+    pluginRuntimeLocationMap.set(
+      id,
+      raw === 'client_local' || raw === 'client' || raw === 'local'
+        ? 'client_local'
+        : 'server_proxied',
+    )
+  }
 }
 
-export function activePluginRuntimeBaseUrl(): string {
-  return shouldRunPluginsLocally() ? localRuntimeBaseUrl() : activeRuntimeBaseUrl()
+export function setPluginRuntimeLocationLocalCache(
+  pluginId: string,
+  location: PluginRuntimeLocation,
+): void {
+  const id = pluginId.trim()
+  if (id) pluginRuntimeLocationMap.set(id, location)
 }
 
-export function pluginApiUrl(path: string): string {
-  return shouldRunPluginsLocally() ? localApiUrl(path) : apiUrl(path)
+export function getPluginRuntimeLocation(pluginId?: string | null): PluginRuntimeLocation {
+  const id = pluginId?.trim()
+  if (!id) return 'server_proxied'
+  return pluginRuntimeLocationMap.get(id) ?? 'server_proxied'
+}
+
+export function extractPluginIdFromPath(path: string): string | null {
+  const match = path.match(/^\/api\/plugins\/([^/?#]+)(?:\/|$|\?)/)
+  if (!match) return null
+  const seg = decodeURIComponent(match[1])
+  if (
+    seg === 'events' ||
+    seg === 'skill' ||
+    seg === 'local-modules' ||
+    seg === 'sync' ||
+    seg === 'external' ||
+    seg === 'market'
+  ) {
+    return null
+  }
+  return seg
+}
+
+export function shouldRunPluginsLocally(pluginId?: string | null): boolean {
+  if (!hasLocalDaemonEndpoint()) return false
+  if (!isConnectedToRemoteHost()) return true
+  if (!pluginId) return false
+  return getPluginRuntimeLocation(pluginId) === 'client_local'
+}
+
+export function activePluginRuntimeBaseUrl(pluginId?: string | null): string {
+  return shouldRunPluginsLocally(pluginId) ? localRuntimeBaseUrl() : activeRuntimeBaseUrl()
+}
+
+export function pluginApiUrl(path: string, pluginId?: string | null): string {
+  const resolvedId = pluginId ?? extractPluginIdFromPath(path)
+  return shouldRunPluginsLocally(resolvedId) ? localApiUrl(path) : apiUrl(path)
 }
 
 /**
@@ -424,10 +528,15 @@ export type DesktopConnectionState = {
   mesh_node_id?: string | null
   mesh_hub_url?: string | null
   node_running: boolean
+  local_server_ready?: boolean
   local_acp_agents: Array<{ id: string; name: string; available: boolean }>
 }
 
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function tauriInvoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  opts?: { isolateAclDenial?: boolean },
+): Promise<T> {
   // 受限上下文（面板浏览器 / 受限子 webview / 已被 ACL 拒绝）一律短路：不发 IPC、不产生 console error。
   if (!isTauriDesktopAuthorized()) {
     throw new DesktopCommandDeniedError()
@@ -444,6 +553,12 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
     return await invoke(cmd, args)
   } catch (caught) {
     if (isDesktopCommandDenied(caught)) {
+      const label = desktopWebviewLabel()
+      // Optional / newer desktop commands invoked from an authorized main window on an older
+      // desktop binary must NOT globally poison `desktopCommandsDenied` and break titlebar/core IPC.
+      if (opts?.isolateAclDenial && label && isAuthorizedDesktopLabel(label)) {
+        throw new DesktopCommandUnsupportedError()
+      }
       markDesktopCommandsDenied()
       throw new DesktopCommandDeniedError()
     }
@@ -499,6 +614,22 @@ export async function resizeCurrentRemoteControlWindow(
     const call = rawTauriInvoke<void>('resize_remote_control_window', {
       width: Math.round(width),
       anchorRight,
+    })
+    if (!call) return false
+    await call
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function setRemoteWindowPipMode(compact: boolean): Promise<boolean> {
+  if (!isTauriBridgePresent()) return false
+  const label = desktopWebviewLabel()
+  if (label && !isAuthorizedDesktopLabel(label)) return false
+  try {
+    const call = rawTauriInvoke<void>('set_remote_window_pip_mode', {
+      compact,
     })
     if (!call) return false
     await call
@@ -761,10 +892,36 @@ export async function revokeAllDesktopWebSessions(): Promise<DesktopWebSession[]
   return tauriInvoke<DesktopWebSession[]>('revoke_all_desktop_web_sessions')
 }
 
+export type DesktopPetState = {
+  enabled: boolean
+  visible: boolean
+  native: boolean
+}
+
+export async function fetchDesktopPetState(): Promise<DesktopPetState | null> {
+  if (!isTauriDesktop()) return null
+  return tauriInvoke<DesktopPetState>('get_desktop_pet_state', undefined, {
+    isolateAclDenial: true,
+  })
+}
+
+export async function setDesktopPetEnabled(enabled: boolean): Promise<DesktopPetState> {
+  if (!isTauriDesktop()) {
+    throw new Error('桌宠开关仅可在原生桌面端操作')
+  }
+  return tauriInvoke<DesktopPetState>(
+    'set_desktop_pet_enabled',
+    { input: { enabled } },
+    { isolateAclDenial: true },
+  )
+}
+
 export async function fetchDesktopConnectionState(): Promise<DesktopConnectionState | null> {
   if (!isTauriDesktop()) return null
   try {
     const state = await tauriInvoke<DesktopConnectionState>('get_desktop_connection_state')
+    cachedDesktopLocalServerReady =
+      typeof state.local_server_ready === 'boolean' ? state.local_server_ready : true
     saveConnectionProfile({
       mode: state.mode,
       localUrl: state.local_url,
@@ -782,6 +939,44 @@ export async function fetchDesktopConnectionState(): Promise<DesktopConnectionSt
   }
 }
 
+async function probeLocalHealthDirect(timeoutMs = 800): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return false
+  const localUrl =
+    getConnectionProfile()?.localUrl?.trim().replace(/\/+$/, '') || DEFAULT_LOCAL_URL
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const resp = await window.fetch(`${localUrl}/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    return resp.ok
+  } catch {
+    return false
+  } finally {
+    globalThis.clearTimeout(timer)
+  }
+}
+
+export async function pollDesktopLocalServerReady(): Promise<boolean> {
+  if (!isTauriDesktop()) return true
+  if (cachedDesktopLocalServerReady === true) return true
+  const state = await fetchDesktopConnectionState()
+  if (!state) return cachedDesktopLocalServerReady !== false
+  if (typeof state.local_server_ready !== 'boolean' || state.local_server_ready) {
+    cachedDesktopLocalServerReady = true
+    return true
+  }
+  // Direct `/health` fallback unblocks the boot screen immediately if the local daemon (or
+  // Windows SYSTEM task) is already healthy before Rust finishes flipping `local_server_ready`.
+  if (await probeLocalHealthDirect(800)) {
+    cachedDesktopLocalServerReady = true
+    return true
+  }
+  return false
+}
+
 export async function switchDesktopConnectionMode(input: {
   mode: ConnectionMode
   server_url?: string
@@ -796,6 +991,9 @@ export async function switchDesktopConnectionMode(input: {
     const state = await tauriInvoke<DesktopConnectionState>('switch_desktop_connection_mode', {
       input,
     })
+    if (typeof state.local_server_ready === 'boolean') {
+      cachedDesktopLocalServerReady = state.local_server_ready
+    }
     saveConnectionProfile({
       mode: state.mode,
       localUrl: state.local_url,
@@ -885,13 +1083,69 @@ export type MeshTunStatusView = {
   last_error?: string | null
 }
 
+export type AuthProvidersInfo = {
+  password: boolean
+  email_code: boolean
+  google: boolean
+  github: boolean
+  require_email_register?: boolean
+}
+
+export type AccountAuthStatusView = {
+  require_auth: boolean
+  authenticated: boolean
+  account_id?: string | null
+  account_handle?: string | null
+  account_email?: string | null
+  account_display_name?: string | null
+  account_avatar_url?: string | null
+  hub_url: string
+  default_hub_url: string
+  mesh_status: string
+  node_id?: string
+  device_name?: string
+}
+
+export type AuthProvidersResponse = {
+  hub_url: string
+  reachable: boolean
+  allow_register: boolean
+  auth_providers: AuthProvidersInfo
+  error?: string
+}
+
+export type SendEmailCodeResult = {
+  ok: boolean
+  expires_in_secs: number
+  cooldown_secs: number
+  debug_code?: string | null
+}
+
+export type OAuthStartResult = {
+  hub_url: string
+  provider: 'google' | 'github' | string
+  auth_url: string
+  poll_id: string
+  poll_secret: string
+  expires_in_secs: number
+}
+
+export type OAuthPollResult = {
+  status: 'pending' | 'completed' | 'failed' | 'expired' | string
+  mesh?: MeshStatusView
+  error?: string | null
+}
+
 export type MeshStatusView = {
   node_id: string
   device_name: string
   hub_url: string
   account_id?: string | null
   account_handle?: string | null
-  auth_mode?: 'anonymous' | 'account' | 'none'
+  account_email?: string | null
+  account_display_name?: string | null
+  account_avatar_url?: string | null
+  auth_mode?: 'account' | 'none'
   status: string
   relay_url?: string | null
   mesh_ip?: string | null
@@ -1392,7 +1646,7 @@ export async function hydrateDesktopEnvironment(timeoutMs = 600): Promise<void> 
       ]),
     ])
   }
-  if (resolveActiveMeshTarget()) {
+  if (resolveActiveMeshTarget() && !shouldWaitForLocalDesktopServer()) {
     const healBudgetMs = Math.max(timeoutMs, 1500)
     await Promise.race([
       healActiveMeshTunnelIfStale({ probeTimeoutMs: 1200, notify: false }).catch(() => 'pending'),
@@ -1541,10 +1795,10 @@ export function installAuthFetchInterceptor() {
   const originalFetch = window.fetch.bind(window)
 
   let webKickReloadScheduled = false
+  let lastAccountGateNotifyAt = 0
   const watchWebSessionRevoked = (promise: Promise<Response>, sameOriginApi: boolean): Promise<Response> => {
-    if (!sameOriginApi || isTauriDesktop()) return promise
     return promise.then((resp) => {
-      if ((resp.status === 401 || resp.status === 403) && !webKickReloadScheduled) {
+      if (resp.status === 401 || resp.status === 403) {
         void resp
           .clone()
           .json()
@@ -1553,7 +1807,20 @@ export function installAuthFetchInterceptor() {
               body && typeof body === 'object' && 'error' in body
                 ? String((body as { error?: unknown }).error ?? '')
                 : ''
-            if (err === 'web_access_token_required' || err === 'web_session_revoked') {
+            if (err === 'account_login_required') {
+              const now = Date.now()
+              if (now - lastAccountGateNotifyAt > 800) {
+                lastAccountGateNotifyAt = now
+                notifyAuthStateChanged()
+              }
+              return
+            }
+            if (
+              sameOriginApi &&
+              !isTauriDesktop() &&
+              !webKickReloadScheduled &&
+              (err === 'web_access_token_required' || err === 'web_session_revoked')
+            ) {
               webKickReloadScheduled = true
               window.location.reload()
             }
@@ -1962,24 +2229,151 @@ export async function setMeshTunEnabled(
   return (await response.json()) as MeshTunStatusView
 }
 
-export async function connectMeshAnonymous(input?: {
+export async function fetchAccountAuthStatus(): Promise<AccountAuthStatusView> {
+  const response = await fetch(localApiUrl('/api/auth/status'), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '获取账号登录状态失败')
+  }
+  return (await response.json()) as AccountAuthStatusView
+}
+
+export async function fetchAuthProviders(hubUrl?: string): Promise<AuthProvidersResponse> {
+  const q = hubUrl?.trim() ? `?hub_url=${encodeURIComponent(hubUrl.trim())}` : ''
+  const response = await fetch(localApiUrl(`/api/auth/providers${q}`), {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '获取认证方式配置失败')
+  }
+  return (await response.json()) as AuthProvidersResponse
+}
+
+export async function sendHubEmailCode(input: {
   hub_url?: string
-  device_name?: string
-  access_key?: string
-}): Promise<MeshStatusView> {
-  const response = await fetch(localApiUrl('/api/mesh/hub/connect'), {
+  email: string
+  purpose?: 'login' | 'register'
+}): Promise<SendEmailCodeResult> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/email/send-code'), {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({
-      hub_url: input?.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
-      device_name: input?.device_name?.trim() || undefined,
-      access_key: input?.access_key?.trim() || undefined,
+      hub_url: input.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
+      email: input.email.trim(),
+      purpose: input.purpose || 'login',
     }),
   })
   if (!response.ok) {
-    throw await readDaemonError(response, '免账号接入 Astmora Mesh 失败')
+    throw await readDaemonError(response, '发送邮箱验证码失败')
   }
-  return (await response.json()) as MeshStatusView
+  return (await response.json()) as SendEmailCodeResult
+}
+
+export async function loginWithHubEmailCode(input: {
+  hub_url?: string
+  email: string
+  code: string
+  handle?: string
+  password?: string
+  device_name?: string
+}): Promise<MeshStatusView> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/email/login'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      hub_url: input.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
+      email: input.email.trim(),
+      code: input.code.trim(),
+      handle: input.handle?.trim() || undefined,
+      password: input.password || undefined,
+      device_name: input.device_name?.trim() || undefined,
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '邮箱验证码登录失败')
+  }
+  const view = (await response.json()) as MeshStatusView
+  notifyAuthStateChanged()
+  return view
+}
+
+export async function registerHubAccount(input: {
+  hub_url?: string
+  email?: string
+  code?: string
+  handle?: string
+  password: string
+  display_name?: string
+  device_name?: string
+}): Promise<MeshStatusView> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/register'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      hub_url: input.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
+      email: input.email?.trim() || undefined,
+      code: input.code?.trim() || undefined,
+      handle: input.handle?.trim() || '',
+      password: input.password,
+      display_name: input.display_name?.trim() || undefined,
+      device_name: input.device_name?.trim() || undefined,
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '注册账号失败')
+  }
+  const view = (await response.json()) as MeshStatusView
+  notifyAuthStateChanged()
+  return view
+}
+
+export async function startHubOAuth(input: {
+  hub_url?: string
+  provider: 'google' | 'github'
+  client_kind?: 'desktop' | 'web' | 'android' | 'cli'
+}): Promise<OAuthStartResult> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/oauth/start'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      hub_url: input.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
+      provider: input.provider,
+      client_kind: input.client_kind || (isTauriDesktop() ? 'desktop' : 'web'),
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '发起第三方登录失败')
+  }
+  return (await response.json()) as OAuthStartResult
+}
+
+export async function pollHubOAuth(input: {
+  hub_url?: string
+  poll_id: string
+  poll_secret: string
+  device_name?: string
+}): Promise<OAuthPollResult> {
+  const response = await fetch(localApiUrl('/api/mesh/hub/oauth/poll'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      hub_url: input.hub_url?.trim() || DEFAULT_MESH_HUB_URL || undefined,
+      poll_id: input.poll_id,
+      poll_secret: input.poll_secret,
+      device_name: input.device_name?.trim() || undefined,
+    }),
+  })
+  if (!response.ok) {
+    throw await readDaemonError(response, '查询第三方登录状态失败')
+  }
+  const res = (await response.json()) as OAuthPollResult
+  if (res.status === 'completed') {
+    notifyAuthStateChanged()
+  }
+  return res
 }
 
 export async function authenticateMeshHub(input: {
@@ -2003,7 +2397,9 @@ export async function authenticateMeshHub(input: {
   if (!response.ok) {
     throw await readDaemonError(response, input.register ? '注册 Hub 账号失败' : '登录 Hub 账号失败')
   }
-  return (await response.json()) as MeshStatusView
+  const view = (await response.json()) as MeshStatusView
+  notifyAuthStateChanged()
+  return view
 }
 
 export async function logoutMeshHub(): Promise<MeshStatusView> {
@@ -2014,7 +2410,9 @@ export async function logoutMeshHub(): Promise<MeshStatusView> {
   if (!response.ok) {
     throw await readDaemonError(response, '退出 Hub 登录失败')
   }
-  return (await response.json()) as MeshStatusView
+  const view = (await response.json()) as MeshStatusView
+  notifyAuthStateChanged()
+  return view
 }
 
 export async function unbindMeshHubAccount(): Promise<MeshStatusView> {
@@ -2025,7 +2423,9 @@ export async function unbindMeshHubAccount(): Promise<MeshStatusView> {
   if (!response.ok) {
     throw await readDaemonError(response, '解绑账号失败')
   }
-  return (await response.json()) as MeshStatusView
+  const view = (await response.json()) as MeshStatusView
+  notifyAuthStateChanged()
+  return view
 }
 
 // ----------------------------------------------------------------------------
@@ -3050,6 +3450,7 @@ export type MeshNetworkStatusView = {
   exit_health?: ExitHealthView
   active_subnet_routes: ActiveSubnetRouteView[]
   jump_rules: MeshJumpRuleView[]
+  bypass_rule_errors?: string[]
   last_error?: string | null
 }
 

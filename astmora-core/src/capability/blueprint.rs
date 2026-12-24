@@ -214,6 +214,9 @@ pub fn list_blueprints(blueprints_dir: &Path) -> Result<Vec<BlueprintSummary>, D
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        if stem.starts_with('_') || stem.starts_with('.') {
+            continue;
+        }
         match load_blueprint(blueprints_dir, stem) {
             Ok(Some(bp)) => out.push(bp.summary()),
             Ok(None) => {}

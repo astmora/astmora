@@ -84,6 +84,10 @@ export function AndroidPhoneWorkbench({
   fitMode,
   onSelectFitMode,
   activeBackend,
+  streamSource = '',
+  projectionRequesting = false,
+  onRequestProjection,
+  onStopProjection,
   onRefreshIdr,
   onResetInputs,
   onReconnect,
@@ -111,6 +115,10 @@ export function AndroidPhoneWorkbench({
   fitMode: VirtualScreenFitMode
   onSelectFitMode: (mode: VirtualScreenFitMode) => void
   activeBackend: 'webcodecs' | 'mse' | 'jpeg' | 'none'
+  streamSource?: string
+  projectionRequesting?: boolean
+  onRequestProjection?: () => void
+  onStopProjection?: () => void
   onRefreshIdr: () => void
   onResetInputs: () => void
   onReconnect: () => void
@@ -223,10 +231,10 @@ export function AndroidPhoneWorkbench({
         )
         const did = Number(res.displayId ?? res.display_id ?? 0)
         if (!Number.isFinite(did) || did <= 0) {
-          throw new Error('手机未能分配有效应用虚拟屏')
+          throw new Error('手机未能分配有效应用隔离屏')
         }
         const label = String(res.label || opts.label || res.pkg || '应用')
-        onNotice(`已小窗打开「${label}」(虚拟屏 #${did})`)
+        onNotice(`已小窗打开「${label}」(隔离屏 #${did})`)
         await openSessionTarget(did, label)
         void loadAppsAndSessions()
       } catch (e) {
@@ -809,8 +817,35 @@ export function AndroidPhoneWorkbench({
                 </span>
               </div>
               <div className="mt-1 truncate font-mono text-[11px] text-slate-400">
-                Astmora Mesh 原生控制通道
+                {streamSource === 'android_mediaprojection_h264'
+                  ? 'MediaProjection 免 Root 硬件 H.264 投屏'
+                  : 'Astmora Mesh 原生控制通道'}
               </div>
+              {activeDisplayId === 0 &&
+                (streamSource === 'android_mediaprojection_h264' ||
+                  activeBackend === 'none' ||
+                  activeBackend === 'jpeg') && (
+                  <div className="mt-2.5 flex items-center gap-1.5 border-t border-white/10 pt-2.5">
+                    {streamSource === 'android_mediaprojection_h264' ? (
+                      <button
+                        type="button"
+                        onClick={() => onStopProjection?.()}
+                        className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25"
+                      >
+                        停止手机流畅投屏授权
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={projectionRequesting}
+                        onClick={() => onRequestProjection?.()}
+                        className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-2.5 text-[11px] font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        {projectionRequesting ? '正在拉起手机授权…' : '弹出手机流畅 H.264 投屏授权'}
+                      </button>
+                    )}
+                  </div>
+                )}
             </div>
 
             <div className="space-y-1.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3">

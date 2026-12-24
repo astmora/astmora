@@ -699,3 +699,247 @@ async fn lightweight_node_exit_jump_and_expose_multiplex() {
     node_exit.shutdown().await;
     hub.shutdown().await;
 }
+
+#[cfg(all(feature = "ingress", feature = "relay"))]
+#[tokio::test]
+async fn wildcard_domain_ingress_routes_https_over_mesh_and_enforces_guards() {
+    use astmora_mesh::proto::{
+        CreateDomainRouteRequest, DomainRouteTargetKind, UpdateDomainRouteRequest,
+    };
+    use astmora_node::NodeIngressConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = start_test_hub().await;
+    hub.store()
+        .ensure_bootstrap_mesh_group("Ingress Fleet", "MG-INGRESS-E2E-01", Utc::now())
+        .await
+        .unwrap();
+
+    // 1. Local target HTTP server simulating a home NAS / web app behind NAT.
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = app_listener.local_addr().unwrap().port();
+    let app_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = app_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let fwd_host = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-forwarded-host:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let fwd_proto = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-forwarded-proto:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let hub_key = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-astmora-hub-key:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let spoofed_ingress = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-astmora-ingress-"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let body = format!(
+                    "hello-from-home-nas|{fwd_host}|{fwd_proto}|{hub_key}|{spoofed_ingress}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Generate a self-signed wildcard `*.astmora.ai` cert+key into a temp dir.
+    let cert_dir = TempDir::new().unwrap();
+    let cert_key = rcgen::generate_simple_self_signed(vec!["*.astmora.ai".to_owned()]).unwrap();
+    let cert_path = cert_dir.path().join("fullchain.pem");
+    let key_path = cert_dir.path().join("privkey.pem");
+    std::fs::write(&cert_path, cert_key.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_key.signing_key.serialize_pem()).unwrap();
+
+    // 3. Start target node (home-server) + edge ingress node (edge-184) in the same Mesh group.
+    let home_target = TempDir::new().unwrap();
+    let home_edge = TempDir::new().unwrap();
+
+    let mut cfg_target = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_target.hub_key = Some("fleet-secret".into());
+    cfg_target.name = Some("home-nas".into());
+    cfg_target.home = Some(home_target.path().to_path_buf());
+    cfg_target.join_codes = vec!["MG-INGRESS-E2E-01".into()];
+    cfg_target.allow_jump_lan = true;
+
+    let mut cfg_edge = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_edge.hub_key = Some("fleet-secret".into());
+    cfg_edge.name = Some("edge-184".into());
+    cfg_edge.home = Some(home_edge.path().to_path_buf());
+    cfg_edge.join_codes = vec!["MG-INGRESS-E2E-01".into()];
+    cfg_edge.ingress = Some(NodeIngressConfig {
+        domain_base: "astmora.ai".to_owned(),
+        https_bind: "127.0.0.1:0".parse().unwrap(),
+        http_bind: Some("127.0.0.1:0".parse().unwrap()),
+        cert_path: cert_path.clone(),
+        key_path: key_path.clone(),
+    });
+
+    let (node_target, node_edge) = tokio::join!(start_node(cfg_target), start_node(cfg_edge));
+    let node_target = node_target.expect("start target node");
+    let node_edge = node_edge.expect("start edge ingress node");
+    node_target.mesh_node().sync_authorizations().await.unwrap();
+    node_edge.mesh_node().sync_authorizations().await.unwrap();
+
+    let ingress = node_edge.ingress.as_ref().expect("ingress running");
+    let https_addr = ingress.https_addr();
+    let http_addr = ingress.http_addr().expect("http redirect running");
+
+    // 4. Hub guards: reserved slug & protected daemon port 8000 must be rejected.
+    let reserved_err = node_target
+        .hub_client()
+        .create_domain_route(&CreateDomainRouteRequest {
+            slug: "admin".into(),
+            node_id: node_target.node_id_str(),
+            target_kind: DomainRouteTargetKind::HttpPort,
+            target_host: Some("127.0.0.1".into()),
+            target_port: Some(app_port),
+            target_tls: false,
+            enabled: true,
+        })
+        .await;
+    assert!(reserved_err.is_err(), "reserved slug 'admin' must be rejected");
+
+    let protected_port_err = node_target
+        .hub_client()
+        .create_domain_route(&CreateDomainRouteRequest {
+            slug: "badport".into(),
+            node_id: node_target.node_id_str(),
+            target_kind: DomainRouteTargetKind::HttpPort,
+            target_host: Some("127.0.0.1".into()),
+            target_port: Some(8000),
+            target_tls: false,
+            enabled: true,
+        })
+        .await;
+    assert!(
+        protected_port_err.is_err(),
+        "protected management port 8000 must be rejected"
+    );
+
+    // 5. Register `nas.astmora.ai -> home-nas:<app_port>` (starts disabled -> 404).
+    let created = node_target
+        .hub_client()
+        .create_domain_route(&CreateDomainRouteRequest {
+            slug: "nas".into(),
+            node_id: node_target.node_id_str(),
+            target_kind: DomainRouteTargetKind::HttpPort,
+            target_host: Some("127.0.0.1".into()),
+            target_port: Some(app_port),
+            target_tls: false,
+            enabled: false,
+        })
+        .await
+        .expect("create domain route");
+    assert_eq!(created.fqdn, "nas.astmora.ai");
+    assert!(!created.enabled);
+
+    let https_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("nas.astmora.ai", https_addr)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // HTTP -> HTTPS 301 redirect check.
+    let http_client = reqwest::Client::builder()
+        .resolve("nas.astmora.ai", http_addr)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let redir = http_client
+        .get(format!("http://nas.astmora.ai:{}/hello?x=1", http_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir.status(), reqwest::StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        redir.headers().get("location").unwrap().to_str().unwrap(),
+        "https://nas.astmora.ai/hello?x=1"
+    );
+
+    // Disabled route returns 404.
+    let resp_disabled = https_client
+        .get(format!("https://nas.astmora.ai:{}/", https_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_disabled.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Enable route and wait for negative cache (2s) to expire.
+    let enabled_route = node_target
+        .hub_client()
+        .update_domain_route(
+            &created.id,
+            &UpdateDomainRouteRequest {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(enabled_route.enabled);
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+
+    // Real HTTPS -> Edge Ingress -> Mesh QUIC -> home-nas local HTTP server!
+    let resp_ok = https_client
+        .get(format!("https://nas.astmora.ai:{}/", https_addr.port()))
+        .header("X-Astmora-Hub-Key", "secret-pass-through")
+        .header("X-Astmora-Ingress-Spoof", "must-strip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), reqwest::StatusCode::OK);
+    let body = resp_ok.text().await.unwrap();
+    assert!(
+        body.contains("hello-from-home-nas"),
+        "expected proxied upstream response, got: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("nas.astmora.ai"),
+        "expected X-Forwarded-Host header, got: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("https"),
+        "expected X-Forwarded-Proto header, got: {body}"
+    );
+    assert!(
+        body.contains("secret-pass-through"),
+        "expected X-Astmora-Hub-Key auth header to pass through, got: {body}"
+    );
+    assert!(
+        !body.contains("must-strip"),
+        "expected spoofed X-Astmora-Ingress-* header to be stripped, got: {body}"
+    );
+
+    // Clean up.
+    node_target
+        .hub_client()
+        .delete_domain_route(&created.id)
+        .await
+        .unwrap();
+    app_task.abort();
+    node_edge.shutdown().await;
+    node_target.shutdown().await;
+    hub.shutdown().await;
+}

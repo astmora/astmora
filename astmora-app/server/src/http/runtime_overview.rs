@@ -12,10 +12,7 @@ use serde_json::{json, Value};
 
 use astmora_core::domain::{SessionStatus, MAIN_SESSION_ID};
 
-use crate::{
-    browser::BrowserManager,
-    triad::TriadService,
-};
+use crate::browser::BrowserManager;
 
 use super::{ApiError, AppState};
 
@@ -296,27 +293,17 @@ pub(crate) fn query_llm_health(conn: &Connection) -> Value {
     })
 }
 
-fn query_triad_overview(conn: &Connection) -> Value {
-    let mut promoted = 0i64;
-    let mut dropped = 0i64;
+fn query_evolution_overview(conn: &Connection) -> Value {
+    let mut committed = 0i64;
+    let mut staging_queued = 0i64;
+    let mut rejected = 0i64;
     let mut noop = 0i64;
     let mut running = 0i64;
-    let mut aborted = 0i64;
-    // Task #9: per-class failure attribution so pure reviewer timeouts are never
-    // conflated with gateway/network outages in triage.
-    // Task #62: quota/billing (MiniMax 2056) is its own class — never conflated
-    // with gateway health nor silent under "other".
-    let mut failure_timeout = 0i64;
-    let mut failure_network = 0i64;
-    let mut failure_protocol = 0i64;
-    let mut failure_storage = 0i64;
-    let mut failure_precondition_unmet = 0i64;
-    let mut failure_quota_billing = 0i64;
-    let mut failure_other = 0i64;
+    let mut failed = 0i64;
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT status, COUNT(*)
-         FROM triad_runs
+         FROM evolution_runs
          WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-24 hours')
          GROUP BY status",
     ) {
@@ -328,65 +315,48 @@ fn query_triad_overview(conn: &Connection) -> Value {
         }) {
             for (status, cnt) in rows.flatten() {
                 match status.as_str() {
-                    "promoted" => promoted += cnt,
-                    "dropped" => dropped += cnt,
+                    "committed" | "approved" => committed += cnt,
+                    "staging_queued" => staging_queued += cnt,
+                    "rejected" => rejected += cnt,
                     "noop" => noop += cnt,
-                    "running" | "in_progress" => running += cnt,
-                    "aborted_on_restart" | "aborted" => aborted += cnt,
+                    "running" => running += cnt,
+                    "failed" => failed += cnt,
                     _ => {}
                 }
             }
         }
     }
 
-    // Classify dropped-run outcome reasons from the last 24h via the canonical
-    // classifier (marker-based; works for both legacy and newly-marked rows).
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT outcome_reason FROM triad_runs
-         WHERE status = 'dropped'
-           AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-24 hours')",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |row| Ok(row.get::<_, String>(0).unwrap_or_default()))
-        {
-            for reason in rows.flatten() {
-                match crate::triad::classify_triad_failure(&reason) {
-                    crate::triad::TriadFailureKind::Timeout => failure_timeout += 1,
-                    crate::triad::TriadFailureKind::Network => failure_network += 1,
-                    crate::triad::TriadFailureKind::Protocol => failure_protocol += 1,
-                    crate::triad::TriadFailureKind::Storage => failure_storage += 1,
-                    crate::triad::TriadFailureKind::PreconditionUnmet => {
-                        failure_precondition_unmet += 1
-                    }
-                    crate::triad::TriadFailureKind::QuotaBilling => failure_quota_billing += 1,
-                    crate::triad::TriadFailureKind::Recoverable
-                    | crate::triad::TriadFailureKind::Other => failure_other += 1,
-                }
-            }
-        }
-    }
+    let active_genes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM gene_fitness WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
 
     let mut recent_runs = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, agent_id, source_session_id, phase, status, proposal_kind,
-                proposal_title, outcome_reason, promoted_target_kind, promoted_target_id,
+        "SELECT id, trigger_reason, proposal_kind, proposal_title, guardian_verdict,
+                guardian_note, gene_id, staging_job_id, status, duration_ms,
                 created_at, updated_at
-         FROM triad_runs
+         FROM evolution_runs
          ORDER BY updated_at DESC
          LIMIT 15",
     ) {
         if let Ok(rows) = stmt.query_map([], |row| {
-            let reason: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
+            let note: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
             Ok(json!({
                 "id": row.get::<_, String>(0)?,
-                "agent_id": row.get::<_, String>(1)?,
-                "source_session_id": row.get::<_, String>(2)?,
-                "phase": row.get::<_, String>(3)?,
-                "status": row.get::<_, String>(4)?,
-                "proposal_kind": row.get::<_, String>(5).unwrap_or_default(),
-                "proposal_title": row.get::<_, String>(6).unwrap_or_default(),
-                "outcome_reason": reason.chars().take(200).collect::<String>(),
-                "promoted_target_kind": row.get::<_, Option<String>>(8).unwrap_or(None),
-                "promoted_target_id": row.get::<_, Option<String>>(9).unwrap_or(None),
+                "trigger_reason": row.get::<_, String>(1).unwrap_or_default(),
+                "proposal_kind": row.get::<_, String>(2).unwrap_or_default(),
+                "proposal_title": row.get::<_, String>(3).unwrap_or_default(),
+                "guardian_verdict": row.get::<_, String>(4).unwrap_or_default(),
+                "guardian_note": note.chars().take(200).collect::<String>(),
+                "gene_id": row.get::<_, Option<String>>(6).unwrap_or(None),
+                "staging_job_id": row.get::<_, Option<String>>(7).unwrap_or(None),
+                "status": row.get::<_, String>(8)?,
+                "duration_ms": row.get::<_, i64>(9).unwrap_or(0),
                 "created_at": row.get::<_, String>(10)?,
                 "updated_at": row.get::<_, String>(11)?,
             }))
@@ -397,21 +367,14 @@ fn query_triad_overview(conn: &Connection) -> Value {
 
     json!({
         "last_24h": {
-            "promoted": promoted,
-            "dropped": dropped,
+            "committed": committed,
+            "staging_queued": staging_queued,
+            "rejected": rejected,
             "noop": noop,
             "running": running,
-            "aborted": aborted,
-            "dropped_failure_kinds": {
-                "timeout": failure_timeout,
-                "network": failure_network,
-                "protocol": failure_protocol,
-                "storage": failure_storage,
-                "precondition_unmet": failure_precondition_unmet,
-                "quota_billing": failure_quota_billing,
-                "other": failure_other,
-            },
+            "failed": failed,
         },
+        "active_genes": active_genes,
         "recent_runs": recent_runs,
     })
 }
@@ -496,23 +459,22 @@ fn query_background_tasks(conn: &Connection) -> (Value, Value) {
 /// `GET /api/runtime/overview`
 ///
 /// Unified real-time operations snapshot combining runtime health, autonomy swimlanes,
-/// active agent sessions, per-issue execution telemetry, LLM model health, Triad
-/// self-evolution status, background tasks, and chronological activity feed.
+/// active agent sessions, LLM model health, Autonomy v3 self-evolution status,
+/// background tasks, and chronological activity feed.
 pub async fn get_runtime_overview(
     State(state): State<AppState>,
-    Extension(triad): Extension<TriadService>,
     Extension(browser): Extension<BrowserManager>,
 ) -> Json<Value> {
     let runtime_status = state.runtime.runtime_status();
     let default_model = state.llm.api().default_model().to_owned();
 
-    let (latest_traces, llm_health, triad_db, compacts, schedules) = {
+    let (latest_traces, llm_health, evolution_db, compacts, schedules) = {
         let conn = state.shared_db.lock().unwrap_or_else(|e| e.into_inner());
         let latest_traces = query_latest_session_traces(&conn);
         let llm_health = query_llm_health(&conn);
-        let triad_db = query_triad_overview(&conn);
+        let evolution_db = query_evolution_overview(&conn);
         let (compacts, schedules) = query_background_tasks(&conn);
-        (latest_traces, llm_health, triad_db, compacts, schedules)
+        (latest_traces, llm_health, evolution_db, compacts, schedules)
     };
 
     let agent_list = state.runtime.agents().list().unwrap_or_default();
@@ -604,43 +566,9 @@ pub async fn get_runtime_overview(
                         "last_tool_status": tr.map(|t| t.status.as_str()),
                         "last_trace_at": tr.map(|t| t.created_at.as_str()),
                         "updated_at": updated_iso,
-                        "triad_phase": Value::Null,
                     }));
                 }
             }
-        }
-
-        let baton = triad.baton_state(&agent.id);
-        if baton.active {
-            let triad_slug = if primary_proj.is_empty() {
-                "system".to_owned()
-            } else {
-                primary_proj.clone()
-            };
-            let triad_proj_name = if triad_slug == "system" {
-                "系统 / 通用".to_owned()
-            } else {
-                triad_slug.clone()
-            };
-            let phase_label = baton.active_phase.as_deref().unwrap_or("running");
-            live_runs.push(json!({
-                "id": format!("triad:{}", agent.id),
-                "kind": "triad",
-                "project_slug": triad_slug,
-                "project_name": triad_proj_name,
-                "agent_id": agent.id,
-                "agent_name": agent.name,
-                "agent_category": category,
-                "model": model,
-                "session_id": Value::Null,
-                "title": format!("{} · Triad 自我进化 ({})", agent.name, phase_label),
-                "goal": Value::Null,
-                "last_tool": baton.active_role,
-                "last_tool_status": "ok",
-                "last_trace_at": Value::Null,
-                "updated_at": Utc::now().to_rfc3339(),
-                "triad_phase": baton.active_phase,
-            }));
         }
 
         agents_json.push(json!({
@@ -652,9 +580,6 @@ pub async fn get_runtime_overview(
             "owned_projects": agent.owned_projects,
             "running": !active_sessions.is_empty(),
             "active_sessions": active_sessions,
-            "triad_active": baton.active,
-            "triad_phase": baton.active_phase,
-            "triad_role": baton.active_role,
         }));
     }
 
@@ -675,24 +600,22 @@ pub async fn get_runtime_overview(
     };
 
     let mut activity_feed: Vec<Value> = Vec::new();
-    if let Some(runs) = triad_db["recent_runs"].as_array() {
+    if let Some(runs) = evolution_db["recent_runs"].as_array() {
         for run in runs.iter().take(10) {
             let status = run["status"].as_str().unwrap_or("");
             let tone = match status {
-                "promoted" => "ok",
-                "dropped" | "aborted_on_restart" => "warn",
+                "committed" | "staging_queued" => "ok",
+                "failed" | "rejected" => "warn",
                 _ => "info",
             };
-            let actor_id = run["agent_id"].as_str().unwrap_or("");
-            let triad_proj_slug = agent_primary_project.get(actor_id).cloned();
             activity_feed.push(json!({
-                "id": format!("triad-{}", run["id"].as_str().unwrap_or("")),
-                "kind": "triad_run",
-                "project_slug": triad_proj_slug,
-                "actor": run["agent_id"],
+                "id": format!("evo-{}", run["id"].as_str().unwrap_or("")),
+                "kind": "evolution_run",
+                "project_slug": Value::Null,
+                "actor": "intelligence-hub",
                 "verb": status,
                 "title": run["proposal_title"],
-                "note": run["outcome_reason"],
+                "note": run["guardian_note"],
                 "proposal_kind": run["proposal_kind"],
                 "ts": run["updated_at"],
                 "tone": tone,
@@ -720,7 +643,7 @@ pub async fn get_runtime_overview(
         "agents": agents_json,
         "issue_runtime": {},
         "llm_health": llm_health,
-        "triad": triad_db,
+        "evolution": evolution_db,
         "background": {
             "compacts": compacts,
             "schedules": schedules,

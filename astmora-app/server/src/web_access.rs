@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
@@ -44,6 +45,7 @@ const SESSION_TOUCH_INTERVAL_SECS: i64 = 15;
 const REVOKED_TOMBSTONE_SECS: i64 = 86_400;
 const UNLOCK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const UNLOCK_RATE_LIMIT_MAX_FAILURES: usize = 20;
+const UNLOCK_RATE_LIMIT_MAX_TRACKED_IPS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerWebAccessConfig {
@@ -493,6 +495,7 @@ pub struct ServerWebAccess {
     inner: Arc<Mutex<WebAccessInner>>,
     sessions: Arc<std::sync::Mutex<WebSessionStore>>,
     store: ConfigStore,
+    ingress_port_cb: Arc<std::sync::RwLock<Option<Arc<dyn Fn(Option<u16>) + Send + Sync>>>>,
 }
 
 impl ServerWebAccess {
@@ -516,7 +519,41 @@ impl ServerWebAccess {
             })),
             sessions,
             store,
+            ingress_port_cb: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    fn notify_ingress_port(&self, port: Option<u16>) {
+        let cb = self
+            .ingress_port_cb
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(port);
+        }
+    }
+
+    /// Registers a listener invoked whenever the token-protected Web Access ingress port changes.
+    /// Reports `Some(port)` ONLY while Web Access is running AND `require_token` is enabled with a
+    /// non-empty access token; reports `None` in every other state (fail-closed).
+    pub async fn set_ingress_port_callback(&self, cb: Arc<dyn Fn(Option<u16>) + Send + Sync>) {
+        let current_port = {
+            let guard = self.inner.lock().await;
+            if guard.config.enabled
+                && guard.config.require_token
+                && !guard.config.access_token.is_empty()
+            {
+                guard.running.as_ref().map(|r| r.bound_addr.port())
+            } else {
+                None
+            }
+        };
+        *self
+            .ingress_port_cb
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        self.notify_ingress_port(current_port);
     }
 
     pub async fn list_sessions(&self) -> Vec<WebAccessSessionView> {
@@ -701,6 +738,7 @@ impl ServerWebAccess {
         if let Some(prev) = previous {
             stop_running(prev).await;
         }
+        self.notify_ingress_port(None);
 
         if !next.enabled {
             let mut guard = self.inner.lock().await;
@@ -746,7 +784,7 @@ impl ServerWebAccess {
             access_token: next.access_token.clone(),
             session_ttl_secs: next.session_ttl_secs,
             sessions: Arc::clone(&self.sessions),
-            unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+            unlock_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let web_router = Router::new()
             .route(UNLOCK_PATH, post(handle_unlock))
@@ -785,6 +823,11 @@ impl ServerWebAccess {
             bound_addr.port()
         );
 
+        let ingress_port = if next.enabled && next.require_token && !next.access_token.is_empty() {
+            Some(bound_addr.port())
+        } else {
+            None
+        };
         let mut guard = self.inner.lock().await;
         guard.config = ServerWebAccessConfig {
             port: bound_addr.port(),
@@ -801,10 +844,14 @@ impl ServerWebAccess {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active_count();
-        Ok(build_view(&guard, true, active_sessions_count))
+        let view = build_view(&guard, true, active_sessions_count);
+        drop(guard);
+        self.notify_ingress_port(ingress_port);
+        Ok(view)
     }
 
     pub async fn shutdown(&self) {
+        self.notify_ingress_port(None);
         let prev = {
             let mut guard = self.inner.lock().await;
             guard.running.take()
@@ -953,6 +1000,11 @@ fn is_ignored_virtual_iface(name: &str) -> bool {
         || lower.starts_with("cni")
         || lower.starts_with("flannel")
         || lower.starts_with("podman")
+        || lower.starts_with("astmora")
+        || lower.starts_with("wg")
+        || lower.starts_with("utun")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("tun")
 }
 
 fn ip_priority(ip: Ipv4Addr) -> u8 {
@@ -1005,26 +1057,47 @@ struct WebGatewayState {
     access_token: String,
     session_ttl_secs: u64,
     sessions: Arc<std::sync::Mutex<WebSessionStore>>,
-    unlock_failures: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    unlock_failures: Arc<std::sync::Mutex<HashMap<IpAddr, Vec<std::time::Instant>>>>,
 }
 
 fn check_and_record_unlock_failure(
-    failures: &std::sync::Mutex<Vec<std::time::Instant>>,
+    failures: &std::sync::Mutex<HashMap<IpAddr, Vec<std::time::Instant>>>,
+    ip: IpAddr,
     now: std::time::Instant,
     window: Duration,
     max: usize,
 ) -> bool {
     let mut guard = failures.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|ts| now.saturating_duration_since(*ts) < window);
-    if guard.len() >= max {
+    if !guard.contains_key(&ip) && guard.len() >= UNLOCK_RATE_LIMIT_MAX_TRACKED_IPS {
+        guard.retain(|_, list| {
+            list.retain(|ts| now.saturating_duration_since(*ts) < window);
+            !list.is_empty()
+        });
+        while guard.len() >= UNLOCK_RATE_LIMIT_MAX_TRACKED_IPS {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                .map(|(k, _)| *k);
+            let Some(evict) = oldest else {
+                break;
+            };
+            guard.remove(&evict);
+        }
+    }
+    let entry = guard.entry(ip).or_default();
+    entry.retain(|ts| now.saturating_duration_since(*ts) < window);
+    if entry.len() >= max {
         return false;
     }
-    guard.push(now);
+    entry.push(now);
     true
 }
 
-fn clear_unlock_failures(failures: &std::sync::Mutex<Vec<std::time::Instant>>) {
-    failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+fn clear_unlock_failures_for_ip(
+    failures: &std::sync::Mutex<HashMap<IpAddr, Vec<std::time::Instant>>>,
+    ip: IpAddr,
+) {
+    failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
 }
 
 fn apply_no_store_security_headers(resp: &mut Response) {
@@ -1103,6 +1176,30 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
     {
         return true;
     }
+    if norm.starts_with("/api/control/devices/")
+        && (norm.ends_with("/rdp-tunnel")
+            || norm.ends_with("/invoke")
+            || norm.ends_with("/screen/stream")
+            || *method != Method::GET)
+    {
+        return true;
+    }
+    if norm == "/api/preview/proxy" || norm.starts_with("/api/preview/proxy/") {
+        return true;
+    }
+    if norm == "/api/config/export" || norm.starts_with("/api/config/export/") {
+        return true;
+    }
+    if norm == "/api/security/policy" || norm.starts_with("/api/security/policy/") {
+        return true;
+    }
+    if norm == "/api/system/updates/apply"
+        || norm.starts_with("/api/system/updates/apply/")
+        || norm == "/api/system/updates/rollback"
+        || norm.starts_with("/api/system/updates/rollback/")
+    {
+        return true;
+    }
     if norm == "/api/terminal" || norm.starts_with("/api/terminal/") {
         return true;
     }
@@ -1110,12 +1207,14 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
 }
 
 fn is_local_or_private_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
-        // RFC 6598 shared address space (Tailscale / CGNAT / private overlays)
-        || (a == 100 && (64..=127).contains(&b))
+        // Astmora Mesh overlay (`10.123.45.0/24`) and legacy Mesh range (`100.88.0.0/16`);
+        // intentionally excludes broad ISP CGNAT `100.64.0.0/10`.
+        || (a == 10 && b == 123 && c == 45)
+        || (a == 100 && b == 88)
 }
 
 fn is_local_or_private_ip(ip: IpAddr) -> bool {
@@ -1199,14 +1298,24 @@ fn url_matches_request_host(
     }
 }
 
+fn is_websocket_upgrade_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-websocket-key")
+        || headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
 /// Allow control routes over the Web Access port for trusted, same-origin browser sessions:
 /// - Always rejects `MeshPeerContext` (guest/compute peers), missing `ConnectInfo`, missing `Host`,
 ///   and any cross-site CSRF indicator (`Sec-Fetch-Site`, mismatched `Origin` or `Referer`).
 /// - When `require_token` is enabled, requires a valid Web Access token (cookie/header/Bearer).
 /// - When `require_token` is disabled, requires BOTH peer IP and `Host` to be local loopback or
-///   private LAN/VPN (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
-///   `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, `localhost`, `.local`/`.lan`/`.internal`), blocking
-///   unauthenticated public-internet exposure and DNS rebinding.
+///   private LAN/Astmora Mesh (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+///   `10.123.45.0/24`, `100.88.0.0/16`, `fc00::/7`, `fe80::/10`, `localhost`, `.local`/`.lan`/`.internal`),
+///   and for non-GET/HEAD or WebSocket upgrade requests from non-loopback IPs requires a validated
+///   same-origin `Origin` or `Referer` header, blocking unauthenticated scripts, CGNAT strangers,
+///   public-internet exposure, and DNS rebinding.
 fn is_trusted_web_control_allowed(state: &WebGatewayState, req: &Request) -> bool {
     if req.extensions().get::<crate::mesh::MeshPeerContext>().is_some() {
         return false;
@@ -1234,6 +1343,7 @@ fn is_trusted_web_control_allowed(state: &WebGatewayState, req: &Request) -> boo
             return false;
         }
     }
+    let mut has_same_origin_header = false;
     if let Some(origin_raw) = req.headers().get(header::ORIGIN) {
         let Ok(origin_str) = origin_raw.to_str() else {
             return false;
@@ -1241,6 +1351,7 @@ fn is_trusted_web_control_allowed(state: &WebGatewayState, req: &Request) -> boo
         if !url_matches_request_host(origin_str, &req_host, req_port) {
             return false;
         }
+        has_same_origin_header = true;
     }
     if let Some(ref_raw) = req.headers().get(header::REFERER) {
         let Ok(ref_str) = ref_raw.to_str() else {
@@ -1249,9 +1360,17 @@ fn is_trusted_web_control_allowed(state: &WebGatewayState, req: &Request) -> boo
         if !url_matches_request_host(ref_str, &req_host, req_port) {
             return false;
         }
+        has_same_origin_header = true;
     }
     if state.require_token && !state.access_token.is_empty() {
         return is_authorized(state, req.headers());
+    }
+    if !addr.ip().is_loopback()
+        && (!matches!(*req.method(), Method::GET | Method::HEAD)
+            || is_websocket_upgrade_headers(req.headers()))
+        && !has_same_origin_header
+    {
+        return false;
     }
     is_local_or_private_ip(addr.ip()) && is_local_or_private_host(&req_host)
 }
@@ -1456,11 +1575,11 @@ fn open_session_cookie_header(secret: &str) -> String {
     format!("{OPEN_SESSION_COOKIE_NAME}={secret}; Path=/; HttpOnly; SameSite=Lax")
 }
 
-fn extract_client_ip(req: &Request) -> String {
+fn extract_client_ip_addr(req: &Request) -> IpAddr {
     req.extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_owned())
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 fn is_loopback_request_peer(req: &Request) -> bool {
@@ -1548,6 +1667,7 @@ fn is_public_self_authed_route(raw_path: &str) -> bool {
         || norm.starts_with("/dav/")
         || norm.starts_with("/s/")
         || norm.starts_with("/api/public/shares/")
+        || norm.starts_with("/api/triggers/hook/")
 }
 
 async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Response {
@@ -1556,7 +1676,8 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
-    let client_ip = extract_client_ip(&req);
+    let client_ip_addr = extract_client_ip_addr(&req);
+    let client_ip = client_ip_addr.to_string();
     let user_agent = extract_user_agent(req.headers());
 
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
@@ -1574,6 +1695,7 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
 
     if !check_and_record_unlock_failure(
         &state.unlock_failures,
+        client_ip_addr,
         std::time::Instant::now(),
         UNLOCK_RATE_LIMIT_WINDOW,
         UNLOCK_RATE_LIMIT_MAX_FAILURES,
@@ -1601,7 +1723,7 @@ async fn handle_unlock(State(state): State<WebGatewayState>, req: Request) -> Re
         || state.access_token.is_empty()
         || constant_time_eq(submitted.trim(), &state.access_token)
     {
-        clear_unlock_failures(&state.unlock_failures);
+        clear_unlock_failures_for_ip(&state.unlock_failures, client_ip_addr);
         let session = state
             .sessions
             .lock()
@@ -1687,7 +1809,8 @@ async fn handle_lock(State(state): State<WebGatewayState>, req: Request) -> Resp
 
 async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Request) -> Response {
     let path = req.uri().path().to_owned();
-    let client_ip = extract_client_ip(&req);
+    let client_ip_addr = extract_client_ip_addr(&req);
+    let client_ip = client_ip_addr.to_string();
     let user_agent = extract_user_agent(req.headers());
     let is_loopback_peer = is_loopback_request_peer(&req);
     let is_desktop_handshake = is_loopback_peer
@@ -1696,9 +1819,8 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
     // Allow local/LAN/VPN same-origin browser sessions (or token-authenticated remote sessions)
     // on the Web Access port to manage device pairing, compute share, and Web/daemon control
     // routes, while blocking cross-site CSRF, DNS rebinding, and unauthenticated public callers.
-    if is_forbidden_web_control_route(&path, req.method())
-        && !is_trusted_web_control_allowed(&state, &req)
-    {
+    let trusted_web_control = is_trusted_web_control_allowed(&state, &req);
+    if is_forbidden_web_control_route(&path, req.method()) && !trusted_web_control {
         return (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
@@ -1734,7 +1856,7 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
                     )) {
                         resp.headers_mut().insert(header::SET_COOKIE, val);
                     }
-                    clear_unlock_failures(&state.unlock_failures);
+                    clear_unlock_failures_for_ip(&state.unlock_failures, client_ip_addr);
                     apply_no_store_security_headers(&mut resp);
                     return resp;
                 }
@@ -1824,9 +1946,16 @@ async fn handle_web_request(State(state): State<WebGatewayState>, mut req: Reque
         req.extensions_mut()
             .remove::<axum::extract::ConnectInfo<SocketAddr>>();
         // Stripping ConnectInfo would make the forwarded request indistinguishable from an
-        // in-process call, so loopback-only endpoints would accept a browser session. Mark it
-        // instead: `is_true_local_request` rejects anything the Web Access gateway forwarded.
-        req.extensions_mut().insert(crate::mesh::ForwardedWebAccessRequest);
+        // in-process call, so loopback-only endpoints would accept a browser session. Always mark
+        // forwarded requests (`is_true_local_request` stays strictly false), and only attach
+        // `TrustedWebAccessControl` when `is_trusted_web_control_allowed` verified the session
+        // (checked by `is_local_or_trusted_web_request` on Web-compatible management endpoints).
+        req.extensions_mut()
+            .insert(crate::mesh::ForwardedWebAccessRequest);
+        if trusted_web_control {
+            req.extensions_mut()
+                .insert(crate::mesh::TrustedWebAccessControl);
+        }
         let mut resp = match state.api_router.clone().oneshot(req).await {
             Ok(resp) => resp,
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1988,7 +2117,7 @@ mod tests {
             access_token: token.to_owned(),
             session_ttl_secs: 0,
             sessions: Arc::new(std::sync::Mutex::new(WebSessionStore::new(None))),
-            unlock_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+            unlock_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -2138,6 +2267,8 @@ mod tests {
         assert!(is_public_self_authed_route("/dav"));
         assert!(is_public_self_authed_route("/s/tok"));
         assert!(is_public_self_authed_route("/api/public/shares/x"));
+        assert!(is_public_self_authed_route("/api/triggers/hook/demo"));
+        assert!(!is_public_self_authed_route("/api/triggers"));
         assert!(!is_public_self_authed_route("/api/agent"));
     }
 
@@ -2145,6 +2276,9 @@ mod tests {
     fn public_self_authed_routes_reject_traversal() {
         assert!(!is_public_self_authed_route(
             "/api/public/shares/../../agent"
+        ));
+        assert!(!is_public_self_authed_route(
+            "/api/triggers/hook/../../agent"
         ));
         assert!(!is_public_self_authed_route("//dav/.."));
         assert!(!is_public_self_authed_route("/s/a%2f.."));
@@ -2646,6 +2780,306 @@ mod tests {
         assert_eq!(
             handle_web_request(State(state), desk_api).await.status(),
             StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn forbidden_web_control_routes_cover_preview_config_security_updates_and_device_control() {
+        for (path, method) in [
+            ("/api/preview/proxy/8000", Method::GET),
+            ("/api/preview/proxy/5173/index.html", Method::POST),
+            ("/api/terminal/ws", Method::GET),
+            ("/api/config/export", Method::GET),
+            ("/api/security/policy", Method::POST),
+            ("/api/system/updates/apply", Method::POST),
+            ("/api/system/updates/rollback", Method::POST),
+            ("/api/control/devices/node-1/rdp-tunnel", Method::POST),
+            ("/api/control/devices/node-1/invoke", Method::POST),
+            ("/api/control/devices/node-1/screen/stream", Method::GET),
+        ] {
+            assert!(
+                is_forbidden_web_control_route(path, &method),
+                "expected forbidden control route: {method} {path}"
+            );
+        }
+        // Read-only device listing remains allowed.
+        assert!(!is_forbidden_web_control_route(
+            "/api/control/devices",
+            &Method::GET
+        ));
+    }
+
+    #[test]
+    fn cgnat_strangers_rejected_while_astmora_mesh_subnet_allowed() {
+        assert!(is_local_or_private_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 123, 45, 7
+        ))));
+        assert!(is_local_or_private_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 88, 1, 2
+        ))));
+        // Broad ISP CGNAT addresses outside legacy 100.88.0.0/16 must NOT be implicitly trusted.
+        assert!(!is_local_or_private_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 1, 2
+        ))));
+        assert!(!is_local_or_private_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 100, 5, 9
+        ))));
+        assert!(!is_local_or_private_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 1
+        ))));
+    }
+
+    #[tokio::test]
+    async fn non_loopback_headerless_post_and_ws_upgrade_rejected_without_token() {
+        let mut state = test_state("", false);
+        state.api_router = Router::new().route(
+            "/api/mesh/pair/redeem",
+            any(|| async { axum::Json(serde_json::json!({ "ok": true })) }),
+        );
+
+        // Headerless POST from LAN (simulating `curl` without Origin/Referer) -> 403.
+        let mut req_post = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "192.168.1.10:3000")
+            .body(Body::empty())
+            .unwrap();
+        req_post
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 20],
+                54001,
+            ))));
+        assert_eq!(
+            handle_web_request(State(state.clone()), req_post)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Headerless WebSocket upgrade from LAN -> 403.
+        let mut req_ws = Request::builder()
+            .method(Method::GET)
+            .uri("/api/terminal/ws")
+            .header(header::HOST, "192.168.1.10:3000")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap();
+        req_ws
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 20],
+                54002,
+            ))));
+        assert_eq!(
+            handle_web_request(State(state), req_ws).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_rate_limit_is_isolated_per_client_ip() {
+        let state = test_state("correct-token", true);
+        let req_from = |ip: [u8; 4], token: &str| {
+            let mut req = unlock_request(token);
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(SocketAddr::from((ip, 50000))));
+            req
+        };
+
+        // Attacker IP A exhausts its failure quota.
+        for _ in 0..UNLOCK_RATE_LIMIT_MAX_FAILURES {
+            let resp = handle_unlock(State(state.clone()), req_from([203, 0, 113, 9], "bad")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let locked = handle_unlock(State(state.clone()), req_from([203, 0, 113, 9], "bad")).await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Legitimate user IP B must NOT be locked out by IP A's brute force.
+        let ok_b = handle_unlock(
+            State(state.clone()),
+            req_from([192, 168, 1, 5], "correct-token"),
+        )
+        .await;
+        assert_eq!(ok_b.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn ignored_virtual_ifaces_skip_overlay_tun_prefixes() {
+        for iface in ["astmora0", "wg0", "utun3", "tailscale0", "tun0", "docker0"] {
+            assert!(
+                is_ignored_virtual_iface(iface),
+                "expected overlay/virtual iface ignored: {iface}"
+            );
+        }
+        for iface in ["eth0", "en0", "wlan0", "enp3s0"] {
+            assert!(
+                !is_ignored_virtual_iface(iface),
+                "expected physical iface kept: {iface}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_trusted_web_session_passes_mesh_control_guard_but_keeps_strict_local_routes_blocked() {
+        let mut state = test_state("", false);
+        state.api_router = Router::new()
+            .route(
+                "/api/mesh/pair/redeem",
+                post(|req: Request| async move {
+                    if crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            )
+            .route(
+                "/api/mesh/network/status",
+                axum::routing::get(|req: Request| async move {
+                    if crate::mesh::is_true_local_request(req.extensions()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            )
+            .route(
+                "/api/compute-share",
+                axum::routing::get(|req: Request| async move {
+                    if crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            );
+
+        // 1. Local loopback browser (127.0.0.1:3000) -> passes mesh/pair/redeem & compute-share,
+        //    but strictly native-only `/api/mesh/network/status` stays 403.
+        let mut redeem_local = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::ORIGIN, "http://127.0.0.1:3000")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        redeem_local
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54401,
+            ))));
+        assert_eq!(
+            handle_web_request(State(state.clone()), redeem_local)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let mut cs_lan = Request::builder()
+            .method(Method::GET)
+            .uri("/api/compute-share")
+            .header(header::HOST, "192.168.1.10:3000")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        cs_lan
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 20],
+                54402,
+            ))));
+        assert_eq!(
+            handle_web_request(State(state.clone()), cs_lan)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let mut net_local = Request::builder()
+            .method(Method::GET)
+            .uri("/api/mesh/network/status")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        net_local
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                54403,
+            ))));
+        assert_eq!(
+            handle_web_request(State(state), net_local).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Token-authenticated remote browser -> passes mesh/pair/redeem, stays blocked on strict local.
+        let mut authed = test_state("secret-pass", true);
+        authed.api_router = Router::new()
+            .route(
+                "/api/mesh/pair/redeem",
+                post(|req: Request| async move {
+                    if crate::mesh::is_local_or_trusted_web_request(req.extensions()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            )
+            .route(
+                "/api/mesh/network/status",
+                axum::routing::get(|req: Request| async move {
+                    if crate::mesh::is_true_local_request(req.extensions()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            );
+
+        let mut redeem_remote = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mesh/pair/redeem")
+            .header(header::HOST, "astmora.example.com")
+            .header(header::ORIGIN, "https://astmora.example.com")
+            .header("sec-fetch-site", "same-origin")
+            .header(TOKEN_HEADER_NAME, "secret-pass")
+            .body(Body::empty())
+            .unwrap();
+        redeem_remote
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [203, 0, 113, 9],
+                54404,
+            ))));
+        assert_eq!(
+            handle_web_request(State(authed.clone()), redeem_remote)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let mut net_remote = Request::builder()
+            .method(Method::GET)
+            .uri("/api/mesh/network/status")
+            .header(header::HOST, "astmora.example.com")
+            .header("sec-fetch-site", "same-origin")
+            .header(TOKEN_HEADER_NAME, "secret-pass")
+            .body(Body::empty())
+            .unwrap();
+        net_remote
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [203, 0, 113, 9],
+                54405,
+            ))));
+        assert_eq!(
+            handle_web_request(State(authed), net_remote).await.status(),
+            StatusCode::FORBIDDEN
         );
     }
 }

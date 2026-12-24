@@ -90,7 +90,8 @@ class NetworkManagementParsingTest {
                   "bound_addr": "127.0.0.1:13389",
                   "traffic": { "active_connections": 1, "total_connections": 2, "bytes_tx": 512, "bytes_rx": 1024 }
                 }
-              ]
+              ],
+              "bypass_rule_errors": ["line 2: unsupported rule 'BAD,1.2.3.4'"]
             }
         """.trimIndent()
 
@@ -120,6 +121,7 @@ class NetworkManagementParsingTest {
         assertEquals(1, status.jumpRules.size)
         assertEquals("办公室 RDP", status.jumpRules[0].name)
         assertEquals(3389, status.jumpRules[0].remotePort)
+        assertEquals(listOf("line 2: unsupported rule 'BAD,1.2.3.4'"), status.bypassRuleErrors)
     }
 
     @Test

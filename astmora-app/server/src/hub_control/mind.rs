@@ -40,11 +40,11 @@ pub const CANONICAL_MIND_FILES: &[(&str, &str)] = &[
     (
         "REFLECTION_LOG.md",
         "# 智能中枢 · 反思自省与自我迭代账本（REFLECTION_LOG）\n\n\
-         > 定位：中枢对自身代决准确率、超时归因、工具摩擦、Triad 进化效果与自我改进动作的持续复盘。\n\n\
+         > 定位：中枢对自身代决准确率、超时归因、工具摩擦、自进化效果与自我改进动作的持续复盘。\n\n\
          ## 复盘准则\n\
          1. 每次后台分诊超时、误判或升级延迟，必须追查根因并提出具体改进措施；\n\
          2. 发现系统级缺陷时立即向对应项目提报结构化 Bug 任务或调整策略参数；\n\
-         3. 提炼可复用的判断偏好写入热记忆，并将需要内核自进化的洞见同步喂给 Triad。\n",
+         3. 提炼可复用的判断偏好写入热记忆，并通过 Autonomy v3 进化闭环（`hub_evolve` / `GUIDE.md`）固化。\n",
     ),
 ];
 
@@ -52,6 +52,79 @@ pub const COMPANION_MEMORY_FILE: &str = "COMPANION_MEMORY.md";
 const PROJECT_DOC_WHITELIST: &[&str] = &["ROADMAP.md", "PLAN.md", "PROJECT.md", "README.md"];
 const MAX_MIND_FILE_BYTES: usize = 512 * 1024;
 const DEFAULT_READ_MAX_CHARS: usize = 16_000;
+const MAX_COMPANION_MEMORY_CHARS: usize = 3_000;
+const MAX_VISION_CHARTER_CHARS: usize = 1_800;
+
+fn truncate_constitution_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}\n...(truncated at {max_chars} chars)")
+    } else {
+        head
+    }
+}
+
+fn extract_vision_charter_section(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let slice = if let Some(idx) = trimmed.find("\n## 1.") {
+        &trimmed[..idx]
+    } else if let Some(idx) = trimmed.find("\n## 1 ") {
+        &trimmed[..idx]
+    } else {
+        trimmed
+    };
+    truncate_constitution_chars(slice, MAX_VISION_CHARTER_CHARS)
+}
+
+/// Scoped Hub living constitution loader (`_ai/hub-mind/`):
+/// - `main` (`SessionKind::Main`): loads `COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter.
+/// - `brain-ops`: loads ONLY `VISION_ROADMAP.md` Charter (keeps companion persona out of ops).
+/// - All other hub sessions (`Fork`, `bg-*`, `Compact`, `Review`): returns `None`.
+pub fn load_hub_constitution_for_session(
+    workspace_root: &Path,
+    session_id: &str,
+    session_kind: astmora_core::domain::SessionKind,
+) -> Option<astmora_core::runtime::SessionConstitution> {
+    let is_main = session_kind == astmora_core::domain::SessionKind::Main
+        && session_id == astmora_core::domain::MAIN_SESSION_ID;
+    let is_ops_brain = astmora_core::domain::is_hub_mind_session_id(session_id);
+    if !is_main && !is_ops_brain {
+        return None;
+    }
+    let dir = mind_dir(workspace_root);
+    let mut sections = Vec::new();
+    if is_main {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(COMPANION_MEMORY_FILE)) {
+            let t = raw.trim();
+            if !t.is_empty() {
+                sections.push(truncate_constitution_chars(t, MAX_COMPANION_MEMORY_CHARS));
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join("VISION_ROADMAP.md")) {
+        let charter = extract_vision_charter_section(&raw);
+        if !charter.is_empty() {
+            sections.push(charter);
+        }
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    let heading = if is_main {
+        "## Companion Memory & Charter (陪伴记忆与宪章)"
+    } else {
+        "## Hub Strategic Charter (战略宪章)"
+    };
+    Some(astmora_core::runtime::SessionConstitution {
+        heading: heading.to_owned(),
+        content: sections.join("\n\n---\n\n"),
+    })
+}
 
 pub fn mind_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join("_ai").join("hub-mind")
@@ -389,5 +462,48 @@ mod tests {
 
         let missing_doc = read_project_doc(dir.path(), "astmora", "PLAN.md", 1000).unwrap();
         assert_eq!(missing_doc["exists"], false);
+    }
+
+    #[test]
+    fn hub_constitution_scopes_companion_memory_to_main_and_charter_to_ops_brain() {
+        use astmora_core::domain::{SessionKind, BRAIN_OPS_SESSION_ID, MAIN_SESSION_ID};
+        let dir = tempdir().unwrap();
+        let hub_mind = mind_dir(dir.path());
+        std::fs::create_dir_all(&hub_mind).unwrap();
+        std::fs::write(
+            hub_mind.join(COMPANION_MEMORY_FILE),
+            "# 陪伴记忆本\n- 称呼老板：老板~\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hub_mind.join("VISION_ROADMAP.md"),
+            "# 路线图\n\n## 0. 核心方向\n1. Astmora 内核稳定性\n\n## 1. 历史归档\nOLD_ARCHIVE_SHOULD_NOT_LOAD\n",
+        )
+        .unwrap();
+
+        let main_c =
+            load_hub_constitution_for_session(dir.path(), MAIN_SESSION_ID, SessionKind::Main)
+                .expect("main constitution");
+        assert!(main_c.heading.contains("Companion Memory & Charter"));
+        assert!(main_c.content.contains("称呼老板：老板~"));
+        assert!(main_c.content.contains("Astmora 内核稳定性"));
+        assert!(!main_c.content.contains("OLD_ARCHIVE_SHOULD_NOT_LOAD"));
+
+        let ops_c = load_hub_constitution_for_session(
+            dir.path(),
+            BRAIN_OPS_SESSION_ID,
+            SessionKind::Background,
+        )
+        .expect("ops brain constitution");
+        assert!(ops_c.heading.contains("Hub Strategic Charter"));
+        assert!(!ops_c.content.contains("称呼老板：老板~"));
+        assert!(ops_c.content.contains("Astmora 内核稳定性"));
+
+        assert!(load_hub_constitution_for_session(
+            dir.path(),
+            "bg-evolve-proposer-1234",
+            SessionKind::Background,
+        )
+        .is_none());
     }
 }

@@ -33,13 +33,7 @@ pub struct WriteScriptRequest {
 
 pub use super::registry::ALLOWED_PLUGIN_BRIDGE_SCOPES as ALLOWED_UI_BRIDGE_SCOPES;
 const MAX_UI_CONTENT_BYTES: usize = 1024 * 1024;
-const RESERVED_FORGE_PLUGIN_IDS: &[&str] = &[
-    "all",
-    "system",
-    "local",
-    "wecom-aibot",
-    "session-compact",
-];
+const RESERVED_FORGE_PLUGIN_IDS: &[&str] = &["all", "system", "local", "session-compact"];
 
 #[derive(Clone, Debug)]
 pub struct WritePluginUiRequest {
@@ -975,7 +969,7 @@ mod tests {
         assert!(write_plugin_ui(
             &registry,
             WritePluginUiRequest {
-                plugin_id: "wecom-aibot".into(),
+                plugin_id: "session-compact".into(),
                 filename: "index.html".into(),
                 content: "<p>x</p>".into(),
                 title: None,

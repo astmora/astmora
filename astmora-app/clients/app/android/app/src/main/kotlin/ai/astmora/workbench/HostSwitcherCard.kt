@@ -136,7 +136,7 @@ internal suspend fun switchHostSpaceWithMeshHeal(
     val meshNodeId = extractMeshNodeIdFromSpace(space)
     if (meshNodeId != null) {
         val localBase = preferredMeshBase.trim().ifBlank {
-            runCatching { LocalMeshClient.resolveLocalBaseUrl() }.getOrDefault("")
+            runCatching { LocalMeshClient.resolveLocalBaseUrl(context) }.getOrDefault("")
         }
         if (localBase.isBlank()) {
             return Result.failure(IllegalStateException("本机内核 Mesh 未就绪，无法重建 $cleanName 隧道"))
@@ -177,7 +177,7 @@ internal suspend fun healActiveMeshTunnelIfStale(
         if (probe.reachable) return false
     }
     val localBase = preferredMeshBase.trim().ifBlank {
-        runCatching { LocalMeshClient.resolveLocalBaseUrl() }.getOrDefault("")
+        runCatching { LocalMeshClient.resolveLocalBaseUrl(context) }.getOrDefault("")
     }
     if (localBase.isBlank()) return false
     val reopened = LocalMeshClient.openTunnel(localBase, meshNodeId).getOrNull() ?: return false
@@ -189,6 +189,35 @@ internal suspend fun healActiveMeshTunnelIfStale(
         activate = true,
     ).isSuccess
     return saved
+}
+
+object BridgeMeshTunnelHealer {
+    private val inFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastAttemptMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val COOLDOWN_MS = 8_000L
+
+    @JvmStatic
+    fun healAsync(context: Context, onHealed: Runnable?) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastAttemptMs.get()
+        if (prev != 0L && now - prev < COOLDOWN_MS) return
+        if (!inFlight.compareAndSet(false, true)) return
+        lastAttemptMs.set(now)
+        val appCtx = context.applicationContext
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                EmbeddedMeshEngine.init(appCtx)
+                ServerEndpointStore.init(appCtx)
+                val healed = runCatching { healActiveMeshTunnelIfStale(appCtx) }.getOrDefault(false)
+                if (healed) {
+                    android.util.Log.i("AstmoraBridge", "auto-healed stale loopback Mesh tunnel endpoint")
+                    onHealed?.run()
+                }
+            } finally {
+                inFlight.set(false)
+            }
+        }
+    }
 }
 
 @Immutable
@@ -579,6 +608,7 @@ internal fun HostSwitcherCard(
     var secondaryExpanded by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RegisteredDevice?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var voiceControlTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
     fun refreshSpaces() {
         spaces = ServerEndpointStore.hostSpaces(context)
@@ -920,6 +950,16 @@ internal fun HostSwitcherCard(
         }
     }
 
+    fun launchVoiceControl(entry: UnifiedDeviceEntry) {
+        val targetId = entry.controlDevice?.id?.takeIf { it.isNotBlank() }
+            ?: entry.meshPeer?.name?.takeIf { it.isNotBlank() }
+            ?: entry.name
+        val targetName = entry.controlDevice?.name?.takeIf { it.isNotBlank() }
+            ?: entry.meshPeer?.name?.takeIf { it.isNotBlank() }
+            ?: entry.name
+        voiceControlTarget = Triple(targetId, targetName, entry.isPhone)
+    }
+
     fun handleScannedHostQr(raw: String) {
         if (pairingBusy) return
         pairingBusy = true
@@ -1156,7 +1196,7 @@ internal fun HostSwitcherCard(
             val subtitleParts = buildList {
                 if (osTag.isNotBlank()) add(osTag)
                 if (ctrl.h264Supported) add("H.264 硬件串流")
-                else if (ctrl.isPhone) add("虚拟屏 · OCR · 远控")
+                else if (ctrl.isPhone) add("隔离屏 · OCR · 远控")
                 if (matchedDisc?.source == HostDiscoverySource.Lan) add("局域网")
                 else if (matchedPeer != null) add("Mesh 组网")
                 if (ping != null) add("${ping.pathLabel} ${ping.rttMs}ms")
@@ -1443,6 +1483,7 @@ internal fun HostSwitcherCard(
                     canRemoveSpace = entry.savedSpace != null && spaces.size > 1,
                     canOpenMeshTunnel = localMeshReady && localMeshBase.isNotBlank(),
                     onRemoteControl = { launchRemoteControl(entry) },
+                    onVoiceControl = { launchVoiceControl(entry) },
                     onDisconnectRemote = { RemoteControlSessionManager.disconnect(context) },
                     onSwitch = {
                         when {
@@ -1523,6 +1564,7 @@ internal fun HostSwitcherCard(
                             canRemoveSpace = false,
                             canOpenMeshTunnel = localMeshReady && localMeshBase.isNotBlank(),
                             onRemoteControl = { launchRemoteControl(entry) },
+                            onVoiceControl = { launchVoiceControl(entry) },
                             onDisconnectRemote = { RemoteControlSessionManager.disconnect(context) },
                             onSwitch = {},
                             onPing = { peer ->
@@ -1623,6 +1665,16 @@ internal fun HostSwitcherCard(
             },
         )
     }
+
+    voiceControlTarget?.let { (devId, devName, isPhone) ->
+        MeshLiveControlSheet(
+            context = context,
+            initialDeviceId = devId,
+            initialDeviceName = devName,
+            initialIsPhone = isPhone,
+            onDismiss = { voiceControlTarget = null },
+        )
+    }
 }
 
 @Composable
@@ -1634,6 +1686,7 @@ private fun UnifiedDeviceRowView(
     canRemoveSpace: Boolean,
     canOpenMeshTunnel: Boolean,
     onRemoteControl: () -> Unit,
+    onVoiceControl: () -> Unit = {},
     onDisconnectRemote: () -> Unit = {},
     onSwitch: () -> Unit,
     onPing: (MeshNodeItem) -> Unit,
@@ -1656,7 +1709,12 @@ private fun UnifiedDeviceRowView(
             (entry.meshPeer != null && entry.meshPeer.online && canOpenMeshTunnel)
         )
     val pingablePeer = entry.meshPeer?.takeIf { it.nodeId != meshSelfNodeId }
+    val canVoiceControl = !entry.isThisPhone &&
+        !entry.isLocalRootHost &&
+        !entry.isWeb &&
+        (entry.online || entry.canRemoteControl)
     val hasOverflowMenu = isRemoteSessionActive ||
+        canVoiceControl ||
         canRemoveSpace ||
         canSwitchDirectly ||
         pingablePeer != null ||
@@ -1758,6 +1816,13 @@ private fun UnifiedDeviceRowView(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (canVoiceControl) {
+                TonalPillButton(
+                    label = "声控",
+                    enabled = !busy,
+                    onClick = onVoiceControl,
+                )
+            }
             if (isRemoteSessionActive) {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1811,6 +1876,12 @@ private fun UnifiedDeviceRowView(
                 Box {
                     TextButton("···") { menuOpen = true }
                     WorkbenchPopoverMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+                        if (canVoiceControl) {
+                            ThemedMenuItem(label = "语音遥控", selected = false, brand = true) {
+                                menuOpen = false
+                                onVoiceControl()
+                            }
+                        }
                         if (isRemoteSessionActive) {
                             ThemedMenuItem(label = "恢复全屏远控", selected = false, brand = true) {
                                 menuOpen = false

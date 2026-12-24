@@ -47,6 +47,7 @@ export type RouteSearchMap = {
   '/ext': ExtRouteSearch
   '/contacts': ContactsRouteSearch
   '/credentials': Record<string, never>
+  '/triggers': Record<string, never>
   '/plugins': PluginsRouteSearch
   '/library': Record<string, never>
   '/world': Record<string, never>
@@ -189,6 +190,7 @@ export function resolveKeepAliveRouteKey(pathname: string): KeepAliveRouteKey | 
   if (trimmed === '/ext' || trimmed.startsWith('/ext/')) return '/ext'
   if (trimmed === '/contacts' || trimmed.startsWith('/contacts/')) return '/contacts'
   if (trimmed === '/credentials' || trimmed.startsWith('/credentials/')) return '/credentials'
+  if (trimmed === '/triggers' || trimmed.startsWith('/triggers/')) return '/triggers'
   if (trimmed === '/plugins' || trimmed.startsWith('/plugins/')) return '/plugins'
   if (trimmed === '/library' || trimmed.startsWith('/library/')) return '/library'
   if (trimmed === '/world' || trimmed.startsWith('/world/')) return '/world'

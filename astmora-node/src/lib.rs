@@ -14,6 +14,8 @@ pub mod control_host;
 pub mod forward;
 #[cfg(feature = "hands")]
 pub mod hands_host;
+#[cfg(feature = "ingress")]
+pub mod ingress_host;
 #[cfg(feature = "relay")]
 pub mod relay_host;
 
@@ -47,6 +49,11 @@ pub use forward::{dial_forwarded_stream, spawn_local_tcp_forwarder, ExposeRule};
 
 #[cfg(feature = "remote-control")]
 pub use control_host::StandaloneNodeControlState;
+
+#[cfg(feature = "ingress")]
+pub use ingress_host::{
+    extract_ingress_slug, start_node_ingress, NodeIngressConfig, RunningNodeIngress,
+};
 
 #[cfg(feature = "relay")]
 pub use relay_host::{NodeRelayConfig, RunningNodeRelay};
@@ -122,6 +129,8 @@ pub struct NodeRunConfig {
     pub allow_jump_lan: bool,
     #[cfg(feature = "port-forward")]
     pub expose: Vec<ExposeRule>,
+    #[cfg(feature = "ingress")]
+    pub ingress: Option<NodeIngressConfig>,
     #[cfg(feature = "relay")]
     pub relay: Option<NodeRelayConfig>,
     #[cfg(feature = "hands")]
@@ -164,6 +173,8 @@ impl NodeRunConfig {
             allow_jump_lan: false,
             #[cfg(feature = "port-forward")]
             expose: Vec::new(),
+            #[cfg(feature = "ingress")]
+            ingress: None,
             #[cfg(feature = "relay")]
             relay: None,
             #[cfg(feature = "hands")]
@@ -195,6 +206,8 @@ pub struct RunningNode {
     pub advertise_routes: Vec<String>,
     pub allow_jump_lan: bool,
     pub joined_groups: Vec<MeshGroupView>,
+    #[cfg(feature = "ingress")]
+    pub ingress: Option<RunningNodeIngress>,
     #[cfg(feature = "relay")]
     pub relay: Option<RunningNodeRelay>,
     #[cfg(feature = "remote-control")]
@@ -231,6 +244,10 @@ impl RunningNode {
         if let Some(tun) = self.tun {
             tun.shutdown().await;
         }
+        #[cfg(feature = "ingress")]
+        if let Some(ingress) = self.ingress {
+            ingress.shutdown().await;
+        }
         #[cfg(feature = "relay")]
         if let Some(relay) = self.relay {
             relay.shutdown().await;
@@ -238,8 +255,14 @@ impl RunningNode {
         match Arc::try_unwrap(self.node) {
             Ok(owned) => owned.shutdown().await,
             Err(shared) => {
-                // Fallback if external tasks still hold an Arc<MeshNode> clone.
-                let _ = shared;
+                // Fallback if external tasks still hold an Arc<MeshNode> clone:
+                // still close the underlying QUIC endpoint with a bounded timeout so
+                // sockets and relay connections tear down cleanly.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    shared.raw_endpoint().close(),
+                )
+                .await;
             }
         }
     }
@@ -461,6 +484,7 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         advertise_exit: cfg.advertise_exit,
         allow_jump_lan: cfg.allow_jump_lan,
         advertise_routes: parsed_advertise_routes,
+        web_ui_ingress_port: None,
     }));
     let has_mesh_forward =
         cfg.advertise_exit || cfg.allow_jump_lan || !advertise_route_strings.is_empty();
@@ -634,6 +658,13 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         shutdown_rx,
     });
 
+    #[cfg(feature = "ingress")]
+    let running_ingress = if let Some(ingress_cfg) = cfg.ingress {
+        Some(ingress_host::start_node_ingress(Arc::clone(&node_arc), ingress_cfg).await?)
+    } else {
+        None
+    };
+
     Ok(RunningNode {
         identity,
         home,
@@ -645,6 +676,8 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         advertise_routes: advertise_route_strings,
         allow_jump_lan: cfg.allow_jump_lan,
         joined_groups,
+        #[cfg(feature = "ingress")]
+        ingress: running_ingress,
         #[cfg(feature = "relay")]
         relay: running_relay,
         #[cfg(feature = "remote-control")]
@@ -656,6 +689,51 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
         shutdown_tx,
         bell_task,
     })
+}
+
+fn strip_systemd_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+fn quote_systemd_exec_arg(raw: &str) -> String {
+    let clean = strip_systemd_control_chars(raw);
+    let is_safe_unquoted = !clean.is_empty()
+        && clean.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | ',' | '+')
+        });
+    if is_safe_unquoted {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    for c in clean.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn escape_systemd_env_value(raw: &str) -> String {
+    let clean = strip_systemd_control_chars(raw);
+    let mut out = String::with_capacity(clean.len());
+    for c in clean.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Renders a ready-to-install Linux `systemd` service unit for `astmora-node`.
@@ -670,31 +748,33 @@ pub fn render_systemd_unit(
     extra_args: &[String],
 ) -> String {
     let mut exec_parts = vec![
-        bin_path.to_owned(),
+        quote_systemd_exec_arg(bin_path),
         "run".to_owned(),
         "--hub".to_owned(),
-        hub_url.to_owned(),
+        quote_systemd_exec_arg(hub_url),
         "--home".to_owned(),
-        home_dir.to_owned(),
+        quote_systemd_exec_arg(home_dir),
     ];
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
         exec_parts.push("--name".to_owned());
-        exec_parts.push(n.to_owned());
+        exec_parts.push(quote_systemd_exec_arg(n));
     }
     for exp in expose {
         exec_parts.push("--expose".to_owned());
-        exec_parts.push(exp.clone());
+        exec_parts.push(quote_systemd_exec_arg(exp));
     }
     for arg in extra_args {
-        exec_parts.push(arg.clone());
+        exec_parts.push(quote_systemd_exec_arg(arg));
     }
 
     let mut env_lines = Vec::new();
     if !join_codes.is_empty() {
-        env_lines.push(format!("Environment=\"ASTMORA_JOIN_CODES={}\"", join_codes.join(",")));
+        let joined = escape_systemd_env_value(&join_codes.join(","));
+        env_lines.push(format!("Environment=\"ASTMORA_JOIN_CODES={joined}\""));
     }
     if let Some(k) = hub_key.map(str::trim).filter(|s| !s.is_empty()) {
-        env_lines.push(format!("Environment=\"ASTMORA_HUB_KEY={k}\""));
+        let escaped = escape_systemd_env_value(k);
+        env_lines.push(format!("Environment=\"ASTMORA_HUB_KEY={escaped}\""));
     }
     let env_block = if env_lines.is_empty() {
         String::new()
@@ -753,5 +833,26 @@ mod tests {
         assert!(unit.contains("ASTMORA_HUB_KEY=secret-key"));
         assert!(unit.contains("--expose ssh=127.0.0.1:22"));
         assert!(unit.contains("--name prod-api-01"));
+    }
+
+    #[test]
+    fn systemd_unit_sanitizes_newlines_and_quotes_special_args() {
+        let unit = render_systemd_unit(
+            "/opt/my app/astmora-node",
+            "https://hub.example.com",
+            Some("node \"1\" %n $HOME\nExecStartPost=/bin/evil"),
+            "/var/lib/astmora node",
+            &["MG-1\nExecStartPre=/bin/pwn".into()],
+            Some("sec\"ret%key\r\nUser=root"),
+            &[],
+            &[],
+        );
+        assert!(!unit.lines().any(|l| l.starts_with("ExecStartPost=")));
+        assert!(!unit.lines().any(|l| l.starts_with("ExecStartPre=")));
+        assert!(!unit.lines().any(|l| l.starts_with("User=root")));
+        assert!(unit.contains("\"/opt/my app/astmora-node\""));
+        assert!(unit.contains("\"/var/lib/astmora node\""));
+        assert!(unit.contains("\"node \\\"1\\\" %%n $$HOMEExecStartPost=/bin/evil\""));
+        assert!(unit.contains("Environment=\"ASTMORA_HUB_KEY=sec\\\"ret%%keyUser=root\""));
     }
 }

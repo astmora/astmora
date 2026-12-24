@@ -57,6 +57,12 @@ pub struct StreamQuery {
     pub language: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub continuous: Option<String>,
+    #[serde(default)]
+    pub speaker_verify: Option<String>,
+    #[serde(default)]
+    pub speaker_threshold: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -857,6 +863,7 @@ pub(crate) async fn synthesize_speech_upstream(
 }
 
 /// `POST /api/audio/speech` — OpenAI-compatible TTS proxy backed by `ASTMORA_TTS_ENDPOINT`.
+/// Honors `stream: true` by piping upstream PCM/audio chunks directly with zero full-body buffering.
 pub async fn speech(
     State(state): State<AppState>,
     Json(payload): Json<SpeechRequest>,
@@ -867,6 +874,22 @@ pub async fn speech(
             "tts_not_configured: 服务端尚未配置语音合成地址 (ASTMORA_TTS_ENDPOINT)",
         ));
     };
+    if payload.stream {
+        let stream = synthesize_speech_stream_upstream(&cfg, &payload).await?;
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, stream.content_type);
+        if let Some(sr) = stream.sample_rate {
+            resp = resp.header(
+                HeaderName::from_static("x-audio-sample-rate"),
+                HeaderValue::from_str(&sr.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("24000")),
+            );
+        }
+        return resp
+            .body(Body::from_stream(stream.response.bytes_stream()))
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
     let synth = synthesize_speech_upstream(&cfg, &payload).await?;
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -1189,6 +1212,30 @@ pub async fn stream(
             .filter(|s| !s.is_empty())
         {
             pairs.append_pair("prompt", prompt);
+        }
+        if let Some(cont) = query
+            .continuous
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("continuous", cont);
+        }
+        if let Some(sv) = query
+            .speaker_verify
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("speaker_verify", sv);
+        }
+        if let Some(st) = query
+            .speaker_threshold
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("speaker_threshold", st);
         }
     }
     let upstream_url_str = upstream_url.to_string();

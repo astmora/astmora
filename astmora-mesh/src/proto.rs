@@ -18,6 +18,8 @@ pub const HEADER_NONCE: &str = "x-astmora-nonce";
 pub const HEADER_SIGNATURE: &str = "x-astmora-signature";
 pub const HEADER_HUB_KEY: &str = "x-astmora-hub-key";
 
+pub const DEFAULT_OFFICIAL_HUB_URL: &str = "https://hub.astmora.ai";
+
 /// Fixed Astmora Mesh default port triplet (`16880` / `16881` / `16882`):
 /// - `16880`: Hub HTTP/WebSocket control plane (TCP) & Node direct P2P QUIC transport (UDP)
 /// - `16881`: Hub / Node Relay HTTP/WS Upgrade transport (TCP)
@@ -157,6 +159,12 @@ impl MeshPairUri {
     pub fn to_uri(&self) -> Result<String, ProtoError> {
         let mut parsed =
             Url::parse(self.hub_url.trim()).map_err(|e| ProtoError::InvalidPairUri(e.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ProtoError::InvalidPairUri(format!(
+                "unsupported hub_url scheme '{}'; expected http or https",
+                parsed.scheme()
+            )));
+        }
         parsed.set_fragment(None);
         let node = self
             .node_id
@@ -200,7 +208,14 @@ impl MeshPairUri {
                 "missing required parameters (hub / node / code)".into(),
             ));
         }
-        Url::parse(&hub_url).map_err(|e| ProtoError::InvalidPairUri(e.to_string()))?;
+        let parsed_hub =
+            Url::parse(&hub_url).map_err(|e| ProtoError::InvalidPairUri(e.to_string()))?;
+        if !matches!(parsed_hub.scheme(), "http" | "https") {
+            return Err(ProtoError::InvalidPairUri(format!(
+                "unsupported hub_url scheme '{}'; expected http or https",
+                parsed_hub.scheme()
+            )));
+        }
         node_id
             .parse::<EndpointId>()
             .map_err(|e| ProtoError::InvalidPairUri(e.to_string()))?;
@@ -219,6 +234,20 @@ impl MeshPairUri {
 // ============================================================================
 // Hub HTTP API DTOs
 // ============================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthProvidersInfo {
+    #[serde(default)]
+    pub password: bool,
+    #[serde(default)]
+    pub email_code: bool,
+    #[serde(default)]
+    pub google: bool,
+    #[serde(default)]
+    pub github: bool,
+    #[serde(default)]
+    pub require_email_register: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HubInfoResponse {
@@ -248,6 +277,9 @@ pub struct HubInfoResponse {
     /// Additional active global edge relays registered on this Hub (e.g. `astmora-node --enable-relay --relay-scope global`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_relays: Vec<RelayEndpointView>,
+    /// Authentication methods enabled on this Hub (password, email OTP, Google OAuth, GitHub OAuth).
+    #[serde(default)]
+    pub auth_providers: AuthProvidersInfo,
 }
 
 /// Visibility & access scope for a peer-contributed `astmora-node` Relay + QAD server.
@@ -327,10 +359,86 @@ pub struct AuthRequest {
     pub password: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RegisterAccountRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendEmailCodeRequest {
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendEmailCodeResponse {
+    pub ok: bool,
+    pub expires_in_secs: u64,
+    pub cooldown_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmailCodeLoginRequest {
+    pub email: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OAuthStartRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthStartResponse {
+    pub provider: String,
+    pub auth_url: String,
+    pub poll_id: String,
+    pub poll_secret: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthPollRequest {
+    pub poll_id: String,
+    pub poll_secret: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthPollResponse {
+    /// `"pending"`, `"completed"`, `"failed"`, or `"expired"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub account_id: String,
     pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     pub session_token: String,
     pub expires_at: String,
 }
@@ -368,6 +476,10 @@ pub struct RegisterDeviceRequest {
 pub struct DeviceView {
     pub node_id: String,
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_auth_kind: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_ip: Option<String>,
@@ -1493,11 +1605,17 @@ pub fn unseal_for_node(
 }
 
 pub fn canonical_control_ticket_bytes(payload: &ControlTicketPayload) -> Vec<u8> {
+    let sanitized_controller_name: String = payload
+        .controller_name
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
     format!(
-        "astmora-control-ticket-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "astmora-control-ticket-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         payload.session_id,
         payload.host_node_id,
         payload.controller_node_id,
+        sanitized_controller_name,
         payload.invite_id,
         payload.invite_kind.as_str(),
         payload.invite_version,
@@ -1534,6 +1652,202 @@ pub fn verify_control_ticket(
     hub_verifying_key
         .verify(&bytes, &sig)
         .map_err(|_| ProtoError::SignatureVerificationFailed)
+}
+
+// ============================================================================
+// Wildcard Public Domain Ingress Routes (`<slug>.astmora.ai`)
+// ============================================================================
+
+/// Default wildcard base domain for public Mesh Ingress routes.
+pub const DEFAULT_PUBLIC_DOMAIN_BASE: &str = "astmora.ai";
+
+/// Reserved subdomains that cannot be claimed by normal device routes.
+pub const RESERVED_DOMAIN_SLUGS: &[&str] = &[
+    "www",
+    "api",
+    "hub",
+    "admin",
+    "root",
+    "mail",
+    "smtp",
+    "imap",
+    "pop",
+    "dns",
+    "ns",
+    "ns1",
+    "ns2",
+    "ftp",
+    "ssh",
+    "vpn",
+    "relay",
+    "edge",
+    "ingress",
+    "gateway",
+    "auth",
+    "login",
+    "oauth",
+    "sso",
+    "account",
+    "accounts",
+    "app",
+    "dl",
+    "download",
+    "releases",
+    "release",
+    "cdn",
+    "static",
+    "assets",
+    "docs",
+    "blog",
+    "status",
+    "health",
+    "metrics",
+    "dashboard",
+    "console",
+    "portal",
+    "billing",
+    "pay",
+    "shop",
+    "store",
+    "support",
+    "help",
+    "security",
+    "abuse",
+    "postmaster",
+    "hostmaster",
+    "webmaster",
+    "localhost",
+    "astmora",
+    "mesh",
+    "router",
+    "m",
+    "node",
+    "nodes",
+];
+
+fn default_loopback_target_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+/// Validates and normalizes a single-label DNS slug (RFC 1123, lowercase `[a-z0-9-]`, 2..=63 chars,
+/// rejects punycode `xn--` homographs and system reserved names unless `allow_reserved` is true).
+pub fn validate_domain_slug(raw: &str, allow_reserved: bool) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.len() < 2 || clean.len() > 63 {
+        return Err("子域名长度必须为 2~63 个字符".to_owned());
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("子域名只能包含小写字母、数字和连字符 '-'（单层子域，不能含 '.'）".to_owned());
+    }
+    if clean.starts_with('-') || clean.ends_with('-') {
+        return Err("子域名不能以连字符 '-' 开头或结尾".to_owned());
+    }
+    if clean.starts_with("xn--") {
+        return Err("禁止使用 Punycode 前缀 'xn--' 作为子域名".to_owned());
+    }
+    if !allow_reserved && RESERVED_DOMAIN_SLUGS.contains(&clean.as_str()) {
+        return Err(format!("子域名 '{clean}' 为系统保留名称，请换一个名称"));
+    }
+    Ok(clean)
+}
+
+/// Normalizes a target host for an `http_port` domain route (`127.0.0.1`, `localhost`, or LAN IP/hostname).
+pub fn validate_domain_target_host(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Ok(default_loopback_target_host());
+    }
+    if clean.len() > 253
+        || clean
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'\\')
+    {
+        return Err("目标主机地址包含非法字符".to_owned());
+    }
+    Ok(clean.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainRouteTargetKind {
+    /// Target node's protected Astmora Web UI (`ServerWebAccess`, requires token protection).
+    #[default]
+    WebUi,
+    /// Arbitrary local or LAN HTTP/WebSocket port on the target node (e.g. NAS / fnOS / panel).
+    HttpPort,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainRouteView {
+    pub id: String,
+    pub slug: String,
+    pub fqdn: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub node_online: bool,
+    pub target_kind: DomainRouteTargetKind,
+    #[serde(default = "default_loopback_target_host")]
+    pub target_host: String,
+    pub target_port: u16,
+    #[serde(default)]
+    pub target_tls: bool,
+    pub enabled: bool,
+    pub owner_account_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateDomainRouteRequest {
+    pub slug: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub target_kind: DomainRouteTargetKind,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub target_port: Option<u16>,
+    #[serde(default)]
+    pub target_tls: bool,
+    /// Defaults to `false` (fail-closed) unless explicitly opted in.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateDomainRouteRequest {
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<DomainRouteTargetKind>,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub target_port: Option<u16>,
+    #[serde(default)]
+    pub target_tls: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainRouteListResponse {
+    pub public_domain_base: String,
+    pub routes: Vec<DomainRouteView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainRouteResolveResponse {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<DomainRouteView>,
 }
 
 #[cfg(test)]
@@ -1600,6 +1914,20 @@ mod tests {
         assert_eq!(parsed.name, "Studio Mac");
 
         assert!(MeshPairUri::parse("astmora://pair?id=1").is_err());
+
+        let node = sk.public().to_string();
+        assert!(MeshPairUri::parse(&format!(
+            "astmora://mesh-pair?hub=javascript:alert(1)&node={node}&code=abc"
+        ))
+        .is_err());
+        assert!(MeshPairUri::parse(&format!(
+            "astmora://mesh-pair?hub=file:///etc/passwd&node={node}&code=abc"
+        ))
+        .is_err());
+        assert!(MeshPairUri::parse(&format!(
+            "astmora://mesh-pair?hub=ftp://hub.example&node={node}&code=abc"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -1710,5 +2038,23 @@ mod tests {
         let mut tampered = ticket.clone();
         tampered.payload.invite_version = 4;
         assert!(verify_control_ticket(&hub_sk.public(), &tampered).is_err());
+
+        let mut tampered_name = ticket.clone();
+        tampered_name.payload.controller_name = "Spoofed Admin\nHost".into();
+        assert!(verify_control_ticket(&hub_sk.public(), &tampered_name).is_err());
+    }
+
+    #[test]
+    fn domain_slug_validation_enforces_rfc1123_and_reserved_words() {
+        assert_eq!(validate_domain_slug(" Home-01 ", false).unwrap(), "home-01");
+        assert_eq!(validate_domain_slug("nas-home", false).unwrap(), "nas-home");
+        assert!(validate_domain_slug("a", false).is_err());
+        assert!(validate_domain_slug("-bad", false).is_err());
+        assert!(validate_domain_slug("bad-", false).is_err());
+        assert!(validate_domain_slug("a.b", false).is_err());
+        assert!(validate_domain_slug("xn--puny", false).is_err());
+        assert!(validate_domain_slug("admin", false).is_err());
+        assert!(validate_domain_slug("hub", false).is_err());
+        assert_eq!(validate_domain_slug("hub", true).unwrap(), "hub");
     }
 }

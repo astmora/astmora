@@ -8,21 +8,30 @@ import {
   GitBranch,
   Loader2,
   Play,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Square,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import {
+  approveEvolutionProposal,
+  dismissEvolutionProposal,
+  getAutonomyOverview,
   getHubAutonomy,
   getHubBrains,
   getHubGatekeeper,
   listHubDecisions,
   pulseHubAutonomy,
+  rollbackAutonomyGene,
   stopHubBrain,
+  triggerAutonomyEvolution,
+  triggerBackbrainPatrol,
   updateHubAutonomy,
   updateHubGatekeeper,
+  verifyEvolutionProposal,
   type HubAutonomyPolicy,
   type HubBrainStatus,
   type HubGatekeeperPolicy,
@@ -150,11 +159,21 @@ export function HubGatekeeperDialog({
     staleTime: 5_000,
   })
 
+  const evolutionQuery = useQuery({
+    queryKey: ['autonomy-overview'],
+    queryFn: getAutonomyOverview,
+    enabled: open,
+    staleTime: 5_000,
+  })
+
+  const [evolutionMessage, setEvolutionMessage] = useState('')
+
   useEffect(() => {
     const onGatekeeper = () => {
       void queryClient.invalidateQueries({ queryKey: ['hub-gatekeeper'] })
       void queryClient.invalidateQueries({ queryKey: ['hub-decisions'] })
       void queryClient.invalidateQueries({ queryKey: ['hub-autonomy'] })
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
     }
     const onBrains = () => {
       void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
@@ -203,8 +222,94 @@ export function HubGatekeeperDialog({
     },
   })
 
+  const evolveNowMutation = useMutation({
+    mutationFn: () => triggerAutonomyEvolution('manual_ui_trigger'),
+    onSuccess: ({ run }) => {
+      setEvolutionMessage(
+        run.status === 'noop'
+          ? '本轮收割无高杠杆新信号（noop）'
+          : `进化周期完成：${run.proposal_title || run.proposal_kind}（${run.status}）`,
+      )
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '触发进化失败')
+    },
+  })
+
+  const rollbackGeneMutation = useMutation({
+    mutationFn: (geneId: string) => rollbackAutonomyGene(geneId),
+    onSuccess: ({ gene }) => {
+      setEvolutionMessage(`已回滚基因：${gene.title}`)
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '回滚基因失败')
+    },
+  })
+
+  const patrolNowMutation = useMutation({
+    mutationFn: () => triggerBackbrainPatrol('manual_ui_patrol', true),
+    onSuccess: (res) => {
+      setEvolutionMessage(
+        res.dispatched
+          ? `已向中枢后脑派发动态进化巡检指令${res.directive_id ? `（${res.directive_id}）` : ''}`
+          : `本轮未派发：${res.reason || '后脑忙碌或暂无新机会'}`,
+      )
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+      void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '触发后脑巡检失败')
+    },
+  })
+
+  const approveProposalMutation = useMutation({
+    mutationFn: (proposalId: string) => approveEvolutionProposal(proposalId),
+    onSuccess: ({ proposal }) => {
+      setEvolutionMessage(`已批准建设建议「${proposal.title}」，并入队派发执行`)
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+      void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '批准建设建议失败')
+    },
+  })
+
+  const dismissProposalMutation = useMutation({
+    mutationFn: (proposalId: string) =>
+      dismissEvolutionProposal(proposalId, { note: '用户在自治面板忽略' }),
+    onSuccess: ({ proposal }) => {
+      setEvolutionMessage(`已忽略建议「${proposal.title}」（后脑 14 天内不会重复提出）`)
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '忽略建设建议失败')
+    },
+  })
+
+  const verifyProposalMutation = useMutation({
+    mutationFn: ({ proposalId, verified }: { proposalId: string; verified: boolean }) =>
+      verifyEvolutionProposal(proposalId, {
+        verified,
+        note: verified ? '用户在自治面板确认验收通过' : '用户在自治面板标记未达预期',
+      }),
+    onSuccess: ({ proposal }) => {
+      setEvolutionMessage(
+        proposal.status === 'verified'
+          ? `已验收通过「${proposal.title}」，闭环归档`
+          : `已标记「${proposal.title}」未达预期，后续巡检将跟进修正`,
+      )
+      void queryClient.invalidateQueries({ queryKey: ['autonomy-overview'] })
+    },
+    onError: (err) => {
+      setEvolutionMessage(err instanceof Error ? err.message : '提交验收结论失败')
+    },
+  })
+
   const policy = gkQuery.data?.policy
   const autonomy = autonomyQuery.data
+  const evolution = evolutionQuery.data
   const decisions = decisionsQuery.data?.items ?? []
   const brains = brainsQuery.data?.brains ?? autonomy?.brains ?? FALLBACK_BRAINS
   const forks = brainsQuery.data?.forks ?? []
@@ -619,8 +724,14 @@ export function HubGatekeeperDialog({
                   <button
                     key={mode}
                     type="button"
-                    disabled={pulseMutation.isPending}
-                    onClick={() => pulseMutation.mutate(mode)}
+                    disabled={pulseMutation.isPending || evolveNowMutation.isPending}
+                    onClick={() => {
+                      if (mode === 'evolve') {
+                        evolveNowMutation.mutate()
+                      } else {
+                        pulseMutation.mutate(mode)
+                      }
+                    }}
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
                   >
                     <Play size={11} />
@@ -628,6 +739,354 @@ export function HubGatekeeperDialog({
                   </button>
                 ))}
               </div>
+            </div>
+          ) : null}
+
+          {evolution ? (
+            <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <Sparkles size={15} className="mt-0.5 shrink-0 text-link" />
+                  <div>
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <span>中枢自进化引擎（Autonomy v3）</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${
+                          evolution.sensor.energy === 'green'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : evolution.sensor.energy === 'yellow'
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              : 'bg-destructive/15 text-destructive'
+                        }`}
+                      >
+                        {evolution.sensor.energy}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {evolution.sensor.energy_reason}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {autonomy ? (
+                    <>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <input
+                          type="checkbox"
+                          checked={autonomy.policy.allow_self_evolution !== false}
+                          disabled={autonomyPatchMutation.isPending}
+                          onChange={(e) =>
+                            autonomyPatchMutation.mutate({
+                              allow_self_evolution: e.target.checked,
+                            })
+                          }
+                          className="size-3.5 accent-foreground"
+                        />
+                        <span>自动进化</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <input
+                          type="checkbox"
+                          checked={autonomy.policy.proactive_patrol_enabled !== false}
+                          disabled={autonomyPatchMutation.isPending}
+                          onChange={(e) =>
+                            autonomyPatchMutation.mutate({
+                              proactive_patrol_enabled: e.target.checked,
+                            })
+                          }
+                          className="size-3.5 accent-foreground"
+                        />
+                        <span>空闲巡检</span>
+                      </label>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={patrolNowMutation.isPending}
+                    onClick={() => patrolNowMutation.mutate()}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
+                  >
+                    {patrolNowMutation.isPending ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <Sparkles size={11} />
+                    )}
+                    <span>后脑巡检</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={evolveNowMutation.isPending}
+                    onClick={() => evolveNowMutation.mutate()}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
+                  >
+                    {evolveNowMutation.isPending ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <Play size={11} />
+                    )}
+                    <span>快速进化</span>
+                  </button>
+                </div>
+              </div>
+
+              {evolutionMessage ? (
+                <div className="rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-[11px] text-foreground">
+                  {evolutionMessage}
+                </div>
+              ) : null}
+
+              {evolution.today_fitness ? (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-muted-foreground">活跃基因</div>
+                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
+                      {evolution.today_fitness.genes_active}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-muted-foreground">任务首通率</div>
+                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
+                      {Math.round(evolution.today_fitness.first_pass_rate * 100)}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-muted-foreground">自愈成功率</div>
+                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
+                      {Math.round(evolution.today_fitness.self_heal_rate * 100)}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-muted-foreground">学习 ROI</div>
+                    <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">
+                      {Math.round(evolution.today_fitness.learning_roi * 100)}%
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {evolution.pending_proposals && evolution.pending_proposals.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>后脑待拍板建设建议</span>
+                    <span className="tabular-nums">{evolution.pending_proposals.length} 条</span>
+                  </div>
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                    {evolution.pending_proposals.map((prop) => (
+                      <div
+                        key={prop.id}
+                        className="rounded-lg border border-border/75 bg-background/80 px-2.5 py-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {prop.category}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                prop.risk_level === 'high'
+                                  ? 'bg-destructive/15 text-destructive'
+                                  : prop.risk_level === 'low'
+                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {prop.risk_level}
+                            </span>
+                            <span className="truncate font-medium text-foreground">
+                              {prop.title}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={
+                                approveProposalMutation.isPending ||
+                                dismissProposalMutation.isPending
+                              }
+                              onClick={() => approveProposalMutation.mutate(prop.id)}
+                              className="inline-flex h-6 items-center gap-1 rounded bg-foreground px-2 text-[10.5px] font-medium text-background transition hover:opacity-90 disabled:opacity-50"
+                            >
+                              <CheckCircle2 size={10} />
+                              <span>批准执行</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                approveProposalMutation.isPending ||
+                                dismissProposalMutation.isPending
+                              }
+                              onClick={() => dismissProposalMutation.mutate(prop.id)}
+                              className="inline-flex h-6 items-center gap-1 rounded border border-border bg-background px-2 text-[10.5px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50"
+                            >
+                              <span>忽略</span>
+                            </button>
+                          </div>
+                        </div>
+                        {prop.summary ? (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                            {prop.summary}
+                          </p>
+                        ) : null}
+                        {prop.expected_benefit ? (
+                          <div className="mt-1 text-[10.5px] text-muted-foreground/85">
+                            收益：{prop.expected_benefit} · 目标：{prop.target_agent_id}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {evolution.recently_executed_proposals &&
+              evolution.recently_executed_proposals.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>已执行待验收建议（下轮巡检自动核验，也可手动收口）</span>
+                    <span className="tabular-nums">
+                      {evolution.recently_executed_proposals.length} 条
+                    </span>
+                  </div>
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                    {evolution.recently_executed_proposals.map((prop) => (
+                      <div
+                        key={prop.id}
+                        className="rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-2.5 py-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                              待验收
+                            </span>
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {prop.category}
+                            </span>
+                            <span className="truncate font-medium text-foreground">
+                              {prop.title}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={verifyProposalMutation.isPending}
+                              onClick={() =>
+                                verifyProposalMutation.mutate({
+                                  proposalId: prop.id,
+                                  verified: true,
+                                })
+                              }
+                              className="inline-flex h-6 items-center gap-1 rounded bg-foreground px-2 text-[10.5px] font-medium text-background transition hover:opacity-90 disabled:opacity-50"
+                            >
+                              <CheckCircle2 size={10} />
+                              <span>验收通过</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={verifyProposalMutation.isPending}
+                              onClick={() =>
+                                verifyProposalMutation.mutate({
+                                  proposalId: prop.id,
+                                  verified: false,
+                                })
+                              }
+                              className="inline-flex h-6 items-center gap-1 rounded border border-border bg-background px-2 text-[10.5px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50"
+                            >
+                              <span>未达预期</span>
+                            </button>
+                          </div>
+                        </div>
+                        {prop.outcome_summary ? (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                            交付：{prop.outcome_summary}
+                          </p>
+                        ) : null}
+                        <div className="mt-1 text-[10.5px] text-muted-foreground/85">
+                          执行：{prop.target_agent_id}
+                          {prop.supersedes_gene_id
+                            ? ` · 已自动退役旧补丁 ${prop.supersedes_gene_id}`
+                            : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {evolution.active_genes.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>活跃进化基因（支持一键回滚）</span>
+                    <span className="tabular-nums">{evolution.active_genes.length} 条</span>
+                  </div>
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                    {evolution.active_genes.map((gene) => (
+                      <div
+                        key={gene.gene_id}
+                        className="rounded-lg border border-border/65 bg-background/70 px-2.5 py-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {gene.kind}
+                            </span>
+                            <span className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {gene.target_scope}
+                            </span>
+                            <span className="truncate font-medium text-foreground">
+                              {gene.title}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="text-[10.5px] tabular-nums text-muted-foreground">
+                              +{gene.positive_hits}/-{gene.negative_hits}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={rollbackGeneMutation.isPending}
+                              onClick={() => rollbackGeneMutation.mutate(gene.gene_id)}
+                              className="inline-flex h-6 items-center gap-1 rounded border border-border bg-background px-2 text-[10.5px] text-foreground transition hover:bg-muted disabled:opacity-50"
+                            >
+                              <RotateCcw size={10} />
+                              <span>回滚</span>
+                            </button>
+                          </div>
+                        </div>
+                        {gene.summary ? (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                            {gene.summary}
+                          </p>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {evolution.recent_evolution_runs.length > 0 ? (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-muted-foreground">最近进化周期</div>
+                  <div className="space-y-1">
+                    {evolution.recent_evolution_runs.slice(0, 5).map((run) => (
+                      <div
+                        key={run.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-border/55 bg-background/60 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {run.proposal_kind || run.status}
+                          </span>
+                          <span className="truncate text-foreground">
+                            {run.proposal_title || run.guardian_note || run.trigger_reason}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          {run.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

@@ -1,12 +1,12 @@
-//! Lightweight cross-platform desktop system audio loopback capture (`24kHz Stereo PCM16LE`).
+//! Lightweight cross-platform desktop system audio loopback capture (`48kHz Stereo PCM16LE`).
 //!
 //! - Zero overhead when `audio_enabled == false` (sleeps on `Notify`).
 //! - Linux: spawns `parec` (PulseAudio / PipeWire-Pulse `@DEFAULT_MONITOR@`) or `pw-record`
-//!   only while a remote viewer actively enables audio, emitting 20ms (1920-byte) PCM chunks
-//!   straight into `ControlStreamPacket::Audio(AudioPcmFrame)`.
+//!   only while a remote viewer actively enables audio, emitting 20ms (3840-byte) 48kHz stereo PCM
+//!   chunks straight into `ControlStreamPacket::Audio(AudioPcmFrame)`.
 //! - Windows (`desktop-host`): runs `winmedia::capture_render_loopback` (WASAPI Process Loopback
 //!   with default render endpoint fallback — works even on headless hosts with no physical speaker),
-//!   box-downsampling 48kHz stereo PCM16LE to 24kHz stereo 20ms chunks!
+//!   forwarding native 48kHz stereo PCM16LE 20ms chunks with zero resampling loss.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -19,34 +19,16 @@ use tokio::sync::{mpsc, Notify};
 use crate::proto::{AudioPcmFrame, AUDIO_CODEC_PCM16LE};
 use crate::stream_engine::ControlStreamPacket;
 
-const AUDIO_SAMPLE_RATE: u32 = 24_000;
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u8 = 2;
-/// 20ms at 24kHz stereo 16-bit PCM = 480 frames * 4 bytes = 1920 bytes.
-const CHUNK_BYTES: usize = 1920;
+/// 20ms at 48kHz stereo 16-bit PCM = 960 frames * 4 bytes = 3840 bytes.
+const CHUNK_BYTES: usize = 3840;
 
 fn now_pts_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
-}
-
-/// 2:1 box-filter downsample from 48kHz stereo PCM16LE to 24kHz stereo PCM16LE.
-#[cfg_attr(not(all(windows, feature = "desktop-host")), allow(dead_code))]
-fn downsample_48k_to_24k_stereo(src: &[u8], out: &mut Vec<u8>) {
-    let pairs = src.len() / 8; // 2 stereo frames = 8 bytes
-    out.reserve(pairs * 4);
-    for i in 0..pairs {
-        let o = i * 8;
-        let l0 = i16::from_le_bytes([src[o], src[o + 1]]) as i32;
-        let r0 = i16::from_le_bytes([src[o + 2], src[o + 3]]) as i32;
-        let l1 = i16::from_le_bytes([src[o + 4], src[o + 5]]) as i32;
-        let r1 = i16::from_le_bytes([src[o + 6], src[o + 7]]) as i32;
-        let l = ((l0 + l1) >> 1) as i16;
-        let r = ((r0 + r1) >> 1) as i16;
-        out.extend_from_slice(&l.to_le_bytes());
-        out.extend_from_slice(&r.to_le_bytes());
-    }
 }
 
 pub(crate) fn spawn_desktop_audio_loop(
@@ -107,7 +89,10 @@ async fn run_windows_loopback_session(
                 return true;
             }
             let pcm48 = &pkt[wire::audio::AUDIO_HEADER_LEN..];
-            downsample_48k_to_24k_stereo(pcm48, &mut accum);
+            let aligned = pcm48.len() - (pcm48.len() % 4);
+            if aligned > 0 {
+                accum.extend_from_slice(&pcm48[..aligned]);
+            }
             while accum.len() >= CHUNK_BYTES {
                 let chunk: Vec<u8> = accum.drain(..CHUNK_BYTES).collect();
                 let frame = AudioPcmFrame {
@@ -163,7 +148,7 @@ async fn run_linux_loopback_session(
         .args([
             "--raw",
             "--format=s16le",
-            "--rate=24000",
+            "--rate=48000",
             "--channels=2",
             "--latency-msec=20",
             "-d",
@@ -181,7 +166,7 @@ async fn run_linux_loopback_session(
                 "--format",
                 "s16",
                 "--rate",
-                "24000",
+                "48000",
                 "--channels",
                 "2",
                 "--target",
@@ -250,17 +235,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn downsample_48k_to_24k_stereo_averages_adjacent_frames() {
-        let mut src = Vec::new();
-        // Frame 0: L=1000, R=-1000; Frame 1: L=3000, R=-3000 -> Avg: L=2000, R=-2000
-        src.extend_from_slice(&1000i16.to_le_bytes());
-        src.extend_from_slice(&(-1000i16).to_le_bytes());
-        src.extend_from_slice(&3000i16.to_le_bytes());
-        src.extend_from_slice(&(-3000i16).to_le_bytes());
-        let mut out = Vec::new();
-        downsample_48k_to_24k_stereo(&src, &mut out);
-        assert_eq!(out.len(), 4);
-        assert_eq!(i16::from_le_bytes([out[0], out[1]]), 2000);
-        assert_eq!(i16::from_le_bytes([out[2], out[3]]), -2000);
+    fn desktop_audio_chunk_matches_20ms_48khz_stereo_pcm16le() {
+        assert_eq!(AUDIO_SAMPLE_RATE, 48_000);
+        assert_eq!(AUDIO_CHANNELS, 2);
+        // 48,000 samples/sec * 0.02s * 2 channels * 2 bytes/sample = 3840 bytes.
+        assert_eq!(CHUNK_BYTES, 3840);
     }
 }

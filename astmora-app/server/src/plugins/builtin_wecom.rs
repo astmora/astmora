@@ -35,10 +35,16 @@ const WECOM_AIBOT_SKILL_MD: &str = r#"# 企业微信智能机器人（长连接�
 - `/new` — 开启全新会话上下文
 - `/stop` — 中止当前正在流式生成的回复
 
-## 3. 注意事项
+## 3. 多机器人 & 收发文件支持
+
+- **多机器人并行接入**：支持在「设置 → 消息通道 → 企业微信智能机器人」中新增多个独立机器人（独立名称、Bot ID、Vault 加密 Secret、默认路由智能体与独立群聊绑定），例如同时运行「纳贝数据查询专家」与「智能选品报价助手」。
+- **收文件/图片**：用户在单聊、群聊或引用消息中发送 Excel / PDF / 图片时，Astmora 自动下载并以 `AES-256-CBC` 解密存入对应智能体工作区 `inbox/`（图片同步注入多模态视觉上下文）。
+- **发文件/图片**：智能体在本轮导出的 Excel 报价单、对账报表、PDF 或图片会自动通过企微 `aibot_upload_media_init/chunk/finish` 分片上传并直推回聊天窗口；也支持通过 `POST /api/wecom/bots/{id}/send-file` 主动发送。
+
+## 4. 注意事项
 
 - 企业微信同一 `Bot ID` 同一时刻仅允许 **1 条活跃长连接**，新连接建立会踢掉旧连接。
-- 凭证加密保存在 Astmora Vault（`credential_id = wecom-aibot`），状态快照不会回显 `Secret`。
+- 所有机器人凭证均加密保存在 Astmora Vault（`wecom-aibot` / `wecom-aibot-<id>`），状态快照不会回显 `Secret`。
 "#;
 
 fn trimmed_str_opt(map: &BTreeMap<String, Value>, key: &str) -> Option<String> {
@@ -126,16 +132,18 @@ impl BuiltinWeComPluginManager {
     }
 
     pub async fn list_records(&self) -> Vec<PluginRecord> {
-        let st = self.bridge.status().await;
-        vec![self.record_from_status(&st, false)]
+        let bots = self.bridge.list_bot_statuses().await;
+        let st = bots.first().cloned().unwrap_or_default();
+        vec![self.record_from_status(&st, &bots, false)]
     }
 
     pub async fn get_record(&self, id: &str, include_body: bool) -> Result<PluginRecord, String> {
         if !self.contains(id) {
             return Err(format!("未找到内置插件 `{id}`"));
         }
-        let st = self.bridge.status().await;
-        Ok(self.record_from_status(&st, include_body))
+        let bots = self.bridge.list_bot_statuses().await;
+        let st = bots.first().cloned().unwrap_or_default();
+        Ok(self.record_from_status(&st, &bots, include_body))
     }
 
     pub async fn update_config(
@@ -147,6 +155,7 @@ impl BuiltinWeComPluginManager {
             return Err(format!("未找到内置插件 `{id}`"));
         }
         let params = UpdateWeComConfigParams {
+            name: None,
             enabled: req.enabled,
             bot_id: trimmed_str_opt(&req.values, "bot_id"),
             secret: trimmed_str_opt(&req.values, "secret"),
@@ -171,7 +180,8 @@ impl BuiltinWeComPluginManager {
             }
         }
 
-        Ok(self.record_from_status(&st, true))
+        let bots = self.bridge.list_bot_statuses().await;
+        Ok(self.record_from_status(&st, &bots, true))
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
@@ -183,7 +193,12 @@ impl BuiltinWeComPluginManager {
         ))
     }
 
-    fn record_from_status(&self, st: &WeComStatus, include_body: bool) -> PluginRecord {
+    fn record_from_status(
+        &self,
+        st: &WeComStatus,
+        all_bots: &[WeComStatus],
+        include_body: bool,
+    ) -> PluginRecord {
         let mut agent_options: Vec<PluginFieldOption> = self
             .bridge
             .list_agent_options()
@@ -202,11 +217,11 @@ impl BuiltinWeComPluginManager {
             schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
             id: PLUGIN_ID_WECOM_AIBOT.to_owned(),
             name: "企业微信智能机器人".to_owned(),
-            version: "1.0.0".to_owned(),
+            version: "2.0.0".to_owned(),
             category: "office".to_owned(),
             icon: "bot".to_owned(),
             description:
-                "企业微信智能机器人 WebSocket 长连接通道（免公网 IP / 流式回复 / 对接任意智能体）"
+                "企业微信智能机器人 WebSocket 长连接通道（支持多机器人并行、免公网 IP、流式回复、收发文件/图片与 /agent 切换）"
                     .to_owned(),
             capabilities: vec![PluginCapability::Channel],
             credential_id: Some(CREDENTIAL_ID_WECOM.to_owned()),
@@ -220,6 +235,7 @@ impl BuiltinWeComPluginManager {
             has_native_ui: false,
             has_bundled_ui: false,
             has_managed_runtime: false,
+            runtime_location: Default::default(),
             has_rpc: false,
             declared_mcp_count: 0,
             contributes: Default::default(),
@@ -234,9 +250,21 @@ impl BuiltinWeComPluginManager {
         config_values.insert("welcome_text".to_owned(), json!(st.welcome_text));
 
         let mut badges = vec![PluginBadge {
-            label: "长连接通道".to_owned(),
+            label: "长连接 · 多机器人 · 文件收发".to_owned(),
             tone: PluginBadgeTone::Info,
         }];
+        let total_bots = all_bots.len().max(1);
+        let online_bots = all_bots.iter().filter(|b| b.authenticated).count();
+        if total_bots > 1 {
+            badges.push(PluginBadge {
+                label: format!("在线 {online_bots}/{total_bots} 机器人"),
+                tone: if online_bots > 0 {
+                    PluginBadgeTone::Success
+                } else {
+                    PluginBadgeTone::Muted
+                },
+            });
+        }
 
         let (tone, summary, attention_count, connected) = if !st.enabled {
             badges.push(PluginBadge {
@@ -282,8 +310,12 @@ impl BuiltinWeComPluginManager {
             (
                 PluginTone::Online,
                 format!(
-                    "已连接企业微信长连接 · 收 {} 条 / 回 {} 条 · 绑定 {} 个会话",
-                    st.messages_received, st.messages_replied, st.bindings_count
+                    "已连接企业微信长连接 · 收 {} 条 / 回 {} 条 · 收发文件 {}/{} · 绑定 {} 个会话",
+                    st.messages_received,
+                    st.messages_replied,
+                    st.files_received,
+                    st.files_sent,
+                    st.bindings_count
                 ),
                 0,
                 true,

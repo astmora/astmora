@@ -14,7 +14,7 @@ use crate::{
 
 use super::{opt_string_vec, parse_trigger_arg, str_arg};
 use crate::runtime::{
-    engine::{Runtime, RuntimeMode},
+    engine::Runtime,
     events::RuntimeEvent,
     tools::ToolExecutionOutput,
 };
@@ -35,9 +35,9 @@ impl Runtime {
             .trim()
             .to_ascii_lowercase();
 
-        if self.runtime_mode() == RuntimeMode::ConsumerApp && action == "save_blueprint" {
+        if !self.runtime_policy().allow_local_forge && action == "save_blueprint" {
             return ToolExecutionOutput::err(
-                "capability_registry action 'save_blueprint' is disabled in ConsumerApp mode",
+                "capability_registry action 'save_blueprint' is disabled by runtime policy",
             );
         }
 
@@ -259,11 +259,11 @@ impl Runtime {
             .trim()
             .to_ascii_lowercase();
 
-        if self.runtime_mode() == RuntimeMode::ConsumerApp
+        if !self.runtime_policy().allow_local_forge
             && matches!(action.as_str(), "write_skill" | "write_script" | "write_ui")
         {
             return ToolExecutionOutput::err(format!(
-                "capability_forge action '{action}' is disabled in ConsumerApp mode"
+                "capability_forge action '{action}' is disabled by runtime policy"
             ));
         }
 
@@ -429,11 +429,11 @@ impl Runtime {
                     Ok(t) => t,
                     Err(e) => return ToolExecutionOutput::err(e.to_string()),
                 };
-                if self.runtime_mode() == RuntimeMode::ConsumerApp
+                if !self.runtime_policy().allow_stdio_mcp_forge
                     && transport == McpTransport::Stdio
                 {
                     return ToolExecutionOutput::err(
-                        "capability_forge(action=\"connect_mcp\") with stdio command is disabled in ConsumerApp mode; use an https MCP endpoint",
+                        "capability_forge(action=\"connect_mcp\") with stdio command is disabled by runtime policy; use an https MCP endpoint",
                     );
                 }
                 let spec = McpServerSpec {

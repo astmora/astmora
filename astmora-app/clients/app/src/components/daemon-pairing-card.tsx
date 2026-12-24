@@ -18,7 +18,6 @@ import {
   activeSpaceSummary,
   ApiHttpError,
   authenticateMeshHub,
-  connectMeshAnonymous,
   createMeshPairInvite,
   createPairingTicket,
   DEFAULT_MESH_HUB_URL,
@@ -110,7 +109,6 @@ export function DaemonPairingCard() {
   const [meshStatus, setMeshStatus] = useState<MeshStatusView | null>(null)
   const [meshHubUrl, setMeshHubUrl] = useState(DEFAULT_MESH_HUB_URL)
   const [meshDeviceName, setMeshDeviceName] = useState('')
-  const [meshAccessKey, setMeshAccessKey] = useState('')
   const [meshHandle, setMeshHandle] = useState('')
   const [meshPassword, setMeshPassword] = useState('')
   const [meshAuthBusy, setMeshAuthBusy] = useState(false)
@@ -326,27 +324,6 @@ export function DaemonPairingCard() {
   const handleRemoveHost = (host: SavedHostProfile) => {
     setSavedHosts(removeSavedHost(host.daemonId))
     setNotice(`已移除保存的主机「${host.name}」`)
-  }
-
-  const handleMeshConnectAnonymous = async () => {
-    setMeshAuthBusy(true)
-    setError('')
-    setNotice('')
-    try {
-      const view = await connectMeshAnonymous({
-        hub_url: meshHubUrl,
-        device_name: meshDeviceName,
-        access_key: meshAccessKey,
-      })
-      setMeshStatus(view)
-      setMeshAccessKey('')
-      await refreshMeshState()
-      setNotice(`已免账号接入 Astmora Hub（节点：${view.node_id.slice(0, 12)}…）`)
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
-    } finally {
-      setMeshAuthBusy(false)
-    }
   }
 
   const handleMeshAuth = async (register: boolean) => {
@@ -634,9 +611,7 @@ export function DaemonPairingCard() {
                     <p className="text-foreground">
                       身份：
                       <span className="font-medium">
-                        {meshStatus.auth_mode === 'anonymous'
-                          ? '免账号设备密钥'
-                          : meshStatus.account_handle || meshStatus.account_id}
+                        {meshStatus.account_handle || meshStatus.account_id}
                       </span>
                       {' · '}发现 {remoteMeshNodes.length} 台关联节点
                     </p>
@@ -764,12 +739,12 @@ export function DaemonPairingCard() {
             ) : (
               <div className="space-y-2.5 rounded-md border border-border bg-background p-3 text-xs">
                 <p className="text-[11px] text-muted-foreground">
-                  无 TUN 用户态 P2P 组网（直连优先，自动回落自托管中继）。使用本机 Ed25519 设备私钥即可免账号接入，再通过扫码或配对链接互联设备。
+                  单机使用无需登录；如需无 TUN 用户态 P2P 组网与多设备互联，请使用账号密码登录或注册 Astmora Hub。
                 </p>
                 {meshStatus?.last_error && (
                   <p className="text-[11px] text-destructive">{meshStatus.last_error}</p>
                 )}
-                <div className="grid gap-2 sm:grid-cols-3">
+                <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     type="text"
                     value={meshHubUrl}
@@ -786,69 +761,44 @@ export function DaemonPairingCard() {
                     disabled={localControlRestricted}
                     className="h-8 rounded border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-brand disabled:opacity-50"
                   />
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={meshHandle}
+                    onChange={(e) => setMeshHandle(e.target.value)}
+                    placeholder="Hub 账号名"
+                    disabled={localControlRestricted}
+                    className="h-8 rounded border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-brand disabled:opacity-50"
+                  />
                   <input
                     type="password"
-                    value={meshAccessKey}
-                    onChange={(e) => setMeshAccessKey(e.target.value)}
-                    placeholder="Hub 接入密钥（若 Hub 开启则填写）"
+                    value={meshPassword}
+                    onChange={(e) => setMeshPassword(e.target.value)}
+                    placeholder="密码（至少 6 位）"
                     disabled={localControlRestricted}
                     className="h-8 rounded border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-brand disabled:opacity-50"
                   />
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     disabled={meshAuthBusy || localControlRestricted}
-                    onClick={() => void handleMeshConnectAnonymous()}
+                    onClick={() => void handleMeshAuth(false)}
                     className="inline-flex h-7 items-center gap-1 rounded bg-brand px-3 text-[11px] font-medium text-white hover:bg-brand/90 disabled:opacity-50"
                   >
                     {meshAuthBusy && <RefreshCw size={11} className="animate-spin" />}
-                    <span>免账号一键接入 Mesh</span>
+                    <span>账号登录</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={meshAuthBusy || localControlRestricted}
+                    onClick={() => void handleMeshAuth(true)}
+                    className="inline-flex h-7 items-center rounded border border-border bg-card px-3 text-[11px] text-foreground hover:bg-muted disabled:opacity-50"
+                  >
+                    注册账号
                   </button>
                 </div>
-                <details className="rounded border border-border/70 bg-card/50 px-2.5 py-2">
-                  <summary className="cursor-pointer select-none text-[11px] text-muted-foreground hover:text-foreground">
-                    可选：使用账号密码登录/注册
-                  </summary>
-                  <div className="mt-2 space-y-2">
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        value={meshHandle}
-                        onChange={(e) => setMeshHandle(e.target.value)}
-                        placeholder="Hub 账号名"
-                        disabled={localControlRestricted}
-                        className="h-8 rounded border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-brand disabled:opacity-50"
-                      />
-                      <input
-                        type="password"
-                        value={meshPassword}
-                        onChange={(e) => setMeshPassword(e.target.value)}
-                        placeholder="密码（至少 6 位）"
-                        disabled={localControlRestricted}
-                        className="h-8 rounded border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-brand disabled:opacity-50"
-                      />
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={meshAuthBusy || localControlRestricted}
-                        onClick={() => void handleMeshAuth(false)}
-                        className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-3 text-[11px] text-foreground hover:bg-muted disabled:opacity-50"
-                      >
-                        <span>账号登录</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={meshAuthBusy || localControlRestricted}
-                        onClick={() => void handleMeshAuth(true)}
-                        className="inline-flex h-7 items-center rounded border border-border bg-card px-3 text-[11px] text-foreground hover:bg-muted disabled:opacity-50"
-                      >
-                        注册账号
-                      </button>
-                    </div>
-                  </div>
-                </details>
               </div>
             )}
           </div>

@@ -103,3 +103,25 @@ test('classifyChatError：超长错误截断到 120 字以内尾部省略', () =
   assert.ok(result.message.length <= 140, String(result.message.length))
   assert.ok(result.message.endsWith('…'))
 })
+
+test('classifyChatError：ChatGPT 订阅共享限额与 OAuth 过期给出明确指引', () => {
+  const cap = classifyChatError('upstream http 429: {"error":{"code":"subscription_sharing_usage_limit_exceeded"}}')
+  assert.equal(cap.kind, 'config')
+  assert.equal(cap.action, 'settings')
+  assert.ok(cap.message.includes('App limits'))
+
+  const expired = classifyChatError('OpenAI 登录已过期或被撤销，请重新登录')
+  assert.equal(expired.kind, 'config')
+  assert.equal(expired.action, 'settings')
+})
+
+test('classifyChatError：上游 HTTP 400 透出具体拒绝原因而非误报网络不通', () => {
+  const res = classifyChatError('upstream http 400: {"detail":"Instructions are required"}')
+  assert.equal(res.kind, 'other')
+  assert.ok(res.message.includes('HTTP 400'))
+  assert.ok(res.message.includes('Instructions are required'))
+
+  const unreachable = classifyChatError('upstream unreachable: connect probe failed for 127.0.0.1:15721: connection refused')
+  assert.equal(unreachable.kind, 'network')
+  assert.ok(unreachable.message.includes('127.0.0.1:15721'))
+})

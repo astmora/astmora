@@ -1,5 +1,7 @@
 package ai.astmora.control;
 
+import ai.astmora.workbench.ControlMediaProjectionService;
+import ai.astmora.workbench.ControlProjectionPermissionActivity;
 import ai.astmora.workbench.R;
 import android.Manifest;
 import android.app.Notification;
@@ -67,6 +69,9 @@ public final class AndroidControlExecutor {
             "device.info",
             "device.status",
             "shell.boost",
+            "screen.projection.request",
+            "screen.projection.stop",
+            "screen.projection.status",
             "screen.capture",
             "ui.capture",
             "ui.snapshot",
@@ -179,6 +184,12 @@ public final class AndroidControlExecutor {
                 return deviceStatus();
             case "shell.boost":
                 return ControlShellBootstrapper.ensureStartedBlocking(context, false, 3500L);
+            case "screen.projection.request":
+                return requestScreenProjection();
+            case "screen.projection.stop":
+                return stopScreenProjection();
+            case "screen.projection.status":
+                return screenProjectionStatus();
             case "screen.capture":
                 return screenCapture(args, args.optBoolean("withTargets", args.optBoolean("with_targets", false)));
             case "ui.capture":
@@ -291,7 +302,10 @@ public final class AndroidControlExecutor {
         info.put("kind", "phone");
         info.put("host_platform", "android");
         boolean shellReady = info.optBoolean("shellPrivileged", false);
-        info.put("h264_supported", shellReady);
+        boolean projectionReady = info.optBoolean("projectionActive", false);
+        info.put("h264_supported", shellReady || projectionReady);
+        info.put("projection_supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
+        info.put("shell_privileged", shellReady);
         info.put("uia_supported", true);
         info.put("virtual_display_supported",
                 info.optBoolean("shellPrivileged", false)
@@ -325,6 +339,13 @@ public final class AndroidControlExecutor {
 
         status.put("network", queryNetworkType());
         status.put("accessibilityConnected", ControlAccessibilityEngine.isConnected());
+        status.put("projectionActive", ControlMediaProjectionService.isReady());
+        status.put("projectionStreaming", ControlMediaProjectionService.isStreaming());
+        status.put("audioPermissionGranted", ControlMediaProjectionService.hasAudioPermission(context));
+        String mpErr = ControlMediaProjectionService.lastError();
+        if (mpErr != null && !mpErr.isEmpty()) {
+            status.put("lastProjectionError", mpErr);
+        }
         status.put("overlayGranted", Settings.canDrawOverlays(context));
         status.put("shizukuAvailable", ControlShellBootstrapper.isShizukuAvailable());
         status.put("shizukuGranted", ControlShellBootstrapper.isShizukuGranted());
@@ -402,6 +423,56 @@ public final class AndroidControlExecutor {
         return ControlAccessibilityEngine.snapshotDisplaySync(displayId, limit);
     }
 
+    private JSONObject requestScreenProjection() throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        if (isShellAlive()) {
+            out.put("alreadyPrivileged", true);
+            out.put("shellPrivileged", true);
+            out.put("projectionActive", ControlMediaProjectionService.isReady());
+            out.put("message", "当前已处于 Root/Shizuku 特权串流模式，无需录屏弹窗");
+            return out;
+        }
+        if (ControlMediaProjectionService.isReady()) {
+            out.put("projectionActive", true);
+            out.put("alreadyActive", true);
+            out.put("message", "流畅投屏授权已就绪");
+            return out;
+        }
+        ControlMediaProjectionService.clearLastError();
+        boolean launchedDirect = ControlProjectionPermissionActivity.requestFromRemote(context);
+        out.put("projectionActive", false);
+        out.put("promptRequested", true);
+        out.put("launchedDirect", launchedDirect);
+        out.put("message", launchedDirect
+                ? "已在手机上弹出系统投屏确认框，请点击「立即开始」"
+                : "已在手机通知栏发送投屏授权提醒，请点开通知并同意投屏");
+        return out;
+    }
+
+    private JSONObject stopScreenProjection() throws Exception {
+        ControlMediaProjectionService.stopService(context);
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("projectionActive", false);
+        return out;
+    }
+
+    private JSONObject screenProjectionStatus() throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("projectionActive", ControlMediaProjectionService.isReady());
+        out.put("projectionStreaming", ControlMediaProjectionService.isStreaming());
+        out.put("audioPermissionGranted", ControlMediaProjectionService.hasAudioPermission(context));
+        out.put("shellPrivileged", isShellAlive());
+        out.put("accessibilityConnected", ControlAccessibilityEngine.isConnected());
+        String mpErr = ControlMediaProjectionService.lastError();
+        if (mpErr != null && !mpErr.isEmpty()) {
+            out.put("lastProjectionError", mpErr);
+        }
+        return out;
+    }
+
     private JSONObject screenCapture(JSONObject args, boolean withTargets) throws Exception {
         int displayId = Math.max(
                 Display.DEFAULT_DISPLAY,
@@ -411,19 +482,27 @@ public final class AndroidControlExecutor {
                 Math.min(2400, args.optInt("maxLongEdge", args.optInt("max_long_edge", 1080))));
         int quality = Math.max(20, Math.min(95, args.optInt("quality", 70)));
         boolean omitImage = args.optBoolean("omitImage", args.optBoolean("omit_image", false));
+        boolean allowCached = args.optBoolean("allowCached", args.optBoolean("streamPoll", false));
 
         final AtomicReference<JSONObject> snapRef = new AtomicReference<>(null);
         final CountDownLatch snapLatch = withTargets
                 ? startParallelSnapshot(displayId, 120, snapRef)
                 : null;
 
-        CaptureFrame frame = captureDisplayFrame(displayId, maxEdge, quality, !omitImage);
+        AtomicReference<String> errRef = new AtomicReference<>(null);
+        CaptureFrame frame = captureDisplayFrame(displayId, maxEdge, quality, !omitImage, allowCached, errRef);
         if (snapLatch != null) {
             awaitQuietly(snapLatch, 900L);
         }
         if (frame == null) {
-            return errObj("screen_capture_failed: 无法截取 displayId=" + displayId + " 画面");
+            String reason = errRef.get();
+            if (reason == null || reason.isEmpty()) {
+                reason = "screen_capture_failed: 无法截取 displayId=" + displayId + " 画面";
+            }
+            return errObj(reason);
         }
+        boolean shellReady = isShellAlive();
+        boolean projectionReady = ControlMediaProjectionService.isReady();
         try {
             JSONObject out = new JSONObject();
             out.put("ok", true);
@@ -437,6 +516,12 @@ public final class AndroidControlExecutor {
             out.put("imageHeight", frame.imageH);
             out.put("width", frame.imageW);
             out.put("height", frame.imageH);
+            out.put("captureSource", frame.captureSource);
+            out.put("cached", frame.fromCache);
+            out.put("minIntervalMs", frame.minIntervalMs);
+            out.put("shellPrivileged", shellReady);
+            out.put("projectionActive", projectionReady);
+            out.put("h264Ready", shellReady || (displayId == Display.DEFAULT_DISPLAY && projectionReady));
             if (!omitImage && frame.jpegBase64 != null && !frame.jpegBase64.isEmpty()) {
                 out.put("mime", "image/jpeg");
                 out.put("imageBase64", frame.jpegBase64);
@@ -473,10 +558,15 @@ public final class AndroidControlExecutor {
         final AtomicReference<JSONObject> snapRef = new AtomicReference<>(null);
         final CountDownLatch snapLatch = startParallelSnapshot(displayId, 120, snapRef);
 
-        CaptureFrame frame = captureDisplayFrame(displayId, maxEdge, quality, !omitImage);
+        AtomicReference<String> errRef = new AtomicReference<>(null);
+        CaptureFrame frame = captureDisplayFrame(displayId, maxEdge, quality, !omitImage, false, errRef);
         if (frame == null || frame.bitmap == null) {
             awaitQuietly(snapLatch, 500L);
-            return errObj("ui_screen_failed: 无法截取 displayId=" + displayId + " 画面");
+            String reason = errRef.get();
+            if (reason == null || reason.isEmpty()) {
+                reason = "ui_screen_failed: 无法截取 displayId=" + displayId + " 画面";
+            }
+            return errObj(reason);
         }
         try {
             JSONObject ocr = ControlOcrHelper.recognizeBitmapSync(
@@ -578,6 +668,7 @@ public final class AndroidControlExecutor {
                 || "wheel".equals(opRaw)
                 || "pinch".equals(opRaw)
                 || opRaw.startsWith("mouse_");
+        boolean humanDirect = args != null && args.optBoolean("humanDirect", false);
         if (isRawShellPointerOp && shellAvailable) {
             JSONObject shellReq = new JSONObject();
             shellReq.put("cmd", "shell.input");
@@ -585,6 +676,9 @@ public final class AndroidControlExecutor {
             return requireShellRpc(shellReq, 6000);
         }
         if (ControlAccessibilityEngine.isConnected()) {
+            if (humanDirect && !shellAvailable) {
+                return ControlAccessibilityEngine.performDirectHumanInputSync(args);
+            }
             return ControlAccessibilityEngine.performAgentActionSync(args, shellAvailable, shellInvoker);
         }
         if (shellAvailable) {
@@ -617,69 +711,125 @@ public final class AndroidControlExecutor {
         final int screenH;
         final int imageW;
         final int imageH;
+        final String captureSource;
+        final boolean fromCache;
+        final long minIntervalMs;
 
-        CaptureFrame(Bitmap bitmap, String jpegBase64, int screenW, int screenH, int imageW, int imageH) {
+        CaptureFrame(
+                Bitmap bitmap,
+                String jpegBase64,
+                int screenW,
+                int screenH,
+                int imageW,
+                int imageH,
+                String captureSource,
+                boolean fromCache,
+                long minIntervalMs) {
             this.bitmap = bitmap;
             this.jpegBase64 = jpegBase64;
             this.screenW = screenW;
             this.screenH = screenH;
             this.imageW = imageW;
             this.imageH = imageH;
+            this.captureSource = captureSource;
+            this.fromCache = fromCache;
+            this.minIntervalMs = minIntervalMs;
         }
     }
 
-    private CaptureFrame captureDisplayFrame(int displayId, int maxEdge, int quality, boolean encodeJpeg) {
-        // 1. 物理主屏优先走 API 30+ AccessibilityService.takeScreenshot（GPU HardwareBuffer ~60ms）
-        if (displayId == Display.DEFAULT_DISPLAY && ControlAccessibilityEngine.isConnected()) {
-            CaptureFrame a11yFrame = captureViaAccessibilityScreenshot(displayId, maxEdge, quality, encodeJpeg, 1800L);
+    private CaptureFrame captureDisplayFrame(
+            int displayId,
+            int maxEdge,
+            int quality,
+            boolean encodeJpeg,
+            boolean allowCached,
+            AtomicReference<String> errOut) {
+        String a11yError = null;
+        // 1. 物理主屏：若特权 Shell 未运行，优先走 API 30+ 无障碍截屏（带 1050ms 智能节流与缓存兜底）；
+        // 若特权 Shell 已运行，优先走 Shell（无 1Hz 频率上限）再兜底无障碍。
+        boolean shellAlive = isShellAlive();
+        if (displayId == Display.DEFAULT_DISPLAY && !shellAlive) {
+            if (ControlAccessibilityEngine.isConnected()) {
+                AtomicReference<String> localErr = new AtomicReference<>(null);
+                CaptureFrame a11yFrame = captureViaAccessibilityScreenshot(
+                        displayId, maxEdge, quality, encodeJpeg, 2600L, allowCached, localErr);
+                if (a11yFrame != null) {
+                    return a11yFrame;
+                }
+                a11yError = localErr.get();
+            } else {
+                a11yError = "accessibility_disabled: 请在手机无障碍设置中启用 Astmora 辅助服务";
+            }
+        }
+
+        // 2. 虚拟屏或特权 Shell 可用时走 UID 2000 AstmoraShellHostMain（ImageReader ~15ms / raw screencap）
+        if (shellAlive || displayId != Display.DEFAULT_DISPLAY) {
+            try {
+                JSONObject capArgs = new JSONObject();
+                capArgs.put("displayId", displayId);
+                capArgs.put("maxLongEdge", maxEdge);
+                capArgs.put("quality", quality);
+                JSONObject shellReq = new JSONObject();
+                shellReq.put("cmd", "shell.screencap");
+                shellReq.put("arguments", capArgs);
+                JSONObject resp = callShellRpc(shellReq, 6000);
+                if (resp != null && resp.optBoolean("ok", false)) {
+                    String b64 = resp.optString("imageBase64", "");
+                    if (!b64.isEmpty()) {
+                        byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                        Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                        if (bmp != null) {
+                            return new CaptureFrame(
+                                    bmp,
+                                    encodeJpeg ? b64 : "",
+                                    resp.optInt("screenWidth", bmp.getWidth()),
+                                    resp.optInt("screenHeight", bmp.getHeight()),
+                                    resp.optInt("imageWidth", bmp.getWidth()),
+                                    resp.optInt("imageHeight", bmp.getHeight()),
+                                    "shell",
+                                    false,
+                                    0L);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "shell.screencap fallback: " + t.getMessage());
+            }
+        }
+
+        // 3. 兜底：若走 Shell 失败且无障碍已连，再试一次无障碍截屏
+        if (ControlAccessibilityEngine.isConnected() && a11yError == null) {
+            AtomicReference<String> localErr = new AtomicReference<>(null);
+            CaptureFrame a11yFrame = captureViaAccessibilityScreenshot(
+                    displayId, maxEdge, quality, encodeJpeg, 3000L, allowCached, localErr);
             if (a11yFrame != null) {
                 return a11yFrame;
             }
+            a11yError = localErr.get();
         }
-
-        // 2. 虚拟屏（或主屏息屏/无障碍未就绪时）走 UID 2000 AstmoraShellHostMain（ImageReader ~15ms / raw screencap）
-        try {
-            JSONObject capArgs = new JSONObject();
-            capArgs.put("displayId", displayId);
-            capArgs.put("maxLongEdge", maxEdge);
-            capArgs.put("quality", quality);
-            JSONObject shellReq = new JSONObject();
-            shellReq.put("cmd", "shell.screencap");
-            shellReq.put("arguments", capArgs);
-            JSONObject resp = callShellRpc(shellReq, 6000);
-            if (resp != null && resp.optBoolean("ok", false)) {
-                String b64 = resp.optString("imageBase64", "");
-                if (!b64.isEmpty()) {
-                    byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-                    Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                    if (bmp != null) {
-                        return new CaptureFrame(
-                                bmp,
-                                encodeJpeg ? b64 : "",
-                                resp.optInt("screenWidth", bmp.getWidth()),
-                                resp.optInt("screenHeight", bmp.getHeight()),
-                                resp.optInt("imageWidth", bmp.getWidth()),
-                                resp.optInt("imageHeight", bmp.getHeight()));
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "shell.screencap fallback: " + t.getMessage());
-        }
-
-        // 3. 兜底：若虚拟屏走 Shell 失败且无障碍已连，再试一次 takeScreenshot
-        if (displayId != Display.DEFAULT_DISPLAY && ControlAccessibilityEngine.isConnected()) {
-            return captureViaAccessibilityScreenshot(displayId, maxEdge, quality, encodeJpeg, 3000L);
+        if (errOut != null && a11yError != null && !a11yError.isEmpty()) {
+            errOut.set(a11yError);
         }
         return null;
     }
 
     private CaptureFrame captureViaAccessibilityScreenshot(
-            int displayId, int maxEdge, int quality, boolean encodeJpeg, long timeoutMs) {
-        Bitmap full = ControlAccessibilityEngine.takeScreenshotBitmapSync(displayId, timeoutMs);
-        if (full == null) {
+            int displayId,
+            int maxEdge,
+            int quality,
+            boolean encodeJpeg,
+            long timeoutMs,
+            boolean allowCached,
+            AtomicReference<String> errOut) {
+        ControlAccessibilityEngine.ScreenshotOutcome outcome =
+                ControlAccessibilityEngine.takeScreenshotDetailedSync(displayId, timeoutMs, allowCached);
+        if (outcome == null || outcome.bitmap == null) {
+            if (errOut != null && outcome != null && outcome.errorReason != null && !outcome.errorReason.isEmpty()) {
+                errOut.set(outcome.errorReason);
+            }
             return null;
         }
+        Bitmap full = outcome.bitmap;
         int sw = full.getWidth();
         int sh = full.getHeight();
         float scale = Math.min(1.0f, maxEdge / (float) Math.max(1, Math.max(sw, sh)));
@@ -691,14 +841,19 @@ public final class AndroidControlExecutor {
             full.recycle();
         }
         if (!encodeJpeg) {
-            return new CaptureFrame(scaled, "", sw, sh, scaled.getWidth(), scaled.getHeight());
+            return new CaptureFrame(
+                    scaled, "", sw, sh, scaled.getWidth(), scaled.getHeight(), "accessibility", outcome.fromCache, 1050L);
         }
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         if (scaled.compress(Bitmap.CompressFormat.JPEG, quality, bos)) {
             String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-            return new CaptureFrame(scaled, b64, sw, sh, scaled.getWidth(), scaled.getHeight());
+            return new CaptureFrame(
+                    scaled, b64, sw, sh, scaled.getWidth(), scaled.getHeight(), "accessibility", outcome.fromCache, 1050L);
         }
         scaled.recycle();
+        if (errOut != null) {
+            errOut.set("screen_capture_encode_failed: JPEG 压缩失败");
+        }
         return null;
     }
 

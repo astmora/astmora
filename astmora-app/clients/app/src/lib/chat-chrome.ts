@@ -42,6 +42,7 @@ const GROUP_TITLE_RE =
 const SYSTEM_ID_PREFIXES = [
   'auto:',
   'bg-',
+  'job-',
   'schedule-',
   'cron-',
   'compact-',
@@ -328,7 +329,7 @@ export function buildFlatWindowTabs<T extends WindowLike>(
     if (
       backBrainId &&
       backBrainId !== id &&
-      id.startsWith('bg-') &&
+      (id.startsWith('bg-') || id.startsWith('job-')) &&
       (!raw || raw === 'main' || (agentId && raw === `user:${agentId}`))
     ) {
       return backBrainId

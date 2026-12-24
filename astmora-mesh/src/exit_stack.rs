@@ -19,18 +19,29 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock as StdRwLock,
     },
     time::{Duration, Instant},
 };
 
-use crate::{
-    await_forward_response, bypass::domain_matches_suffix, is_force_exit_domain, memory_tun_pair,
-    open_forward_stream_pipelined, proto::is_astmora_mesh_ip, EndpointId, ExitBypassPolicy,
-    ExitProxyRouter, ForwardPurpose, MeshNode, MeshTunHandle, MeshTunRouter, TrafficCounters,
-    TunDevice, TunError, TunStatusSnapshot, ASTMORA_MESH_TUN_MTU,
+pub use crate::bypass::is_domestic_cn_domain;
+#[cfg(test)]
+use crate::dns::{
+    accept_domestic_dns_response, build_dns_a_response, build_dns_nxdomain,
+    dns_response_cache_ttl, extract_dns_a_records, is_valid_dns_response_for_query,
+    parse_dns_question, DNS_CACHE_TTL, DNS_NXDOMAIN_CACHE_TTL,
 };
+use crate::{
+    await_forward_response,
+    dns::{build_dns_servfail, cap_dns_udp_response, MeshDnsResolver},
+    is_force_exit_domain, memory_tun_pair, open_forward_stream_pipelined_with_conn,
+    proto::is_astmora_mesh_ip, EndpointId, ExitProxyRouter, ForwardPurpose, MeshNode,
+    MeshTunHandle, MeshTunRouter, TrafficCounters, TunDevice, TunError, TunStatusSnapshot,
+    ASTMORA_MESH_TUN_MTU,
+};
+#[cfg(test)]
+use crate::ExitBypassPolicy;
 #[cfg(unix)]
 use crate::FdTunDevice;
 use smoltcp::{
@@ -43,26 +54,21 @@ use smoltcp::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::{mpsc, watch, Notify, Semaphore},
+    sync::{mpsc, watch, Notify},
 };
 use tracing::{debug, info, warn};
 
-const DNS_CACHE_MAX_ENTRIES: usize = 2048;
-const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
-const DNS_NXDOMAIN_CACHE_TTL: Duration = Duration::from_secs(30);
-const DNS_SNOOP_MAX_ENTRIES: usize = 4096;
+const MAX_TUN_PACKET_BYTES: usize = 4096;
+#[cfg(target_os = "android")]
+const TCP_SOCK_RX_BUF_SIZE: usize = 64 * 1024;
+#[cfg(target_os = "android")]
+const TCP_SOCK_TX_BUF_SIZE: usize = 64 * 1024;
+#[cfg(not(target_os = "android"))]
 const TCP_SOCK_RX_BUF_SIZE: usize = 131072;
+#[cfg(not(target_os = "android"))]
 const TCP_SOCK_TX_BUF_SIZE: usize = 262144;
 const TCP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_CONCURRENT_DNS_TASKS: usize = 64;
-/// Concurrent DNS-over-exit queries. Capped separately from the overall DNS permits so a dead or
-/// slow exit node can never starve domestic (`223.5.5.5`) resolution.
-const MAX_CONCURRENT_EXIT_DNS_TASKS: usize = 24;
-/// Outer deadline for one whole DNS query. Without it a single unreachable exit pins a permit for
-/// up to ~40 s (2 servers x 4 x 5 s stages) and the whole device loses DNS.
-const DNS_QUERY_DEADLINE: Duration = Duration::from_secs(6);
-/// Bounded wait for a DNS permit; on saturation the caller answers SERVFAIL instead of dropping.
-const DNS_PERMIT_WAIT: Duration = Duration::from_millis(250);
+const TCP_FLOW_FIN_WAIT2_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_TCP_FLOWS: usize = 192;
 /// A flow is only evicted to make room for a new one once it has outlived its own idle timeout.
 ///
@@ -81,61 +87,8 @@ const TCP_FLOW_EVICT_MIN_IDLE: Duration = TCP_FLOW_IDLE_TIMEOUT;
 /// silently bypassing `exit_stack`'s Split-DNS resolver.
 pub const VIRTUAL_VPN_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 
-const DIRECT_CN_DNS_PRIMARY: &str = "223.5.5.5:53";
-const DIRECT_CN_DNS_FALLBACK: &str = "119.29.29.29:53";
-const EXIT_TCP_DNS_PRIMARY: &str = "1.1.1.1";
-const EXIT_TCP_DNS_FALLBACK: &str = "8.8.8.8";
 const MAX_CONCURRENT_UDP_NAT_FLOWS: usize = 128;
 const UDP_NAT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Well-known domestic China domain suffixes that resolve faster and avoid overseas CDN detours
-/// when `bypass_china_ips` is enabled.
-const DOMESTIC_CN_DOMAIN_SUFFIXES: &[&str] = &[
-    ".cn",
-    "qq.com",
-    "wechat.com",
-    "weixin.com",
-    "gtimg.com",
-    "qpic.cn",
-    "baidu.com",
-    "bdstatic.com",
-    "bcebos.com",
-    "taobao.com",
-    "tmall.com",
-    "alicdn.com",
-    "alipay.com",
-    "alibaba.com",
-    "aliyun.com",
-    "jd.com",
-    "360buyimg.com",
-    "bilibili.com",
-    "hdslb.com",
-    "douyin.com",
-    "bytedance.com",
-    "toutiao.com",
-    "zhihu.com",
-    "meituan.com",
-    "dianping.com",
-    "xiaomi.com",
-    "mi.com",
-    "miui.com",
-    "163.com",
-    "126.com",
-    "netease.com",
-    "weibo.com",
-    "sina.com",
-    "pinduoduo.com",
-    "ctrip.com",
-    "amap.com",
-    "dingtalk.com",
-    "feishu.cn",
-    "wps.cn",
-    "csdn.net",
-    "gitee.com",
-    "huawei.com",
-    "oppo.com",
-    "vivo.com",
-];
 
 #[derive(Clone, Default)]
 pub struct ExitStackOptions {
@@ -145,12 +98,15 @@ pub struct ExitStackOptions {
     pub bypass_socket_mark: Option<u32>,
     /// Optional live traffic counters incremented by Exit/Jump TCP flows through the L3 stack.
     pub traffic_counters: Option<Arc<TrafficCounters>>,
+    /// Optional shared unified [`MeshDnsResolver`] (reused with the standalone local DNS server so
+    /// caches, singleflight, `*.astmora` records, and IP->domain snooping stay in one place).
+    /// When `None`, `exit_stack` constructs a dedicated resolver internally.
+    pub dns_resolver: Option<Arc<MeshDnsResolver>>,
 }
 
 pub struct ExitStackHandle {
     mesh_tun: MeshTunHandle,
-    peer_ips: Arc<StdRwLock<HashMap<EndpointId, Ipv4Addr>>>,
-    dns_state: Arc<StdRwLock<DnsState>>,
+    dns: Arc<MeshDnsResolver>,
     stop_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -162,19 +118,11 @@ impl ExitStackHandle {
 
     /// Clears cached DNS replies and snooped IP->domain mappings (call when bypass/exit rules change).
     pub fn clear_dns_cache(&self) {
-        if let Ok(mut st) = self.dns_state.write() {
-            st.cache.clear();
-            st.ip_to_domain.clear();
-        }
+        self.dns.clear_cache();
     }
 
     pub async fn update_peers(&self, entries: &[(EndpointId, Ipv4Addr)]) {
-        if let Ok(mut map) = self.peer_ips.write() {
-            map.clear();
-            for &(ep, ip) in entries {
-                map.insert(ep, ip);
-            }
-        }
+        self.dns.update_peers(entries);
         self.mesh_tun.update_peers(entries).await;
     }
 
@@ -188,94 +136,111 @@ impl ExitStackHandle {
     }
 }
 
-struct DnsCacheEntry {
-    response: Vec<u8>,
-    expires_at: Instant,
-}
-
-#[derive(Default)]
-struct DnsState {
-    cache: HashMap<(String, u16), DnsCacheEntry>,
-    ip_to_domain: HashMap<Ipv4Addr, (String, Instant)>,
-}
-
-impl DnsState {
-    fn get_cached(&self, key: &(String, u16)) -> Option<Vec<u8>> {
-        let entry = self.cache.get(key)?;
-        if Instant::now() < entry.expires_at {
-            Some(entry.response.clone())
-        } else {
-            None
-        }
-    }
-
-    fn put_cached_with_ttl(&mut self, key: (String, u16), response: Vec<u8>, ttl: Duration) {
-        if self.cache.len() >= DNS_CACHE_MAX_ENTRIES {
-            let now = Instant::now();
-            self.cache.retain(|_, v| v.expires_at > now);
-            if self.cache.len() >= DNS_CACHE_MAX_ENTRIES {
-                self.cache.clear();
-            }
-        }
-        self.cache.insert(
-            key,
-            DnsCacheEntry {
-                response,
-                expires_at: Instant::now() + ttl,
-            },
-        );
-    }
-
-    fn record_ip_domain(&mut self, ip: Ipv4Addr, domain: &str) {
-        if self.ip_to_domain.len() >= DNS_SNOOP_MAX_ENTRIES {
-            let now = Instant::now();
-            self.ip_to_domain
-                .retain(|_, (_, exp)| *exp > now);
-            if self.ip_to_domain.len() >= DNS_SNOOP_MAX_ENTRIES {
-                self.ip_to_domain.clear();
-            }
-        }
-        self.ip_to_domain.insert(
-            ip,
-            (domain.to_owned(), Instant::now() + Duration::from_secs(600)),
-        );
-    }
-
-    fn lookup_domain(&self, ip: Ipv4Addr) -> Option<String> {
-        let (dom, exp) = self.ip_to_domain.get(&ip)?;
-        if Instant::now() < *exp {
-            Some(dom.clone())
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Clone)]
 struct StackShared {
     node: Arc<MeshNode>,
     exit_router: Arc<StdRwLock<ExitProxyRouter>>,
-    dns_state: Arc<StdRwLock<DnsState>>,
-    inflight_dns: Arc<std::sync::Mutex<HashMap<(String, u16), Arc<Notify>>>>,
-    peer_ips: Arc<StdRwLock<HashMap<EndpointId, Ipv4Addr>>>,
-    dns_sem: Arc<Semaphore>,
-    dns_exit_sem: Arc<Semaphore>,
+    dns: Arc<MeshDnsResolver>,
     bypass_socket_mark: Option<u32>,
     traffic_counters: Option<Arc<TrafficCounters>>,
 }
 
 #[cfg(target_os = "linux")]
 fn apply_linux_so_mark(fd: std::os::fd::RawFd, mark: Option<u32>) {
-    if let Some(m) = mark {
-        let val: libc::c_uint = m;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                (&val as *const libc::c_uint).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            );
+    let effective = mark.unwrap_or(crate::tun::LINUX_EXIT_BYPASS_SOCKET_MARK);
+    let val: libc::c_uint = effective;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&val as *const libc::c_uint).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let enable: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&enable as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let idle: libc::c_int = 60;
+        let intvl: libc::c_int = 15;
+        let cnt: libc::c_int = 4;
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&idle as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&intvl as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            (&cnt as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn enable_tcp_keepalive(_stream: &TcpStream) {}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+type IdleClock = Arc<std::sync::Mutex<Instant>>;
+
+fn touch_idle_clock(clock: &std::sync::Mutex<Instant>) {
+    if let Ok(mut g) = clock.lock() {
+        *g = Instant::now();
+    }
+}
+
+fn remaining_idle_budget(clock: &std::sync::Mutex<Instant>, idle_timeout: Duration) -> Duration {
+    let last = clock.lock().unwrap_or_else(|e| e.into_inner());
+    idle_timeout.saturating_sub(Instant::now().saturating_duration_since(*last))
+}
+
+async fn await_idle<F, T>(
+    clock: &std::sync::Mutex<Instant>,
+    idle_timeout: Duration,
+    fut: F,
+) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    loop {
+        let budget = remaining_idle_budget(clock, idle_timeout);
+        if budget.is_zero() {
+            return Err(());
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep_until(deadline) => {}
         }
     }
 }
@@ -285,23 +250,30 @@ async fn connect_direct_tcp(
     bypass_mark: Option<u32>,
 ) -> std::io::Result<TcpStream> {
     #[cfg(target_os = "linux")]
-    if bypass_mark.is_some() {
-        let sock = tokio::net::TcpSocket::new_v4()?;
+    {
         use std::os::fd::AsRawFd;
+        let sock = match target {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
         apply_linux_so_mark(sock.as_raw_fd(), bypass_mark);
         return sock.connect(target).await;
     }
-    let _ = bypass_mark;
-    TcpStream::connect(target).await
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bypass_mark;
+        TcpStream::connect(target).await
+    }
 }
 
 async fn bind_direct_udp(bypass_mark: Option<u32>) -> std::io::Result<UdpSocket> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     #[cfg(target_os = "linux")]
-    if bypass_mark.is_some() {
+    {
         use std::os::fd::AsRawFd;
         apply_linux_so_mark(sock.as_raw_fd(), bypass_mark);
     }
+    #[cfg(not(target_os = "linux"))]
     let _ = bypass_mark;
     Ok(sock)
 }
@@ -363,18 +335,26 @@ pub fn start_exit_stack_with_tun(
     );
     let demux_mesh_side = Arc::new(demux_mesh_side);
 
-    let peer_ip_map: HashMap<EndpointId, Ipv4Addr> = initial_peers.iter().copied().collect();
-    let peer_ips = Arc::new(StdRwLock::new(peer_ip_map));
-    let dns_state = Arc::new(StdRwLock::new(DnsState::default()));
     let bypass_mark = options.bypass_socket_mark;
+    let dns = match options.dns_resolver {
+        Some(existing) => {
+            existing.set_node(Some(Arc::clone(&node)));
+            if !initial_peers.is_empty() {
+                existing.update_peers(initial_peers);
+            }
+            existing
+        }
+        None => {
+            let r = Arc::new(MeshDnsResolver::new(Arc::clone(&exit_router), bypass_mark));
+            r.set_node(Some(Arc::clone(&node)));
+            r.update_peers(initial_peers);
+            r
+        }
+    };
     let shared = StackShared {
         node,
         exit_router,
-        dns_state: Arc::clone(&dns_state),
-        inflight_dns: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        peer_ips: Arc::clone(&peer_ips),
-        dns_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS)),
-        dns_exit_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_EXIT_DNS_TASKS)),
+        dns: Arc::clone(&dns),
         bypass_socket_mark: bypass_mark,
         traffic_counters: options.traffic_counters,
     };
@@ -411,7 +391,7 @@ pub fn start_exit_stack_with_tun(
     let tun_tx_mesh = tun_write_tx.clone();
     let mut stop_m = stop_rx.clone();
     let mesh_pump_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; safe_mtu as usize + 64];
+        let mut buf = vec![0u8; (safe_mtu as usize + 64).max(MAX_TUN_PACKET_BYTES)];
         loop {
             tokio::select! {
                 changed = stop_m.changed() => {
@@ -442,7 +422,7 @@ pub fn start_exit_stack_with_tun(
     let tun_tx_udp = tun_write_tx.clone();
     let stop_udp = stop_rx.clone();
     let udp_nat_task = tokio::spawn(async move {
-        run_direct_udp_nat(udp_nat_rx, tun_tx_udp, bypass_mark, stop_udp).await;
+        run_direct_udp_nat(udp_nat_rx, tun_tx_udp, safe_mtu, bypass_mark, stop_udp).await;
     });
 
     // Task 4: Main reader & demuxer from real Android `tun0` fd.
@@ -451,8 +431,9 @@ pub fn start_exit_stack_with_tun(
     let shared_rx = shared;
     let tun_tx_rx = tun_write_tx;
     let mut stop_r = stop_rx;
+    let stop_dns_template = stop_r.clone();
     let read_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; safe_mtu as usize + 64];
+        let mut buf = vec![0u8; (safe_mtu as usize + 64).max(MAX_TUN_PACKET_BYTES)];
         loop {
             tokio::select! {
                 changed = stop_r.changed() => {
@@ -473,6 +454,9 @@ pub fn start_exit_stack_with_tun(
                         if n < 40 {
                             continue;
                         }
+                        let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                        let v6_end = (40 + payload_len).min(n);
+                        let pkt = &pkt[..v6_end];
                         let mut src_bytes = [0u8; 16];
                         let mut dst_bytes = [0u8; 16];
                         src_bytes.copy_from_slice(&pkt[8..24]);
@@ -482,37 +466,58 @@ pub fn start_exit_stack_with_tun(
                         let next_hdr = pkt[6];
                         // Intercept IPv6 UDP/53 DNS queries (e.g. cellular 5G/4G IPv6-only DNS in
                         // Root transparent mode) through our anti-pollution Split-DNS resolver.
-                        if next_hdr == 17 && n >= 48 {
+                        if next_hdr == 17 && pkt.len() >= 48 {
                             let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                             let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                            let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
+                            if udp_len < 8 || 40 + udp_len > pkt.len() {
+                                continue;
+                            }
                             if dst_port == 53 {
-                                let dns_payload = pkt[48..].to_vec();
-                                let shared_c = shared_rx.clone();
-                                let tx_c = tun_tx_rx.clone();
-                                tokio::spawn(async move {
-                                    let Some(_permit) = acquire_dns_permit(&shared_c).await else {
-                                        let _ = tx_c.try_send(build_ipv6_udp_packet(
-                                            dst_ip6,
-                                            dst_port,
-                                            src_ip6,
-                                            src_port,
-                                            &build_dns_servfail(&dns_payload),
-                                        ));
-                                        return;
-                                    };
-                                    if let Some(reply_dns) =
-                                        handle_dns_query(&shared_c, &dns_payload).await
-                                    {
-                                        let reply_pkt = build_ipv6_udp_packet(
-                                            dst_ip6,
-                                            dst_port,
-                                            src_ip6,
-                                            src_port,
-                                            &reply_dns,
-                                        );
-                                        let _ = tx_c.try_send(reply_pkt);
+                                let udp_payload = &pkt[48..40 + udp_len];
+                                match shared_rx.dns.try_acquire_permit() {
+                                    Some(permit) => {
+                                        let dns_payload = udp_payload.to_vec();
+                                        let shared_c = shared_rx.clone();
+                                        let tx_c = tun_tx_rx.clone();
+                                        let mut stop_dns = stop_dns_template.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let reply_opt = tokio::select! {
+                                                _ = wait_watch_true(&mut stop_dns) => return,
+                                                res = shared_c.dns.handle_query(&dns_payload) => res,
+                                            };
+                                            if let Some(reply_dns) = reply_opt {
+                                                let capped = cap_dns_udp_response(
+                                                    &dns_payload,
+                                                    reply_dns,
+                                                    safe_mtu,
+                                                    true,
+                                                );
+                                                let reply_pkt = build_ipv6_udp_packet(
+                                                    dst_ip6,
+                                                    dst_port,
+                                                    src_ip6,
+                                                    src_port,
+                                                    &capped,
+                                                );
+                                                let _ = tx_c.try_send(reply_pkt);
+                                            }
+                                        });
                                     }
-                                });
+                                    None => {
+                                        let servfail = build_dns_servfail(udp_payload);
+                                        if !servfail.is_empty() {
+                                            let _ = tun_tx_rx.try_send(build_ipv6_udp_packet(
+                                                dst_ip6,
+                                                dst_port,
+                                                src_ip6,
+                                                src_port,
+                                                &servfail,
+                                            ));
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -536,6 +541,11 @@ pub fn start_exit_stack_with_tun(
                     if ihl < 20 || n < ihl {
                         continue;
                     }
+                    let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+                    if total_len < ihl || total_len > n {
+                        continue;
+                    }
+                    let pkt = &pkt[..total_len];
                     let proto = pkt[9];
                     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
                     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
@@ -546,6 +556,13 @@ pub fn start_exit_stack_with_tun(
                         continue;
                     }
 
+                    // Drop non-first IPv4 fragments: L4 headers (TCP/UDP ports) only exist in the
+                    // first fragment (`frag_offset == 0`).
+                    let frag_offset = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+                    if frag_offset != 0 {
+                        continue;
+                    }
+
                     // 2. TCP -> smoltcp userspace exit/bypass stack
                     if proto == 6 {
                         let _ = tcp_in_tx.try_send(pkt.to_vec());
@@ -553,37 +570,58 @@ pub fn start_exit_stack_with_tun(
                     }
 
                     // 3. UDP -> DNS (53), Direct NAT for LAN/China bypass, or fast QUIC (443) fallback for exit
-                    if proto == 17 && n >= ihl + 8 {
+                    if proto == 17 && pkt.len() >= ihl + 8 {
                         let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                         let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+                        let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
+                        if udp_len < 8 || ihl + udp_len > pkt.len() {
+                            continue;
+                        }
+                        let udp_payload = &pkt[ihl + 8..ihl + udp_len];
                         if dst_port == 53 {
-                            let dns_payload = pkt[ihl + 8..].to_vec();
-                            let shared_c = shared_rx.clone();
-                            let tx_c = tun_tx_rx.clone();
-                            tokio::spawn(async move {
-                                let Some(_permit) = acquire_dns_permit(&shared_c).await else {
-                                    let _ = tx_c.try_send(build_ipv4_udp_packet(
-                                        dst_ip,
-                                        dst_port,
-                                        src_ip,
-                                        src_port,
-                                        &build_dns_servfail(&dns_payload),
-                                    ));
-                                    return;
-                                };
-                                if let Some(reply_dns) =
-                                    handle_dns_query(&shared_c, &dns_payload).await
-                                {
-                                    let reply_pkt = build_ipv4_udp_packet(
-                                        dst_ip,
-                                        dst_port,
-                                        src_ip,
-                                        src_port,
-                                        &reply_dns,
-                                    );
-                                    let _ = tx_c.try_send(reply_pkt);
+                            match shared_rx.dns.try_acquire_permit() {
+                                Some(permit) => {
+                                    let dns_payload = udp_payload.to_vec();
+                                    let shared_c = shared_rx.clone();
+                                    let tx_c = tun_tx_rx.clone();
+                                    let mut stop_dns = stop_dns_template.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let reply_opt = tokio::select! {
+                                            _ = wait_watch_true(&mut stop_dns) => return,
+                                            res = shared_c.dns.handle_query(&dns_payload) => res,
+                                        };
+                                        if let Some(reply_dns) = reply_opt {
+                                            let capped = cap_dns_udp_response(
+                                                &dns_payload,
+                                                reply_dns,
+                                                safe_mtu,
+                                                false,
+                                            );
+                                            let reply_pkt = build_ipv4_udp_packet(
+                                                dst_ip,
+                                                dst_port,
+                                                src_ip,
+                                                src_port,
+                                                &capped,
+                                            );
+                                            let _ = tx_c.try_send(reply_pkt);
+                                        }
+                                    });
                                 }
-                            });
+                                None => {
+                                    let servfail = build_dns_servfail(udp_payload);
+                                    if !servfail.is_empty() {
+                                        let _ = tun_tx_rx.try_send(build_ipv4_udp_packet(
+                                            dst_ip,
+                                            dst_port,
+                                            src_ip,
+                                            src_port,
+                                            &servfail,
+                                        ));
+                                    }
+                                }
+                            }
                         } else if is_remote_advertised_subnet(&shared_rx, dst_ip) {
                             // Remote advertised LAN subnets are reachable only through the
                             // advertising peer, and the forward protocol carries TCP only. Fail fast
@@ -592,7 +630,7 @@ pub fn start_exit_stack_with_tun(
                             let icmp_pkt = build_icmp_port_unreachable(dst_ip, src_ip, pkt);
                             let _ = tun_tx_rx.try_send(icmp_pkt);
                         } else if should_bypass_udp(&shared_rx, dst_ip) {
-                            let payload = pkt[ihl + 8..].to_vec();
+                            let payload = udp_payload.to_vec();
                             let _ = udp_nat_tx.try_send(DirectUdpPacket {
                                 src_ip,
                                 src_port,
@@ -622,8 +660,7 @@ pub fn start_exit_stack_with_tun(
 
     Ok(ExitStackHandle {
         mesh_tun,
-        peer_ips,
-        dns_state,
+        dns,
         stop_tx,
         tasks: vec![write_task, mesh_pump_task, tcp_task, udp_nat_task, read_task],
     })
@@ -669,29 +706,24 @@ fn is_remote_advertised_subnet(shared: &StackShared, dst_ip: Ipv4Addr) -> bool {
         .any(|(cidr, _)| cidr.contains(dst_ip))
 }
 
-/// Bounded wait for one of the overall DNS permits. Saturation is reported to the caller, which
-/// answers SERVFAIL (fail fast) instead of silently dropping the query and costing the client a
-/// full 5 s resolver timeout.
-async fn acquire_dns_permit(shared: &StackShared) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    match tokio::time::timeout(DNS_PERMIT_WAIT, shared.dns_sem.acquire()).await {
-        Ok(Ok(permit)) => Some(permit),
-        _ => None,
-    }
-}
-
 async fn run_direct_udp_nat(
     mut rx: mpsc::Receiver<DirectUdpPacket>,
     tun_write_tx: mpsc::Sender<Vec<u8>>,
+    mtu: u16,
     bypass_mark: Option<u32>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     type NatKey = (Ipv4Addr, u16, Ipv4Addr, u16);
     struct NatEntry {
         sock: Arc<UdpSocket>,
-        last_active: Instant,
+        connected: bool,
+        last_active_ms: Arc<AtomicU64>,
         rx_task: tokio::task::JoinHandle<()>,
     }
 
+    let nat_epoch = Instant::now();
+    let idle_limit_ms = UDP_NAT_IDLE_TIMEOUT.as_millis() as u64;
+    let max_udp_payload = (mtu as usize).saturating_sub(28);
     let mut table: HashMap<NatKey, NatEntry> = HashMap::new();
     let mut gc = tokio::time::interval(Duration::from_secs(15));
     gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -702,9 +734,11 @@ async fn run_direct_udp_nat(
                 if changed.is_err() || *stop_rx.borrow() { break; }
             }
             _ = gc.tick() => {
-                let now = Instant::now();
+                let now_ms = nat_epoch.elapsed().as_millis() as u64;
                 table.retain(|_, entry| {
-                    let keep = now.duration_since(entry.last_active) <= UDP_NAT_IDLE_TIMEOUT;
+                    let last = entry.last_active_ms.load(Ordering::Relaxed);
+                    let keep = !entry.rx_task.is_finished()
+                        && now_ms.saturating_sub(last) <= idle_limit_ms;
                     if !keep {
                         entry.rx_task.abort();
                     }
@@ -713,65 +747,149 @@ async fn run_direct_udp_nat(
             }
             maybe_pkt = rx.recv() => {
                 let Some(pkt) = maybe_pkt else { break; };
-                let key = (pkt.src_ip, pkt.src_port, pkt.dst_ip, pkt.dst_port);
-                if let Some(entry) = table.get_mut(&key) {
-                    entry.last_active = Instant::now();
-                    let _ = entry.sock.try_send(&pkt.payload);
+                if pkt.dst_ip.is_unspecified() || pkt.dst_ip.octets()[0] == 0 {
                     continue;
                 }
+                let key = (pkt.src_ip, pkt.src_port, pkt.dst_ip, pkt.dst_port);
+                let target = SocketAddr::new(IpAddr::V4(pkt.dst_ip), pkt.dst_port);
+                if let Some(entry) = table.get(&key) {
+                    if !entry.rx_task.is_finished() {
+                        entry
+                            .last_active_ms
+                            .store(nat_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        if entry.connected {
+                            let _ = entry.sock.try_send(&pkt.payload);
+                        } else {
+                            let _ = entry.sock.try_send_to(&pkt.payload, target);
+                        }
+                        continue;
+                    }
+                    if let Some(stale) = table.remove(&key) {
+                        stale.rx_task.abort();
+                    }
+                }
                 if table.len() >= MAX_CONCURRENT_UDP_NAT_FLOWS {
-                    if let Some(oldest) = table
+                    let dead_key = table
                         .iter()
-                        .min_by_key(|(_, v)| v.last_active)
-                        .map(|(k, _)| *k)
-                    {
+                        .find(|(_, v)| v.rx_task.is_finished())
+                        .map(|(k, _)| *k);
+                    let victim = dead_key.or_else(|| {
+                        table
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_active_ms.load(Ordering::Relaxed))
+                            .map(|(k, _)| *k)
+                    });
+                    if let Some(oldest) = victim {
                         if let Some(evicted) = table.remove(&oldest) {
                             evicted.rx_task.abort();
                         }
                     }
                 }
                 let Ok(sock) = bind_direct_udp(bypass_mark).await else { continue; };
-                let target = SocketAddr::new(IpAddr::V4(pkt.dst_ip), pkt.dst_port);
-                if sock.connect(target).await.is_err() {
+                let is_broadcast = pkt.dst_ip.is_broadcast() || pkt.dst_ip.octets()[3] == 255;
+                let is_multicast = pkt.dst_ip.is_multicast();
+                let use_unconnected = is_broadcast || is_multicast;
+                if use_unconnected {
+                    if is_broadcast {
+                        let _ = sock.set_broadcast(true);
+                    }
+                } else if sock.connect(target).await.is_err() {
                     continue;
                 }
                 let sock = Arc::new(sock);
-                let _ = sock.send(&pkt.payload).await;
+                if use_unconnected {
+                    let _ = sock.send_to(&pkt.payload, target).await;
+                } else {
+                    let _ = sock.send(&pkt.payload).await;
+                }
 
+                let last_active_ms = Arc::new(AtomicU64::new(nat_epoch.elapsed().as_millis() as u64));
+                let last_active_r = Arc::clone(&last_active_ms);
                 let sock_r = Arc::clone(&sock);
                 let tx_r = tun_write_tx.clone();
                 let mut stop_r = stop_rx.clone();
                 let (src_ip, src_port, dst_ip, dst_port) = key;
+                let rx_buf_len = (mtu as usize).max(2048);
                 let rx_task = tokio::spawn(async move {
-                    let mut buf = vec![0u8; 1500];
+                    let mut buf = vec![0u8; rx_buf_len];
                     loop {
-                        tokio::select! {
-                            changed = stop_r.changed() => {
-                                if changed.is_err() || *stop_r.borrow() { break; }
-                            }
-                            res = tokio::time::timeout(UDP_NAT_IDLE_TIMEOUT, sock_r.recv(&mut buf)) => {
-                                match res {
-                                    Ok(Ok(n)) if n > 0 => {
-                                        let reply = build_ipv4_udp_packet(
-                                            dst_ip,
-                                            dst_port,
-                                            src_ip,
-                                            src_port,
-                                            &buf[..n],
-                                        );
-                                        let _ = tx_r.try_send(reply);
+                        if use_unconnected {
+                            tokio::select! {
+                                changed = stop_r.changed() => {
+                                    if changed.is_err() || *stop_r.borrow() { break; }
+                                }
+                                res = tokio::time::timeout(UDP_NAT_IDLE_TIMEOUT, sock_r.recv_from(&mut buf)) => {
+                                    match res {
+                                        Ok(Ok((n, peer))) if n > 0 => {
+                                            last_active_r.store(nat_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                            if n > max_udp_payload {
+                                                debug!(len = n, mtu, "dropping oversized direct UDP NAT reply");
+                                                continue;
+                                            }
+                                            let SocketAddr::V4(peer_v4) = peer else { continue; };
+                                            let reply = build_ipv4_udp_packet(
+                                                *peer_v4.ip(),
+                                                peer_v4.port(),
+                                                src_ip,
+                                                src_port,
+                                                &buf[..n],
+                                            );
+                                            let _ = tx_r.try_send(reply);
+                                        }
+                                        Err(_) => {
+                                            let now_ms = nat_epoch.elapsed().as_millis() as u64;
+                                            if now_ms.saturating_sub(last_active_r.load(Ordering::Relaxed)) >= idle_limit_ms {
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
                                     }
-                                    _ => break,
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                changed = stop_r.changed() => {
+                                    if changed.is_err() || *stop_r.borrow() { break; }
+                                }
+                                res = tokio::time::timeout(UDP_NAT_IDLE_TIMEOUT, sock_r.recv(&mut buf)) => {
+                                    match res {
+                                        Ok(Ok(n)) if n > 0 => {
+                                            last_active_r.store(nat_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                            if n > max_udp_payload {
+                                                debug!(len = n, mtu, "dropping oversized direct UDP NAT reply");
+                                                continue;
+                                            }
+                                            let reply = build_ipv4_udp_packet(
+                                                dst_ip,
+                                                dst_port,
+                                                src_ip,
+                                                src_port,
+                                                &buf[..n],
+                                            );
+                                            let _ = tx_r.try_send(reply);
+                                        }
+                                        Err(_) => {
+                                            let now_ms = nat_epoch.elapsed().as_millis() as u64;
+                                            if now_ms.saturating_sub(last_active_r.load(Ordering::Relaxed)) >= idle_limit_ms {
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
                                 }
                             }
                         }
                     }
                 });
-                table.insert(key, NatEntry {
-                    sock,
-                    last_active: Instant::now(),
-                    rx_task,
-                });
+                table.insert(
+                    key,
+                    NatEntry {
+                        sock,
+                        connected: !use_unconnected,
+                        last_active_ms,
+                        rx_task,
+                    },
+                );
             }
         }
     }
@@ -845,13 +963,20 @@ struct TcpFlowKey {
     dst_port: u16,
 }
 
+enum UpstreamMsg {
+    Data(Vec<u8>),
+    Eof,
+    Abort,
+}
+
 struct TcpFlowEntry {
     handle: SocketHandle,
     to_upstream: Option<mpsc::Sender<Vec<u8>>>,
     rx_paused: Arc<AtomicBool>,
-    from_upstream: mpsc::Receiver<Vec<u8>>,
+    from_upstream: mpsc::Receiver<UpstreamMsg>,
     pending_tx: VecDeque<u8>,
     upstream_eof: bool,
+    upstream_abort: bool,
     last_active: Instant,
 }
 
@@ -889,13 +1014,19 @@ async fn run_smoltcp_reactor(
     let mut sockets = SocketSet::new(vec![]);
     let mut flows: HashMap<TcpFlowKey, TcpFlowEntry> = HashMap::new();
     let wake = Arc::new(Notify::new());
+    let stop_relay_template = stop_rx.clone();
 
     loop {
         let now = smol_now(epoch);
-        let delay_ms = iface
-            .poll_delay(now, &sockets)
-            .map(|d| d.total_millis().clamp(1, 250))
-            .unwrap_or(100);
+        // Idle zero-wakeup reactor: when no TCP flows exist and smoltcp has no scheduled timer,
+        // wait indefinitely on `tcp_in_rx` / `wake` / `stop_rx` instead of polling every 100ms.
+        // Active flows clamp timer sleeps to 2..250ms (avoiding 1ms busy-spin), with a 1s fallback
+        // sweep to evict idle / FIN-WAIT-2 sockets.
+        let delay_opt = match iface.poll_delay(now, &sockets) {
+            Some(d) => Some(Duration::from_millis(d.total_millis().clamp(2, 250))),
+            None if !flows.is_empty() => Some(Duration::from_millis(1000)),
+            None => None,
+        };
 
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -910,6 +1041,7 @@ async fn run_smoltcp_reactor(
                     &mut sockets,
                     &mut flows,
                     &wake,
+                    &stop_relay_template,
                     epoch,
                     first_pkt,
                 );
@@ -924,6 +1056,7 @@ async fn run_smoltcp_reactor(
                                 &mut sockets,
                                 &mut flows,
                                 &wake,
+                                &stop_relay_template,
                                 epoch,
                                 pkt,
                             );
@@ -933,14 +1066,23 @@ async fn run_smoltcp_reactor(
                 }
             }
             _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            _ = async {
+                match delay_opt {
+                    Some(dur) => tokio::time::sleep(dur).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
 
-        // Poll smoltcp state machine, pump all active TCP flows, and emit outbound packets.
+        // Poll smoltcp state machine, pump all active TCP flows, and emit outbound packets
+        // (including any RSTs queued by `sock.abort()`) BEFORE removing aborted sockets.
         let now = smol_now(epoch);
         iface.poll(now, &mut device, &mut sockets);
-        pump_tcp_flows(&mut sockets, &mut flows);
+        let aborted_handles = pump_tcp_flows(&mut sockets, &mut flows);
         iface.poll(smol_now(epoch), &mut device, &mut sockets);
+        for handle in aborted_handles {
+            sockets.remove(handle);
+        }
     }
 }
 
@@ -952,8 +1094,9 @@ fn ingest_tcp_packet(
     sockets: &mut SocketSet<'static>,
     flows: &mut HashMap<TcpFlowKey, TcpFlowEntry>,
     wake: &Arc<Notify>,
+    stop_rx: &watch::Receiver<bool>,
     epoch: Instant,
-    pkt: Vec<u8>,
+    mut pkt: Vec<u8>,
 ) {
     if pkt.len() < 40 || (pkt[0] >> 4) != 4 {
         return;
@@ -962,12 +1105,22 @@ fn ingest_tcp_packet(
     if ihl < 20 || pkt.len() < ihl + 20 {
         return;
     }
+    let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if total_len < ihl + 20 || total_len > pkt.len() {
+        return;
+    }
+    pkt.truncate(total_len);
+    let frag_offset = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+    if frag_offset != 0 {
+        return;
+    }
     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
     let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
     let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
     let tcp_flags = pkt[ihl + 13];
-    let is_syn = (tcp_flags & 0x12) == 0x02; // SYN=1, ACK=0
+    // Strict pure SYN only: SYN=1, ACK=0, RST=0, FIN=0 (rejects SYN|FIN, SYN|RST, SYN|ACK).
+    let is_syn = (tcp_flags & 0x17) == 0x02;
 
     // Immediately reject non-DNS TCP probes to our virtual VPN DNS IP (`198.18.0.2`, e.g.
     // Android `dnsresolver` Opportunistic Private DNS DoT TCP/853 or DoH TCP/443) with an
@@ -1004,7 +1157,7 @@ fn ingest_tcp_packet(
 
     if is_syn && !flows.contains_key(&key) {
         if flows.len() >= MAX_CONCURRENT_TCP_FLOWS
-            && !evict_oldest_idle_flow(sockets, flows, TCP_FLOW_EVICT_MIN_IDLE)
+            && !evict_oldest_idle_flow(iface, device, sockets, flows, epoch, TCP_FLOW_EVICT_MIN_IDLE)
         {
             // Every existing flow is still active: refuse this SYN with RST instead of resetting a
             // live connection (an idle-but-open SSH session, long-poll or paused download must
@@ -1030,6 +1183,12 @@ fn ingest_tcp_packet(
             }
             return;
         }
+        // Drain any already-queued packets BEFORE adding a new `Listen` socket so an earlier
+        // unrelated segment can never bind/hijack this `Listen` socket.
+        if !device.rx_queue.is_empty() {
+            iface.poll(smol_now(epoch), device, sockets);
+        }
+
         let mut sock = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; TCP_SOCK_RX_BUF_SIZE]),
             TcpSocketBuffer::new(vec![0u8; TCP_SOCK_TX_BUF_SIZE]),
@@ -1045,8 +1204,21 @@ fn ingest_tcp_packet(
         }
         let handle = sockets.add(sock);
 
+        // Immediately feed this SYN and poll once so smoltcp binds this exact Listen socket
+        // before any subsequent concurrent SYN to the same `(dst_ip, dst_port)` arrives.
+        device.rx_queue.push_back(pkt);
+        iface.poll(smol_now(epoch), device, sockets);
+
+        // If smoltcp rejected the SYN (e.g. bad checksum / malformed options), the socket stayed
+        // in `Listen` state. Clean it up immediately so a zombie `Listen` socket can never linger
+        // and hijack a future unrelated flow to `(dst_ip, dst_port)`!
+        if sockets.get::<TcpSocket>(handle).state() == TcpState::Listen {
+            sockets.remove(handle);
+            return;
+        }
+
         let (to_upstream_tx, to_upstream_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (from_upstream_tx, from_upstream_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (from_upstream_tx, from_upstream_rx) = mpsc::channel::<UpstreamMsg>(128);
         let rx_paused = Arc::new(AtomicBool::new(false));
 
         flows.insert(
@@ -1058,17 +1230,14 @@ fn ingest_tcp_packet(
                 from_upstream: from_upstream_rx,
                 pending_tx: VecDeque::new(),
                 upstream_eof: false,
+                upstream_abort: false,
                 last_active: Instant::now(),
             },
         );
 
-        // Immediately feed this SYN and poll once so smoltcp binds this exact Listen socket
-        // before any subsequent concurrent SYN to the same `(dst_ip, dst_port)` arrives.
-        device.rx_queue.push_back(pkt);
-        iface.poll(smol_now(epoch), device, sockets);
-
         let shared_c = shared.clone();
         let wake_c = Arc::clone(wake);
+        let stop_c = stop_rx.clone();
         tokio::spawn(async move {
             run_tcp_upstream_relay(
                 shared_c,
@@ -1078,6 +1247,7 @@ fn ingest_tcp_packet(
                 rx_paused,
                 from_upstream_tx,
                 wake_c,
+                stop_c,
             )
             .await;
         });
@@ -1090,9 +1260,16 @@ fn ingest_tcp_packet(
     device.rx_queue.push_back(pkt);
 }
 
-fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowKey, TcpFlowEntry>) {
+/// Pumps all active TCP flows and returns handles of sockets that had `sock.abort()` called.
+/// The caller MUST run `iface.poll(...)` BEFORE calling `sockets.remove(handle)` on the
+/// returned handles so `smoltcp` actually emits the queued `RST` segments to `tx_sink`.
+fn pump_tcp_flows(
+    sockets: &mut SocketSet<'static>,
+    flows: &mut HashMap<TcpFlowKey, TcpFlowEntry>,
+) -> Vec<SocketHandle> {
     let now = Instant::now();
-    let mut to_remove = Vec::new();
+    let mut to_remove_immediately = Vec::new();
+    let mut to_abort_and_remove = Vec::new();
     let mut scratch = [0u8; 32768];
 
     for (key, flow) in flows.iter_mut() {
@@ -1156,17 +1333,17 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
         }
 
         // 3. Stream newly arrived chunks directly from `from_upstream` into smoltcp TX buffer
-        //    when space is available, or pre-buffer up to 64 KB / observe early EOF during SYN.
+        //    when space is available, or pre-buffer up to 64 KB / observe early EOF/Abort during SYN.
         while !flow.upstream_eof
+            && !flow.upstream_abort
             && ((flow.pending_tx.is_empty() && sock.can_send())
                 || flow.pending_tx.len() < 65536)
         {
             match flow.from_upstream.try_recv() {
-                Ok(chunk) => {
+                Ok(UpstreamMsg::Data(chunk)) => {
                     flow.last_active = now;
                     if chunk.is_empty() {
-                        flow.upstream_eof = true;
-                        break;
+                        continue;
                     }
                     let mut offset = 0usize;
                     if flow.pending_tx.is_empty() {
@@ -1181,6 +1358,16 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
                         flow.pending_tx.extend(&chunk[offset..]);
                     }
                 }
+                Ok(UpstreamMsg::Eof) => {
+                    flow.last_active = now;
+                    flow.upstream_eof = true;
+                    break;
+                }
+                Ok(UpstreamMsg::Abort) => {
+                    flow.last_active = now;
+                    flow.upstream_abort = true;
+                    break;
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     flow.upstream_eof = true;
@@ -1189,8 +1376,8 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
             }
         }
 
-        // 4. Half-close / full-close handling.
-        if flow.upstream_eof && flow.pending_tx.is_empty() {
+        // 4. Half-close / abort / full-close handling.
+        if flow.upstream_eof && !flow.upstream_abort && flow.pending_tx.is_empty() {
             if matches!(
                 sock.state(),
                 TcpState::Established | TcpState::CloseWait | TcpState::SynReceived
@@ -1199,29 +1386,42 @@ fn pump_tcp_flows(sockets: &mut SocketSet<'static>, flows: &mut HashMap<TcpFlowK
             }
         }
 
+        let fin_wait2_stale = sock.state() == TcpState::FinWait2
+            && now.duration_since(flow.last_active) > TCP_FLOW_FIN_WAIT2_TIMEOUT;
         let timed_out = now.duration_since(flow.last_active) > TCP_FLOW_IDLE_TIMEOUT;
-        if timed_out || matches!(sock.state(), TcpState::Closed | TcpState::TimeWait) {
-            if timed_out {
-                sock.abort();
-            }
-            to_remove.push(*key);
+        if flow.upstream_abort || timed_out || fin_wait2_stale {
+            sock.abort();
+            to_abort_and_remove.push(*key);
+        } else if matches!(sock.state(), TcpState::Closed | TcpState::TimeWait) {
+            to_remove_immediately.push(*key);
         }
     }
 
-    for key in to_remove {
+    for key in to_remove_immediately {
         if let Some(flow) = flows.remove(&key) {
             sockets.remove(flow.handle);
         }
     }
+    let mut aborted_handles = Vec::with_capacity(to_abort_and_remove.len());
+    for key in to_abort_and_remove {
+        if let Some(flow) = flows.remove(&key) {
+            aborted_handles.push(flow.handle);
+        }
+    }
+    aborted_handles
 }
 
 /// Evicts the least-recently-active flow, but only when it has been idle for at least
 /// `min_idle` (i.e. it has outlived its own idle timeout). Returns `false` when no flow
 /// qualifies, so the caller can refuse the new SYN instead of resetting a connection that is
-/// still alive.
+/// still alive. Polls `iface` after `sock.abort()` before removing the socket so `smoltcp`
+/// emits its `RST`.
 fn evict_oldest_idle_flow(
+    iface: &mut Interface,
+    device: &mut VirtualIpDevice,
     sockets: &mut SocketSet<'static>,
     flows: &mut HashMap<TcpFlowKey, TcpFlowEntry>,
+    epoch: Instant,
     min_idle: Duration,
 ) -> bool {
     let now = Instant::now();
@@ -1235,6 +1435,7 @@ fn evict_oldest_idle_flow(
     };
     if let Some(flow) = flows.remove(&oldest_key) {
         sockets.get_mut::<TcpSocket>(flow.handle).abort();
+        iface.poll(smol_now(epoch), device, sockets);
         sockets.remove(flow.handle);
     }
     true
@@ -1301,7 +1502,7 @@ fn decide_tcp_route_with_router(
                     None => TcpRouteDecision::Reject,
                 };
             }
-            if domain_matches_suffix(&dom_lc, &router.bypass.exclude_domains)
+            if router.bypass.matches_excluded_domain(&dom_lc)
                 || (router.bypass.bypass_china_ips && is_domestic_cn_domain(&dom_lc))
             {
                 return TcpRouteDecision::Direct;
@@ -1348,27 +1549,34 @@ async fn recv_upstream_chunk(
     chunk
 }
 
-/// Handles RFC 1035 DNS-over-TCP (2-byte length-prefixed framing) to `VIRTUAL_VPN_DNS_IP:53`
-/// (triggered when an answer sets TC=1 truncated or exceeds UDP payload limits).
+/// Handles RFC 1035 DNS-over-TCP (2-byte length-prefixed framing) for ALL non-mesh TCP/53
+/// connections (triggered when an answer sets TC=1 truncated or exceeds UDP payload limits).
 async fn run_virtual_tcp_dns(
     shared: &StackShared,
     to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
     rx_paused: &AtomicBool,
-    from_upstream_tx: &mpsc::Sender<Vec<u8>>,
+    from_upstream_tx: &mpsc::Sender<UpstreamMsg>,
     wake: &Notify,
+    stop_rx: &mut watch::Receiver<bool>,
 ) {
     let mut buf = Vec::<u8>::new();
-    while let Ok(Some(chunk)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        recv_upstream_chunk(to_upstream_rx, rx_paused, wake),
-    )
-    .await
-    {
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_watch_true(stop_rx) => return,
+            res = tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_upstream_chunk(to_upstream_rx, rx_paused, wake),
+            ) => res,
+        };
+        let Ok(Some(chunk)) = next_chunk else {
+            break;
+        };
         buf.extend_from_slice(&chunk);
         while buf.len() >= 2 {
             let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
             if msg_len == 0 || msg_len > 4096 {
-                let _ = from_upstream_tx.send(Vec::new()).await;
+                let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
                 wake.notify_one();
                 return;
             }
@@ -1376,12 +1584,22 @@ async fn run_virtual_tcp_dns(
                 break;
             }
             let query: Vec<u8> = buf.drain(..2 + msg_len).skip(2).collect();
-            if let Some(reply) = handle_dns_query(shared, &query).await {
-                if reply.len() <= u16::MAX as usize {
+            let reply_opt = tokio::select! {
+                biased;
+                _ = wait_watch_true(stop_rx) => return,
+                res = async {
+                    let Some(_permit) = shared.dns.acquire_permit().await else {
+                        return Some(build_dns_servfail(&query));
+                    };
+                    shared.dns.handle_query(&query).await
+                } => res,
+            };
+            if let Some(reply) = reply_opt {
+                if !reply.is_empty() && reply.len() <= u16::MAX as usize {
                     let mut framed = Vec::with_capacity(2 + reply.len());
                     framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
                     framed.extend_from_slice(&reply);
-                    if from_upstream_tx.send(framed).await.is_err() {
+                    if from_upstream_tx.send(UpstreamMsg::Data(framed)).await.is_err() {
                         wake.notify_one();
                         return;
                     }
@@ -1390,47 +1608,59 @@ async fn run_virtual_tcp_dns(
             }
         }
     }
-    let _ = from_upstream_tx.send(Vec::new()).await;
+    let _ = from_upstream_tx.send(UpstreamMsg::Eof).await;
     wake.notify_one();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tcp_upstream_relay(
     shared: StackShared,
     dst_ip: Ipv4Addr,
     dst_port: u16,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     rx_paused: Arc<AtomicBool>,
-    from_upstream_tx: mpsc::Sender<Vec<u8>>,
+    from_upstream_tx: mpsc::Sender<UpstreamMsg>,
     wake: Arc<Notify>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
-    if dst_ip == VIRTUAL_VPN_DNS_IP && dst_port == 53 {
-        run_virtual_tcp_dns(&shared, &mut to_upstream_rx, &rx_paused, &from_upstream_tx, &wake)
-            .await;
+    // Intercept ALL non-mesh TCP port 53 connections through our Split-DNS engine so TC=1
+    // truncated UDP/53 retries work seamlessly regardless of destination DNS resolver IP.
+    if dst_port == 53 && !is_astmora_mesh_ip(dst_ip) {
+        run_virtual_tcp_dns(
+            &shared,
+            &mut to_upstream_rx,
+            &rx_paused,
+            &from_upstream_tx,
+            &wake,
+            &mut stop_rx,
+        )
+        .await;
         return;
     }
 
-    let mut snooped = shared
-        .dns_state
-        .read()
-        .ok()
-        .and_then(|s| s.lookup_domain(dst_ip));
+    let mut snooped = shared.dns.lookup_snooped_domain(dst_ip);
 
-    // Peek initial client bytes on port 443 (ALWAYS — overrides stale shared-CDN IP->domain
-    // entries with the exact TLS SNI AND enables 0-RTT ClientHello pipelining on every HTTPS
-    // connection) and on port 80 when DNS wasn't snooped.
+    // Peek initial client bytes on BOTH port 443 (TLS SNI) and port 80 (HTTP Host:) — ALWAYS,
+    // even if `snooped` is already `Some`, so stale shared-CDN IP->domain snooping entries can
+    // never misroute an HTTPS or HTTP/80 request AND 0-RTT pipelining works on every connection.
     // Reassemble fragmented post-quantum TLS 1.3 ClientHellos (e.g. Chrome X25519MLKEM768
     // spanning 2 TCP segments at MTU 1380) so SNI is never missed when extension order permutes.
     let mut initial_chunk: Option<Vec<u8>> = None;
-    if dst_port == 443 || (dst_port == 80 && snooped.is_none()) {
+    if dst_port == 443 || dst_port == 80 {
         let first_wait = if dst_port == 443 {
             Duration::from_millis(150)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(200)
         };
-        if let Ok(Some(mut first)) =
-            tokio::time::timeout(first_wait, recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake))
-                .await
-        {
+        let first_res = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut stop_rx) => return,
+            res = tokio::time::timeout(
+                first_wait,
+                recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake),
+            ) => res,
+        };
+        if let Ok(Some(mut first)) = first_res {
             if dst_port == 443 {
                 if first.len() >= 5 && first[0] == 0x16 {
                     let record_len = u16::from_be_bytes([first[3], first[4]]) as usize;
@@ -1440,12 +1670,15 @@ async fn run_tcp_upstream_relay(
                         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                             break;
                         };
-                        match tokio::time::timeout(
-                            rem,
-                            recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake),
-                        )
-                        .await
-                        {
+                        let more_res = tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut stop_rx) => return,
+                            res = tokio::time::timeout(
+                                rem,
+                                recv_upstream_chunk(&mut to_upstream_rx, &rx_paused, &wake),
+                            ) => res,
+                        };
+                        match more_res {
                             Ok(Some(more)) => first.extend_from_slice(&more),
                             _ => break,
                         }
@@ -1467,59 +1700,140 @@ async fn run_tcp_upstream_relay(
 
     match decision {
         TcpRouteDecision::Reject => {
-            let _ = from_upstream_tx.send(Vec::new()).await;
+            let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
             wake.notify_one();
         }
         TcpRouteDecision::Direct => {
-            let Ok(Ok(stream)) = tokio::time::timeout(
-                Duration::from_secs(10),
-                connect_direct_tcp(
-                    SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
-                    shared.bypass_socket_mark,
-                ),
-            )
-            .await
-            else {
-                let _ = from_upstream_tx.send(Vec::new()).await;
+            let connect_res = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut stop_rx) => return,
+                res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    connect_direct_tcp(
+                        SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
+                        shared.bypass_socket_mark,
+                    ),
+                ) => res,
+            };
+            let Ok(Ok(stream)) = connect_res else {
+                let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
                 wake.notify_one();
                 return;
             };
             let _ = stream.set_nodelay(true);
+            enable_tcp_keepalive(&stream);
             let (mut rd, mut wr) = stream.into_split();
             if let Some(first) = initial_chunk {
-                if wr.write_all(&first).await.is_err() {
-                    let _ = from_upstream_tx.send(Vec::new()).await;
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(10), wr.write_all(&first)).await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
                     wake.notify_one();
                     return;
                 }
             }
+            let clock: IdleClock = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let clock_w = Arc::clone(&clock);
+            let clock_r = Arc::clone(&clock);
             let wake_w = Arc::clone(&wake);
             let rx_paused_w = Arc::clone(&rx_paused);
-            let write_fut = async {
-                while let Some(chunk) =
-                    recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w).await
-                {
-                    if wr.write_all(&chunk).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = wr.shutdown().await;
-            };
-            let wake_r = Arc::clone(&wake);
-            let read_fut = async {
-                let mut buf = vec![0u8; 32768];
+            let mut stop_w = stop_rx.clone();
+            let mut stop_r = stop_rx;
+            let abort_read = Arc::new(Notify::new());
+            let abort_read_w = Arc::clone(&abort_read);
+            let abort_read_r = Arc::clone(&abort_read);
+            let from_tx_closed_w = from_upstream_tx.clone();
+            let write_fut = async move {
+                let mut aborted = false;
                 loop {
-                    match rd.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if from_upstream_tx.send(buf[..n].to_vec()).await.is_err() {
-                                break;
+                    let next = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut stop_w) => {
+                            aborted = true;
+                            break;
+                        }
+                        _ = from_tx_closed_w.closed() => {
+                            aborted = true;
+                            break;
+                        }
+                        res = await_idle(
+                            &clock_w,
+                            TCP_FLOW_IDLE_TIMEOUT,
+                            recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w),
+                        ) => res,
+                    };
+                    match next {
+                        Ok(Some(chunk)) => {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = wait_watch_true(&mut stop_w) => {
+                                    aborted = true;
+                                    break;
+                                }
+                                _ = from_tx_closed_w.closed() => {
+                                    aborted = true;
+                                    break;
+                                }
+                                res = await_idle(&clock_w, TCP_FLOW_IDLE_TIMEOUT, wr.write_all(&chunk)) => res,
+                            };
+                            match write_res {
+                                Ok(Ok(())) => touch_idle_clock(&clock_w),
+                                _ => {
+                                    aborted = true;
+                                    break;
+                                }
                             }
-                            wake_r.notify_one();
+                        }
+                        Ok(None) => break, // clean client FIN: keep reading server reply
+                        Err(()) => {
+                            aborted = true;
+                            break;
                         }
                     }
                 }
-                let _ = from_upstream_tx.send(Vec::new()).await;
+                let _ = wr.shutdown().await;
+                if aborted {
+                    abort_read_w.notify_one();
+                }
+            };
+            let wake_r = Arc::clone(&wake);
+            let read_fut = async move {
+                let mut buf = vec![0u8; 32768];
+                let mut clean_eof = false;
+                loop {
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut stop_r) => break,
+                        _ = abort_read_r.notified() => break,
+                        _ = from_upstream_tx.closed() => break,
+                        res = await_idle(&clock_r, TCP_FLOW_IDLE_TIMEOUT, rd.read(&mut buf)) => res,
+                    };
+                    match read_res {
+                        Ok(Ok(0)) => {
+                            clean_eof = true;
+                            break;
+                        }
+                        Ok(Ok(n)) => {
+                            touch_idle_clock(&clock_r);
+                            if from_upstream_tx
+                                .send(UpstreamMsg::Data(buf[..n].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            wake_r.notify_one();
+                        }
+                        Ok(Err(_)) | Err(()) => break,
+                    }
+                }
+                let msg = if clean_eof {
+                    UpstreamMsg::Eof
+                } else {
+                    UpstreamMsg::Abort
+                };
+                let _ = from_upstream_tx.send(msg).await;
                 wake_r.notify_one();
             };
             tokio::join!(write_fut, read_fut);
@@ -1548,17 +1862,20 @@ async fn run_tcp_upstream_relay(
             // remote `ForwardConnectResponse` — saving a full 170–240ms cross-border RTT on
             // every HTTPS connection!
             let early = initial_chunk.as_deref().unwrap_or(&[]);
-            let Ok((mut send, mut recv)) = open_forward_stream_pipelined(
-                &shared.node,
-                peer,
-                &host,
-                dst_port,
-                purpose,
-                early,
-            )
-            .await
-            else {
-                let _ = from_upstream_tx.send(Vec::new()).await;
+            let open_res = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut stop_rx) => return,
+                res = open_forward_stream_pipelined_with_conn(
+                    &shared.node,
+                    peer,
+                    &host,
+                    dst_port,
+                    purpose,
+                    early,
+                ) => res,
+            };
+            let Ok((mut send, mut recv, pooled_conn)) = open_res else {
+                let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
                 wake.notify_one();
                 return;
             };
@@ -1567,56 +1884,151 @@ async fn run_tcp_upstream_relay(
                     c.bytes_tx.fetch_add(early.len() as u64, Ordering::Relaxed);
                 }
             }
+            let clock: IdleClock = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let clock_w = Arc::clone(&clock);
+            let clock_r = Arc::clone(&clock);
             let counters_w = shared.traffic_counters.clone();
             let wake_w = Arc::clone(&wake);
             let rx_paused_w = Arc::clone(&rx_paused);
-            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-            let write_fut = async {
+            let mut stop_w = stop_rx.clone();
+            let mut stop_r = stop_rx;
+            let from_tx_closed_w = from_upstream_tx.clone();
+            let cancel_write = Arc::new(Notify::new());
+            let cancel_write_w = Arc::clone(&cancel_write);
+            let cancel_write_r = Arc::clone(&cancel_write);
+            let write_fut = async move {
                 loop {
-                    tokio::select! {
+                    let maybe = tokio::select! {
                         biased;
-                        _ = &mut cancel_rx => {
+                        _ = cancel_write_w.notified() => {
                             let _ = send.reset(0u32.into());
                             return;
                         }
-                        maybe = recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w) => {
-                            let Some(chunk) = maybe else { break; };
-                            if send.write_all(&chunk).await.is_err() {
-                                return;
-                            }
+                        _ = wait_watch_true(&mut stop_w) => {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        _ = from_tx_closed_w.closed() => {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        res = await_idle(
+                            &clock_w,
+                            TCP_FLOW_IDLE_TIMEOUT,
+                            recv_upstream_chunk(&mut to_upstream_rx, &rx_paused_w, &wake_w),
+                        ) => res,
+                    };
+                    let Ok(Some(chunk)) = maybe else {
+                        if maybe.is_err() {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        break;
+                    };
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = cancel_write_w.notified() => {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        _ = wait_watch_true(&mut stop_w) => {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        _ = from_tx_closed_w.closed() => {
+                            let _ = send.reset(0u32.into());
+                            return;
+                        }
+                        res = await_idle(&clock_w, TCP_FLOW_IDLE_TIMEOUT, send.write_all(&chunk)) => res,
+                    };
+                    match write_res {
+                        Ok(Ok(())) => {
+                            touch_idle_clock(&clock_w);
                             if let Some(ref c) = counters_w {
                                 c.bytes_tx.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                             }
+                        }
+                        _ => {
+                            let _ = send.reset(0u32.into());
+                            return;
                         }
                     }
                 }
                 let _ = send.finish();
             };
             let counters_r = shared.traffic_counters.clone();
+            let node_r = Arc::clone(&shared.node);
             let wake_r = Arc::clone(&wake);
-            let read_fut = async {
-                if await_forward_response(&mut recv).await.is_err() {
-                    let _ = cancel_tx.send(());
-                    let _ = from_upstream_tx.send(Vec::new()).await;
+            let read_fut = async move {
+                let fwd_resp = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut stop_r) => {
+                        cancel_write_r.notify_one();
+                        return;
+                    }
+                    _ = from_upstream_tx.closed() => {
+                        cancel_write_r.notify_one();
+                        return;
+                    }
+                    res = await_forward_response(&mut recv) => res,
+                };
+                if let Err(err) = fwd_resp {
+                    if err.contains("超时") {
+                        node_r.retire_forward_conn(peer, &pooled_conn);
+                    }
+                    cancel_write_r.notify_one();
+                    let _ = from_upstream_tx.send(UpstreamMsg::Abort).await;
                     wake_r.notify_one();
                     return;
                 }
+                touch_idle_clock(&clock_r);
                 let mut buf = vec![0u8; 32768];
+                let mut clean_eof = false;
                 loop {
-                    match recv.read(&mut buf).await {
-                        Ok(Some(n)) if n > 0 => {
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut stop_r) => {
+                            cancel_write_r.notify_one();
+                            return;
+                        }
+                        _ = from_upstream_tx.closed() => {
+                            cancel_write_r.notify_one();
+                            return;
+                        }
+                        res = await_idle(&clock_r, TCP_FLOW_IDLE_TIMEOUT, recv.read(&mut buf)) => res,
+                    };
+                    match read_res {
+                        Ok(Ok(None)) | Ok(Ok(Some(0))) => {
+                            clean_eof = true;
+                            break;
+                        }
+                        Ok(Ok(Some(n))) => {
+                            touch_idle_clock(&clock_r);
                             if let Some(ref c) = counters_r {
                                 c.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
                             }
-                            if from_upstream_tx.send(buf[..n].to_vec()).await.is_err() {
-                                break;
+                            if from_upstream_tx
+                                .send(UpstreamMsg::Data(buf[..n].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                cancel_write_r.notify_one();
+                                return;
                             }
                             wake_r.notify_one();
                         }
-                        _ => break,
+                        Ok(Err(_)) | Err(()) => {
+                            cancel_write_r.notify_one();
+                            break;
+                        }
                     }
                 }
-                let _ = from_upstream_tx.send(Vec::new()).await;
+                let msg = if clean_eof {
+                    UpstreamMsg::Eof
+                } else {
+                    UpstreamMsg::Abort
+                };
+                let _ = from_upstream_tx.send(msg).await;
                 wake_r.notify_one();
             };
             tokio::join!(write_fut, read_fut);
@@ -1625,517 +2037,8 @@ async fn run_tcp_upstream_relay(
 }
 
 // ============================================================================
-// Anti-Pollution Split DNS Resolver (UDP Direct CN + TCP-over-Exit Global)
+// Pure-Rust Wire Helpers (TLS SNI, HTTP Host, IPv4/UDP/ICMP Checksums)
 // ============================================================================
-
-/// Outer deadline + fail-fast wrapper around [`handle_dns_query_inner`]. Every failure that is a
-/// deliberate fail-closed decision (no exit node, exit unreachable, follower timeout) is answered
-/// with SERVFAIL so resolvers fail fast and negative-cache locally, instead of receiving nothing
-/// and waiting a full 5 s timeout per lookup.
-async fn handle_dns_query(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>> {
-    match tokio::time::timeout(DNS_QUERY_DEADLINE, handle_dns_query_inner(shared, query)).await {
-        Ok(Some(resp)) => Some(resp),
-        Ok(None) => Some(build_dns_servfail(query)),
-        Err(_) => {
-            debug!("dns query exceeded outer deadline; answering SERVFAIL");
-            Some(build_dns_servfail(query))
-        }
-    }
-}
-
-async fn handle_dns_query_inner(shared: &StackShared, query: &[u8]) -> Option<Vec<u8>> {
-    if query.len() < 12 {
-        return None;
-    }
-    let tx_id = [query[0], query[1]];
-    let (qname, qtype) = parse_dns_question(query)?;
-    let qname_lc = qname.to_ascii_lowercase();
-
-    // 1. Return instant empty NOERROR for AAAA (28) & HTTPS/SVCB (65) on IPv4-only VPN so browsers
-    //    connect over IPv4 TCP immediately without stalling on IPv6 or QUIC ALPN hints.
-    if qtype == 28 || qtype == 65 {
-        return Some(build_dns_empty_noerror(query));
-    }
-
-    // 2. Resolve `<name>.astmora` directly to its `100.88.0.x` virtual Mesh IP.
-    if qtype == 1 && qname_lc.ends_with(".astmora") {
-        let host_label = qname_lc.trim_end_matches(".astmora");
-        let peer_opt = shared
-            .exit_router
-            .read()
-            .ok()
-            .and_then(|r| r.peer_names.get(host_label).copied());
-        if let Some(ep) = peer_opt {
-            let ip_opt = shared.peer_ips.read().ok().and_then(|m| m.get(&ep).copied());
-            if let Some(vip) = ip_opt {
-                return Some(build_dns_a_response(query, vip, 60));
-            }
-        }
-    }
-
-    // 3. Check TTL cache (with singleflight coalescing for concurrent cold lookups of the same
-    //    host, e.g. YouTube loading 10 thumbnails from `i.ytimg.com` simultaneously).
-    let cache_key = (qname_lc.clone(), qtype);
-    if let Some(mut cached) = shared.dns_state.read().ok().and_then(|s| s.get_cached(&cache_key)) {
-        if cached.len() >= 2 {
-            cached[0] = tx_id[0];
-            cached[1] = tx_id[1];
-        }
-        return Some(cached);
-    }
-
-    let wait_notify = {
-        let mut inflight = shared
-            .inflight_dns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = inflight.get(&cache_key) {
-            Some(Arc::clone(existing))
-        } else {
-            inflight.insert(cache_key.clone(), Arc::new(Notify::new()));
-            None
-        }
-    };
-    let is_leader = wait_notify.is_none();
-    if let Some(notify) = wait_notify {
-        let _ = tokio::time::timeout(Duration::from_secs(4), notify.notified()).await;
-        if let Some(mut cached) = shared.dns_state.read().ok().and_then(|s| s.get_cached(&cache_key))
-        {
-            if cached.len() >= 2 {
-                cached[0] = tx_id[0];
-                cached[1] = tx_id[1];
-            }
-            return Some(cached);
-        }
-        // Leader failed or timed out without caching. Do NOT resolve independently: when the exit
-        // is dead, every follower would repeat the same slow lookup and multiply the load. Answer
-        // SERVFAIL (via the wrapper) so the client fails fast and retries.
-        return None;
-    }
-    struct InflightDnsGuard {
-        map: Arc<std::sync::Mutex<HashMap<(String, u16), Arc<Notify>>>>,
-        key: Option<(String, u16)>,
-    }
-    impl Drop for InflightDnsGuard {
-        fn drop(&mut self) {
-            if let Some(key) = self.key.take() {
-                if let Some(n) = self
-                    .map
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key)
-                {
-                    n.notify_waiters();
-                }
-            }
-        }
-    }
-    let _inflight_guard = InflightDnsGuard {
-        map: Arc::clone(&shared.inflight_dns),
-        key: is_leader.then(|| cache_key.clone()),
-    };
-
-    // 4. Clash/Mihomo-style `fallback-filter (geoip: true)` anti-pollution Split DNS:
-    //    - Force-exit domains (Google, YouTube, OpenAI, GitHub, X, Telegram, ...) ALWAYS resolve
-    //      via Exit Node TCP-DNS (`1.1.1.1:53` / `8.8.8.8:53`), never touching local ISP DNS.
-    //    - When `bypass_china_ips` is OFF (pure global mode), everything resolves via Exit Node.
-    //    - When `bypass_china_ips` is ON, query domestic DNS (`223.5.5.5:53` -> `119.29.29.29:53`,
-    //      ~12ms) FIRST and inspect ALL returned IPv4 A records against our 6,217-CIDR China GeoIP
-    //      table (`accepts_domestic_dns_ipv4`):
-    //        * If ALL A records are genuine Mainland China IPs (or domain matches explicit
-    //          exclude_domains / domestic CN suffix), ACCEPT immediately -> optimal local CN CDN!
-    //        * Otherwise (overseas site OR GFW-poisoned non-CN IP OR empty), DISCARD and cleanly
-    //          resolve via Exit Node TCP-DNS (`1.1.1.1:53` / `8.8.8.8:53`)!
-    let (exit_peer, bypass, force_exit, explicit_direct_domain) = {
-        let router = shared
-            .exit_router
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let force = is_force_exit_domain(&qname_lc);
-        let explicit_direct = !force
-            && (domain_matches_suffix(&qname_lc, &router.bypass.exclude_domains)
-                || (router.bypass.bypass_china_ips && is_domestic_cn_domain(&qname_lc)));
-        (
-            router.exit_peer,
-            router.bypass.clone(),
-            force,
-            explicit_direct,
-        )
-    };
-
-    let (response, resolved_ips) = if let Some(peer) = exit_peer {
-        if force_exit || (!bypass.bypass_china_ips && !explicit_direct_domain) {
-            let r = query_dns_via_exit_capped(shared, peer, query).await?;
-            let ips = extract_dns_a_records(&r);
-            (r, ips)
-        } else {
-            // Try domestic DNS first (~12ms) with tight fail-fast timeouts (450ms / 350ms) so
-            // GFW-dropped unlisted overseas domains fall back to Exit DNS immediately instead of
-            // stalling 6 seconds.
-            let domestic = query_dns_udp_domestic(query, true, shared.bypass_socket_mark).await;
-            let accepted_domestic = domestic.and_then(|resp| {
-                let ips = extract_dns_a_records(&resp);
-                if explicit_direct_domain && !ips.is_empty() {
-                    return Some((resp, ips));
-                }
-                if !ips.is_empty() && ips.iter().all(|ip| bypass.accepts_domestic_dns_ipv4(*ip)) {
-                    return Some((resp, ips));
-                }
-                None
-            });
-            match accepted_domestic {
-                Some(pair) => pair,
-                None => {
-                    let r = query_dns_via_exit_capped(shared, peer, query).await?;
-                    let ips = extract_dns_a_records(&r);
-                    (r, ips)
-                }
-            }
-        }
-    } else {
-        match dns_without_exit(
-            shared,
-            query,
-            force_exit,
-            explicit_direct_domain,
-            &bypass,
-        )
-        .await
-        {
-            Some(pair) => pair,
-            None => return None,
-        }
-    };
-
-    // 5. Cache valid responses (NEVER cache SERVFAIL/REFUSED) + snoop returned IPv4 A records ->
-    //    domain mapping (before dropping `_inflight_guard` so coalesced waiters hit the cache).
-    if let Some(ttl) = dns_response_cache_ttl(&response) {
-        if let Ok(mut st) = shared.dns_state.write() {
-            st.put_cached_with_ttl(cache_key, response.clone(), ttl);
-            for ip in resolved_ips {
-                st.record_ip_domain(ip, &qname_lc);
-            }
-        }
-    }
-
-    Some(response)
-}
-
-fn dns_response_cache_ttl(resp: &[u8]) -> Option<Duration> {
-    if resp.len() < 12 {
-        return None;
-    }
-    let rcode = resp[3] & 0x0F;
-    match rcode {
-        0 => Some(DNS_CACHE_TTL),          // NOERROR
-        3 => Some(DNS_NXDOMAIN_CACHE_TTL), // NXDOMAIN (short TTL)
-        _ => None,                         // SERVFAIL / REFUSED / FORMERR: never cache
-    }
-}
-
-/// DNS while no exit node is effective. Force-exit names (Google, etc.) get no
-/// answer, so they cannot be resolved by the ISP and then connected directly.
-/// Domestic names and China-IP answers still resolve locally.
-async fn dns_without_exit(
-    shared: &StackShared,
-    query: &[u8],
-    force_exit: bool,
-    explicit_direct_domain: bool,
-    bypass: &ExitBypassPolicy,
-) -> Option<(Vec<u8>, Vec<Ipv4Addr>)> {
-    if force_exit || (!explicit_direct_domain && !bypass.bypass_china_ips) {
-        return None;
-    }
-    if explicit_direct_domain {
-        let response = query_dns_udp_domestic(query, false, shared.bypass_socket_mark).await?;
-        let ips = extract_dns_a_records(&response);
-        return Some((response, ips));
-    }
-    let domestic = query_dns_udp_domestic(query, true, shared.bypass_socket_mark).await?;
-    let ips = extract_dns_a_records(&domestic);
-    if !ips.is_empty() && ips.iter().all(|ip| bypass.accepts_domestic_dns_ipv4(*ip)) {
-        Some((domestic, ips))
-    } else {
-        None
-    }
-}
-
-async fn query_dns_udp_domestic(
-    query: &[u8],
-    fail_fast: bool,
-    bypass_mark: Option<u32>,
-) -> Option<Vec<u8>> {
-    let primary_timeout = if fail_fast {
-        Duration::from_millis(450)
-    } else {
-        Duration::from_millis(2000)
-    };
-    let fallback_timeout = if fail_fast {
-        Duration::from_millis(350)
-    } else {
-        Duration::from_millis(2000)
-    };
-    match query_dns_udp_direct(DIRECT_CN_DNS_PRIMARY, query, primary_timeout, bypass_mark).await {
-        Some(r) => Some(r),
-        None => query_dns_udp_direct(DIRECT_CN_DNS_FALLBACK, query, fallback_timeout, bypass_mark).await,
-    }
-}
-
-async fn query_dns_via_exit_with_fallback(
-    node: &MeshNode,
-    exit_peer: EndpointId,
-    query: &[u8],
-) -> Option<Vec<u8>> {
-    match query_dns_tcp_via_exit(node, exit_peer, EXIT_TCP_DNS_PRIMARY, query).await {
-        Some(r) => Some(r),
-        None => query_dns_tcp_via_exit(node, exit_peer, EXIT_TCP_DNS_FALLBACK, query).await,
-    }
-}
-
-/// Exit-DNS with its own concurrency cap. When the cap is hit the query fails fast (`None` ->
-/// SERVFAIL at the wrapper) instead of queueing behind a dead exit and starving domestic lookups.
-async fn query_dns_via_exit_capped(
-    shared: &StackShared,
-    exit_peer: EndpointId,
-    query: &[u8],
-) -> Option<Vec<u8>> {
-    let _permit = shared.dns_exit_sem.try_acquire().ok()?;
-    query_dns_via_exit_with_fallback(&shared.node, exit_peer, query).await
-}
-
-async fn query_dns_udp_direct(
-    server: &str,
-    query: &[u8],
-    timeout: Duration,
-    bypass_mark: Option<u32>,
-) -> Option<Vec<u8>> {
-    let sock = bind_direct_udp(bypass_mark).await.ok()?;
-    sock.connect(server).await.ok()?;
-    sock.send(query).await.ok()?;
-    let mut buf = vec![0u8; 1500];
-    let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    buf.truncate(n);
-    Some(buf)
-}
-
-async fn query_dns_tcp_via_exit(
-    node: &MeshNode,
-    exit_peer: EndpointId,
-    dns_ip: &str,
-    query: &[u8],
-) -> Option<Vec<u8>> {
-    if query.len() > u16::MAX as usize {
-        return None;
-    }
-    // 0-RTT pipelined DNS-over-TCP via Exit Node: pack `ForwardConnectRequest(dns_ip:53)` and
-    // the RFC 1035 TCP-framed DNS query into a single QUIC write, cutting cold DNS RTT in half!
-    let mut framed_dns = Vec::with_capacity(2 + query.len());
-    framed_dns.extend_from_slice(&(query.len() as u16).to_be_bytes());
-    framed_dns.extend_from_slice(query);
-
-    let (mut send, mut recv) = tokio::time::timeout(
-        Duration::from_secs(5),
-        open_forward_stream_pipelined(
-            node,
-            exit_peer,
-            dns_ip,
-            53,
-            ForwardPurpose::Exit,
-            &framed_dns,
-        ),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let _ = send.finish();
-
-    tokio::time::timeout(Duration::from_secs(5), await_forward_response(&mut recv))
-        .await
-        .ok()?
-        .ok()?;
-
-    let mut len_buf = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut len_buf))
-        .await
-        .ok()?
-        .ok()?;
-    let resp_len = u16::from_be_bytes(len_buf) as usize;
-    if resp_len < 12 || resp_len > 4096 {
-        return None;
-    }
-    let mut resp = vec![0u8; resp_len];
-    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut resp))
-        .await
-        .ok()?
-        .ok()?;
-    Some(resp)
-}
-
-pub fn is_domestic_cn_domain(domain_lc: &str) -> bool {
-    let clean = domain_lc.trim().trim_end_matches('.');
-    if clean.is_empty() {
-        return false;
-    }
-    DOMESTIC_CN_DOMAIN_SUFFIXES.iter().any(|suffix| {
-        if let Some(tld) = suffix.strip_prefix('.') {
-            clean == tld || clean.ends_with(suffix)
-        } else {
-            clean == *suffix || clean.ends_with(&format!(".{suffix}"))
-        }
-    })
-}
-
-// ============================================================================
-// Pure-Rust Wire Helpers (DNS, TLS SNI, IPv4/UDP/ICMP Checksums)
-// ============================================================================
-
-fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16)> {
-    if pkt.len() < 12 {
-        return None;
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    if qdcount == 0 {
-        return None;
-    }
-    let (name, next) = read_dns_name(pkt, 12)?;
-    if next + 4 > pkt.len() {
-        return None;
-    }
-    let qtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
-    Some((name, qtype))
-}
-
-fn read_dns_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut jumped = false;
-    let mut end_pos = pos;
-    let mut jumps = 0usize;
-
-    loop {
-        if pos >= pkt.len() || jumps > 16 {
-            return None;
-        }
-        let len = pkt[pos];
-        if len == 0 {
-            if !jumped {
-                end_pos = pos + 1;
-            }
-            break;
-        }
-        if (len & 0xC0) == 0xC0 {
-            if pos + 1 >= pkt.len() {
-                return None;
-            }
-            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
-            if !jumped {
-                end_pos = pos + 2;
-                jumped = true;
-            }
-            pos = ptr;
-            jumps += 1;
-            continue;
-        }
-        let l = len as usize;
-        pos += 1;
-        if pos + l > pkt.len() {
-            return None;
-        }
-        let label = std::str::from_utf8(&pkt[pos..pos + l]).ok()?;
-        labels.push(label.to_owned());
-        pos += l;
-    }
-    Some((labels.join("."), end_pos))
-}
-
-fn extract_dns_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
-    let mut ips = Vec::new();
-    if pkt.len() < 12 {
-        return ips;
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        let Some((_, next)) = read_dns_name(pkt, pos) else {
-            return ips;
-        };
-        if next + 4 > pkt.len() {
-            return ips;
-        }
-        pos = next + 4;
-    }
-    for _ in 0..ancount {
-        let Some((_, next)) = read_dns_name(pkt, pos) else {
-            break;
-        };
-        if next + 10 > pkt.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
-        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
-        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
-        let rdata_start = next + 10;
-        if rdata_start + rdlen > pkt.len() {
-            break;
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            ips.push(Ipv4Addr::new(
-                pkt[rdata_start],
-                pkt[rdata_start + 1],
-                pkt[rdata_start + 2],
-                pkt[rdata_start + 3],
-            ));
-        }
-        pos = rdata_start + rdlen;
-    }
-    ips
-}
-
-fn build_dns_empty_noerror(query: &[u8]) -> Vec<u8> {
-    let Some((_, q_end)) = read_dns_name(query, 12) else {
-        return Vec::new();
-    };
-    let end = (q_end + 4).min(query.len());
-    let mut out = Vec::with_capacity(end);
-    out.extend_from_slice(&query[..end]);
-    if out.len() >= 12 {
-        out[2] = 0x81; // QR=1, RD=1
-        out[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
-        out[6] = 0;
-        out[7] = 0;
-        out[8] = 0;
-        out[9] = 0;
-        out[10] = 0;
-        out[11] = 0;
-    }
-    out
-}
-
-fn build_dns_servfail(query: &[u8]) -> Vec<u8> {
-    let mut out = build_dns_empty_noerror(query);
-    if out.len() >= 12 {
-        out[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
-    }
-    out
-}
-
-fn build_dns_a_response(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
-    let mut out = build_dns_empty_noerror(query);
-    if out.len() < 12 {
-        return out;
-    }
-    out[7] = 1; // ANCOUNT = 1
-    out.extend_from_slice(&[0xC0, 0x0C]); // Name pointer to offset 12
-    out.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
-    out.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
-    out.extend_from_slice(&ttl.to_be_bytes());
-    out.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
-    out.extend_from_slice(&ip.octets());
-    out
-}
 
 /// Extracts the `Host:` hostname (without port) from a plaintext HTTP/1.x request if present.
 pub fn extract_http_host(data: &[u8]) -> Option<String> {
@@ -2884,7 +2787,7 @@ mod tests {
 
         // Channel capacity = 1 so the second chunk hits backpressure.
         let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(1);
-        let (_from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (_from_up_tx, from_up_rx) = mpsc::channel::<UpstreamMsg>(4);
         let rx_paused = Arc::new(AtomicBool::new(false));
         let key = TcpFlowKey {
             src_ip: Ipv4Addr::new(10, 123, 45, 2),
@@ -2902,6 +2805,7 @@ mod tests {
                 from_upstream: from_up_rx,
                 pending_tx: VecDeque::new(),
                 upstream_eof: false,
+                upstream_abort: false,
                 last_active: Instant::now(),
             },
         );
@@ -2955,5 +2859,135 @@ mod tests {
             to_up_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn upstream_abort_emits_tcp_rst_before_socket_removal() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        let mut device = VirtualIpDevice {
+            mtu: 1380,
+            rx_queue: VecDeque::new(),
+            tx_sink: tx,
+        };
+        let cfg = IfaceConfig::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::from_millis(0));
+        iface.set_any_ip(true);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 0));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        sock.set_ack_delay(None);
+        sock.listen(IpEndpoint::new(IpAddress::v4(1, 1, 1, 1), 443))
+            .unwrap();
+        let handle = sockets.add(sock);
+
+        let (to_up_tx, _to_up_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (from_up_tx, from_up_rx) = mpsc::channel::<UpstreamMsg>(4);
+        let key = TcpFlowKey {
+            src_ip: Ipv4Addr::new(10, 123, 45, 2),
+            src_port: 50001,
+            dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+            dst_port: 443,
+        };
+        let mut flows = HashMap::new();
+        flows.insert(
+            key,
+            TcpFlowEntry {
+                handle,
+                to_upstream: Some(to_up_tx),
+                rx_paused: Arc::new(AtomicBool::new(false)),
+                from_upstream: from_up_rx,
+                pending_tx: VecDeque::new(),
+                upstream_eof: false,
+                upstream_abort: false,
+                last_active: Instant::now(),
+            },
+        );
+
+        // Build valid SYN 10.123.45.2:50001 -> 1.1.1.1:443
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[8] = 64;
+        syn[9] = 6;
+        syn[12..16].copy_from_slice(&[10, 123, 45, 2]);
+        syn[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        let ip_ck = internet_checksum(&syn[0..20]);
+        syn[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+        syn[20..22].copy_from_slice(&50001u16.to_be_bytes());
+        syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+        syn[24..28].copy_from_slice(&100u32.to_be_bytes());
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        syn[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        let mut pseudo = vec![10, 123, 45, 2, 1, 1, 1, 1, 0, 6, 0, 20];
+        pseudo.extend_from_slice(&syn[20..40]);
+        let tcp_ck = internet_checksum(&pseudo);
+        syn[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+
+        device.rx_queue.push_back(syn);
+        iface.poll(SmolInstant::from_millis(1), &mut device, &mut sockets);
+        let _syn_ack = rx.try_recv().expect("SYN-ACK");
+
+        // Trigger UpstreamMsg::Abort -> pump_tcp_flows returns aborted handle so poll emits RST.
+        from_up_tx.try_send(UpstreamMsg::Abort).unwrap();
+        let aborted = pump_tcp_flows(&mut sockets, &mut flows);
+        assert_eq!(aborted.len(), 1);
+        assert!(flows.is_empty());
+        iface.poll(SmolInstant::from_millis(2), &mut device, &mut sockets);
+        for h in aborted {
+            sockets.remove(h);
+        }
+        let rst = rx.try_recv().expect("smoltcp must emit RST on poll before remove");
+        assert_ne!(rst[33] & 0x04, 0, "expected TCP RST flag set");
+    }
+
+    #[test]
+    fn dns_truncation_validation_nxdomain_and_non_a_domestic_acceptance() {
+        let mut q = vec![
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        q.extend_from_slice(b"\x04mora\x07astmora\x00");
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        // NXDOMAIN builder preserves tx_id and sets RCODE=3.
+        let nx = build_dns_nxdomain(&q);
+        assert_eq!(&nx[0..2], &[0xAB, 0xCD]);
+        assert_eq!(nx[3] & 0x0F, 3);
+
+        // Response validation requires matching tx_id and QR=1.
+        assert!(is_valid_dns_response_for_query(&q, &nx));
+        let mut bad_id = nx.clone();
+        bad_id[0] ^= 0xFF;
+        assert!(!is_valid_dns_response_for_query(&q, &bad_id));
+        let mut bad_qr = nx.clone();
+        bad_qr[2] &= !0x80;
+        assert!(!is_valid_dns_response_for_query(&q, &bad_qr));
+
+        // Oversized UDP DNS response is truncated with TC=1 so resolver retries over TCP/53.
+        let mut oversized = nx.clone();
+        oversized.resize(1400, 0);
+        let capped = cap_dns_udp_response(&q, oversized, 1380, false);
+        assert!(capped.len() <= 1232);
+        assert_ne!(capped[2] & 0x02, 0, "TC bit must be set");
+        assert_eq!(&capped[0..2], &[0xAB, 0xCD]);
+
+        // Non-A (TXT=16) NOERROR domestic reply with zero A records is accepted for explicit_direct.
+        let policy = ExitBypassPolicy::default();
+        let mut txt_resp = vec![0u8; 12];
+        txt_resp[0..2].copy_from_slice(&[0xAB, 0xCD]);
+        txt_resp[2] = 0x81;
+        txt_resp[3] = 0x80; // NOERROR
+        assert!(accept_domestic_dns_response(16, true, &policy, txt_resp.clone()).is_some());
+        // Empty A response on non-explicit domain is rejected (forces Exit DNS fallback).
+        assert!(accept_domestic_dns_response(1, false, &policy, txt_resp).is_none());
     }
 }

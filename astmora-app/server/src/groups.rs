@@ -60,9 +60,8 @@ use crate::{
     },
     llm::{ImageAttachment, MessageRole, ToolDefinition},
     local_groups::{
-        is_local_group_id, is_state_machine_group_id, triad_role_agent_id, triad_role_display_name,
-        JoinedLocalGroupInfo, LocalGroupFileRow, LocalGroupStore, BUILTIN_FEEDBACK_GROUP_ID,
-        LOCAL_NODE_ID,
+        is_local_group_id, is_state_machine_group_id, JoinedLocalGroupInfo, LocalGroupFileRow,
+        LocalGroupStore, BUILTIN_FEEDBACK_GROUP_ID, LOCAL_NODE_ID,
     },
     mesh::MeshManager,
     runtime::{
@@ -1360,7 +1359,6 @@ pub struct GroupManager {
     runtime: Arc<Mutex<Option<Runtime>>>,
     local_store: Arc<Mutex<LocalGroupStore>>,
     enhanced_store: Arc<Mutex<GroupEnhancedStore>>,
-    triad: Arc<Mutex<Option<crate::triad::TriadService>>>,
     feedback_owner_handler: Arc<Mutex<Option<FeedbackOwnerMessageHandler>>>,
     mesh: MeshManager,
     bus: AttentionBus,
@@ -1469,7 +1467,6 @@ impl GroupManager {
             enhanced_store: Arc::new(Mutex::new(
                 GroupEnhancedStore::in_memory().expect("init in-memory group enhanced store"),
             )),
-            triad: Arc::new(Mutex::new(None)),
             feedback_owner_handler: Arc::new(Mutex::new(None)),
             mesh,
             bus,
@@ -1516,10 +1513,6 @@ impl GroupManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = enhanced;
         Ok(())
-    }
-
-    pub fn attach_triad(&self, triad: crate::triad::TriadService) {
-        *self.triad.lock().unwrap_or_else(|e| e.into_inner()) = Some(triad);
     }
 
     pub fn attach_feedback_owner_handler(&self, handler: FeedbackOwnerMessageHandler) {
@@ -1576,10 +1569,6 @@ impl GroupManager {
             .await;
         }
         Ok(ev)
-    }
-
-    fn attached_triad(&self) -> Option<crate::triad::TriadService> {
-        self.triad.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn local_store(&self) -> LocalGroupStore {
@@ -6834,55 +6823,6 @@ impl GroupManager {
         Ok(report)
     }
 
-    pub fn state_machine_groups_for_target(&self, target_agent_id: &str) -> Vec<String> {
-        self.local_store()
-            .find_state_machine_groups_for_target(target_agent_id)
-            .unwrap_or_default()
-    }
-
-    pub fn emit_triad_role_typing(&self, target_agent_id: &str, role: &str, active: bool) {
-        let agent_id = triad_role_agent_id(role);
-        let agent_name = triad_role_display_name(role);
-        for gid in self.state_machine_groups_for_target(target_agent_id) {
-            self.emit_agent_typing_for_seq(&gid, agent_id, agent_name, None, active);
-        }
-    }
-
-    pub fn post_triad_group_event<'a>(
-        &'a self,
-        group_id: &'a str,
-        kind: &'a str,
-        body: &'a str,
-        payload: Value,
-        suppress_toast: bool,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<GroupEventView, String>> + Send + 'a>,
-    > {
-        let kind = kind.to_owned();
-        let body = body.to_owned();
-        Box::pin(async move {
-            let mentions: Vec<GroupMention> = payload
-                .get("mentions")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| serde_json::from_value::<GroupMention>(v.clone()).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let req = PostGroupEventRequest {
-                kind,
-                task_id: None,
-                body,
-                payload,
-                mentions,
-                artifact: None,
-            };
-            self.post_event_internal(group_id, &req, suppress_toast, !suppress_toast)
-                .await
-        })
-    }
-
     pub async fn post_event(
         &self,
         group_id: &str,
@@ -6919,11 +6859,6 @@ impl GroupManager {
                 req.payload.get("sender_type").and_then(Value::as_str) == Some("agent");
             if ev.kind == EVENT_MESSAGE && !event_is_failed_turn(&ev) {
                 match grp.group_kind {
-                    GroupKind::StateMachine => {
-                        if !is_agent_msg {
-                            self.handle_state_machine_user_message(&grp, &ev).await;
-                        }
-                    }
                     GroupKind::LocalChat => {
                         if group_id == BUILTIN_FEEDBACK_GROUP_ID {
                             if !is_agent_msg {
@@ -6949,7 +6884,7 @@ impl GroupManager {
                             self.spawn_agent_trigger_dispatch(group_id.to_owned(), ev.seq, None);
                         }
                     }
-                    GroupKind::MeshE2ee => {}
+                    GroupKind::StateMachine | GroupKind::MeshE2ee => {}
                 }
             }
             return Ok(ev);
@@ -6998,230 +6933,6 @@ impl GroupManager {
             self.spawn_agent_trigger_dispatch(group_id.to_owned(), ev.seq, None);
         }
         Ok(ev)
-    }
-
-    async fn handle_state_machine_user_message(&self, group: &GroupView, ev: &GroupEventView) {
-        let Some(triad) = self.attached_triad() else {
-            let _ = self
-                .post_triad_group_event(
-                    &group.id,
-                    EVENT_MESSAGE,
-                    "⚠️ 三方进化状态机服务尚未就绪，请稍后再试。",
-                    json!({
-                        "sender_type": "agent",
-                        "sender_agent_id": crate::local_groups::TRIAD_ROLE_AGENT_REVIEWER,
-                        "sender_agent_name": triad_role_display_name("reviewer"),
-                        "reply_to_seq": ev.seq,
-                    }),
-                    true,
-                )
-                .await;
-            return;
-        };
-        let Some(runtime) = self.attached_runtime() else {
-            return;
-        };
-        let agents = runtime.agents().list().unwrap_or_default();
-        let target = match self.resolve_state_machine_target_agent(group, ev, &agents) {
-            Ok(cfg) => cfg,
-            Err(guide) => {
-                let _ = self
-                    .post_triad_group_event(
-                        &group.id,
-                        EVENT_MESSAGE,
-                        &guide,
-                        json!({
-                            "sender_type": "agent",
-                            "sender_agent_id": crate::local_groups::TRIAD_ROLE_AGENT_REVIEWER,
-                            "sender_agent_name": triad_role_display_name("reviewer"),
-                            "reply_to_seq": ev.seq,
-                        }),
-                        true,
-                    )
-                    .await;
-                return;
-            }
-        };
-
-        let target_label = if target.name.trim().is_empty() {
-            target.id.clone()
-        } else {
-            format!("{}（`{}`）", target.name.trim(), target.id)
-        };
-        if triad.baton_state(&target.id).active {
-            let _ = self
-                .post_triad_group_event(
-                    &group.id,
-                    EVENT_MESSAGE,
-                    &format!("⏳ 目标智能体 {target_label} 当前已有接力棒正在运行中（单令牌互斥），请等待本轮完成后再发起。"),
-                    json!({
-                        "sender_type": "agent",
-                        "sender_agent_id": crate::local_groups::TRIAD_ROLE_AGENT_REVIEWER,
-                        "sender_agent_name": triad_role_display_name("reviewer"),
-                        "reply_to_seq": ev.seq,
-                        "thread_root_seq": ev.seq,
-                        "target_agent_id": target.id,
-                    }),
-                    true,
-                )
-                .await;
-            return;
-        }
-
-        triad.register_pending_thread_root(&target.id, &group.id, ev.seq);
-        let target_id = target.id.clone();
-        let prompt_focus = ev.body.clone();
-        let gid = group.id.clone();
-        let reply_seq = ev.seq;
-        let mgr = self.clone();
-        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move {
-                if let Err(err) = triad
-                    .run_cycle(
-                        &target_id,
-                        astmora_core::domain::MAIN_SESSION_ID,
-                        vec!["group_manual_trigger".to_owned()],
-                        Some(prompt_focus),
-                        false,
-                    )
-                    .await
-                {
-                    let _ = mgr
-                        .post_triad_group_event(
-                            &gid,
-                            EVENT_MESSAGE,
-                            &format!("⚠️ 触发针对 {target_label} 的状态机进化失败：{err}"),
-                            json!({
-                                "sender_type": "agent",
-                                "sender_agent_id": crate::local_groups::TRIAD_ROLE_AGENT_REVIEWER,
-                                "sender_agent_name": triad_role_display_name("reviewer"),
-                                "reply_to_seq": reply_seq,
-                                "target_agent_id": target_id,
-                            }),
-                            false,
-                        )
-                        .await;
-                }
-            });
-        tokio::spawn(fut);
-    }
-
-    fn resolve_state_machine_target_agent(
-        &self,
-        group: &GroupView,
-        ev: &GroupEventView,
-        agents: &[AgentConfig],
-    ) -> Result<AgentConfig, String> {
-        let candidates: Vec<&AgentConfig> = agents
-            .iter()
-            .filter(|a| !astmora_core::domain::is_governance_agent_id(&a.id))
-            .collect();
-        if let Some(explicit) = ev
-            .payload
-            .get("target_agent_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !astmora_core::domain::is_governance_agent_id(s))
-        {
-            return candidates
-                .iter()
-                .find(|a| a.id == explicit)
-                .copied()
-                .cloned()
-                .ok_or_else(|| format!("未找到目标智能体 `{explicit}`"));
-        }
-        if let Some(rseq) = event_reply_to_seq(ev) {
-            if let Ok(parents) = self.local_store().list_events_by_seqs(&group.id, &[rseq]) {
-                if let Some(parent) = parents.first() {
-                    if let Some(pid) = parent
-                        .payload
-                        .get("target_agent_id")
-                        .and_then(Value::as_str)
-                        .or_else(|| {
-                            parent
-                                .payload
-                                .get("triad_meta")
-                                .and_then(|m| m.get("target_agent_id"))
-                                .and_then(Value::as_str)
-                        })
-                        .map(str::trim)
-                        .filter(|s| {
-                            !s.is_empty() && !astmora_core::domain::is_governance_agent_id(s)
-                        })
-                    {
-                        if let Some(found) = candidates.iter().find(|a| a.id == pid) {
-                            return Ok((*found).clone());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(bound) = group
-            .target_agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !astmora_core::domain::is_governance_agent_id(s))
-        {
-            return candidates
-                .iter()
-                .find(|a| a.id == bound)
-                .copied()
-                .cloned()
-                .ok_or_else(|| format!("本群绑定的目标智能体 `{bound}` 不存在"));
-        }
-        for m in &ev.mentions {
-            if let Some(aid) = m.agent_id.as_deref().map(str::trim).filter(|s| {
-                !s.is_empty()
-                    && !s.starts_with("triad:")
-                    && !astmora_core::domain::is_governance_agent_id(s)
-            }) {
-                if let Some(found) = candidates.iter().find(|a| a.id == aid) {
-                    return Ok((*found).clone());
-                }
-            }
-        }
-        let body_lower = ev.body.to_ascii_lowercase();
-        let non_hub: Vec<&AgentConfig> = candidates.iter().copied().filter(|a| !a.is_hub).collect();
-        for a in non_hub.iter().chain(
-            candidates
-                .iter()
-                .copied()
-                .filter(|a| a.is_hub)
-                .collect::<Vec<_>>()
-                .iter(),
-        ) {
-            let id_match = !a.id.is_empty() && body_lower.contains(&a.id.to_ascii_lowercase());
-            let name_match = !a.name.trim().is_empty() && ev.body.contains(a.name.trim());
-            let nick_match = a
-                .nickname
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|n| !n.is_empty() && ev.body.contains(n));
-            if id_match || name_match || nick_match {
-                return Ok((*a).clone());
-            }
-        }
-        if non_hub.len() == 1 {
-            return Ok(non_hub[0].clone());
-        }
-        if non_hub.is_empty() && candidates.len() == 1 {
-            return Ok(candidates[0].clone());
-        }
-        let choices: Vec<String> = candidates
-            .iter()
-            .map(|a| {
-                let disp = a.display_name();
-                if disp == a.id {
-                    format!("`{}`", a.id)
-                } else {
-                    format!("{disp}（`{}`）", a.id)
-                }
-            })
-            .collect();
-        Err(format!(
-            "当前存在多个可进化智能体（{}），请在输入框上方「进化目标」中选定要进化的智能体，或在消息中直接写明其名称/ID。",
-            choices.join("、")
-        ))
     }
 
     pub async fn post_summary(
@@ -7959,6 +7670,76 @@ impl ToolProvider for GroupToolProvider {
         session_id: &str,
     ) -> Vec<ToolDefinition> {
         self.tools_for_agent_session(agent, kind, Some(session_id))
+    }
+
+    fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
+        if matches!(
+            name,
+            "group_list"
+                | "group_members"
+                | "group_read_events"
+                | "group_search_messages"
+                | "group_sync"
+                | "group_post_event"
+                | "group_upload_file"
+                | "group_skip_reply"
+                | "group_task_create"
+                | "group_task_claim"
+                | "group_task_submit"
+                | "group_task_review"
+        ) {
+            Some(astmora_core::runtime::HubToolScope::FORK_GENERAL)
+        } else {
+            None
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        _agent: &AgentConfig,
+        session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        use astmora_core::runtime::ToolActivationPolicy;
+        if !matches!(
+            name,
+            "group_list"
+                | "group_members"
+                | "group_read_events"
+                | "group_search_messages"
+                | "group_sync"
+                | "group_post_event"
+                | "group_upload_file"
+                | "group_skip_reply"
+                | "group_task_create"
+                | "group_task_claim"
+                | "group_task_submit"
+                | "group_task_review"
+        ) {
+            return None;
+        }
+        let in_group_session = session.id.starts_with("group-")
+            || session
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|p| p.starts_with("group-"));
+        if in_group_session
+            && matches!(
+                name,
+                "group_members"
+                    | "group_read_events"
+                    | "group_search_messages"
+                    | "group_upload_file"
+                    | "group_skip_reply"
+            )
+        {
+            Some(ToolActivationPolicy::Resident)
+        } else {
+            Some(ToolActivationPolicy::DeferredGroup {
+                group: "group",
+                network_gated: false,
+            })
+        }
     }
 
     fn classify_safety(&self, name: &str, _arguments: &Value) -> ToolSafetyClass {

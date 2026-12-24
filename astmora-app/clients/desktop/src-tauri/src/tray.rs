@@ -8,6 +8,8 @@ use tauri::{
 
 const TRAY_ID: &str = "astmora-tray";
 const MENU_SHOW: &str = "tray-show";
+const MENU_LIVE_HUD: &str = "tray-live-hud";
+const MENU_PET: &str = "tray-pet";
 const MENU_CHECK_UPDATE: &str = "tray-check-update";
 const MENU_SETTINGS: &str = "tray-settings";
 const MENU_QUIT: &str = "tray-quit";
@@ -64,6 +66,20 @@ pub fn toggle_main_window(app: &AppHandle) {
 pub fn setup(app: &AppHandle) {
     let result: tauri::Result<()> = (|| {
         let show_item = MenuItem::with_id(app, MENU_SHOW, "显示主窗口", true, None::<&str>)?;
+        let live_item = MenuItem::with_id(
+            app,
+            MENU_LIVE_HUD,
+            "呼出 Astmora Live (Ctrl+Shift+Space)",
+            true,
+            None::<&str>,
+        )?;
+        let pet_item = MenuItem::with_id(
+            app,
+            MENU_PET,
+            "显示 / 隐藏悬浮机器人",
+            true,
+            None::<&str>,
+        )?;
         let update_item =
             MenuItem::with_id(app, MENU_CHECK_UPDATE, "检查更新", true, None::<&str>)?;
         let settings_item =
@@ -73,7 +89,15 @@ pub fn setup(app: &AppHandle) {
 
         let menu = Menu::with_items(
             app,
-            &[&show_item, &update_item, &settings_item, &sep, &quit_item],
+            &[
+                &show_item,
+                &live_item,
+                &pet_item,
+                &update_item,
+                &settings_item,
+                &sep,
+                &quit_item,
+            ],
         )?;
 
         let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -82,6 +106,8 @@ pub fn setup(app: &AppHandle) {
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id().as_ref() {
                 MENU_SHOW => show_main_window(app),
+                MENU_LIVE_HUD => crate::live_overlay::toggle_live_hud_sync(app),
+                MENU_PET => crate::pet::toggle_pet_sync(app),
                 MENU_CHECK_UPDATE => {
                     show_main_window(app);
                     let _ = app.emit("desktop://check-update-requested", ());

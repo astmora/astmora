@@ -10,6 +10,12 @@ use astmora_mesh::proto::{GroupTypingState, HubBellEvent};
 use chrono::{DateTime, Duration, Utc};
 use tokio::sync::mpsc;
 
+const SUBSCRIBER_CHANNEL_CAPACITY: usize = 128;
+const MAX_WS_CONNS_PER_NODE: usize = 8;
+const MAX_WS_CONNS_GLOBAL: usize = 4096;
+const MAX_TYPING_PER_GROUP_NODE: usize = 16;
+const MAX_TYPING_GLOBAL: usize = 4096;
+
 #[derive(Clone, Debug, Default)]
 pub struct GroupTypingActivity {
     pub search_count: Option<u32>,
@@ -36,7 +42,7 @@ struct ActiveTypingEntry {
 #[derive(Clone, Default)]
 pub struct EventBellHub {
     next_id: Arc<AtomicU64>,
-    subscribers: Arc<RwLock<HashMap<String, Vec<(u64, mpsc::UnboundedSender<HubBellEvent>)>>>>,
+    subscribers: Arc<RwLock<HashMap<String, Vec<(u64, mpsc::Sender<HubBellEvent>)>>>>,
     typing: Arc<RwLock<HashMap<(String, String, String), ActiveTypingEntry>>>,
 }
 
@@ -44,7 +50,7 @@ pub struct BellSubscription {
     hub: EventBellHub,
     node_id: String,
     sub_id: u64,
-    rx: mpsc::UnboundedReceiver<HubBellEvent>,
+    rx: mpsc::Receiver<HubBellEvent>,
 }
 
 impl BellSubscription {
@@ -64,20 +70,41 @@ impl EventBellHub {
         Self::default()
     }
 
-    pub fn subscribe(&self, node_id: &str) -> BellSubscription {
+    pub fn subscribe(&self, node_id: &str) -> Result<BellSubscription, &'static str> {
         let sub_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
         let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
+
+        // Prune dead connections for this node before checking per-node cap.
+        if let Some(list) = guard.get_mut(node_id) {
+            list.retain(|(_, s)| !s.is_closed());
+            if list.len() >= MAX_WS_CONNS_PER_NODE {
+                return Err("too many concurrent event stream connections for this device");
+            }
+        }
+
+        let mut total: usize = guard.values().map(Vec::len).sum();
+        if total >= MAX_WS_CONNS_GLOBAL {
+            guard.retain(|_, list| {
+                list.retain(|(_, s)| !s.is_closed());
+                !list.is_empty()
+            });
+            total = guard.values().map(Vec::len).sum();
+            if total >= MAX_WS_CONNS_GLOBAL {
+                return Err("hub event stream connection capacity reached");
+            }
+        }
+
         guard
             .entry(node_id.to_owned())
             .or_default()
             .push((sub_id, tx));
-        BellSubscription {
+        Ok(BellSubscription {
             hub: self.clone(),
             node_id: node_id.to_owned(),
             sub_id,
             rx,
-        }
+        })
     }
 
     fn unsubscribe(&self, node_id: &str, sub_id: u64) {
@@ -90,14 +117,37 @@ impl EventBellHub {
         }
     }
 
-    pub fn notify_node(&self, node_id: &str, event: HubBellEvent) {
+    /// Immediately drops all active WS bell channels for `node_id` (used on device revocation or
+    /// account disable). Dropping the `Sender` causes each socket loop to terminate cleanly after
+    /// draining any already-queued frames.
+    pub fn disconnect_node(&self, node_id: &str) {
         let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
-        let Some(list) = guard.get_mut(node_id) else {
-            return;
-        };
-        list.retain(|(_, tx)| tx.send(event.clone()).is_ok());
-        if list.is_empty() {
-            guard.remove(node_id);
+        guard.remove(node_id);
+    }
+
+    pub fn notify_node(&self, node_id: &str, event: HubBellEvent) {
+        // Fast path: shared read lock when all subscribers are healthy.
+        let mut dead_ids: Vec<u64> = Vec::new();
+        {
+            let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
+            let Some(list) = guard.get(node_id) else {
+                return;
+            };
+            for (sub_id, tx) in list {
+                if tx.try_send(event.clone()).is_err() {
+                    // Drop both closed receivers and stalled slow consumers (bounded queue full).
+                    dead_ids.push(*sub_id);
+                }
+            }
+        }
+        if !dead_ids.is_empty() {
+            let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = guard.get_mut(node_id) {
+                list.retain(|(id, _)| !dead_ids.contains(id));
+                if list.is_empty() {
+                    guard.remove(node_id);
+                }
+            }
         }
     }
 
@@ -107,9 +157,11 @@ impl EventBellHub {
         };
         let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, list| {
-            list.retain(|(_, tx)| tx.send(event.clone()).is_ok());
+            list.retain(|(_, tx)| tx.try_send(event.clone()).is_ok());
             !list.is_empty()
         });
+        // Close the revoked node's open WS streams right after queuing the revocation bell.
+        guard.remove(revoked_node_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -135,6 +187,21 @@ impl EventBellHub {
         if !typing {
             guard.remove(&key);
             return None;
+        }
+        if !guard.contains_key(&key) {
+            if guard.len() >= MAX_TYPING_GLOBAL {
+                guard.retain(|_, entry| entry.expires_at > now);
+                if guard.len() >= MAX_TYPING_GLOBAL {
+                    return None;
+                }
+            }
+            let per_node_count = guard
+                .keys()
+                .filter(|(gid, nid, _)| gid == group_id && nid == node_id)
+                .count();
+            if per_node_count >= MAX_TYPING_PER_GROUP_NODE {
+                return None;
+            }
         }
         let clamped_ttl = if ttl_secs == 0 {
             60

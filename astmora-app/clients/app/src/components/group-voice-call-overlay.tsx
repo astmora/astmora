@@ -1774,7 +1774,7 @@ export function GlobalGroupVoiceController() {
                       )}
                       {d.is_virtual && (
                         <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                          虚拟屏
+                          隔离屏
                         </span>
                       )}
                     </div>

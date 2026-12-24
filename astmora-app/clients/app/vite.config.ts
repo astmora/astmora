@@ -158,6 +158,12 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       sourcemap: false,
+      rollupOptions: {
+        input: {
+          main: path.resolve(root, 'index.html'),
+          pet: path.resolve(root, 'pet.html'),
+        },
+      },
     },
   }
 })

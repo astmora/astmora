@@ -420,10 +420,6 @@ impl Runtime {
                     .flatten();
                 let mut session = if session_id == MAIN_SESSION_ID {
                     self.sessions.load_or_create_main(&agent.id).await?
-                } else if crate::domain::is_triad_session_id(&session_id) {
-                    self.sessions
-                        .load_or_create_triad(&agent.id, &session_id)
-                        .await?
                 } else if crate::domain::is_hub_mind_session_id(&session_id) {
                     self.sessions
                         .load_or_create_hub_mind(&agent.id, &session_id)

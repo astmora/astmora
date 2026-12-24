@@ -1,11 +1,20 @@
 package ai.astmora.workbench
 
+import ai.astmora.control.AndroidControlExecutor
+import ai.astmora.workbench.launcher.AstmoraLauncherController
+import ai.astmora.workbench.launcher.AstmoraLauncherPreferences
+import ai.astmora.workbench.launcher.LauncherBackdropStyle
+import ai.astmora.workbench.launcher.LauncherHomeState
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
@@ -45,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,10 +78,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,6 +99,7 @@ internal enum class SettingsSubPage {
     Vault,
     Plugins,
     Appearance,
+    PetAndLauncher,
     Copilot,
     Notifications,
     Devices,
@@ -107,6 +120,8 @@ internal fun SettingsScreen(
     var activeServerName by remember { mutableStateOf("") }
     var overlayRunning by remember { mutableStateOf(AstmoraOverlayService.running()) }
     var accessibilityEnabled by remember { mutableStateOf(AstmoraAccessibilityService.enabled(context)) }
+    var launcherState by remember { mutableStateOf(AstmoraLauncherController.getHomeState(context)) }
+    var coreRobotEnabled by remember { mutableStateOf(OverlayPreferences.isCoreRobotEnabled(context)) }
     var networkBadge by remember { mutableStateOf("TUN / 代理") }
     var networkActive by remember { mutableStateOf(false) }
 
@@ -116,6 +131,8 @@ internal fun SettingsScreen(
         activeServerName = active?.name?.takeIf { it.isNotBlank() } ?: "未选择主机"
         overlayRunning = AstmoraOverlayService.running()
         accessibilityEnabled = AstmoraAccessibilityService.enabled(context)
+        launcherState = AstmoraLauncherController.getHomeState(context)
+        coreRobotEnabled = OverlayPreferences.isCoreRobotEnabled(context)
     }
 
     LaunchedEffect(serverConfigRevision, subPage) {
@@ -262,6 +279,21 @@ internal fun SettingsScreen(
                         SectionLabel("智能助手与系统增强")
                         CardShell {
                             Column(modifier = Modifier.fillMaxWidth()) {
+                                val hubLauncherBadge = when {
+                                    launcherState == LauncherHomeState.ActiveDefault -> "AI 桌面默认"
+                                    overlayRunning && coreRobotEnabled -> "中枢运行中"
+                                    launcherState == LauncherHomeState.EnabledNotDefault -> "桌面入口已开"
+                                    else -> "可开启"
+                                }
+                                SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_sparkles,
+                                    title = "Astmora 智能中枢与桌面",
+                                    subtitle = "AI 机器人智能中枢、全局悬浮核心与旗舰系统主屏幕",
+                                    badge = hubLauncherBadge,
+                                    active = launcherState == LauncherHomeState.ActiveDefault || (overlayRunning && coreRobotEnabled),
+                                    onClick = { openSubPage(SettingsSubPage.PetAndLauncher) },
+                                )
+                                CopilotDivider(colors)
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_sparkles,
                                     title = "悬浮副驾驶与手势",
@@ -304,6 +336,43 @@ internal fun SettingsScreen(
                 onBack = { openSubPage(SettingsSubPage.Home) },
             ) {
                 var advancedExpanded by remember { mutableStateOf(false) }
+                var meshVoiceOpen by remember { mutableStateOf(false) }
+                CardShell {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { meshVoiceOpen = true }
+                            .padding(horizontal = 15.dp, vertical = 12.dp),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "🎤 全组网语音遥控",
+                                color = colors.foreground,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "一句语音切换并操控组网内所有在线电脑与手机",
+                                color = colors.mutedForeground,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                        SmallButton(label = "打开声控", enabled = true) {
+                            meshVoiceOpen = true
+                        }
+                    }
+                }
+                if (meshVoiceOpen) {
+                    MeshLiveControlSheet(
+                        context = context,
+                        onDismiss = { meshVoiceOpen = false },
+                    )
+                }
                 MeshSettingsCard(
                     context = context,
                     onEndpointsChanged = onServerConfigChanged,
@@ -411,6 +480,15 @@ internal fun SettingsScreen(
                 AppearancePreviewCard()
             }
 
+            SettingsSubPage.PetAndLauncher -> SettingsSubScreen(
+                title = "Astmora 智能中枢与桌面",
+                subtitle = "机器人智能中枢核心、跨端操控与旗舰系统主屏幕",
+                onBack = { openSubPage(SettingsSubPage.Home) },
+            ) {
+                AstmoraCoreOverlayCard(context)
+                AiSystemLauncherCard(context)
+            }
+
             SettingsSubPage.Copilot -> SettingsSubScreen(
                 title = "悬浮副驾驶与手势",
                 subtitle = "全局悬浮球、半弧应用圈与手势映射",
@@ -434,6 +512,7 @@ internal fun SettingsScreen(
                 onBack = { openSubPage(SettingsSubPage.Home) },
             ) {
                 AccessibilityControlCard(context)
+                ControlProjectionCard(context)
                 CardShell {
                     SettingsNavRow(
                         icon = R.drawable.ic_lucide_server,
@@ -1764,6 +1843,486 @@ private fun AccessibilityControlCard(context: Context) {
 }
 
 @Composable
+private fun ControlProjectionCard(context: Context) {
+    val colors = LocalWorkbenchColors.current
+    val projectionActive by ControlMediaProjectionService.projectionActiveFlow.collectAsState()
+    var shellPrivileged by remember { mutableStateOf(AndroidControlExecutor.isShellAlive()) }
+    OnResumeEffect {
+        shellPrivileged = AndroidControlExecutor.isShellAlive()
+    }
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            ControlMediaProjectionService.startWithConsent(context, result.resultCode, data)
+        } else {
+            ControlMediaProjectionService.recordUserCancelled()
+            Toast.makeText(context, "已取消流畅投屏授权", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    CardShell {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+            ) {
+                Text(
+                    text = "流畅远控投屏 (H.264)",
+                    color = colors.foreground,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = when {
+                        shellPrivileged -> "已处于 Root / Shizuku 特权模式，支持免弹窗高帧率远控"
+                        projectionActive -> "免 Root 硬件 H.264 投屏已就绪，电脑端连接将自动启用流畅画面"
+                        else -> "无 Root / Shizuku 手机远控必开：点一次授权即可开启 60fps 硬件 H.264 流畅画面"
+                    },
+                    color = colors.mutedForeground,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            TextButton(
+                label = when {
+                    shellPrivileged -> "特权已开"
+                    projectionActive -> "停止投屏"
+                    else -> "开启授权"
+                },
+                enabled = !shellPrivileged,
+            ) {
+                if (projectionActive) {
+                    ControlMediaProjectionService.stopService(context)
+                    Toast.makeText(context, "已关闭流畅投屏授权", Toast.LENGTH_SHORT).show()
+                } else {
+                    val mgr = context.getSystemService(MediaProjectionManager::class.java)
+                    if (mgr == null) {
+                        Toast.makeText(context, "当前设备不支持 MediaProjection 投屏", Toast.LENGTH_SHORT).show()
+                    } else {
+                        runCatching {
+                            projectionLauncher.launch(ControlMediaProjectionService.createCaptureIntent(mgr))
+                        }.onFailure {
+                            Toast.makeText(context, "无法拉起系统投屏授权框", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AstmoraCoreOverlayCard(context: Context) {
+    val colors = LocalWorkbenchColors.current
+    var canDraw by remember { mutableStateOf(AstmoraOverlayService.canDraw(context)) }
+    var running by remember { mutableStateOf(AstmoraOverlayService.running()) }
+    var coreEnabled by remember { mutableStateOf(OverlayPreferences.isCoreRobotEnabled(context)) }
+    var tapOpensHub by remember {
+        mutableStateOf(
+            OverlayPreferences.getGestureAction(context, OverlayPreferences.KEY_TAP) ==
+                OverlayPreferences.ACTION_LIVE_PET,
+        )
+    }
+
+    OnResumeEffect {
+        canDraw = AstmoraOverlayService.canDraw(context)
+        running = AstmoraOverlayService.running()
+        coreEnabled = OverlayPreferences.isCoreRobotEnabled(context)
+        tapOpensHub = OverlayPreferences.getGestureAction(context, OverlayPreferences.KEY_TAP) ==
+            OverlayPreferences.ACTION_LIVE_PET
+    }
+
+    CardShell {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
+            ) {
+                AstmoraCoreAvatar(
+                    mood = if (running) AstmoraCoreMood.Standby else AstmoraCoreMood.Drive,
+                    modifier = Modifier.size(44.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "全局「智能中枢」悬浮核心",
+                        color = colors.foreground,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "陶瓷黑曜石机器人核心常驻边缘，在任意应用内一键呼出智能中枢与控屏",
+                        color = colors.mutedForeground,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (canDraw) {
+                    WorkbenchSwitch(
+                        checked = running,
+                        onCheckedChange = { next ->
+                            if (!next) {
+                                AstmoraOverlayService.stopFromUser(context)
+                                running = false
+                            } else {
+                                val started = AstmoraOverlayService.start(context)
+                                running = started
+                            }
+                        },
+                    )
+                } else {
+                    SmallButton(label = "去授权", enabled = true) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.fromParts("package", context.packageName, null),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }
+                }
+            }
+
+            CopilotDivider(colors)
+            CopilotSwitchRow(
+                title = "机器人核心外观",
+                subtitle = "关闭后切换为极简磨砂玻璃微球",
+                checked = coreEnabled,
+                colors = colors,
+            ) { next ->
+                coreEnabled = next
+                OverlayPreferences.setCoreRobotEnabled(context, next)
+                AstmoraOverlayService.onCoreStyleChanged()
+            }
+
+            CopilotDivider(colors)
+            CopilotSwitchRow(
+                title = "单击直开智能中枢",
+                subtitle = "开启后轻点直接唤起统一智能中枢半屏；关闭恢复最近任务",
+                checked = tapOpensHub,
+                colors = colors,
+            ) { next ->
+                tapOpensHub = next
+                OverlayPreferences.setGestureAction(
+                    context,
+                    OverlayPreferences.KEY_TAP,
+                    if (next) OverlayPreferences.ACTION_LIVE_PET else OverlayPreferences.ACTION_RECENTS,
+                )
+            }
+
+            CopilotDivider(colors)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            ) {
+                SmallButton(label = "呼出智能中枢", enabled = canDraw) {
+                    AstmoraOverlayService.openHubOverlay(context, false)
+                }
+                SmallButton(label = "语音指令", enabled = canDraw) {
+                    AstmoraOverlayService.openHubOverlay(context, true)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AiSystemLauncherCard(context: Context) {
+    val colors = LocalWorkbenchColors.current
+    val scope = rememberCoroutineScope()
+    var homeState by remember { mutableStateOf(AstmoraLauncherController.getHomeState(context)) }
+    var diag by remember { mutableStateOf(AstmoraLauncherController.diagnoseHomeRegistration(context)) }
+    var launcherCfg by remember { mutableStateOf(AstmoraLauncherPreferences.read(context)) }
+    val aliasEnabled = homeState != LauncherHomeState.Disabled
+
+    fun refreshState() {
+        homeState = AstmoraLauncherController.getHomeState(context)
+        diag = AstmoraLauncherController.diagnoseHomeRegistration(context)
+        launcherCfg = AstmoraLauncherPreferences.read(context)
+    }
+
+    val roleHomeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        refreshState()
+        if (result.resultCode == Activity.RESULT_OK || homeState == LauncherHomeState.ActiveDefault) {
+            Toast.makeText(context, "已将 Astmora 设为默认系统桌面", Toast.LENGTH_SHORT).show()
+        } else if (!AstmoraLauncherController.openHomeSettings(context)) {
+            Toast.makeText(context, "系统未授权默认桌面，请到系统设置手动切换", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    OnResumeEffect {
+        refreshState()
+    }
+
+    val stateBadge = when (homeState) {
+        LauncherHomeState.ActiveDefault -> "已设为默认桌面"
+        LauncherHomeState.EnabledNotDefault -> "已注册系统桌面候选，待设为默认"
+        LauncherHomeState.Disabled -> "已隐藏候选入口（不影响原桌面）"
+    }
+    val badgeColor = when (homeState) {
+        LauncherHomeState.ActiveDefault -> colors.statusOnline
+        LauncherHomeState.EnabledNotDefault -> colors.statusWarning
+        LauncherHomeState.Disabled -> colors.mutedForeground
+    }
+
+    val diagText = buildString {
+        if (!diag.componentEnabled) {
+            append("候选入口已关闭，打开上方开关即可重新注册。")
+        } else if (diag.roleHomeHeld || homeState == LauncherHomeState.ActiveDefault) {
+            append("系统校验通过：Astmora 当前已持有默认主屏幕角色 (ROLE_HOME)。")
+        } else if (diag.registeredInSystemQuery) {
+            append("系统已发现 Astmora 桌面候选（共 ${diag.candidateCount} 个桌面")
+            diag.currentDefaultPackage?.let { append("，当前默认：$it") }
+            append("）。如系统「默认主屏幕应用」仍只显示原厂桌面，属于 ColorOS/国行 ROM 屏蔽三方桌面列表，可点「设为默认桌面」尝试系统 Role 弹窗。")
+        } else {
+            append("桌面入口已启用但尚未被系统索引，请重新打开系统默认应用页或重启一次应用。")
+        }
+    }
+
+    CardShell {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f).padding(end = 10.dp),
+                ) {
+                    Text(
+                        text = "Astmora AI 系统桌面 (HOME)",
+                        color = colors.foreground,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = stateBadge,
+                        color = badgeColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                WorkbenchSwitch(
+                    checked = aliasEnabled,
+                    onCheckedChange = { next ->
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                AstmoraLauncherController.setHomeAliasEnabled(context, next)
+                            }
+                            if (!ok) {
+                                Toast.makeText(context, "切换桌面入口失败", Toast.LENGTH_SHORT).show()
+                            }
+                            refreshState()
+                        }
+                    },
+                )
+            }
+
+            CopilotDivider(colors)
+            Text(
+                text = "原生旗舰级 AI 智能中枢桌面（零 WebView 秒开）：负一屏为机器人智能中枢总控台（实时任务进度流 + Actions / Skills / Remote 跨端远控），主屏极简清爽配底部黑曜石面罩核心胶囊，支持离线原子秒控与独立视觉/无障碍自动控屏。关闭上方开关即可随时无痕退回原厂桌面。",
+                color = colors.mutedForeground,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+
+            CopilotDivider(colors)
+            Text(
+                text = diagText,
+                color = if (diag.registeredInSystemQuery) colors.brand else colors.mutedForeground,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+
+            CopilotDivider(colors)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "按 Home 键默认主屏",
+                    color = colors.mutedForeground,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(0 to "智能中枢", 1 to "极简主屏", 2 to "小组件屏").forEach { (pageIdx, label) ->
+                        val selected = launcherCfg.defaultHomePage == pageIdx
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) colors.brand.copy(alpha = 0.16f) else colors.muted.copy(alpha = 0.45f))
+                                .border(
+                                    1.dp,
+                                    if (selected) colors.brand else colors.border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setDefaultHomePage(context, pageIdx)
+                                    launcherCfg = AstmoraLauncherPreferences.read(context)
+                                }
+                                .padding(vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) colors.brand else colors.foreground,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "壁纸遮罩风格",
+                    color = colors.mutedForeground,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    LauncherBackdropStyle.entries.forEach { style ->
+                        val selected = launcherCfg.backdropStyle == style
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) colors.brand.copy(alpha = 0.16f) else colors.muted.copy(alpha = 0.45f))
+                                .border(
+                                    1.dp,
+                                    if (selected) colors.brand else colors.border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setBackdropStyle(context, style)
+                                    launcherCfg = AstmoraLauncherPreferences.read(context)
+                                }
+                                .padding(vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = style.label,
+                                color = if (selected) colors.brand else colors.foreground,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            CopilotDivider(colors)
+            CopilotSwitchRow(
+                title = "工位摆件：充电时保持亮屏",
+                subtitle = "备用机或平板插电留在桌面时自动常亮，随时语音唤醒智能中枢",
+                checked = launcherCfg.keepScreenOnCharging,
+                colors = colors,
+            ) { next ->
+                AstmoraLauncherPreferences.setKeepScreenOnCharging(context, next)
+                launcherCfg = AstmoraLauncherPreferences.read(context)
+            }
+
+            CopilotDivider(colors)
+            CopilotSwitchRow(
+                title = "双击桌面时钟/空白处锁屏",
+                subtitle = "需启用 Astmora 无障碍服务",
+                checked = launcherCfg.doubleTapToLock,
+                colors = colors,
+            ) { next ->
+                AstmoraLauncherPreferences.setDoubleTapToLock(context, next)
+                launcherCfg = AstmoraLauncherPreferences.read(context)
+            }
+
+            CopilotDivider(colors)
+            CopilotSwitchRow(
+                title = "桌面下滑展开系统通知栏",
+                subtitle = "在主页顶部下滑直接拉下通知中心",
+                checked = launcherCfg.swipeDownNotifications,
+                colors = colors,
+            ) { next ->
+                AstmoraLauncherPreferences.setSwipeDownNotifications(context, next)
+                launcherCfg = AstmoraLauncherPreferences.read(context)
+            }
+
+            CopilotDivider(colors)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            ) {
+                SmallButton(
+                    label = "设为默认桌面",
+                    enabled = aliasEnabled,
+                ) {
+                    val roleIntent = AstmoraLauncherController.buildRoleHomeRequestIntent(context)
+                    if (roleIntent != null) {
+                        val launched = runCatching {
+                            roleHomeLauncher.launch(roleIntent)
+                            true
+                        }.getOrDefault(false)
+                        if (!launched && !AstmoraLauncherController.openHomeSettings(context)) {
+                            Toast.makeText(context, "无法打开默认主屏幕设置", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (!AstmoraLauncherController.openHomeSettings(context)) {
+                        Toast.makeText(context, "无法打开默认主屏幕设置", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                SmallButton(
+                    label = "系统默认应用页",
+                    enabled = aliasEnabled,
+                ) {
+                    if (!AstmoraLauncherController.openHomeSettings(context)) {
+                        Toast.makeText(context, "无法打开默认主屏幕设置", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                SmallButton(
+                    label = "立即预览",
+                    enabled = true,
+                ) {
+                    if (!AstmoraLauncherController.openHomePreview(context)) {
+                        Toast.makeText(context, "无法启动 AI 桌面预览", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                SmallButton(
+                    label = "更换壁纸",
+                    enabled = true,
+                ) {
+                    if (!AstmoraLauncherController.openWallpaperPicker(context)) {
+                        Toast.makeText(context, "无法打开壁纸选择器", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun OverlayControlCard(context: Context) {
     val colors = LocalWorkbenchColors.current
     var running by remember { mutableStateOf(AstmoraOverlayService.running()) }
@@ -2019,9 +2578,10 @@ private fun FloatingCopilotControlCard(context: Context) {
             CopilotDivider(colors)
             CopilotDropdownRow(
                 title = "单击悬浮球",
-                subtitle = "默认打开系统最近任务列表",
+                subtitle = "默认打开系统最近任务列表（可改为直开智能中枢）",
                 selectedAction = tapAction,
                 options = listOf(
+                    OverlayPreferences.ACTION_LIVE_PET,
                     OverlayPreferences.ACTION_RECENTS,
                     OverlayPreferences.ACTION_SIDEBAR,
                     OverlayPreferences.ACTION_QUICK_ASK,
@@ -2038,6 +2598,7 @@ private fun FloatingCopilotControlCard(context: Context) {
                 selectedAction = doubleTapAction,
                 options = listOf(
                     OverlayPreferences.ACTION_SIDEBAR,
+                    OverlayPreferences.ACTION_LIVE_PET,
                     OverlayPreferences.ACTION_RECENTS,
                     OverlayPreferences.ACTION_HIDE,
                     OverlayPreferences.ACTION_QUICK_ASK,
@@ -2055,6 +2616,7 @@ private fun FloatingCopilotControlCard(context: Context) {
                 selectedAction = swipeUpAction,
                 options = listOf(
                     OverlayPreferences.ACTION_HOME,
+                    OverlayPreferences.ACTION_LIVE_PET,
                     OverlayPreferences.ACTION_RECENTS,
                     OverlayPreferences.ACTION_QUICK_ASK,
                     OverlayPreferences.ACTION_SCREEN_INSPECT,
@@ -2070,6 +2632,7 @@ private fun FloatingCopilotControlCard(context: Context) {
                 selectedAction = swipeDownAction,
                 options = listOf(
                     OverlayPreferences.ACTION_LOCK,
+                    OverlayPreferences.ACTION_LIVE_PET,
                     OverlayPreferences.ACTION_NOTIFICATIONS,
                     OverlayPreferences.ACTION_HIDE,
                     OverlayPreferences.ACTION_QUICK_ASK,
@@ -2085,6 +2648,7 @@ private fun FloatingCopilotControlCard(context: Context) {
                 selectedAction = swipeInwardAction,
                 options = listOf(
                     OverlayPreferences.ACTION_BACK,
+                    OverlayPreferences.ACTION_LIVE_PET,
                     OverlayPreferences.ACTION_QUICK_ASK,
                     OverlayPreferences.ACTION_SCREEN_INSPECT,
                     OverlayPreferences.ACTION_RECENTS,

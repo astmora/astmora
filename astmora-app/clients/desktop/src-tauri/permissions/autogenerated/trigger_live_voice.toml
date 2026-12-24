@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-trigger-live-voice"
+description = "Enables the trigger_live_voice command without any pre-configured scope."
+commands.allow = ["trigger_live_voice"]
+
+[[permission]]
+identifier = "deny-trigger-live-voice"
+description = "Denies the trigger_live_voice command without any pre-configured scope."
+commands.deny = ["trigger_live_voice"]

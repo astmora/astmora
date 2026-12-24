@@ -277,13 +277,29 @@ fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-pub fn save_device_keypair(path: &Path, kp: &DeviceKeypair) -> Result<(), IdentityError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| IdentityError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+fn ensure_parent_dir(path: &Path) -> Result<(), IdentityError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
     }
+    let existed = parent.exists();
+    fs::create_dir_all(parent).map_err(|source| IdentityError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+fn serialize_device_keypair(path: &Path, kp: &DeviceKeypair) -> Result<String, IdentityError> {
     let payload = PersistedDeviceKey {
         version: KEY_FILE_VERSION,
         secret_key_b64: B64_STD.encode(kp.secret_key.to_bytes()),
@@ -291,32 +307,100 @@ pub fn save_device_keypair(path: &Path, kp: &DeviceKeypair) -> Result<(), Identi
         name: normalize_name(&kp.name),
         legacy_device_id: kp.legacy_device_id.clone(),
     };
-    let body = serde_json::to_string_pretty(&payload).map_err(|err| IdentityError::Parse {
+    serde_json::to_string_pretty(&payload).map_err(|err| IdentityError::Parse {
         path: path.to_path_buf(),
         message: err.to_string(),
-    })?;
+    })
+}
 
-    let tmp = path.with_extension(format!("key.tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, &body).map_err(|source| IdentityError::Io {
-        path: tmp.clone(),
+/// Atomically creates a brand-new file with restrictive permissions (`0o600` on Unix) BEFORE
+/// writing any secret key bytes, avoiding any transient `0o644` exposure window.
+fn write_new_secret_file(path: &Path, body: &[u8]) -> Result<(), IdentityError> {
+    use std::io::Write as _;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
         source,
     })?;
-    restrict_file_permissions(&tmp).map_err(|source| IdentityError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        fs::write(path, body).map_err(|source| IdentityError::Io {
+    if let Err(source) = file.write_all(body).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(IdentityError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
+        });
     }
     restrict_file_permissions(path).map_err(|source| IdentityError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     Ok(())
+}
+
+pub fn save_device_keypair(path: &Path, kp: &DeviceKeypair) -> Result<(), IdentityError> {
+    ensure_parent_dir(path)?;
+    let body = serialize_device_keypair(path, kp)?;
+
+    let tmp = path.with_extension(format!("key.tmp.{}", Uuid::new_v4().simple()));
+    write_new_secret_file(&tmp, body.as_bytes())?;
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(IdentityError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    restrict_file_permissions(path).map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Atomically persists `kp` to `path` ONLY if `path` does not already exist.
+/// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another concurrent caller
+/// created `path` first.
+fn save_device_keypair_if_absent(path: &Path, kp: &DeviceKeypair) -> Result<bool, IdentityError> {
+    ensure_parent_dir(path)?;
+    let body = serialize_device_keypair(path, kp)?;
+
+    let tmp = path.with_extension(format!("key.tmp.{}", Uuid::new_v4().simple()));
+    write_new_secret_file(&tmp, body.as_bytes())?;
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            restrict_file_permissions(path).map_err(|source| IdentityError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard-link support: `create_new(true)` with `0o600`
+            // still prevents clobbering an existing key and avoids any `0o644` window.
+            let _ = fs::remove_file(&tmp);
+            match write_new_secret_file(path, body.as_bytes()) {
+                Ok(()) => Ok(true),
+                Err(IdentityError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
 }
 
 /// Load `<home>/device.key`, migrating metadata from `<home>/device.json` or an optional
@@ -345,7 +429,12 @@ pub fn load_or_create_with_legacy(
     } else {
         DeviceKeypair::generate(default_host_label())
     };
-    save_device_keypair(&key_path, &kp)?;
+    if !save_device_keypair_if_absent(&key_path, &kp)? {
+        if let Some(existing) = read_device_key_file(&key_path)? {
+            return Ok(existing);
+        }
+        save_device_keypair(&key_path, &kp)?;
+    }
     Ok(kp)
 }
 
@@ -588,6 +677,39 @@ mod tests {
             if let Some(expected) = sanitize_hostname(&raw) {
                 assert_eq!(read_os_hostname(), Some(expected));
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_load_or_create_converges_on_single_keypair_and_restricts_new_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_home = dir.path().join("astmora-nested");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let home = nested_home.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_at(&home).unwrap().node_id()
+            }));
+        }
+        let ids: Vec<EndpointId> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = ids[0];
+        for id in &ids {
+            assert_eq!(*id, first, "concurrent callers must converge on one identity");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested_home).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let key_mode = fs::metadata(device_key_path(&nested_home))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
         }
     }
 }

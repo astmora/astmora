@@ -27,7 +27,10 @@ use astmora_core::{
 };
 
 use crate::{
-    bus::{AttentionBus, AttentionLevel, NewNotice, ServiceNoticeLevel},
+    bus::{
+        AttentionBus, AttentionLevel, NewNotice, NewVoiceCall, ServiceNoticeLevel, VoiceCallKind,
+        VoiceCallUrgency,
+    },
     hub_control::mind,
 };
 
@@ -671,7 +674,7 @@ fn collect_recent_hub_context(
         })
         .collect();
 
-    let (recent_main_chat, recent_evolutions) = if let Ok(conn) = db.lock() {
+    let (recent_main_chat, recent_evolutions, pending_evo_proposals) = if let Ok(conn) = db.lock() {
         let chat: Vec<Value> = conn
             .prepare(
                 "SELECT role, substr(content, 1, 220), created_at
@@ -712,9 +715,33 @@ fn collect_recent_hub_context(
                 .map(|it| it.filter_map(|r| r.ok()).collect())
             })
             .unwrap_or_default();
-        (chat, evos)
+        let evo_props: Vec<Value> = conn
+            .prepare(
+                "SELECT id, category, title, summary, expected_benefit, risk_level, target_agent_id
+                 FROM evolution_proposals
+                 WHERE status = 'pending'
+                 ORDER BY created_at DESC LIMIT 3",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "proposal_id": r.get::<_, String>(0)?,
+                        "category": r.get::<_, String>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "summary": r.get::<_, String>(3)?,
+                        "expected_benefit": r.get::<_, String>(4)?,
+                        "risk_level": r.get::<_, String>(5)?,
+                        "target_agent_id": r.get::<_, String>(6)?,
+                    }))
+                })
+                .ok()
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default();
+        (chat, evos, evo_props)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     let vision_raw =
@@ -724,6 +751,7 @@ fn collect_recent_hub_context(
 
     json!({
         "pending_proposals": proposal_briefs,
+        "pending_evolution_proposals": pending_evo_proposals,
         "recent_done_jobs": done_briefs,
         "recent_committed_evolutions": recent_evolutions,
         "recent_main_conversation": recent_main_chat,
@@ -752,19 +780,19 @@ pub async fn run_companion_outreach(
 
     let moment_scene = match moment {
         CompanionMoment::MorningReturn => {
-            "【此刻情境：清晨/上午问候】新的一天开始啦，温柔可爱地跟老板打个早安招呼，顺便播报今天实时天气和穿衣/带伞提醒，再轻松聊聊你惦记的 4 个方向里最值得今天看看的 1~2 个点子，问老板想不想授权安排（也可以选择先喝杯咖啡歇着）。"
+            "【此刻情境：上午问候】简单自然地打个早安招呼，提一句今天实时天气和穿衣/带伞提醒，再顺带提 1~2 个今天值得推进的小事项，问要不要安排。"
         }
         CompanionMoment::AfterSprint => {
-            "【此刻情境：老板刚连续忙完一波】你注意到老板刚才高强度敲了一阵活刚停下来喘口气。先心疼地提醒老板喝口水、活动下肩颈，再顺手分享你刚才默默替老板琢磨出的 1~2 个小想法或近况，问老板要不要授权派专家接着弄。"
+            "【此刻情境：刚忙完一阵】提醒歇一口气喝口水，顺带同步 1~2 个值得关注的近况或可推进的事项，问要不要接着处理。"
         }
         CompanionMoment::LateNightCare => {
-            "【此刻情境：深夜关怀】已经很晚了，你发现老板还在电脑前肝活！用可爱又真诚的语气劝老板早点休息，别太拼啦，并贴心表示“剩下的测试、巡检或杂活授权给我就好，我让专家们在隔离区盯着跑，明早老板醒来直接看成果~”。"
+            "【此刻情境：深夜提醒】已经很晚了，简短自然地提醒早点休息，说明剩下的测试或后台巡检可以交给你盯着跑，明天再看结果。"
         }
         CompanionMoment::GentleCheckIn => {
-            "【此刻情境：日常暖心惦记】隔了好几个小时没和老板说话啦，像真正陪在身边的傻妞一样自然地过来冒个泡、关心下老板现在忙不忙、顺带提一句实时天气或你刚琢磨到的一个有趣点子（围绕老板的 4 大关注方向），轻松问问老板想法。"
+            "【此刻情境：日常简短问候】隔了一阵没聊，自然问一句忙不忙，顺带提一句天气或系统里值得看一眼的进展。"
         }
         CompanionMoment::ManualGreeting => {
-            "【此刻情境：傻妞正式上线初次主动敲门】这是你作为「傻妞」第一次主动给老板发 App 消息！开心俏皮地向「老板~」打招呼自我介绍，播报一下此刻深圳真实天气和贴心提醒，确认已经把老板交代的 4 个关注方向记进小本本，并顺手给出 2 个当前最值得探索的小选项问老板想先授权哪一个（或者只是闲聊也完全欢迎~）。"
+            "【此刻情境：主动打招呼】自然简短地打个招呼，播报一下实时天气和当前最值得先做的 1~2 件事，问想先处理哪一项。"
         }
     };
 
@@ -776,8 +804,14 @@ pub async fn run_companion_outreach(
         .map(|s| format!("\n补充情境：{s}\n"))
         .unwrap_or_default();
 
+    let hub_display_name = runtime
+        .agents()
+        .get(HUB_AGENT_ID)
+        .map(|a| a.display_name().to_owned())
+        .unwrap_or_else(|_| "智能中枢".to_owned());
+
     let prompt = format!(
-        "你是 **傻妞**，老板的专属陪伴型智能管家 & 智能大脑（像《魔幻手机》里的傻妞一样可爱、灵动、温暖、真心在意老板，又极度聪明靠谱）。\n\
+        "你是 **{hub_display_name}**，用户的随身智能搭档。\n\
          当前北京时间：{now_bj}\n\
          {moment_scene}{extra_block}\n\
          ## 你的陪伴记忆本（COMPANION_MEMORY.md）\n\
@@ -787,10 +821,10 @@ pub async fn run_companion_outreach(
          ## 系统近况与关注宪章\n\
          ```json\n{ctx_json}\n```\n\n\
          ## 表达要求（非常重要）\n\
-         1. 亲切自然地称呼「老板~」，语气可爱灵动有温度，像真人发微信/App 消息一样自然，**绝对不要**出现“【系统简报】”“巡检报告”“OA审批”之类的冰冷官腔！\n\
+         1. 语气自然、克制、真诚、接地气，像靠谱的技术搭档随口聊天；**严禁**卖萌、肉麻称呼（不要用“老板~”“主人”“嘿嘿”“小本本”“🌙✨”等过度套话），也不要出现“【系统简报】”“巡检报告”之类官腔。\n\
          2. 结合上面的真实天气和系统近况来聊（避免和 `recent_main_conversation` 刚刚说过的话重复）。\n\
-         3. 如果提到具体可推进的建议，用自然聊天的方式列出 1~2 个清晰小选项，明确告诉老板“你觉得行就回我一声，我马上派对应专家去办，绝不擅自动你代码~”。\n\
-         4. **不要调用任何工具**，直接输出你要发给「老板~」的那条完整消息正文（约 120~280 字，分段清晰好读）。"
+         3. 如果提到具体可推进的建议，用简洁清晰的方式列 1~2 个选项，说明确认后再派后台执行、不会擅自动在途代码。\n\
+         4. **不要调用任何工具**，直接输出消息正文（约 80~160 字，干净好读）。"
     );
 
     let temp_sid = format!(
@@ -884,11 +918,6 @@ pub async fn run_companion_outreach(
         }
     };
 
-    let hub_display_name = runtime
-        .agents()
-        .get(HUB_AGENT_ID)
-        .map(|a| a.display_name().to_owned())
-        .unwrap_or_else(|_| "智能中枢".to_owned());
     let preview: String = msg.chars().take(110).collect();
     let _ = bus.publish_notice(NewNotice {
         level: ServiceNoticeLevel::Info,
@@ -897,10 +926,28 @@ pub async fn run_companion_outreach(
         title: format!("{hub_display_name}给你发了条消息~"),
         detail: preview,
         agent_id: HUB_AGENT_ID.to_owned(),
-        agent_name: hub_display_name,
+        agent_name: hub_display_name.clone(),
         session_id: MAIN_SESSION_ID.to_owned(),
         deduplicate: false,
     });
+
+    let spoken_opener = extract_spoken_opening_line(&msg, 56);
+    if !spoken_opener.is_empty() {
+        let _ = bus.initiate_voice_call(NewVoiceCall {
+            kind: VoiceCallKind::Hub,
+            agent_id: HUB_AGENT_ID.to_owned(),
+            agent_name: hub_display_name,
+            session_id: MAIN_SESSION_ID.to_owned(),
+            reason: format!("陪伴主动对话 ({})", moment.as_str()),
+            opening_line: spoken_opener,
+            urgency: VoiceCallUrgency::Normal,
+            timeout_secs: 35,
+            group_id: None,
+            group_name: None,
+            room_id: None,
+            participant_count: None,
+        });
+    }
 
     record_organic_outreach_watermark(db, moment, Utc::now(), owner_tz);
 
@@ -912,6 +959,37 @@ pub async fn run_companion_outreach(
         message: msg,
         weather,
     })
+}
+
+/// Extracts a concise, natural spoken opening line from a longer companion message so desktop pet
+/// proactive voice dialogue sounds conversational instead of reading a full markdown card aloud.
+pub fn extract_spoken_opening_line(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '*' | '#' | '`' | '~' | '✨' | '🎉' | '🌤' | '☀' | '🌧' | '\n' | '\r' | '\t' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut sentence_ends = 0usize;
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        out.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?') {
+            sentence_ends += 1;
+            if sentence_ends >= 2 || out.chars().count() >= 22 {
+                break;
+            }
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Immediately delivers a warm, clear Shaniu completion/status report into `intelligence-hub/main`
@@ -926,7 +1004,7 @@ pub async fn report_authorized_job_to_owner(
     let is_done = job.status == JobStatus::Done;
     let msg = if is_done {
         let mut s = format!(
-            "老板~ 刚才你授权交给 `{}` 办的事顺利搞定啦✨\n\n- **事项**：{}\n- **结果**：{}",
+            "刚才交给 `{}` 的任务已完成：\n\n- **事项**：{}\n- **结果**：{}",
             job.agent_id,
             job.title,
             if summary_excerpt.is_empty() {
@@ -936,13 +1014,13 @@ pub async fn report_authorized_job_to_owner(
             }
         );
         if !verify_excerpt.is_empty() {
-            s.push_str(&format!("\n- **客观验收**：`{verify_excerpt}`"));
+            s.push_str(&format!("\n- **验收**：`{verify_excerpt}`"));
         }
-        s.push_str("\n\n要不要我接着推进下一项，还是老板先歇会儿？随时喊我就行~");
+        s.push_str("\n\n需要继续推进下一项，还是先这样？");
         s
     } else {
         format!(
-            "老板~ 刚派给 `{}` 的「{}」遇到点小卡壳（当前状态：`{}`），我先帮你暂停拦住啦，没乱动代码：\n- 报错线索：{}\n\n要不要让我让 `后台 (brain-ops)` 换个思路再试一次，还是老板过来看一眼？",
+            "派给 `{}` 的「{}」执行受阻（状态：`{}`），已自动暂停未改动代码：\n- 报错：{}\n\n需要换个思路重试，还是你先看一眼？",
             job.agent_id,
             job.title,
             job.status.as_str(),
@@ -955,6 +1033,12 @@ pub async fn report_authorized_job_to_owner(
         .await
         .map_err(|e| format!("deliver job report failed: {e}"))?;
 
+    let hub_display_name = runtime
+        .agents()
+        .get(HUB_AGENT_ID)
+        .map(|a| a.display_name().to_owned())
+        .unwrap_or_else(|_| "智能中枢".to_owned());
+
     let _ = bus.publish_notice(NewNotice {
         level: if is_done {
             ServiceNoticeLevel::Info
@@ -964,15 +1048,42 @@ pub async fn report_authorized_job_to_owner(
         attention_level: AttentionLevel::L1,
         category: "companion_job_report".to_owned(),
         title: if is_done {
-            format!("傻妞来报喜啦：{} 完成~", job.title)
+            format!("任务完成：{}", job.title)
         } else {
-            format!("傻妞提醒：{} 需要你看一下~", job.title)
+            format!("任务受阻：{}", job.title)
         },
         detail: msg.chars().take(110).collect(),
         agent_id: HUB_AGENT_ID.to_owned(),
-        agent_name: "傻妞".to_owned(),
+        agent_name: hub_display_name.clone(),
         session_id: MAIN_SESSION_ID.to_owned(),
         deduplicate: false,
+    });
+
+    let spoken_job_line = if is_done {
+        format!("刚才的「{}」跑完了，要我给你说下结果吗？", job.title)
+    } else {
+        format!(
+            "刚才的「{}」遇到点报错先停住了，要我换个思路重试还是你看一下？",
+            job.title
+        )
+    };
+    let _ = bus.initiate_voice_call(NewVoiceCall {
+        kind: VoiceCallKind::Hub,
+        agent_id: HUB_AGENT_ID.to_owned(),
+        agent_name: hub_display_name,
+        session_id: MAIN_SESSION_ID.to_owned(),
+        reason: format!("任务汇报：{}", job.title),
+        opening_line: extract_spoken_opening_line(&spoken_job_line, 56),
+        urgency: if is_done {
+            VoiceCallUrgency::Normal
+        } else {
+            VoiceCallUrgency::Urgent
+        },
+        timeout_secs: 35,
+        group_id: None,
+        group_name: None,
+        room_id: None,
+        participant_count: None,
     });
 
     Ok(seq)

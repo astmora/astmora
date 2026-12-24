@@ -262,6 +262,9 @@ export type VoiceSessionOptions = {
   sessionId: string
   voice?: string
   language?: string
+  client?: string
+  callId?: string
+  openingLine?: string
   mode?: VoiceInteractionMode
   continuousVad?: boolean
   streamPcm?: boolean
@@ -325,6 +328,7 @@ export class HubVoiceSessionClient {
   private decodeChain: Promise<void> = Promise.resolve()
   private levelRaf = 0
   private pingTimer: number | null = null
+  private playbackEndTimer: number | null = null
 
   constructor(opts: VoiceSessionOptions) {
     this.opts = opts
@@ -377,6 +381,10 @@ export class HubVoiceSessionClient {
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer)
       this.pingTimer = null
+    }
+    if (this.playbackEndTimer !== null) {
+      window.clearTimeout(this.playbackEndTimer)
+      this.playbackEndTimer = null
     }
     this.stopPlayback()
     this.stopMicrophone()
@@ -509,6 +517,15 @@ export class HubVoiceSessionClient {
     params.set('tts_format', this.opts.streamPcm ? 'pcm' : 'wav')
     if (this.opts.continuousVad) {
       params.set('continuous', 'true')
+    }
+    if (this.opts.client) {
+      params.set('client', this.opts.client)
+    }
+    if (this.opts.callId) {
+      params.set('call_id', this.opts.callId)
+    }
+    if (this.opts.openingLine) {
+      params.set('opening_line', this.opts.openingLine)
     }
 
     const url = websocketUrl(`/api/voice/session?${params.toString()}`)
@@ -1024,6 +1041,10 @@ export class HubVoiceSessionClient {
         const startAt = Math.max(now + 0.015, this.nextPlayTime)
         this.nextPlayTime = startAt + audioBuffer.duration
         const wasIdle = this.activeSources.size === 0
+        if (this.playbackEndTimer !== null) {
+          window.clearTimeout(this.playbackEndTimer)
+          this.playbackEndTimer = null
+        }
         this.activeSources.add(src)
         if (wasIdle) {
           this.reportAssistantPlayback(true)
@@ -1034,8 +1055,18 @@ export class HubVoiceSessionClient {
         src.onended = () => {
           this.activeSources.delete(src)
           if (this.activeSources.size === 0 && !this.disposed) {
-            this.reportAssistantPlayback(false)
             this.assistantLevel = 0
+            // Hold acoustic echo-tail grace for 350ms after loudspeaker audio stops so room
+            // reverb of the last TTS syllable is never transcribed back as user speech.
+            if (this.playbackEndTimer !== null) {
+              window.clearTimeout(this.playbackEndTimer)
+            }
+            this.playbackEndTimer = window.setTimeout(() => {
+              this.playbackEndTimer = null
+              if (!this.disposed && this.activeSources.size === 0) {
+                this.reportAssistantPlayback(false)
+              }
+            }, 350)
             if (this.serverTtsDoneForTurn.has(meta.turnId) && this.state === 'speaking') {
               this.state = 'idle'
             }
@@ -1069,6 +1100,10 @@ export class HubVoiceSessionClient {
       } catch {
         // ignore
       }
+    }
+    if (this.playbackEndTimer !== null) {
+      window.clearTimeout(this.playbackEndTimer)
+      this.playbackEndTimer = null
     }
     this.activeSources.clear()
     this.reportAssistantPlayback(false)

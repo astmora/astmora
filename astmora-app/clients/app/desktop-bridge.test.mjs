@@ -3,16 +3,23 @@ import test from 'node:test'
 
 import {
   DesktopCommandDeniedError,
+  DesktopCommandUnsupportedError,
   describeDesktopError,
   desktopBridgeState,
   desktopWebviewLabel,
+  fetchDesktopPetState,
   fetchDesktopWebAccessState,
   fetchDesktopConnectionState,
   isDesktopCommandDenied,
+  isDesktopCommandUnsupported,
+  isDesktopLocalServerReady,
   isTauriBridgePresent,
   isTauriDesktop,
+  markDesktopLocalServerReady,
+  pollDesktopLocalServerReady,
   resetDesktopAuthCache,
   sanitizeErrorText,
+  shouldWaitForLocalDesktopServer,
 } from './src/server-base.ts'
 
 /** 构造一个最小的假 window（node 环境没有 DOM）。 */
@@ -113,11 +120,44 @@ test('ACL 拒绝后缓存降级，后续调用直接短路', async () => {
 
 test('isDesktopCommandDenied 识别 ACL / 短路错误', () => {
   assert.equal(isDesktopCommandDenied(new DesktopCommandDeniedError()), true)
+  assert.equal(isDesktopCommandDenied(new DesktopCommandUnsupportedError()), false)
   assert.equal(
     isDesktopCommandDenied(new Error('Command get_desktop_web_access_state not allowed by ACL')),
     true,
   )
+  assert.equal(
+    isDesktopCommandDenied(
+      new Error('get_desktop_pet_state not allowed on window "main", webview "main", URL: http://127.0.0.1:3000/'),
+    ),
+    true,
+  )
   assert.equal(isDesktopCommandDenied(new Error('network down')), false)
+})
+
+test('主窗口调用旧版桌面端缺失的桌宠命令不会污染全局桌面桥状态', async () => {
+  resetDesktopAuthCache()
+  const calls = []
+  fakeWindow({
+    invoke: (cmd) => {
+      calls.push(cmd)
+      if (cmd === 'get_desktop_pet_state') {
+        return Promise.reject(new Error('Command get_desktop_pet_state not allowed by ACL'))
+      }
+      return Promise.resolve({ running: true, port: 3000 })
+    },
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+  })
+  await assert.rejects(() => fetchDesktopPetState(), (err) => {
+    assert.ok(err instanceof DesktopCommandUnsupportedError)
+    assert.equal(isDesktopCommandUnsupported(err), true)
+    assert.equal(isDesktopCommandDenied(err), false)
+    return true
+  })
+  assert.equal(desktopBridgeState(), 'authorized', '单个新命令缺失不得破坏主窗口其余桌面命令')
+  assert.equal(isTauriDesktop(), true)
+  const webAccess = await fetchDesktopWebAccessState()
+  assert.deepEqual(webAccess, { running: true, port: 3000 })
+  assert.deepEqual(calls, ['get_desktop_pet_state', 'get_desktop_web_access_state'])
 })
 
 test('sanitizeErrorText 抹掉命令名、绝对路径与 panic 文本', () => {
@@ -146,4 +186,95 @@ test('describeDesktopError 输出中文且不外露内部原文', () => {
   )
   assert.match(unknown, /^读取 Web 访问状态失败：/)
   assert.equal(unknown.includes('/home/'), false)
+})
+
+test('本地桌面服务未就绪时启用启动等待门控，就绪或直连远程主机时立即放行', async () => {
+  resetDesktopAuthCache()
+  const storage = new Map()
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+    clear: () => storage.clear(),
+  }
+
+  let serverReady = false
+  fakeWindow({
+    invoke: (cmd) => {
+      if (cmd === 'get_desktop_connection_state') {
+        return Promise.resolve({
+          mode: 'local',
+          active_base_url: 'http://127.0.0.1:8000',
+          local_url: 'http://127.0.0.1:8000',
+          server_url: 'http://127.0.0.1:8100',
+          workspace: null,
+          read_only: false,
+          device_id: 'desktop-1',
+          device_name: 'Desktop',
+          node_running: false,
+          local_server_ready: serverReady,
+          local_acp_agents: [],
+        })
+      }
+      return Promise.resolve({})
+    },
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+  })
+
+  await fetchDesktopConnectionState()
+  assert.equal(isDesktopLocalServerReady(), false)
+  assert.equal(shouldWaitForLocalDesktopServer(), true)
+  assert.equal(await pollDesktopLocalServerReady(), false)
+
+  // Local server flips ready -> IPC poll unblocks immediately
+  serverReady = true
+  assert.equal(await pollDesktopLocalServerReady(), true)
+  assert.equal(isDesktopLocalServerReady(), true)
+  assert.equal(shouldWaitForLocalDesktopServer(), false)
+
+  // Direct remote LAN server mode must NOT wait for local daemon even when local_server_ready is false
+  resetDesktopAuthCache()
+  fakeWindow({
+    invoke: () =>
+      Promise.resolve({
+        mode: 'server',
+        active_base_url: 'http://192.168.1.10:8000',
+        local_url: 'http://127.0.0.1:8000',
+        server_url: 'http://192.168.1.10:8000',
+        workspace: null,
+        read_only: false,
+        device_id: 'desktop-1',
+        device_name: 'Desktop',
+        node_running: true,
+        local_server_ready: false,
+        local_acp_agents: [],
+      }),
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+  })
+  await fetchDesktopConnectionState()
+  assert.equal(shouldWaitForLocalDesktopServer(), false)
+
+  // Event-based wakeup marks local server ready synchronously
+  resetDesktopAuthCache()
+  fakeWindow({
+    invoke: () =>
+      Promise.resolve({
+        mode: 'local',
+        active_base_url: 'http://127.0.0.1:8000',
+        local_url: 'http://127.0.0.1:8000',
+        server_url: 'http://127.0.0.1:8100',
+        workspace: null,
+        read_only: false,
+        device_id: 'desktop-1',
+        device_name: 'Desktop',
+        node_running: false,
+        local_server_ready: false,
+        local_acp_agents: [],
+      }),
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+  })
+  await fetchDesktopConnectionState()
+  assert.equal(shouldWaitForLocalDesktopServer(), true)
+  markDesktopLocalServerReady()
+  assert.equal(shouldWaitForLocalDesktopServer(), false)
 })

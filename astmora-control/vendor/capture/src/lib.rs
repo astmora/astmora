@@ -11,8 +11,9 @@ pub mod remote_input;
 
 pub use clipboard::ClipboardWatcher;
 pub use display::{
-    capture_displays, recover_stale_display_watchdogs, restore_display_resolution,
-    run_display_watchdog, runtime_dir, set_display_resolution, set_display_resolution_and_scale,
+    capture_displays, cleanup_orphan_drm_virtual_displays, is_virtual_head,
+    recover_stale_display_watchdogs, restore_display_resolution, run_display_watchdog,
+    runtime_dir, set_display_resolution, set_display_resolution_and_scale,
     setup_virtual_display_session, CaptureDisplay, OriginalOutputMode, VirtualDisplaySession,
     VirtualTopologyGuard,
 };
@@ -61,8 +62,30 @@ pub struct WlrScreencopy {
 struct OutputEntry {
     proxy: WlOutput,
     name: Option<String>,
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
+    refresh_mhz: i32,
+}
+
+fn pick_default_output_index(outputs: &[(i32, i32, i32, i32, i32)]) -> usize {
+    // Each tuple is (x, y, width, height, refresh_mhz).
+    // Prefer origin (0, 0), largest pixel area, highest refresh rate, and earliest output on ties
+    // (`Reverse(i)` avoids Rust's `max_by_key` picking the last tied secondary display).
+    outputs
+        .iter()
+        .enumerate()
+        .max_by_key(|&(i, &(x, y, w, h, refresh))| {
+            (
+                x == 0 && y == 0,
+                i64::from(w) * i64::from(h),
+                refresh,
+                std::cmp::Reverse(i),
+            )
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 struct CapState {
@@ -131,8 +154,11 @@ impl Dispatch<WlRegistry, ()> for CapState {
                     state.outputs.push(OutputEntry {
                         proxy,
                         name: None,
+                        x: 0,
+                        y: 0,
                         width: 0,
                         height: 0,
+                        refresh_mhz: 0,
                     });
                 }
                 _ => {}
@@ -170,6 +196,10 @@ impl Dispatch<WlOutput, ()> for CapState {
             return;
         };
         match event {
+            wayland_client::protocol::wl_output::Event::Geometry { x, y, .. } => {
+                entry.x = x;
+                entry.y = y;
+            }
             wayland_client::protocol::wl_output::Event::Name { name } => {
                 entry.name = Some(name);
             }
@@ -177,7 +207,7 @@ impl Dispatch<WlOutput, ()> for CapState {
                 flags,
                 width,
                 height,
-                ..
+                refresh,
             } => {
                 let is_current = match flags {
                     wayland_client::WEnum::Value(m) => {
@@ -188,6 +218,7 @@ impl Dispatch<WlOutput, ()> for CapState {
                 if is_current || entry.width == 0 {
                     entry.width = width;
                     entry.height = height;
+                    entry.refresh_mhz = refresh;
                 }
             }
             _ => {}
@@ -335,13 +366,12 @@ impl WlrScreencopy {
                     anyhow!("未找到 Wayland 显示输出 {target:?}（可用: {available:?}）")
                 })?
         } else {
-            state
+            let specs: Vec<(i32, i32, i32, i32, i32)> = state
                 .outputs
                 .iter()
-                .enumerate()
-                .max_by_key(|(_, o)| i64::from(o.width) * i64::from(o.height))
-                .map(|(i, _)| i)
-                .unwrap_or(0)
+                .map(|o| (o.x, o.y, o.width, o.height, o.refresh_mhz))
+                .collect();
+            pick_default_output_index(&specs)
         };
         let chosen_name = state.outputs[selected_idx]
             .name
@@ -642,5 +672,38 @@ impl FrameSource for LinuxCapture {
             Self::DrmKms(c) => c.fps(),
             Self::PortalPipeWire(c) => c.fps(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_default_output_index;
+
+    #[test]
+    fn pick_default_output_prefers_origin_and_higher_refresh_on_dual_4k() {
+        // Dual 4K: index 0 is DP-1 (0,0) 144Hz, index 1 is HDMI-A-1 (2560,0) 60Hz.
+        assert_eq!(
+            pick_default_output_index(&[
+                (0, 0, 3840, 2160, 144_000),
+                (2560, 0, 3840, 2160, 60_000),
+            ]),
+            0
+        );
+        // Reversed registration order: HDMI-A-1 registered first, DP-1 (0,0) second.
+        assert_eq!(
+            pick_default_output_index(&[
+                (2560, 0, 3840, 2160, 60_000),
+                (0, 0, 3840, 2160, 144_000),
+            ]),
+            1
+        );
+        // Complete tie breaks to earliest output (index 0), not last.
+        assert_eq!(
+            pick_default_output_index(&[
+                (0, 0, 1920, 1080, 60_000),
+                (0, 0, 1920, 1080, 60_000),
+            ]),
+            0
+        );
     }
 }

@@ -472,6 +472,129 @@ pub fn readable_scopes_for_context(ctx: &astmora_core::runtime::MemoryScopeConte
     scopes
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryCapabilities {
+    #[serde(default)]
+    pub supports_vector: bool,
+    #[serde(default)]
+    pub supports_graph: bool,
+    #[serde(default)]
+    pub supports_temporal: bool,
+    #[serde(default)]
+    pub supports_deep_recall: bool,
+    #[serde(default)]
+    pub supports_kb_loop: bool,
+    #[serde(default)]
+    pub supports_manage: bool,
+    #[serde(default)]
+    pub supports_export: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecalledMemoryItem {
+    pub id: String,
+    pub kind: String,
+    pub scope: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub l0_summary: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(default)]
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryRecallRequest {
+    pub scope: astmora_core::runtime::MemoryScopeContext,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_scope: Option<String>,
+    #[serde(default)]
+    pub include_historical: bool,
+    #[serde(default = "default_recall_limit")]
+    pub limit: usize,
+}
+
+fn default_recall_limit() -> usize {
+    8
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryWriteRequest {
+    pub scope: astmora_core::runtime::MemoryScopeContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<String>,
+    #[serde(default = "default_memory_kind")]
+    pub kind: String,
+    pub content: String,
+    #[serde(default = "default_memory_origin")]
+    pub origin: String,
+    #[serde(default = "default_memory_tier")]
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+fn default_memory_kind() -> String {
+    "semantic".to_owned()
+}
+
+fn default_memory_origin() -> String {
+    "user_explicit".to_owned()
+}
+
+fn default_memory_tier() -> String {
+    "hot".to_owned()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryWriteResult {
+    /// Reconciliation verdict: `ADD` | `MERGE` | `SUPERSEDE` | `NOOP`.
+    pub action: String,
+    pub item_id: String,
+    pub scope: String,
+    pub kind: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeToolObservation {
+    pub tool_name: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeIngestPayload {
+    pub agent_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub owned_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub user_text: String,
+    pub assistant_text: String,
+    #[serde(default)]
+    pub tool_observations: Vec<EpisodeToolObservation>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpisodeRecord {
     pub id: String,
@@ -482,7 +605,7 @@ pub struct EpisodeRecord {
     pub device_id: String,
     pub user_text: String,
     pub assistant_text: String,
-    pub tool_observations: Vec<astmora_core::runtime::EpisodeToolObservation>,
+    pub tool_observations: Vec<EpisodeToolObservation>,
     pub status: String,
     pub created_at: String,
 }

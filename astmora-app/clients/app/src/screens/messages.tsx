@@ -60,24 +60,17 @@ import {
   Wrench,
   X,
   Zap,
-  Puzzle,
 } from 'lucide-react'
 import {
   CreateGroupDialog,
   GroupChatPane,
   JoinGroupDialog,
 } from '@/components/group-chat-pane'
+import { MeshRemoteAgentPane } from '@/components/mesh-remote-agent-pane'
 import { GROUP_MENTIONS_EVENT, getMentionedGroupIds } from '@/components/group-notifier'
-import {
-  getTriadOverview,
-  isTriadSessionId,
-  triadSessionLabel,
-  TriadWindowHeaderBar,
-} from '@/components/triad-panel'
 import { RightWorkbench, type ProcessBadge, type RightWorkbenchTab } from '@/components/right-workbench'
 import { fetchPlugins } from '@/components/plugins/api'
 import {
-  collectPluginComposerActions,
   dispatchPluginToast,
   isWorkbenchPluginTabId,
   matchPluginSlashCommands,
@@ -86,7 +79,7 @@ import {
   PLUGIN_OPEN_PANEL_EVENT,
   type ResolvedPluginSlashCommand,
 } from '@/lib/plugin-contributions'
-import { executePluginAction, executePluginCommandById } from '@/lib/plugin-runtime-host'
+import { executePluginAction } from '@/lib/plugin-runtime-host'
 import type { ChangesSection } from '@/components/workbench-changes-pane'
 import { type WorkbenchFileMutation } from '@/components/workbench-files-pane'
 import {
@@ -101,7 +94,11 @@ import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
 import { groupModelsByPrefix } from '@/lib/model-groups'
 import { randomUuid } from '@/lib/random-id'
-import { OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT } from '@/lib/virtual-screen-store'
+import {
+  OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT,
+  setVirtualScreenTarget,
+  startVirtualScreen,
+} from '@/lib/virtual-screen-store'
 import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import {
   createContext,
@@ -189,6 +186,7 @@ import {
   listCredentialRequests,
   listDeviceAcpAgents,
   listGroups,
+  listMeshAgents,
   effectiveGroupKind,
   type GroupKind,
   type GroupView,
@@ -200,10 +198,12 @@ import {
   loadJournal,
   loadModelCatalog,
   makeGroupAgentParam,
+  makeMeshAgentParam,
   markGroupRead,
   markServiceNoticesRead,
   openWindow,
   parseGroupChatId,
+  parseMeshAgentParam,
   probeAcpAgent,
   retireAgent,
   SERVICE_NOTICES_ID,
@@ -583,7 +583,9 @@ export function Messages() {
   const isServiceNotices = agentId === SERVICE_NOTICES_ID
   const groupChatId = parseGroupChatId(agentId)
   const isGroupChat = Boolean(groupChatId)
-  const chatAgentId = isServiceNotices || isGroupChat ? '' : agentId
+  const meshRemoteTarget = parseMeshAgentParam(agentId)
+  const isMeshRemoteChat = Boolean(meshRemoteTarget)
+  const chatAgentId = isServiceNotices || isGroupChat || isMeshRemoteChat ? '' : agentId
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [query, setQuery] = useState('')
@@ -681,7 +683,6 @@ export function Messages() {
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
       void queryClient.invalidateQueries({ queryKey: ['agent-document', vars.agentId] })
       void queryClient.invalidateQueries({ queryKey: ['agent-definition', vars.agentId] })
-      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
     },
     onError: (err) => setRosterActionError(err instanceof Error ? err.message : '保存昵称失败'),
   })
@@ -971,6 +972,51 @@ export function Messages() {
   }, [openWorkbenchTab])
 
   useEffect(() => {
+    if (!isTauriDesktop() || typeof window === 'undefined') return
+    const listen = (
+      window as Window & {
+        __TAURI__?: {
+          event?: {
+            listen?: <T>(
+              event: string,
+              cb: (ev: { payload: T }) => void,
+            ) => Promise<() => void>
+          }
+        }
+      }
+    ).__TAURI__?.event?.listen
+    if (typeof listen !== 'function') return
+    let cancelled = false
+    let unlisten: (() => void) | null = null
+    void listen<{ device_id?: string; display?: string }>(
+      'desktop://open-virtual-screen',
+      (ev) => {
+        const devId = typeof ev?.payload?.device_id === 'string' ? ev.payload.device_id.trim() : ''
+        const disp = typeof ev?.payload?.display === 'string' ? ev.payload.display.trim() : ''
+        if (devId) {
+          setVirtualScreenTarget({
+            assetId: devId,
+            ...(disp ? { display: disp } : {}),
+          })
+        } else if (disp) {
+          setVirtualScreenTarget({ display: disp })
+        }
+        startVirtualScreen()
+        openWorkbenchTab('screen')
+      },
+    )
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [openWorkbenchTab])
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === '`') {
         event.preventDefault()
@@ -1192,6 +1238,13 @@ export function Messages() {
     refetchInterval: 30_000,
     retry: false,
   })
+  const meshAgentsQuery = useQuery({
+    queryKey: ['mesh-agents'],
+    queryFn: () => listMeshAgents(false),
+    staleTime: 20_000,
+    refetchInterval: 45_000,
+    retry: false,
+  })
   const modelCatalog = useQuery({
     queryKey: ['model-catalog'],
     queryFn: () => loadModelCatalog(),
@@ -1270,10 +1323,10 @@ export function Messages() {
 
   const selected = agents.data?.find((item) => item.id === chatAgentId) ?? null
   const openWindows = (selected?.windows ?? []).filter(
-    (item) => !item.closedAt && !isTriadSessionId(item.id),
+    (item) => !item.closedAt && !isLegacyTriadSessionId(item.id),
   )
   const archivedWindows = (selected?.windows ?? []).filter(
-    (item) => Boolean(item.closedAt) && !isTriadSessionId(item.id),
+    (item) => Boolean(item.closedAt) && !isLegacyTriadSessionId(item.id),
   )
   const mainWindow =
     openWindows.find((item) => item.id === 'main' || item.id === `user:${chatAgentId}`) ??
@@ -1302,17 +1355,6 @@ export function Messages() {
   })
   const isMainSession =
     !sessionId || sessionId === 'main' || sessionId === `user:${chatAgentId}`
-  const isTriadSession = isTriadSessionId(sessionId)
-  const triadOverview = useQuery({
-    queryKey: ['triad', chatAgentId],
-    queryFn: () => getTriadOverview(chatAgentId),
-    enabled: Boolean(chatAgentId),
-    staleTime: 3_000,
-    refetchInterval: (query) => {
-      if (isTriadSession || query.state.data?.baton?.active) return 3_500
-      return 15_000
-    },
-  })
   const chatBoard = useQuery({
     queryKey: ['board', chatAgentId],
     queryFn: () => getBoardSnapshot({ agent: chatAgentId }),
@@ -1983,18 +2025,10 @@ export function Messages() {
         onGroup: (ev) => {
           if (ev.event === 'agent_typing') {
             window.dispatchEvent(new CustomEvent('astmora:group-typing', { detail: ev }))
-            if (ev.groupId?.startsWith('smgrp_')) {
-              void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
-              void queryClient.invalidateQueries({ queryKey: ['triad'] })
-            }
             return
           }
           void queryClient.invalidateQueries({ queryKey: ['groups'] })
           if (ev.groupId) {
-            if (ev.groupId.startsWith('smgrp_')) {
-              void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
-              void queryClient.invalidateQueries({ queryKey: ['triad'] })
-            }
             if (ev.event === 'join_request' || ev.event === 'updated') {
               void queryClient.invalidateQueries({ queryKey: ['group-join-requests', ev.groupId] })
               void queryClient.invalidateQueries({ queryKey: ['group-members', ev.groupId] })
@@ -2710,6 +2744,34 @@ export function Messages() {
           setError(caught instanceof Error ? caught.message : '关闭会话失败')
         })
         .finally(() => setClosing(''))
+    },
+    [agentId, openAgent, queryClient, refreshAgent, sessionId],
+  )
+
+  const closeIdleChildWindows = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return
+      void (async () => {
+        let latest = null
+        let closedActive = false
+        for (const id of ids) {
+          try {
+            latest = await closeWindow(agentId, id)
+            if (id === sessionId) closedActive = true
+          } catch {
+            // ignore individual already-closed windows
+          }
+        }
+        if (latest) {
+          refreshAgent(latest)
+        }
+        void queryClient.invalidateQueries({ queryKey: ['worktrees'] })
+        if (closedActive) openAgent(agentId)
+      })().finally(() => {
+        setClosing('')
+        setDesktopTabsMenu(null)
+        setDesktopTabsQuery('')
+      })
     },
     [agentId, openAgent, queryClient, refreshAgent, sessionId],
   )
@@ -4035,7 +4097,95 @@ export function Messages() {
               )
             }
 
-            return <>{entries.map((entry) => entry.render())}</>
+            return (
+              <>
+                {entries.map((entry) => entry.render())}
+                {rosterFilter !== 'groups' &&
+                  rosterFilter !== 'system' &&
+                  (meshAgentsQuery.data?.peers ?? []).some((p) => p.agents.length > 0) && (
+                    <div className="mt-2 border-t border-border/60 pt-2">
+                      <div className="flex items-center justify-between px-2.5 pb-1">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground">
+                          <Laptop size={11} />
+                          <span>同账号其他设备</span>
+                        </span>
+                        <button
+                          type="button"
+                          title="刷新同账号设备智能体"
+                          onClick={() => void meshAgentsQuery.refetch()}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        >
+                          <RefreshCw
+                            size={11}
+                            className={meshAgentsQuery.isFetching ? 'animate-spin' : ''}
+                          />
+                        </button>
+                      </div>
+                      {(meshAgentsQuery.data?.peers ?? []).map((peer) => {
+                        const peerAgents = peer.agents.filter((ra) => {
+                          if (rosterFilter === 'active' && !ra.busy) return false
+                          if (!qLower) return true
+                          return (
+                            ra.name.toLowerCase().includes(qLower) ||
+                            (ra.nickname || '').toLowerCase().includes(qLower) ||
+                            ra.id.toLowerCase().includes(qLower) ||
+                            peer.device_name.toLowerCase().includes(qLower)
+                          )
+                        })
+                        if (peerAgents.length === 0) return null
+                        return (
+                          <div key={peer.node_id} className="mb-1">
+                            <div className="flex items-center gap-1.5 px-2.5 py-0.5 text-[10px] text-muted-foreground/80">
+                              <span
+                                className={`size-1.5 rounded-full ${
+                                  peer.node_online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                                }`}
+                              />
+                              <span className="truncate">{peer.device_name}</span>
+                            </div>
+                            {peerAgents.map((ra) => {
+                              const param = makeMeshAgentParam(peer.node_id, ra.id)
+                              const active = agentId === param
+                              const label = ra.nickname?.trim() || ra.name || ra.id
+                              return (
+                                <button
+                                  key={param}
+                                  type="button"
+                                  onClick={() => openAgent(param, '')}
+                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                    active
+                                      ? 'bg-accent text-foreground'
+                                      : 'text-foreground/85 hover:bg-accent/60'
+                                  }`}
+                                >
+                                  <span className="relative shrink-0">
+                                    <Face
+                                      name={label}
+                                      seed={`${peer.node_id}:${ra.id}`}
+                                      className="size-7 text-[11px]"
+                                    />
+                                    {ra.busy && (
+                                      <span className="absolute -end-0.5 -bottom-0.5 size-2 rounded-full border border-background bg-status-running" />
+                                    )}
+                                  </span>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate text-[13px] font-medium">
+                                      {label}
+                                    </span>
+                                    <span className="block truncate text-[11px] text-muted-foreground">
+                                      {ra.description || peer.device_name}
+                                    </span>
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+              </>
+            )
           })()}
           {agents.isLoading && <p className="px-2.5 py-2 text-sm text-muted-foreground">正在读取…</p>}
           {agents.isError && (
@@ -4084,6 +4234,20 @@ export function Messages() {
             void groupsQuery.refetch()
             openAgent('')
           }}
+        />
+      ) : isMeshRemoteChat && meshRemoteTarget ? (
+        <MeshRemoteAgentPane
+          nodeId={meshRemoteTarget.nodeId}
+          agentId={meshRemoteTarget.agentId}
+          peer={(meshAgentsQuery.data?.peers ?? []).find(
+            (p) => p.node_id === meshRemoteTarget.nodeId,
+          )}
+          agentCard={(meshAgentsQuery.data?.peers ?? [])
+            .find((p) => p.node_id === meshRemoteTarget.nodeId)
+            ?.agents.find((a) => a.id === meshRemoteTarget.agentId)}
+          rosterOpen={rosterOpen}
+          onOpenRoster={() => writeRosterOpen(true, setRosterOpen)}
+          onBackMobile={() => openAgent('')}
         />
       ) : chatAgentId ? (
         <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
@@ -4197,7 +4361,7 @@ export function Messages() {
               )
             })()}
             {(() => {
-              const regularWindows = openWindows.filter((item) => !isTriadSessionId(item.id))
+              const regularWindows = openWindows.filter((item) => !isLegacyTriadSessionId(item.id))
               const { tabs, archivedList, activeArchivedWindow } = buildFlatWindowTabs(
                 regularWindows,
                 archivedWindows,
@@ -4708,6 +4872,16 @@ export function Messages() {
                           ? mainSessionLabel
                           : formatCompactSessionLabel(parentWin.title || parentWin.id, false).text
                         const parentClosable = !parentIsMain && !isHubMindWindow(parentWin)
+                        const idleClosableChildIds = activeChildrenTab.children
+                          .map((entry) => entry.item)
+                          .filter(
+                            (child) =>
+                              child.status !== 'running' &&
+                              !isHubMindWindow(child) &&
+                              child.id !== `user:${agentId}`,
+                          )
+                          .map((child) => child.id)
+                        const bulkCloseKey = `__idle_children__:${parentWin.id}`
                         return (
                           <div className="mb-1 flex items-center justify-between gap-2 px-2 py-1 text-[11px] font-medium text-muted-foreground">
                             <span className="min-w-0 truncate">
@@ -4718,6 +4892,25 @@ export function Messages() {
                                 <span className="text-status-running">
                                   {activeChildrenTab.runningChildCount} 运行中
                                 </span>
+                              )}
+                              {idleClosableChildIds.length >= 2 && closing !== bulkCloseKey && (
+                                <button
+                                  type="button"
+                                  aria-label={`清理 ${parentTitle} 的空闲子窗口`}
+                                  onClick={() => setClosing(bulkCloseKey)}
+                                  className="rounded px-1 py-0.5 text-[10.5px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                                >
+                                  清理空闲 ({idleClosableChildIds.length})
+                                </button>
+                              )}
+                              {idleClosableChildIds.length >= 2 && closing === bulkCloseKey && (
+                                <button
+                                  type="button"
+                                  onClick={() => closeIdleChildWindows(idleClosableChildIds)}
+                                  className="rounded px-1 py-0.5 text-[10.5px] font-medium text-destructive hover:bg-destructive/10"
+                                >
+                                  确认清理
+                                </button>
                               )}
                               {parentClosable && closing !== parentWin.id && (
                                 <button
@@ -5150,19 +5343,6 @@ export function Messages() {
           <ChatFileLinkContext.Provider value={fileLinkHandler}>
           <div className={activeFileTab ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {isTriadSession && chatAgentId && (
-            <TriadWindowHeaderBar
-              agentId={chatAgentId}
-              sessionId={sessionId}
-              overview={triadOverview.data}
-              onSelectSession={(sid) => openAgent(chatAgentId, sid)}
-              onBackToMain={() => openAgent(chatAgentId, '')}
-              onRefresh={() => {
-                void queryClient.invalidateQueries({ queryKey: ['triad', chatAgentId] })
-                void queryClient.invalidateQueries({ queryKey: ['journal', chatAgentId, sessionId] })
-              }}
-            />
-          )}
           <div
             ref={scrollerRef}
             onScroll={onThreadScroll}
@@ -7481,10 +7661,6 @@ const Composer = forwardRef<
     retry: false,
   })
   const installedPlugins = pluginsQuery.data?.plugins ?? []
-  const pluginComposerActions = useMemo(
-    () => collectPluginComposerActions(installedPlugins),
-    [installedPlugins],
-  )
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<PendingAttachment[]>([])
   const [uploading, setUploading] = useState(false)
@@ -8343,70 +8519,31 @@ const Composer = forwardRef<
           >
             {shooting ? <Loader2 size={15} strokeWidth={1.5} className="animate-spin" /> : <Scan size={15} strokeWidth={1.5} />}
           </button>
-          {pluginComposerActions.map((ca) => (
-            <button
-              key={`composer-plugin:${ca.key}`}
-              type="button"
-              disabled={!ready || uploading}
-              title={ca.title}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-              onClick={() => {
-                const run = ca.action
-                  ? executePluginAction(ca.pluginId, ca.action, {
-                      navigate: (opts) => navigate(opts as never),
-                      plugins: installedPlugins,
-                      onSendPrompt: (text) => {
-                        if (busy) onEnqueue(text)
-                        else onSend(text)
-                      },
-                      onInsertPrompt: (text) => {
-                        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
-                        requestAnimationFrame(() => draftRef.current?.focus())
-                      },
-                    })
-                  : ca.command
-                    ? executePluginCommandById(ca.pluginId, ca.command, {
-                        navigate: (opts) => navigate(opts as never),
-                        plugins: installedPlugins,
-                        onSendPrompt: (text) => {
-                          if (busy) onEnqueue(text)
-                          else onSend(text)
-                        },
-                        onInsertPrompt: (text) => {
-                          setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text))
-                          requestAnimationFrame(() => draftRef.current?.focus())
-                        },
-                      })
-                    : Promise.resolve()
-                void run.catch((err: unknown) => {
-                  dispatchPluginToast(
-                    err instanceof Error ? err.message : '执行插件操作失败',
-                    'error',
-                  )
-                })
-              }}
-            >
-              <Puzzle size={13} strokeWidth={1.6} className="shrink-0 text-brand dark:text-brand-bright" />
-              <span className="hidden sm:inline">{ca.label}</span>
-            </button>
-          ))}
           <button
             type="button"
             aria-label="选择模型与引擎"
             title={(() => {
-              if (!(acpAgent && !acpDisabled)) return '选择模型与引擎'
-              const effectiveBrain = isRemoteAcpDevice(acpDevice) ? acpDevice : ''
-              const effectiveHands = agentDevice || ''
-              const computeName = effectiveBrain
-                ? clients.find((c) => c.id === effectiveBrain)?.name || effectiveBrain
-                : '本机'
-              const handsName = effectiveHands
-                ? clients.find((c) => c.id === effectiveHands)?.name || effectiveHands
-                : '本机'
-              if (effectiveBrain !== effectiveHands) {
-                return `ACP 跨机算力共享：${computeName} 推理 → ${handsName} 执行`
+              if (acpAgent && !acpDisabled) {
+                const effectiveBrain = isRemoteAcpDevice(acpDevice) ? acpDevice : ''
+                const effectiveHands = agentDevice || ''
+                const computeName = effectiveBrain
+                  ? clients.find((c) => c.id === effectiveBrain)?.name || effectiveBrain
+                  : '本机'
+                const handsName = effectiveHands
+                  ? clients.find((c) => c.id === effectiveHands)?.name || effectiveHands
+                  : '本机'
+                if (effectiveBrain !== effectiveHands) {
+                  return `ACP 跨机算力共享：${computeName} 推理 → ${handsName} 执行`
+                }
+                return effectiveBrain ? `ACP 算力共享 · ${computeName}` : '选择模型与引擎'
               }
-              return effectiveBrain ? `ACP 算力共享 · ${computeName}` : '选择模型与引擎'
+              const activeMeta = apiModels?.find((m) => m.id === model)
+              if (activeMeta?.providerId.startsWith('share.') || model.startsWith('share~')) {
+                const owner = apiProviders.find((g) => g.models.includes(model))
+                const upstream = activeMeta?.upstreamModel || model.split('~')[3] || model
+                return owner ? `算力共享 API · ${owner.name} / ${upstream}` : `算力共享 API · ${upstream}`
+              }
+              return model ? `模型与引擎 · ${model}` : '选择模型与引擎'
             })()}
             disabled={!ready || busy}
             onClick={openEnginePicker}
@@ -8416,7 +8553,8 @@ const Composer = forwardRef<
                 : 'border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
             }`}
           >
-            {acpAgent && !acpDisabled && (isRemoteAcpDevice(acpDevice) || Boolean(agentDevice)) ? (
+            {(acpAgent && !acpDisabled && (isRemoteAcpDevice(acpDevice) || Boolean(agentDevice))) ||
+            (!(acpAgent && !acpDisabled) && model.startsWith('share~')) ? (
               <Globe size={12.5} strokeWidth={1.6} className="shrink-0" />
             ) : (
               <Zap size={13} strokeWidth={1.5} className="shrink-0" />
@@ -8439,7 +8577,27 @@ const Composer = forwardRef<
                     if (!effectiveBrain) return summary
                     return `${summary} · ${computeName}`
                   })()
-                : model || '默认模型'}
+                : (() => {
+                    if (!model) return '默认模型'
+                    const activeMeta = apiModels?.find((m) => m.id === model)
+                    if (activeMeta?.providerId.startsWith('share.') || model.startsWith('share~')) {
+                      const owner = apiProviders.find((g) => g.models.includes(model))
+                      const peerShort = owner?.name.split(' · ')[0] || ''
+                      const upstream =
+                        activeMeta?.upstreamModel ||
+                        (() => {
+                          const part = model.split('~')[3]
+                          if (!part) return model
+                          try {
+                            return decodeURIComponent(part)
+                          } catch {
+                            return part
+                          }
+                        })()
+                      return peerShort ? `${upstream} · ${peerShort}` : upstream
+                    }
+                    return model
+                  })()}
             </span>
             <ChevronDown size={12} strokeWidth={1.6} className="shrink-0 opacity-70" />
           </button>
@@ -8693,11 +8851,15 @@ const Composer = forwardRef<
               ? scopedApiPrefixGroups
                   .map((g) => ({
                     ...g,
-                    entries: g.entries.filter(
-                      (e) =>
+                    entries: g.entries.filter((e) => {
+                      const ownerName = apiProviders.find((p) => p.models.includes(e.id))?.name ?? ''
+                      return (
                         e.id.toLowerCase().includes(needle) ||
-                        g.label.toLowerCase().includes(needle),
-                    ),
+                        e.fullLabel.toLowerCase().includes(needle) ||
+                        ownerName.toLowerCase().includes(needle) ||
+                        g.label.toLowerCase().includes(needle)
+                      )
+                    }),
                   }))
                   .filter((g) => g.entries.length > 0)
               : scopedApiPrefixGroups
@@ -8995,22 +9157,36 @@ const Composer = forwardRef<
                             })}
                           </div>
                         ) : (
-                          <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border-accent px-3 py-2.5 text-xs text-muted-foreground">
-                            <span>
-                              暂无其他在线接入设备的可用 ACP；在另一台电脑切换「接入模式」连入本主机后即可远程调用。
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-accent px-3 py-2.5 text-xs text-muted-foreground">
+                            <span className="min-w-0 flex-1">
+                              暂无其他在线设备的可用 ACP；可在「模型与引擎 → 算力分享」接入他人算力密钥，或在「设备管理」组网连入其他电脑。
                             </span>
-                            {onOpenDevices ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEngineModalOpen(false)
-                                  onOpenDevices()
-                                }}
-                                className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-muted"
-                              >
-                                去设备管理
-                              </button>
-                            ) : null}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {onOpenSettings ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEngineModalOpen(false)
+                                    onOpenSettings()
+                                  }}
+                                  className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-muted"
+                                >
+                                  去算力分享
+                                </button>
+                              ) : null}
+                              {onOpenDevices ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEngineModalOpen(false)
+                                    onOpenDevices()
+                                  }}
+                                  className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:bg-muted"
+                                >
+                                  去设备管理
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -9254,33 +9430,48 @@ const Composer = forwardRef<
                                 resetPrefixFilter()
                                 setSelectedApiProvider('all')
                               }}
-                              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
+                              className={`inline-flex h-7 max-w-full shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
                                 selectedApiProvider === 'all' || !activeApiGroup
                                   ? 'border-foreground/30 bg-muted font-medium text-foreground'
                                   : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
                               }`}
                             >
-                              全部
+                              <span>全部</span>
+                              <span className="font-mono text-[10px] opacity-65 tabular-nums">
+                                {models.length}
+                              </span>
                             </button>
                           ) : null}
                           {apiProviders.map((group) => {
                             const active = activeApiGroup?.id === group.id
+                            const isShared = group.id.startsWith('share.')
+                            const displayName =
+                              group.id === 'env-default' && group.name === 'env-default'
+                                ? '默认渠道'
+                                : group.name
                             return (
                               <button
                                 key={group.id}
                                 type="button"
+                                title={`${displayName} (${group.models.length} 个模型)`}
                                 disabled={busy}
                                 onClick={() => {
                                   resetPrefixFilter()
                                   setSelectedApiProvider(group.id)
                                 }}
-                                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
+                                className={`inline-flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors disabled:opacity-40 ${
                                   active
                                     ? 'border-foreground/30 bg-muted font-medium text-foreground'
                                     : 'border-border-accent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
                                 }`}
                               >
-                                {group.name}
+                                {isShared ? (
+                                  <Globe size={11.5} strokeWidth={1.6} className="shrink-0 opacity-75" />
+                                ) : null}
+                                <span className="min-w-0 truncate">{displayName}</span>
+                                <span className="shrink-0 font-mono text-[10px] opacity-65 tabular-nums">
+                                  {group.models.length}
+                                </span>
                               </button>
                             )
                           })}
@@ -9405,11 +9596,20 @@ const Composer = forwardRef<
                                           : `${Math.round(meta.contextTokens / 1000)}k`
                                         : ''
                                     const protoLabel = formatProtocolLabel(meta?.protocol)
+                                    const isSharedModel =
+                                      meta?.providerId.startsWith('share.') || item.startsWith('share~')
+                                    const sharedOwner = isSharedModel
+                                      ? apiProviders.find((p) => p.models.includes(item))
+                                      : undefined
+                                    const sharedBadge =
+                                      isSharedModel && !activeApiGroup
+                                        ? sharedOwner?.name.split(' · ')[0] || '共享'
+                                        : ''
                                     return (
                                       <button
                                         key={item}
                                         type="button"
-                                        title={item}
+                                        title={sharedOwner ? `${sharedOwner.name} / ${entry.displayLabel}` : item}
                                         disabled={busy}
                                         onClick={() => {
                                           onModel(item)
@@ -9423,10 +9623,16 @@ const Composer = forwardRef<
                                             : 'text-foreground hover:bg-muted/70'
                                         }`}
                                       >
-                                        <span className="min-w-0 flex-1 truncate">
-                                          {entry.displayLabel}
+                                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                          <span className="truncate">{entry.displayLabel}</span>
+                                          {sharedBadge ? (
+                                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                                              <Globe size={9.5} strokeWidth={1.6} className="opacity-75" />
+                                              <span className="max-w-28 truncate">{sharedBadge}</span>
+                                            </span>
+                                          ) : null}
                                           {defaultModel && item === defaultModel ? (
-                                            <span className="ms-1.5 text-[10.5px] font-normal text-muted-foreground">
+                                            <span className="shrink-0 text-[10.5px] font-normal text-muted-foreground">
                                               默认
                                             </span>
                                           ) : null}
@@ -9673,12 +9879,21 @@ function nextFrame() {
   return new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)))
 }
 
+function isLegacyTriadSessionId(id: string): boolean {
+  return (
+    id === 'review' ||
+    id === 'guardian' ||
+    id === 'builder' ||
+    id === 'coach' ||
+    id.startsWith('evolve-')
+  )
+}
+
 function windowLabel(
   agentId: string,
   item: { id: string; title: string },
   mainFallback = '主会话',
 ) {
-  if (isTriadSessionId(item.id)) return triadSessionLabel(item.id)
   return item.title || (item.id === 'main' || item.id === `user:${agentId}` ? mainFallback : '会话')
 }
 
@@ -9725,8 +9940,8 @@ function SwitcherSheet({
   const [archivedExpanded, setArchivedExpanded] = useState(false)
   const baseSessions: typeof windows =
     windows.length > 0
-      ? windows.filter((w) => !isTriadSessionId(w.id))
-      : sessionId && !isTriadSessionId(sessionId)
+      ? windows.filter((w) => !isLegacyTriadSessionId(w.id))
+      : sessionId && !isLegacyTriadSessionId(sessionId)
         ? [{ id: sessionId, title: '', status: '' }]
         : []
   const { tabs, archivedList } = buildFlatWindowTabs(
@@ -9784,7 +9999,7 @@ function SwitcherSheet({
             const closable =
               !tab.isMain &&
               !isHubMindWindow(item) &&
-              !isTriadSessionId(item.id) &&
+              !isLegacyTriadSessionId(item.id) &&
               item.id !== `user:${agentId}`
             const childrenExpanded = expandedParents[item.id] ?? tab.activeChild !== null
             const isGroup = !tab.isMain && !tab.isBackBrain && isGroupChatWindow(item, agentId)
@@ -9867,7 +10082,7 @@ function SwitcherSheet({
                           const childActive = child.id === sessionId
                           const childClosable =
                             !isHubMindWindow(child) &&
-                            !isTriadSessionId(child.id) &&
+                            !isLegacyTriadSessionId(child.id) &&
                             child.id !== `user:${agentId}`
                           return (
                             <div

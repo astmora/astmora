@@ -1,5 +1,6 @@
 use std::{
     net::SocketAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,8 +8,8 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use iroh_base::RelayUrl;
 use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig,
-    SpawnError,
+    Access, AccessControl, ClientRateLimit, ClientRequest, QuicConfig, RelayConfig, RelayUrls,
+    Server, ServerConfig, SpawnError,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
@@ -157,17 +158,43 @@ fn load_or_generate_qad_tls(
             let key_path = dir.join("qad-tls-key.der");
             let sans_path = dir.join("qad-tls-sans.txt");
             let _ = std::fs::write(&cert_path, &cert_der);
-            let _ = std::fs::write(&key_path, &key_der);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            if let Err(err) = write_secret_file(&key_path, &key_der) {
+                warn!(%err, path = %key_path.display(), "failed to write QAD TLS private key");
             }
             let _ = std::fs::write(&sans_path, &sans_marker);
         }
     }
 
     Ok((B64_STD.encode(&cert_der), cfg))
+}
+
+fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
 }
 
 impl EmbeddedRelay {
@@ -209,6 +236,11 @@ impl EmbeddedRelay {
             })?;
         relay_cfg.access = Arc::new(HubRelayAccessControl::new(store));
         relay_cfg.key_cache_capacity = Some(4096);
+        let mut client_rx = ClientRateLimit::new(
+            NonZeroU32::new(50 * 1024 * 1024).expect("non-zero relay rate limit"),
+        );
+        client_rx.max_burst_bytes = NonZeroU32::new(10 * 1024 * 1024);
+        relay_cfg.limits.client_rx = Some(client_rx);
         relay_cfg.relay_urls = Some(
             RelayUrls::new([public_url.clone()]).map_err(|e| RelayError::InvalidUrl {
                 url: advertise_url_raw,

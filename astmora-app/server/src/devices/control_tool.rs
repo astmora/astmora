@@ -17,7 +17,13 @@ use crate::{
 };
 
 use super::{
-    takeover::{build_ai_gesture_event, DeviceTakeoverArbiter},
+    live_control::{
+        execute_live_input, overlay_event_from_params, preview_overlay_for_rpc, LiveConfirmBroker,
+    },
+    takeover::{
+        build_ai_gesture_event, is_mutating_control_action, ControlMode, DeviceTakeoverArbiter,
+        TakeoverInitiator,
+    },
     DeviceHub,
 };
 
@@ -86,6 +92,23 @@ impl RuntimeHook for OriginDevicePromptHook {
 const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 25_000;
 const APPROVAL_CONTROL_TIMEOUT_MS: u64 = 70_000;
 const MAX_CONTROL_TIMEOUT_MS: u64 = 120_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineControlDevice {
+    pub id: String,
+    pub node_id: String,
+    pub name: String,
+    pub kind: String,
+    pub host_platform: String,
+    pub is_local: bool,
+    pub online: bool,
+}
+
+impl OnlineControlDevice {
+    pub fn is_phone(&self) -> bool {
+        self.kind == "phone"
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ControlDeviceEntry {
@@ -166,6 +189,69 @@ impl DeviceControlToolProvider {
 
     pub fn into_arc(self) -> Arc<dyn ToolProvider> {
         Arc::new(self)
+    }
+
+    /// Resolves `device_id` (`"local"` or node id / name) and executes a raw or composite control RPC.
+    pub async fn invoke_rpc_for_device_id(
+        &self,
+        device_id: &str,
+        rpc_action: &str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let target = self
+            .resolve_target_device(&json!({ "device_id": device_id }), None, None)
+            .await?;
+        self.invoke_on_device(&target, rpc_action, params, timeout_ms)
+            .await
+    }
+
+    /// Returns `true` when `device_id` resolves to a mobile/phone target rather than desktop.
+    pub async fn is_phone_device_id(&self, device_id: &str) -> bool {
+        self.resolve_target_device(&json!({ "device_id": device_id }), None, None)
+            .await
+            .is_ok_and(|entry| entry.is_phone())
+    }
+
+    /// Lists all currently online control-capable local, Mesh, and mobile devices.
+    pub async fn list_online_control_devices(&self) -> Vec<OnlineControlDevice> {
+        self.collect_devices(false)
+            .await
+            .into_iter()
+            .filter(|d| d.online)
+            .map(|d| OnlineControlDevice {
+                id: d.id,
+                node_id: d.node_id,
+                name: d.name,
+                kind: d.kind.to_owned(),
+                host_platform: d.host_platform,
+                is_local: d.is_local,
+                online: d.online,
+            })
+            .collect()
+    }
+
+    /// Resolves `"local"`, `"self"`, device name, or canonical ID/node ID into an online control device.
+    pub async fn resolve_device_identity(
+        &self,
+        requested: Option<&str>,
+    ) -> Option<OnlineControlDevice> {
+        let args = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => json!({ "device_id": id }),
+            None => json!({}),
+        };
+        self.resolve_target_device(&args, None, None)
+            .await
+            .ok()
+            .map(|d| OnlineControlDevice {
+                id: d.id,
+                node_id: d.node_id,
+                name: d.name,
+                kind: d.kind.to_owned(),
+                host_platform: d.host_platform,
+                is_local: d.is_local,
+                online: d.online,
+            })
     }
 
     async fn collect_devices(&self, refresh: bool) -> Vec<ControlDeviceEntry> {
@@ -454,8 +540,7 @@ impl DeviceControlToolProvider {
         if !params.is_object() {
             params = json!({});
         }
-        if rpc_action == "device.control" || (rpc_action == "desktop.control" && target.is_phone())
-        {
+        if rpc_action == "device.control" || rpc_action == "desktop.control" {
             let mode = params
                 .get("mode")
                 .or_else(|| params.get("action"))
@@ -463,43 +548,209 @@ impl DeviceControlToolProvider {
                 .unwrap_or("status")
                 .trim()
                 .to_ascii_lowercase();
-            let arbiter = DeviceTakeoverArbiter::global();
-            let snap = match mode.as_str() {
-                "human_takeover" | "takeover" | "pause_agent" => arbiter.set_human_takeover(
-                    &target.id,
-                    params
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                ),
-                "resume_agent" | "release_takeover" | "hand_to_agent" => {
-                    arbiter.resume_agent(&target.id)
+            let handle_arbiter = rpc_action == "device.control"
+                || target.is_phone()
+                || matches!(
+                    mode.as_str(),
+                    "human_takeover"
+                        | "takeover"
+                        | "pause_agent"
+                        | "resume_agent"
+                        | "release_takeover"
+                        | "hand_to_agent"
+                        | "set_mode"
+                        | "emergency_stop"
+                );
+            if handle_arbiter {
+                let arbiter = DeviceTakeoverArbiter::global();
+                let snap = match mode.as_str() {
+                    "human_takeover" | "takeover" | "pause_agent" => {
+                        let reason = params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if target.is_local && target.id != "local" {
+                            let _ = arbiter.set_human_takeover_by(
+                                "local",
+                                reason.clone(),
+                                TakeoverInitiator::AgentTool,
+                            );
+                        }
+                        arbiter.set_human_takeover_by(&target.id, reason, TakeoverInitiator::AgentTool)
+                    }
+                    "resume_agent" | "release_takeover" | "hand_to_agent" => {
+                        // fb_cc7f35537a33: an AI tool must not be able to lift a *user-initiated*
+                        // takeover. Route through `resume_agent_by(AgentTool)`: if the current
+                        // stop is user-attributed, the arbiter returns a denial and we surface
+                        // it as a tool_error instead of a fake success.
+                        if target.is_local && target.id != "local" {
+                            let _ = arbiter.resume_agent_by("local", TakeoverInitiator::AgentTool);
+                        }
+                        match arbiter.resume_agent_by(&target.id, TakeoverInitiator::AgentTool) {
+                            (snap, None) => snap,
+                            (snap, Some(denial)) => {
+                                return Err(denial);
+                            }
+                        }
+                    }
+                    "set_mode" => {
+                        let raw_mode = params
+                            .get("control_mode")
+                            .or_else(|| params.get("controlMode"))
+                            .or_else(|| params.get("target_mode"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "set_mode 缺少 control_mode（dry_run / background / drive / guide）".to_owned())?;
+                        let parsed = ControlMode::parse(raw_mode).ok_or_else(|| {
+                            format!("不支持的 control_mode `{raw_mode}`（可选：dry_run / background / drive / guide）")
+                        })?;
+                        if target.is_local && target.id != "local" {
+                            let _ = arbiter.set_control_mode("local", parsed);
+                        }
+                        arbiter.set_control_mode(&target.id, parsed)
+                    }
+                    "emergency_stop" => {
+                        let reason = params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        LiveConfirmBroker::global().cancel_all(Some(&target.id), "急停触发");
+                        if target.is_local && target.id != "local" {
+                            LiveConfirmBroker::global().cancel_all(Some("local"), "急停触发");
+                            let _ = arbiter.emergency_stop_by(
+                                Some("local"),
+                                reason.clone(),
+                                TakeoverInitiator::AgentTool,
+                            );
+                        }
+                        let stopped = arbiter.emergency_stop_by(
+                            Some(&target.id),
+                            reason,
+                            TakeoverInitiator::AgentTool,
+                        );
+                        if target.is_local && !target.is_phone() {
+                            let _ = astmora_control::execute_local_action(
+                                "desktop.control",
+                                &json!({ "mode": "release_inputs" }),
+                                true,
+                            )
+                            .await;
+                        }
+                        stopped
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| arbiter.snapshot(&target.id))
+                    }
+                    _ => arbiter.snapshot(&target.id),
+                };
+                if let Some(ref bus) = self.bus {
+                    bus.emit_device_control(json!({
+                        "event": "takeover_changed",
+                        "device_id": target.id,
+                        "name": target.name,
+                        "kind": target.kind,
+                        "platform": target.host_platform,
+                        "is_phone": target.is_phone(),
+                        "display": "auto",
+                        "display_id": snap.last_ai_display_id,
+                        "action": mode,
+                        "has_desktop_client": self.hub.has_online_desktop_client(),
+                        "controlState": snap.to_control_state_json(),
+                    }));
                 }
-                _ => arbiter.snapshot(&target.id),
-            };
-            if let Some(ref bus) = self.bus {
-                bus.emit_device_control(json!({
-                    "event": "takeover_changed",
-                    "device_id": target.id,
-                    "name": target.name,
-                    "kind": target.kind,
-                    "platform": target.host_platform,
-                    "is_phone": target.is_phone(),
-                    "display": "auto",
-                    "display_id": snap.last_ai_display_id,
-                    "action": mode,
-                    "has_desktop_client": self.hub.has_online_desktop_client(),
-                    "controlState": snap.to_control_state_json(),
-                }));
+                if rpc_action == "device.control"
+                    || target.is_phone()
+                    || matches!(mode.as_str(), "set_mode" | "emergency_stop")
+                {
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": mode,
+                        "controlState": snap.to_control_state_json(),
+                    }));
+                }
             }
+        }
+
+        if rpc_action == "control.guide" {
+            let ev = overlay_event_from_params(&target.id, &params, false)?;
+            DeviceTakeoverArbiter::global().emit_overlay(ev.clone());
             return Ok(json!({
                 "ok": true,
-                "mode": mode,
-                "controlState": snap.to_control_state_json(),
+                "overlay": ev,
             }));
         }
 
-        DeviceTakeoverArbiter::global().check_ai_action_allowed(&target.id, rpc_action)?;
+        if rpc_action == "control.live_dsl" {
+            let text = params
+                .get("text")
+                .or_else(|| params.get("command"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    params.get("lines").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                })
+                .unwrap_or_default();
+            let did = params
+                .get("display_id")
+                .or_else(|| params.get("displayId"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as i32;
+            let pointer = match (
+                params.get("x").and_then(Value::as_f64),
+                params.get("y").and_then(Value::as_f64),
+            ) {
+                (Some(px), Some(py)) if px.is_finite() && py.is_finite() => Some((px, py)),
+                _ => None,
+            };
+            let allow_confirm = params
+                .get("allow_confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_phone = target.is_phone();
+            let dev_id = target.id.clone();
+            return execute_live_input(
+                &dev_id,
+                is_phone,
+                did,
+                &text,
+                pointer,
+                allow_confirm,
+                |sub_action, sub_params| async move {
+                    self.invoke_raw_on_device(target, &sub_action, sub_params, timeout_override_ms)
+                        .await
+                },
+            )
+            .await;
+        }
+
+        let arbiter = DeviceTakeoverArbiter::global();
+        arbiter.check_ai_action_allowed(&target.id, rpc_action)?;
+
+        if is_mutating_control_action(rpc_action)
+            && arbiter.snapshot(&target.id).control_mode == ControlMode::DryRun
+        {
+            let did = params
+                .get("display_id")
+                .or_else(|| params.get("displayId"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as i32;
+            let preview = preview_overlay_for_rpc(&target.id, did, rpc_action, &params);
+            arbiter.emit_overlay(preview.clone());
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "previewed": true,
+                "rpc_action": rpc_action,
+                "overlay": preview,
+                "params": params,
+            }));
+        }
 
         if crate::devices::super_control::is_super_control_action(rpc_action) {
             let is_phone = target.is_phone();
@@ -558,16 +809,49 @@ impl DeviceControlToolProvider {
             .and_then(Value::as_i64)
             .map(|v| (v as i32).max(0))
             .unwrap_or(0);
-        let disp = params
+        let raw_disp = params
             .get("display")
             .and_then(Value::as_str)
-            .unwrap_or("auto");
+            .unwrap_or("auto")
+            .to_owned();
+        let explicit_main =
+            astmora_control::isolated_x11::is_main_screen_alias(Some(raw_disp.as_str()));
         let snap = DeviceTakeoverArbiter::global().record_ai_activity(&target.id, rpc_action, did);
+        let force_local_iso = !explicit_main
+            && raw_disp.eq_ignore_ascii_case("auto")
+            && target.is_local
+            && !target.is_phone()
+            && snap.control_mode == crate::devices::takeover::ControlMode::Background
+            && astmora_control::isolated_x11::is_active();
+        let disp: &str = if explicit_main {
+            "main"
+        } else if force_local_iso {
+            astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME
+        } else {
+            raw_disp.as_str()
+        };
+        if force_local_iso
+            && (rpc_action == "input.action"
+                || rpc_action == "screen.capture"
+                || rpc_action.starts_with("desktop.")
+                || rpc_action.starts_with("clipboard.")
+                || rpc_action == "control.live_dsl"
+                || rpc_action == "control.observe"
+                || rpc_action == "control.act"
+                || rpc_action == "control.batch")
+        {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "display".to_owned(),
+                    Value::String(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned()),
+                );
+            }
+        }
         let gesture = build_ai_gesture_event(&target.id, did, rpc_action, &params);
         if let Some(ref g) = gesture {
             DeviceTakeoverArbiter::global().emit_gesture(g.clone());
         }
-        if rpc_action != "device.info" {
+        if !matches!(rpc_action, "device.info" | "desktop.status" | "virtual.ensure") {
             if let Some(ref bus) = self.bus {
                 let mut payload = json!({
                     "event": "ai_activity",
@@ -706,7 +990,7 @@ impl DeviceControlToolProvider {
             .unwrap_or("");
         if action.is_empty() {
             return ToolExecutionOutput::err(
-                "`device_control` 缺少必填参数 `action`（可选：list / status / screen / ui_snapshot / action / open_url / steps / virtual / desktop_control / clipboard / system / invoke）",
+                "`device_control` 缺少必填参数 `action`（可选：list / status / screen / ui_snapshot / action / open_url / open_app / steps / virtual / desktop_control / clipboard / system / invoke）",
             );
         }
 
@@ -748,11 +1032,49 @@ impl DeviceControlToolProvider {
             ));
         }
 
-        let (rpc_action, rpc_params, omit_image) = match build_rpc_invocation(&target, action, args)
+        let (rpc_action, mut rpc_params, omit_image) = match build_rpc_invocation(&target, action, args)
         {
             Ok(spec) => spec,
             Err(err) => return ToolExecutionOutput::err(err),
         };
+
+        // Fixed dual-screen policy for ALL agents on local Linux desktop:
+        // Always reuse the persistent `ISO-X11` isolated desktop by default unless the caller
+        // explicitly asked for `main` / `主屏` / `主屏幕` (or a specific physical monitor).
+        if target.is_local
+            && !target.is_phone()
+            && (astmora_control::isolated_x11::is_active()
+                || astmora_control::isolated_x11::is_background_isolated_preferred())
+            && matches!(
+                rpc_action.as_str(),
+                "control.observe"
+                    | "control.act"
+                    | "control.batch"
+                    | "control.live_dsl"
+                    | "screen.capture"
+                    | "input.action"
+                    | "desktop.open_url"
+                    | "desktop.open_app"
+                    | "desktop.ui"
+                    | "desktop.ui_action"
+                    | "clipboard.get"
+                    | "clipboard.set"
+            )
+        {
+            let explicit_disp = rpc_params
+                .get("display")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+            if explicit_disp.is_none() {
+                if let Some(obj) = rpc_params.as_object_mut() {
+                    obj.insert(
+                        "display".to_owned(),
+                        Value::String(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned()),
+                    );
+                }
+            }
+        }
 
         match self
             .invoke_on_device(&target, &rpc_action, rpc_params, timeout_ms)
@@ -1159,11 +1481,68 @@ fn build_rpc_invocation(
             }
         }
         "desktop_control" => {
-            if target.is_phone() {
-                return Err("`desktop_control` 仅适用于桌面设备".to_owned());
-            }
-            let map = merge_extra_params(args, &["mode", "display", "reason"]);
-            Ok(("desktop.control".to_owned(), Value::Object(map), true))
+            let map = merge_extra_params(
+                args,
+                &[
+                    "mode",
+                    "control_mode",
+                    "controlMode",
+                    "target_mode",
+                    "display",
+                    "reason",
+                ],
+            );
+            let rpc = if target.is_phone() {
+                "device.control"
+            } else {
+                "desktop.control"
+            };
+            Ok((rpc.to_owned(), Value::Object(map), true))
+        }
+        "guide" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "kind",
+                    "op",
+                    "x",
+                    "y",
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2",
+                    "radius",
+                    "r",
+                    "width",
+                    "w",
+                    "height",
+                    "h",
+                    "normalized",
+                    "label",
+                    "color",
+                    "ttl_ms",
+                    "ttlMs",
+                    "display_id",
+                    "displayId",
+                ],
+            );
+            Ok(("control.guide".to_owned(), Value::Object(map), true))
+        }
+        "live_dsl" => {
+            let map = merge_extra_params(
+                args,
+                &[
+                    "text",
+                    "command",
+                    "lines",
+                    "display_id",
+                    "displayId",
+                    "x",
+                    "y",
+                    "allow_confirm",
+                ],
+            );
+            Ok(("control.live_dsl".to_owned(), Value::Object(map), true))
         }
         "open_url" => {
             let url = args
@@ -1173,10 +1552,30 @@ fn build_rpc_invocation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "`open_url` 缺少必填参数 `url`（如 `https://example.com`）".to_owned())?;
+            let mut map = merge_extra_params(args, &["display"]);
+            map.insert("url".to_owned(), Value::String(url.to_owned()));
             if target.is_phone() {
-                Ok(("url.open".to_owned(), json!({ "url": url }), true))
+                Ok(("url.open".to_owned(), Value::Object(map), true))
             } else {
-                Ok(("desktop.open_url".to_owned(), json!({ "url": url }), true))
+                Ok(("desktop.open_url".to_owned(), Value::Object(map), true))
+            }
+        }
+        "open_app" => {
+            let app = args
+                .get("app")
+                .or_else(|| args.get("name"))
+                .or_else(|| args.get("target"))
+                .or_else(|| args.get("params").and_then(|p| p.get("app")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`open_app` 缺少必填参数 `app`（如 `微信` 或 `chrome`）".to_owned())?;
+            let mut map = merge_extra_params(args, &["display"]);
+            map.insert("app".to_owned(), Value::String(app.to_owned()));
+            if target.is_phone() {
+                Ok(("app.open".to_owned(), Value::Object(map), true))
+            } else {
+                Ok(("desktop.open_app".to_owned(), Value::Object(map), true))
             }
         }
         "clipboard" => {
@@ -1184,10 +1583,12 @@ fn build_rpc_invocation(
                 .get("text")
                 .or_else(|| args.get("params").and_then(|p| p.get("text")))
                 .and_then(Value::as_str);
+            let mut map = merge_extra_params(args, &["display"]);
             if let Some(t) = text {
-                Ok(("clipboard.set".to_owned(), json!({ "text": t }), true))
+                map.insert("text".to_owned(), Value::String(t.to_owned()));
+                Ok(("clipboard.set".to_owned(), Value::Object(map), true))
             } else {
-                Ok(("clipboard.get".to_owned(), json!({}), true))
+                Ok(("clipboard.get".to_owned(), Value::Object(map), true))
             }
         }
         "system" => {
@@ -1310,6 +1711,22 @@ impl ToolProvider for DeviceControlToolProvider {
         }
     }
 
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        _agent: &AgentConfig,
+        _session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        if name == DEVICE_CONTROL_TOOL_NAME {
+            Some(astmora_core::runtime::ToolActivationPolicy::DeferredGroup {
+                group: "device",
+                network_gated: false,
+            })
+        } else {
+            None
+        }
+    }
+
     fn classify_safety(&self, name: &str, arguments: &Value) -> ToolSafetyClass {
         if name != DEVICE_CONTROL_TOOL_NAME {
             return ToolSafetyClass::ExclusiveSerial;
@@ -1319,7 +1736,9 @@ impl ToolProvider for DeviceControlToolProvider {
             .and_then(Value::as_str)
             .unwrap_or("");
         match action {
-            "list" | "status" | "screen" | "ui_snapshot" => ToolSafetyClass::ReadOnlySpeculative,
+            "list" | "status" | "screen" | "ui_snapshot" | "guide" => {
+                ToolSafetyClass::ReadOnlySpeculative
+            }
             "clipboard" if arguments.get("text").is_none() => ToolSafetyClass::ReadOnlySpeculative,
             "virtual" => {
                 let op = arguments
@@ -1359,111 +1778,152 @@ impl ToolProvider for DeviceControlToolProvider {
 }
 
 pub fn device_control_tool_def() -> ToolDefinition {
+    let mut parameters = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "list",
+                    "observe",
+                    "act",
+                    "batch",
+                    "macro",
+                    "guide",
+                    "live_dsl",
+                    "status",
+                    "screen",
+                    "ui_snapshot",
+                    "action",
+                    "open_url",
+                    "open_app",
+                    "steps",
+                    "virtual",
+                    "desktop_control",
+                    "clipboard",
+                    "system",
+                    "invoke"
+                ],
+                "description": "Operation to run: PREFERRED FAST PATH: `observe` (parallel screenshot + UI tree + Set-of-Mark `#1..#N` overlay / coordinate grid / zoom-in `crop`), `act` (click by `mark` or op + auto-settle + frame-diff `changed` verification in one turn), `batch` (atomic multi-step execution in ONE round trip with per-step human-takeover guard and single final capture), `macro` (save/list/run reusable parameterized workflows), `guide` (draw point/circle/arrow/highlight/clear annotations on the live overlay without touching input), `live_dsl` (execute 0ms instant commands or line-by-line Live DSL), `open_url` (open an http/https URL in the user's real OS browser on the originating desktop/phone), `open_app` (launch a desktop application by name on Windows/Linux/macOS or an Android app on phone). Also supports `list`, `status`, `screen`, `ui_snapshot`, `action`, `steps`, `virtual`, `desktop_control`, `clipboard`, `system`, `invoke`."
+            },
+            "device_id": {
+                "type": "string",
+                "description": "Target device ID, device name, or `local`. Optional: defaults to the originating client device where the user sent the message (falling back to sole online phone for phone actions or local host desktop)."
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["desktop", "phone"],
+                "description": "Optional device type hint when `device_id` is omitted."
+            },
+            "op": {
+                "type": "string",
+                "description": "Sub-operation for `virtual` (phone: list|open|show|close|resize|mute; desktop: status|apply), `system` (boost|apps|app_open|url_open|volume|brightness|torch|alarm|timer|reminder|notify), or mouse sub-action (move|click|double_click|down|up|drag|scroll)."
+            },
+            "input_kind": {
+                "type": "string",
+                "enum": ["mouse", "key", "hotkey", "text", "scroll"],
+                "description": "Desktop input category for `action` (when not using `uia: true`)."
+            },
+            "uia": {
+                "type": "boolean",
+                "description": "Windows desktop only: set true with `action` to run semantic `desktop.ui_action` instead of raw coordinates."
+            },
+            "operation": {
+                "type": "string",
+                "description": "Android `ui.action` operation (click|tap|long_press|swipe|scroll|type|key|back|home|recents)."
+            },
+            "target": {
+                "type": "string",
+                "description": "Semantic target shortId (e.g. `n12`) or visible text for click/type."
+            },
+            "text": {
+                "type": "string",
+                "description": "Text to type, search, or copy to clipboard."
+            },
+            "key": {
+                "type": "string",
+                "description": "Key or hotkey name (e.g. `Return`, `ctrl+s`, `back`, `home`)."
+            },
+            "x": { "type": "integer", "description": "X coordinate in screen pixels." },
+            "y": { "type": "integer", "description": "Y coordinate in screen pixels." },
+            "x1": { "type": "integer" },
+            "y1": { "type": "integer" },
+            "x2": { "type": "integer" },
+            "y2": { "type": "integer" },
+            "button": { "type": "string", "description": "Mouse button: left|right|middle." },
+            "direction": { "type": "string", "description": "Scroll direction: up|down|left|right." },
+            "dy": { "type": "integer", "description": "Desktop wheel scroll delta." },
+            "submit": { "type": "boolean", "description": "Press Enter/Submit after typing." },
+            "clear": { "type": "boolean", "description": "Clear input field before typing on Android." },
+            "display": {
+                "type": "string",
+                "description": "Desktop screen target (fixed dual-screen model on Linux): `ISO-X11` (or `隔离屏`, DEFAULT for all agents — persistent reusable isolated desktop that keeps logged-in WeChat/Chrome alive across server restarts and never hijacks host mouse/keyboard) vs `main` (or `主屏幕` — user's real physical main screen, use ONLY when user explicitly asks to operate their main screen)."
+            },
+            "display_id": { "type": "integer", "description": "Android displayId (0=main screen, >0=virtual display)." },
+            "omit_image": { "type": "boolean", "description": "Set true on `screen` to return only OCR/UI targets without image bytes." },
+            "ocr": { "type": "boolean", "description": "Android `screen`: run offline ML Kit OCR + UI alignment (default true)." },
+            "max_long_edge": { "type": "integer", "description": "Screenshot resize cap in pixels." },
+            "quality": { "type": "integer", "description": "JPEG quality (30..95)." },
+            "limit": { "type": "integer", "description": "Max UI nodes for `ui_snapshot`." },
+            "app": { "type": "string", "description": "Desktop app display/binary name (for `open_app`, e.g. `微信`, `chrome`) or Android app name / package name (for `virtual` open/show/close or `system` app_open)." },
+            "url": { "type": "string", "description": "URL to open in the target device's browser (`open_url` on desktop/phone, or `system` op=`url_open` on Android)." },
+            "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs|set_mode|emergency_stop) or desktop `virtual` apply (off|extend|exclusive)." },
+            "steps": {
+                "type": "array",
+                "items": { "type": "object" },
+                "description": "Ordered step objects for Android `steps` batch execution."
+            },
+            "rpc_action": {
+                "type": "string",
+                "description": "Raw native control RPC action name when `action='invoke'`."
+            },
+            "params": {
+                "type": "object",
+                "description": "Additional raw parameters merged into the underlying native control RPC."
+            },
+            "refresh": { "type": "boolean", "description": "Force-refresh Mesh peer discovery on `list`." },
+            "timeout_ms": { "type": "integer", "description": "Optional per-call timeout in milliseconds (1000..120000)." }
+        },
+        "required": ["action"]
+    });
+    if let Some(props) = parameters["properties"].as_object_mut() {
+        props.insert(
+            "control_mode".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["dry_run", "background", "drive", "guide"],
+                "description": "Target control mode when calling `desktop_control` with `mode=\"set_mode\"`."
+            }),
+        );
+        props.insert(
+            "label".to_owned(),
+            json!({ "type": "string", "description": "Label text for `guide` overlay primitives." }),
+        );
+        props.insert(
+            "radius".to_owned(),
+            json!({ "type": "number", "description": "Radius for `guide` circle primitive." }),
+        );
+        props.insert(
+            "width".to_owned(),
+            json!({ "type": "number", "description": "Width for `guide` highlight primitive." }),
+        );
+        props.insert(
+            "height".to_owned(),
+            json!({ "type": "number", "description": "Height for `guide` highlight primitive." }),
+        );
+        props.insert(
+            "color".to_owned(),
+            json!({ "type": "string", "description": "Hex color for `guide` overlay primitive." }),
+        );
+        props.insert(
+            "allow_confirm".to_owned(),
+            json!({ "type": "boolean", "description": "Allow waiting for interactive Confirm Pill during `live_dsl`." }),
+        );
+    }
     ToolDefinition {
         name: DEVICE_CONTROL_TOOL_NAME.into(),
         description: "Native Astmora cross-device control for local/Mesh desktops (Windows/Linux/macOS) and connected Android phones — zero external CLI required. Supports device discovery, screen capture (auto-attaches images + offline Android ML Kit OCR & UI targets), UI tree snapshots, mouse/keyboard/Windows UIA/Android touch actions, batch steps, isolated Android virtual displays, desktop virtual displays, clipboard, and phone system utilities. Safety: ALWAYS respect desktop human takeover; on Android prefer isolated `virtual` displays (`virtual` op=`open`) for single-app tasks when `shellPrivileged: true`; NEVER auto-confirm payments, transfers, passwords, biometrics, CAPTCHAs, or destructive deletions — pause and ask the user to take over.".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "list",
-                        "observe",
-                        "act",
-                        "batch",
-                        "macro",
-                        "status",
-                        "screen",
-                        "ui_snapshot",
-                        "action",
-                        "open_url",
-                        "steps",
-                        "virtual",
-                        "desktop_control",
-                        "clipboard",
-                        "system",
-                        "invoke"
-                    ],
-                    "description": "Operation to run: PREFERRED FAST PATH: `observe` (parallel screenshot + UI tree + Set-of-Mark `#1..#N` overlay / coordinate grid / zoom-in `crop`), `act` (click by `mark` or op + auto-settle + frame-diff `changed` verification in one turn), `batch` (atomic multi-step execution in ONE round trip with per-step human-takeover guard and single final capture), `macro` (save/list/run reusable parameterized workflows), `open_url` (open an http/https URL in the user's real OS browser on the originating desktop/phone). Also supports `list`, `status`, `screen`, `ui_snapshot`, `action`, `steps`, `virtual`, `desktop_control`, `clipboard`, `system`, `invoke`."
-                },
-                "device_id": {
-                    "type": "string",
-                    "description": "Target device ID, device name, or `local`. Optional: defaults to the originating client device where the user sent the message (falling back to sole online phone for phone actions or local host desktop)."
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["desktop", "phone"],
-                    "description": "Optional device type hint when `device_id` is omitted."
-                },
-                "op": {
-                    "type": "string",
-                    "description": "Sub-operation for `virtual` (phone: list|open|show|close|resize|mute; desktop: status|apply), `system` (boost|apps|app_open|url_open|volume|brightness|torch|alarm|timer|reminder|notify), or mouse sub-action (move|click|double_click|down|up|drag|scroll)."
-                },
-                "input_kind": {
-                    "type": "string",
-                    "enum": ["mouse", "key", "hotkey", "text", "scroll"],
-                    "description": "Desktop input category for `action` (when not using `uia: true`)."
-                },
-                "uia": {
-                    "type": "boolean",
-                    "description": "Windows desktop only: set true with `action` to run semantic `desktop.ui_action` instead of raw coordinates."
-                },
-                "operation": {
-                    "type": "string",
-                    "description": "Android `ui.action` operation (click|tap|long_press|swipe|scroll|type|key|back|home|recents)."
-                },
-                "target": {
-                    "type": "string",
-                    "description": "Semantic target shortId (e.g. `n12`) or visible text for click/type."
-                },
-                "text": {
-                    "type": "string",
-                    "description": "Text to type, search, or copy to clipboard."
-                },
-                "key": {
-                    "type": "string",
-                    "description": "Key or hotkey name (e.g. `Return`, `ctrl+s`, `back`, `home`)."
-                },
-                "x": { "type": "integer", "description": "X coordinate in screen pixels." },
-                "y": { "type": "integer", "description": "Y coordinate in screen pixels." },
-                "x1": { "type": "integer" },
-                "y1": { "type": "integer" },
-                "x2": { "type": "integer" },
-                "y2": { "type": "integer" },
-                "button": { "type": "string", "description": "Mouse button: left|right|middle." },
-                "direction": { "type": "string", "description": "Scroll direction: up|down|left|right." },
-                "dy": { "type": "integer", "description": "Desktop wheel scroll delta." },
-                "submit": { "type": "boolean", "description": "Press Enter/Submit after typing." },
-                "clear": { "type": "boolean", "description": "Clear input field before typing on Android." },
-                "display": { "type": "string", "description": "Desktop display name." },
-                "display_id": { "type": "integer", "description": "Android displayId (0=main screen, >0=virtual display)." },
-                "omit_image": { "type": "boolean", "description": "Set true on `screen` to return only OCR/UI targets without image bytes." },
-                "ocr": { "type": "boolean", "description": "Android `screen`: run offline ML Kit OCR + UI alignment (default true)." },
-                "max_long_edge": { "type": "integer", "description": "Screenshot resize cap in pixels." },
-                "quality": { "type": "integer", "description": "JPEG quality (30..95)." },
-                "limit": { "type": "integer", "description": "Max UI nodes for `ui_snapshot`." },
-                "app": { "type": "string", "description": "Android app name or package name (for `virtual` open/show/close or `system` app_open)." },
-                "url": { "type": "string", "description": "URL to open in the target device's browser (`open_url` on desktop/phone, or `system` op=`url_open` on Android)." },
-                "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs) or desktop `virtual` apply (off|extend|exclusive)." },
-                "steps": {
-                    "type": "array",
-                    "items": { "type": "object" },
-                    "description": "Ordered step objects for Android `steps` batch execution."
-                },
-                "rpc_action": {
-                    "type": "string",
-                    "description": "Raw native control RPC action name when `action='invoke'`."
-                },
-                "params": {
-                    "type": "object",
-                    "description": "Additional raw parameters merged into the underlying native control RPC."
-                },
-                "refresh": { "type": "boolean", "description": "Force-refresh Mesh peer discovery on `list`." },
-                "timeout_ms": { "type": "integer", "description": "Optional per-call timeout in milliseconds (1000..120000)." }
-            },
-            "required": ["action"]
-        }),
+        parameters,
     }
 }
 
@@ -1687,6 +2147,16 @@ mod tests {
         assert_eq!(rpc_phone, "url.open");
         assert_eq!(params_phone["url"], "https://example.com");
 
+        let (rpc_app_desk, params_app_desk, _) =
+            build_rpc_invocation(&peer_a, "open_app", &json!({"app": "微信"})).unwrap();
+        assert_eq!(rpc_app_desk, "desktop.open_app");
+        assert_eq!(params_app_desk["app"], "微信");
+
+        let (rpc_app_phone, params_app_phone, _) =
+            build_rpc_invocation(&phone, "open_app", &json!({"app": "微信"})).unwrap();
+        assert_eq!(rpc_app_phone, "app.open");
+        assert_eq!(params_app_phone["app"], "微信");
+
         // OriginDevicePromptHook injects session-scoped prompt cleanly
         let store = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         store
@@ -1704,5 +2174,95 @@ mod tests {
         assert!(hook
             .extra_system_prompt_for_session(&hub, SessionKind::Main, "other-session")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn guide_classification_and_dry_run_mode_preview_without_mutating_device() {
+        let hub = DeviceHub::in_memory().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let _guard = hub
+            .register_connection_with_caps(
+                "android-dry-run-test",
+                "mobile",
+                Some("android"),
+                Some("DryRun Phone"),
+                Some("127.0.0.1"),
+                DeviceCapabilities {
+                    hands: false,
+                    control: true,
+                    full_disk: false,
+                    os: Some("android".into()),
+                    workspace: None,
+                    acp_agents: Vec::new(),
+                    mesh_node_id: None,
+                    interactive: true,
+                    focused: false,
+                    visible: true,
+                },
+                tx,
+            )
+            .expect("connect mock android device");
+
+        let provider = DeviceControlToolProvider::new(hub, None);
+        assert_eq!(
+            provider.classify_safety(
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({"action": "guide", "kind": "point", "x": 100, "y": 200})
+            ),
+            ToolSafetyClass::ReadOnlySpeculative
+        );
+        assert_eq!(
+            provider.classify_safety(
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({"action": "live_dsl", "text": "scroll down"})
+            ),
+            ToolSafetyClass::ExclusiveSerial
+        );
+
+        let ctx = dummy_ctx();
+        let set_mode_out = provider
+            .execute(
+                &ctx,
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({
+                    "action": "desktop_control",
+                    "device_id": "android-dry-run-test",
+                    "mode": "set_mode",
+                    "control_mode": "dry_run"
+                }),
+            )
+            .await
+            .expect("handled");
+        assert!(set_mode_out.ok, "set_mode failed: {}", set_mode_out.content);
+
+        let mut ov_rx = DeviceTakeoverArbiter::global().subscribe_overlays();
+        let act_out = provider
+            .execute(
+                &ctx,
+                DEVICE_CONTROL_TOOL_NAME,
+                &json!({
+                    "action": "action",
+                    "device_id": "android-dry-run-test",
+                    "operation": "tap",
+                    "x": 320,
+                    "y": 640
+                }),
+            )
+            .await
+            .expect("handled");
+        assert!(act_out.ok, "dry_run action failed: {}", act_out.content);
+        let parsed: Value = serde_json::from_str(&act_out.content).unwrap();
+        assert_eq!(parsed["result"]["dry_run"], true);
+        assert_eq!(parsed["result"]["previewed"], true);
+        assert!(
+            rx.try_recv().is_err(),
+            "dry_run must not dispatch real device_command"
+        );
+        let ov = ov_rx.try_recv().expect("preview overlay broadcast");
+        assert!(ov.dry_run);
+        assert_eq!(ov.device_id, "android-dry-run-test");
+
+        // Restore mode so global arbiter state remains clean
+        DeviceTakeoverArbiter::global().set_control_mode("android-dry-run-test", ControlMode::Drive);
     }
 }

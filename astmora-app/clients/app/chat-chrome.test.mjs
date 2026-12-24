@@ -11,8 +11,11 @@ import {
   isSystemCreatedWindow,
 } from './src/lib/chat-chrome.ts'
 
-const triadSource = readFileSync(new URL('./src/components/triad-panel.tsx', import.meta.url), 'utf8')
 const messagesSource = readFileSync(new URL('./src/screens/messages.tsx', import.meta.url), 'utf8')
+const gatekeeperDialogSource = readFileSync(
+  new URL('./src/components/home/hub-gatekeeper-dialog.tsx', import.meta.url),
+  'utf8',
+)
 
 test('formatCompactSessionLabel extracts #N badges from issue prefixes cleanly', () => {
   assert.deepEqual(formatCompactSessionLabel('[Issue #28] [M1-E1] Android 顶栏页签...'), {
@@ -136,15 +139,21 @@ test('classifies group, system-created, and archived windows into separate bucke
     isSystemCreatedWindow({ id: 'bg-hub-mind-1', title: '后台巡检' }, 'proj-astmora'),
     true,
   )
+  assert.equal(
+    isSystemCreatedWindow({ id: 'job-job_123-a1', title: '后台任务' }, 'intelligence-hub'),
+    true,
+  )
 })
 
-test('TriadWindowHeaderBar defaults drawer closed and caps drawer height while preserving actions', () => {
-  assert.match(triadSource, /const \[openPanel, setOpenPanel\] = useState<'lessons' \| 'runs' \| null>\(null\)/)
-  assert.doesNotMatch(triadSource, /const \[lessonsOpen, setLessonsOpen\] = useState\(true\)/)
-  assert.match(triadSource, /max-h-\[38vh\]/)
-  assert.match(triadSource, /回滚上版经验/)
-  assert.match(triadSource, /一键回滚/)
-  assert.match(triadSource, /触发接力/)
+test('HubGatekeeperDialog exposes back-brain evolution patrol, proposals, and rollback', () => {
+  assert.match(gatekeeperDialogSource, /getAutonomyOverview/)
+  assert.match(gatekeeperDialogSource, /triggerBackbrainPatrol/)
+  assert.match(gatekeeperDialogSource, /approveEvolutionProposal/)
+  assert.match(gatekeeperDialogSource, /dismissEvolutionProposal/)
+  assert.match(gatekeeperDialogSource, /triggerAutonomyEvolution/)
+  assert.match(gatekeeperDialogSource, /rollbackAutonomyGene/)
+  assert.match(gatekeeperDialogSource, /后脑巡检/)
+  assert.match(gatekeeperDialogSource, /后脑待拍板建设建议/)
 })
 
 test('messages screen tiles open top-level windows flat and folds children under their parent tab', () => {
@@ -261,6 +270,14 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
       updatedAt: '2026-12-11T04:15:00Z',
     },
     {
+      id: 'job-job_abc-a1',
+      title: '后台队列任务',
+      status: 'running',
+      parentSessionId: 'main',
+      sessionKind: 'background',
+      updatedAt: '2026-12-11T04:14:00Z',
+    },
+    {
       id: 'fork-back',
       title: '后台并发调研分支',
       status: 'running',
@@ -331,9 +348,10 @@ test('buildFlatWindowTabs tiles top-level windows (incl. brain-ops) flat and fol
   assert.equal(res.tabs[1].isBackBrain, true)
   assert.deepEqual(
     res.tabs[1].children.map((c) => `${c.item.id}@${c.depth}`),
-    ['bg-evolve-proposer-1@1', 'fork-back@1'],
+    ['bg-evolve-proposer-1@1', 'job-job_abc-a1@1', 'fork-back@1'],
   )
-  assert.equal(res.tabs[1].runningChildCount, 2)
+  assert.equal(res.tabs[1].runningChildCount, 3)
+  assert.match(messagesSource, /清理空闲/)
 
   const groupTab = res.tabs.find((t) => t.window.id === 'group-1')
   assert.deepEqual(
@@ -387,6 +405,11 @@ test('mobile chat header exposes direct new-session button, displays active sess
 
 test('messages screen no longer renders the top LiveActivityStrip banner', () => {
   assert.doesNotMatch(messagesSource, /<LiveActivityStrip\b/)
+})
+
+test('chat composer no longer renders plugin shortcut buttons inline', () => {
+  assert.doesNotMatch(messagesSource, /collectPluginComposerActions/)
+  assert.doesNotMatch(messagesSource, /composer-plugin:/)
 })
 
 test('HubBrainsFloatingPill scopes forks and brains to activeSessionId so blank windows do not show main tasks', () => {

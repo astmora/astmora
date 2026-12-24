@@ -1,5 +1,14 @@
 pub mod control_tool;
 pub mod executors;
+pub mod live_browser;
+pub mod live_control;
+pub mod live_evolve;
+pub mod live_motor;
+pub mod live_planner;
+pub mod live_realtime;
+pub mod live_smart;
+pub mod live_text_screen;
+pub mod live_vision;
 pub mod locks;
 pub mod super_control;
 pub mod takeover;

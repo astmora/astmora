@@ -354,8 +354,8 @@ pub(crate) const HELP: &str = "\
                           生成跨端扫码/粘贴配对二维码，管理已配对设备与跨网 Token 鉴权
   astmora host <ls | add <pair_uri|URL> [--name 别名] | use <主机> | probe [主机] | discover | rm <主机>>
                           管理多台 Daemon 主机、Astmora Mesh 自动发现与多路径测速选路
-  astmora mesh <status | up [--hub URL] | pair [--owner] [redeem <串|码>] | nodes | ping <节点> | grants [revoke ID] | tunnel <open|close> <节点> | register/login <账号> | logout>
-                          无 TUN P2P 组网：免账号设备密钥自动连入 Astmora Hub、添加同主人设备、查看/Ping 节点与跨端授权
+  astmora mesh <status | register/login <账号> | logout | pair [--owner] [redeem <串|码>] | nodes | ping <节点> | grants [revoke ID] | tunnel <open|close> <节点>>
+                          多设备 P2P 组网：单机自用无需登录，登录账号后自动开启专属账号分组与多端互联
   astmora group <ls|create|join|requests|approve|reject|members|sync|post|tasks|task-create|task-claim|task-submit|task-review>
                           跨端 Agent 协作群：建群/审批、事件同步与 @ 唤醒、跨端任务认领/产物传输与验收
   astmora control <devices|invoke> [--base URL] [--ai] [--save PATH] [--pretty]
@@ -2107,7 +2107,7 @@ pub async fn send(command: &Command) -> Result<(), String> {
             return Err(reason);
         }
         if let Some(workspace) = workspace.as_deref() {
-            if crate::hands::answer(&mut socket, workspace, &value).await? {
+            if answer_device_command(&mut socket, workspace, &value).await? {
                 continue;
             }
         }
@@ -2626,10 +2626,44 @@ fn stay_registered(error: &str, workspace: Option<&Path>) -> bool {
     workspace.is_some() && (error == "没有选人" || error == "没有智能体")
 }
 
+async fn answer_device_command(
+    socket: &mut Socket,
+    workspace: &Path,
+    value: &Value,
+) -> Result<bool, String> {
+    let Some(frame) = astmora_hands::hands::device_command_reply(workspace, false, value).await
+    else {
+        return Ok(false);
+    };
+    socket
+        .send(Message::Text(frame.to_string()))
+        .await
+        .map_err(|error| format!("结果没有送回：{error}"))?;
+    Ok(true)
+}
+
 async fn stay_online(socket: &mut Socket, workspace: &Path) -> Result<(), String> {
     println!("没有打开对话。当前目录继续连着：{}", workspace.display());
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    crate::hands::serve(socket, workspace).await?;
+    while let Some(message) = socket.next().await {
+        let message = message.map_err(|error| format!("连接中断：{error}"))?;
+        match message {
+            Message::Text(text) => {
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let _ = answer_device_command(socket, workspace, &value).await?;
+            }
+            Message::Ping(payload) => {
+                socket
+                    .send(Message::Pong(payload))
+                    .await
+                    .map_err(|error| format!("连接中断：{error}"))?;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
     Err("连接中途断开".into())
 }
 
@@ -3369,7 +3403,7 @@ async fn take_side(
         return Err(reason);
     }
     if let Some(workspace) = workspace {
-        if crate::hands::answer(socket, workspace, &value).await? {
+        if answer_device_command(socket, workspace, &value).await? {
             return Ok(());
         }
     }
@@ -3398,7 +3432,7 @@ async fn next_frame(
             return Err(reason);
         }
         if let Some(workspace) = workspace {
-            if crate::hands::answer(socket, workspace, &value).await? {
+            if answer_device_command(socket, workspace, &value).await? {
                 continue;
             }
         }

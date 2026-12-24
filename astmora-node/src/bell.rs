@@ -137,19 +137,30 @@ pub fn spawn_hub_bell_loop(params: BellTaskParams) -> tokio::task::JoinHandle<()
 async fn handle_bell_event(params: &BellTaskParams, ev: HubBellEvent) {
     match ev {
         HubBellEvent::MeshGroupChanged { group_id, reason } => {
-            info!(%group_id, %reason, "mesh group membership changed; syncing peer authorizations and relays");
-            if let Err(err) = params.node.sync_authorizations().await {
-                warn!(%err, "failed to sync authorizations after mesh group change");
+            if reason == "mesh_ip_updated" || reason == "mesh_ip_compacted" {
+                info!(%group_id, %reason, "mesh IP mapping changed on Hub; refreshing peer list and TUN routes");
+                if let Err(err) = params.node.sync_authorizations().await {
+                    warn!(%err, "failed to sync authorizations after mesh IP change");
+                }
+                sync_tun_peers_if_active(params).await;
+            } else {
+                info!(%group_id, %reason, "mesh group membership changed; syncing peer authorizations and relays");
+                if let Err(err) = params.node.sync_authorizations().await {
+                    warn!(%err, "failed to sync authorizations after mesh group change");
+                }
+                if let Err(err) = params.node.sync_relays().await {
+                    debug!(%err, "failed to sync relays after mesh group change");
+                }
+                sync_tun_peers_if_active(params).await;
             }
-            if let Err(err) = params.node.sync_relays().await {
-                debug!(%err, "failed to sync relays after mesh group change");
-            }
-            sync_tun_peers_if_active(params).await;
         }
         HubBellEvent::RelaysChanged { reason } => {
             info!(%reason, "Hub relay map changed; syncing live RelayMap");
             if let Err(err) = params.node.sync_relays().await {
                 warn!(%err, "failed to sync relays after RelaysChanged bell");
+            }
+            if reason == "mesh_ip_updated" || reason == "mesh_ip_compacted" {
+                sync_tun_peers_if_active(params).await;
             }
         }
         HubBellEvent::DeviceRevoked { node_id } => {

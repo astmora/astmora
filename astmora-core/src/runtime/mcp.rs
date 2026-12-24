@@ -1329,6 +1329,23 @@ pub fn resolve_session_mcp_servers(
     agent: &AgentConfig,
     session: &HotSession,
 ) -> Vec<McpServerSpec> {
+    resolve_session_mcp_servers_with_caps(paths, None, None, agent, session)
+}
+
+/// Resolve enabled MCP servers accessible to the given agent & session under single-capability
+/// and brain-plane (`PluginBrainScope`) scoping:
+/// - Global servers (`plugin_id = None`) are accessible everywhere.
+/// - Plugin-bound servers (`plugin_id = Some(pid)` or `id = "plugin-<pid>"`) respect:
+///   1. `disabled_plugins` (never exposed when disabled);
+///   2. `PluginManifest::brain_scope` (`back_brain` plugins only mount in `brain-ops`, never in `main`);
+///   3. explicit `agent.plugins` membership, window capability, or Hub `default_back_brain_mount`.
+pub fn resolve_session_mcp_servers_with_caps(
+    paths: &DataPaths,
+    capabilities: Option<&crate::capability::CapabilityRegistry>,
+    disabled_plugins: Option<&std::collections::HashSet<String>>,
+    agent: &AgentConfig,
+    session: &HotSession,
+) -> Vec<McpServerSpec> {
     if matches!(session.kind, SessionKind::Compact | SessionKind::Review) {
         return Vec::new();
     }
@@ -1336,31 +1353,46 @@ pub fn resolve_session_mcp_servers(
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
+    let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
     let window_cap = crate::domain::HubForkRole::plugin_capability(session.capability.as_deref())
         .and_then(parse_capability_id);
     let mut resolved: Vec<McpServerSpec> = specs
         .into_iter()
         .filter(|s| s.enabled)
         .filter(|s| {
-            if let Some(suffix) = s.id.strip_prefix("plugin-") {
-                let effective_pid = s.plugin_id.as_deref().unwrap_or(suffix);
-                return agent.has_plugin(effective_pid);
-            }
-            true
-        })
-        .filter(|s| match s.plugin_id.as_deref() {
-            None => true,
-            Some(pid) => {
-                if agent.is_hub {
-                    return true;
+            let effective_pid = s
+                .plugin_id
+                .as_deref()
+                .or_else(|| s.id.strip_prefix("plugin-"));
+            let Some(pid) = effective_pid else {
+                return true;
+            };
+            if let Some(disabled) = disabled_plugins {
+                if disabled.contains(pid) || disabled.contains(&pid.to_ascii_lowercase()) {
+                    return false;
                 }
-                if matches!(session.kind, SessionKind::Fork | SessionKind::Background) {
-                    if let Some(cap) = window_cap {
-                        return cap == pid;
-                    }
-                }
-                agent.has_plugin(pid)
             }
+            let (brain_scope, default_hub_back_brain) = capabilities
+                .map(|c| c.plugin_brain_scope(pid))
+                .unwrap_or((crate::capability::PluginBrainScope::All, false));
+            if !brain_scope.matches_session(is_back_brain) {
+                return false;
+            }
+            if is_back_brain && agent.is_hub && default_hub_back_brain {
+                return true;
+            }
+            if s.id.starts_with("plugin-") {
+                return agent.has_plugin(pid);
+            }
+            if agent.is_hub {
+                return true;
+            }
+            if matches!(session.kind, SessionKind::Fork | SessionKind::Background) {
+                if let Some(cap) = window_cap {
+                    return cap == pid;
+                }
+            }
+            agent.has_plugin(pid)
         })
         .collect();
     resolved.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1448,7 +1480,14 @@ impl Runtime {
         let action = str_arg(args, "action")
             .unwrap_or("list_servers")
             .to_ascii_lowercase();
-        let mut allowed = resolve_session_mcp_servers(self.agents.paths(), agent, session);
+        let disabled = self.disabled_plugins();
+        let mut allowed = resolve_session_mcp_servers_with_caps(
+            self.agents.paths(),
+            Some(&self.capabilities),
+            Some(&disabled),
+            agent,
+            session,
+        );
         if let Some(scope) = plugin_scope.map(str::trim).filter(|s| !s.is_empty()) {
             allowed.retain(|server| {
                 match server

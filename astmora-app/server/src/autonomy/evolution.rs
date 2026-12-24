@@ -35,12 +35,14 @@ use crate::library::experiences::{ExperienceService, UpsertExperienceReq};
 use super::{
     fitness::{CreateGeneReq, GeneStore},
     jobs::{EnqueueJobInput, JobStore},
+    proposals::ProposalStore,
     schema::AUTONOMY_SCHEMA_SQL,
 };
 
 const GUIDE_COOLDOWN_SECS: i64 = 6 * 3600;
 const WM_LAST_SPAN_ID: &str = "evolution_last_span_id";
 const WM_LAST_CHAT_SEQ: &str = "evolution_last_chat_seq";
+const WM_SPECIALIST_REFLECT_SPAN_ID: &str = "specialist_reflect_last_span_id";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvolutionDigest {
@@ -255,7 +257,14 @@ fn is_explicit_user_correction(text: &str) -> bool {
 
 fn normalize_tool_error_sig(tool_name: &str, error_code: &str, out_summary: &str) -> String {
     let lower = format!("{error_code} {out_summary}").to_lowercase();
-    if lower.contains("no such file")
+    if lower.contains("[attention gate]")
+        || lower.contains("attention_gate")
+        || lower.contains("窗口当前焦点")
+    {
+        format!("{tool_name}:attention_gate")
+    } else if lower.contains("security policy denied") {
+        format!("{tool_name}:policy_denied")
+    } else if lower.contains("no such file")
         || lower.contains("not found")
         || lower.contains("enoent")
         || lower.contains("does not exist")
@@ -294,7 +303,6 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
         "SELECT agent_id, session_id, name, error_code, output_summary_json
          FROM trace_spans
          WHERE id > ?1 AND kind = 'tool_exec' AND status != 'ok'
-           AND agent_id != 'intelligence-hub'
            AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
          ORDER BY id ASC LIMIT 600"
     );
@@ -335,10 +343,10 @@ pub fn has_pending_chat_signals(db: &SharedSqlite) -> bool {
         }
     }
 
-    // 3. Or explicit user correction in chat_history since watermark
+    // 3. Or explicit user correction in chat_history since watermark (including real user chats on hub main)
     let chat_corr_sql = format!(
         "SELECT session_id, content FROM chat_history
-         WHERE seq > ?1 AND role = 'user' AND agent_id != 'intelligence-hub'
+         WHERE seq > ?1 AND role = 'user'
            AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
          ORDER BY seq DESC LIMIT 100"
     );
@@ -510,7 +518,6 @@ pub fn harvest_evolution_digest(
             "SELECT id, agent_id, session_id, name, status, error_code, input_summary_json, output_summary_json
              FROM trace_spans
              WHERE id > ?1 AND kind = 'tool_exec'
-               AND agent_id != 'intelligence-hub'
                AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
              ORDER BY id ASC LIMIT 600"
         );
@@ -612,7 +619,7 @@ pub fn harvest_evolution_digest(
                 })
             })
             .collect();
-        chat_tool_frictions.truncate(6);
+        chat_tool_frictions.truncate(4);
 
         // L4 Escalation signal: identical tool friction hitting >=2 distinct agents
         let mut cross_agent_systemic_frictions: Vec<Value> = cross_agents
@@ -627,7 +634,7 @@ pub fn harvest_evolution_digest(
                     "affected_agents": list,
                     "total_errors": count,
                     "sample_error": sample_error,
-                    "recommended_escalation": "L4 code_job to proj-astmora (platform tool/kernel flaw)",
+                    "recommended_escalation": "L4 code_job or submit_proposal targeting platform engineering agent (platform tool/kernel flaw)",
                 })
             })
             .collect();
@@ -637,7 +644,7 @@ pub fn harvest_evolution_digest(
         let cost_spans_sql = format!(
             "SELECT id, agent_id, session_id, metrics_json
              FROM trace_spans
-             WHERE id > ?1 AND kind = 'turn' AND agent_id != 'intelligence-hub'
+             WHERE id > ?1 AND kind = 'turn'
                AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
              ORDER BY id DESC LIMIT 100"
         );
@@ -693,7 +700,7 @@ pub fn harvest_evolution_digest(
         let chat_corr_sql = format!(
             "SELECT seq, agent_id, session_id, role, content
              FROM chat_history
-             WHERE seq > ?1 AND role IN ('user', 'assistant') AND agent_id != 'intelligence-hub'
+             WHERE seq > ?1 AND role IN ('user', 'assistant')
                AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
              ORDER BY seq ASC LIMIT 5000"
         );
@@ -1378,11 +1385,17 @@ pub async fn commit_approved_proposal(
             Ok((Some(gene.gene_id), None, "committed".to_owned()))
         }
         "plugin_evolve" => {
-            let target_agent = if proposal.target_agent_id.trim().is_empty() {
-                "proj-astmora".to_owned()
-            } else {
-                proposal.target_agent_id.trim().to_owned()
-            };
+            let hint = format!(
+                "{}\n{}\n{}",
+                proposal.title, proposal.summary, proposal.content_markdown
+            );
+            let target_agent = super::proposals::resolve_proposal_target_agent_with_hint(
+                runtime,
+                (!proposal.target_agent_id.trim().is_empty())
+                    .then_some(proposal.target_agent_id.as_str()),
+                (!proposal.work_dir.trim().is_empty()).then_some(proposal.work_dir.as_str()),
+                Some(&hint),
+            );
             let inferred_work_dir = (!proposal.work_dir.trim().is_empty())
                 .then(|| proposal.work_dir.trim().to_owned())
                 .or_else(|| infer_agent_work_dir(runtime, &target_agent));
@@ -1403,11 +1416,17 @@ pub async fn commit_approved_proposal(
             Ok((None, Some(out.job.id), "staging_queued".to_owned()))
         }
         "code_job" => {
-            let target_agent = if proposal.target_agent_id.trim().is_empty() {
-                "proj-astmora".to_owned()
-            } else {
-                proposal.target_agent_id.trim().to_owned()
-            };
+            let hint = format!(
+                "{}\n{}\n{}",
+                proposal.title, proposal.summary, proposal.content_markdown
+            );
+            let target_agent = super::proposals::resolve_proposal_target_agent_with_hint(
+                runtime,
+                (!proposal.target_agent_id.trim().is_empty())
+                    .then_some(proposal.target_agent_id.as_str()),
+                (!proposal.work_dir.trim().is_empty()).then_some(proposal.work_dir.as_str()),
+                Some(&hint),
+            );
             let inferred_work_dir = (!proposal.work_dir.trim().is_empty())
                 .then(|| proposal.work_dir.trim().to_owned())
                 .or_else(|| infer_agent_work_dir(runtime, &target_agent));
@@ -1467,6 +1486,564 @@ pub fn list_evolution_runs(db: &SharedSqlite, limit: usize) -> Result<Vec<Evolut
         .filter_map(|r| r.ok())
         .collect();
     Ok(rows)
+}
+
+/// Rich 0-Token opportunity digest consumed by the back-brain (`brain-ops`) evolution plugin
+/// to dynamically decide between experience summarization, soft gene evolution, cleanup,
+/// construction proposals, or noop.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProactiveOpportunitiesDigest {
+    pub has_any_opportunity: bool,
+    pub base_digest: EvolutionDigest,
+    pub slow_or_bloated_turns: Vec<Value>,
+    pub high_value_completed_sessions: Vec<Value>,
+    pub stale_active_genes: Vec<Value>,
+    pub pending_proposals: Vec<Value>,
+    pub recently_executed_proposals: Vec<Value>,
+    pub recently_dismissed_proposals: Vec<Value>,
+}
+
+pub fn scan_proactive_opportunities(
+    db: &SharedSqlite,
+    jobs: &JobStore,
+    fitness: &GeneStore,
+    proposals: &ProposalStore,
+) -> Result<ProactiveOpportunitiesDigest, String> {
+    let mut base_digest = harvest_evolution_digest(db, jobs, fitness)?;
+
+    let (slow_or_bloated_turns, high_value_completed_sessions, max_turn_span_id) = {
+        let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        let last_span_id = read_watermark_i64(&conn, WM_LAST_SPAN_ID);
+        let since_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let turn_sql = format!(
+            "SELECT id, agent_id, session_id, metrics_json, duration_ms, created_at
+             FROM trace_spans
+             WHERE id > ?1 AND kind = 'turn' AND created_at >= ?2
+               AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+             ORDER BY id DESC LIMIT 160"
+        );
+        let mut slow_turns = Vec::new();
+        let mut max_turn_id = last_span_id;
+        let mut seen_slow_sessions: HashSet<(String, String)> = HashSet::new();
+        let mut session_agg: HashMap<(String, String), (i64, i64, i64, i64, String)> =
+            HashMap::new(); // (agent, sid) -> (turns, tool_calls, tool_errors, max_dur_ms, last_at)
+
+        if let Ok(mut stmt) = conn.prepare(&turn_sql) {
+            if let Ok(rows) = stmt.query_map(params![last_span_id, since_24h], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4).unwrap_or(0),
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (id, aid, sid, m_raw, dur_ms, created_at) in rows.filter_map(|r| r.ok()) {
+                    if id > max_turn_id {
+                        max_turn_id = id;
+                    }
+                    if is_system_session_id(&sid) {
+                        continue;
+                    }
+                    let v = serde_json::from_str::<Value>(&m_raw).unwrap_or_else(|_| json!({}));
+                    let tool_calls = v.get("tool_calls").and_then(Value::as_i64).unwrap_or(0);
+                    let tool_errors = v.get("tool_errors").and_then(Value::as_i64).unwrap_or(0);
+                    let rounds = v.get("rounds").and_then(Value::as_i64).unwrap_or(1);
+                    let comp_tok = v
+                        .get("completion_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+
+                    if slow_turns.len() < 4
+                        && (rounds >= 6 || dur_ms >= 45_000 || tool_calls >= 10 || comp_tok >= 4500)
+                        && seen_slow_sessions.insert((aid.clone(), sid.clone()))
+                    {
+                        slow_turns.push(json!({
+                            "span_id": id,
+                            "agent_id": aid,
+                            "session_id": sid,
+                            "rounds": rounds,
+                            "tool_calls": tool_calls,
+                            "tool_errors": tool_errors,
+                            "duration_ms": dur_ms,
+                            "completion_tokens": comp_tok,
+                            "created_at": created_at,
+                        }));
+                    }
+
+                    let entry = session_agg
+                        .entry((aid, sid))
+                        .or_insert_with(|| (0, 0, 0, 0, created_at.clone()));
+                    entry.0 += 1;
+                    entry.1 += tool_calls;
+                    entry.2 += tool_errors;
+                    entry.3 = entry.3.max(dur_ms);
+                }
+            }
+        }
+
+        let mut high_value: Vec<(i64, Value)> = session_agg
+            .into_iter()
+            .filter(|(_, (_, tool_calls, tool_errors, _, _))| *tool_calls >= 5 && *tool_errors <= 2)
+            .map(|((aid, sid), (turns, tool_calls, tool_errors, max_dur_ms, last_at))| {
+                (
+                    tool_calls,
+                    json!({
+                        "agent_id": aid,
+                        "session_id": sid,
+                        "recent_turns": turns,
+                        "tool_calls": tool_calls,
+                        "tool_errors": tool_errors,
+                        "max_turn_duration_ms": max_dur_ms,
+                        "last_active_at": last_at,
+                    }),
+                )
+            })
+            .collect();
+        high_value.sort_by(|a, b| b.0.cmp(&a.0));
+        let high_value_sessions: Vec<Value> =
+            high_value.into_iter().take(4).map(|(_, v)| v).collect();
+
+        (slow_turns, high_value_sessions, max_turn_id)
+    };
+    if max_turn_span_id > base_digest.max_harvested_span_id {
+        base_digest.max_harvested_span_id = max_turn_span_id;
+    }
+
+    let stale_cutoff = Utc::now() - chrono::Duration::days(7);
+    let stale_active_genes: Vec<Value> = fitness
+        .list_genes(Some("active"), 50)?
+        .into_iter()
+        .filter(|g| {
+            let old_unhit = g.inject_count == 0
+                && DateTime::parse_from_rfc3339(&g.created_at)
+                    .map(|dt| dt.with_timezone(&Utc) < stale_cutoff)
+                    .unwrap_or(false);
+            let negative_only = g.negative_hits > 0 && g.positive_hits == 0;
+            old_unhit || negative_only
+        })
+        .take(8)
+        .map(|g| {
+            json!({
+                "gene_id": g.gene_id,
+                "kind": g.kind,
+                "target_scope": g.target_scope,
+                "title": g.title,
+                "inject_count": g.inject_count,
+                "positive_hits": g.positive_hits,
+                "negative_hits": g.negative_hits,
+                "created_at": g.created_at,
+            })
+        })
+        .collect();
+
+    let pending_proposals: Vec<Value> = proposals
+        .list(Some("pending"), 12)?
+        .into_iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "category": p.category,
+                "title": p.title,
+                "target_agent_id": p.target_agent_id,
+                "risk_level": p.risk_level,
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+
+    let recently_executed_proposals: Vec<Value> = proposals
+        .list_unverified_executed(8)?
+        .into_iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "category": p.category,
+                "title": p.title,
+                "target_agent_id": p.target_agent_id,
+                "expected_benefit": p.expected_benefit,
+                "outcome_summary": truncate_str(&p.outcome_summary, 300),
+                "completed_at": p.completed_at,
+                "supersedes_gene_id": p.supersedes_gene_id,
+            })
+        })
+        .collect();
+
+    let recently_dismissed_proposals: Vec<Value> = proposals
+        .list(Some("dismissed"), 10)?
+        .into_iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "category": p.category,
+                "title": p.title,
+                "decision_note": p.decision_note,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+
+    let has_any_opportunity = base_digest.has_signals
+        || !slow_or_bloated_turns.is_empty()
+        || !high_value_completed_sessions.is_empty()
+        || !stale_active_genes.is_empty()
+        || !recently_executed_proposals.is_empty();
+
+    Ok(ProactiveOpportunitiesDigest {
+        has_any_opportunity,
+        base_digest,
+        slow_or_bloated_turns,
+        high_value_completed_sessions,
+        stale_active_genes,
+        pending_proposals,
+        recently_executed_proposals,
+        recently_dismissed_proposals,
+    })
+}
+
+/// 0-Token detector for dual-level evolution: finds non-hub specialist agents that completed
+/// a fresh (last 6h) substantial multi-tool or error-recovered non-system turn since the last
+/// reflection watermark, returning `(span_id, agent_id, session_id, tool_calls, tool_errors)`
+/// ordered by `span_id ASC` so `pump.rs` can stagger dispatch 1-at-a-time without thundering herds.
+///
+/// On cold start (`watermark == 0`), seeds the watermark at the current `MAX(id)` and returns
+/// empty so an existing database never replays weeks of ancient turns on first boot.
+pub fn find_specialist_reflection_candidates(
+    db: &SharedSqlite,
+) -> (Vec<(i64, String, String, i64, i64)>, i64) {
+    let Ok(conn) = db.lock() else {
+        return (Vec::new(), 0);
+    };
+    let _ = conn.execute_batch(AUTONOMY_SCHEMA_SQL);
+    let last_span = read_watermark_i64(&conn, WM_SPECIALIST_REFLECT_SPAN_ID);
+    if last_span == 0 {
+        let tip: i64 = conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM trace_spans", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        if tip > 0 {
+            write_watermark(&conn, WM_SPECIALIST_REFLECT_SPAN_ID, &tip.to_string());
+        }
+        return (Vec::new(), tip);
+    }
+
+    let since_6h = (Utc::now() - chrono::Duration::hours(6)).to_rfc3339();
+    let sql = format!(
+        "SELECT id, agent_id, session_id, metrics_json
+         FROM trace_spans
+         WHERE id > ?1 AND kind = 'turn' AND agent_id != 'intelligence-hub'
+           AND created_at >= ?2
+           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+         ORDER BY id ASC LIMIT 60"
+    );
+    let mut max_seen = last_span;
+    let mut best_by_agent: HashMap<String, (i64, String, i64, i64)> = HashMap::new(); // agent -> (span_id, sid, tool_calls, tool_errors)
+
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map(params![last_span, since_6h], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (id, aid, sid, m_raw) in rows.filter_map(|r| r.ok()) {
+                if id > max_seen {
+                    max_seen = id;
+                }
+                if is_system_session_id(&sid) {
+                    continue;
+                }
+                let v = serde_json::from_str::<Value>(&m_raw).unwrap_or_else(|_| json!({}));
+                let tool_calls = v.get("tool_calls").and_then(Value::as_i64).unwrap_or(0);
+                let tool_errors = v.get("tool_errors").and_then(Value::as_i64).unwrap_or(0);
+                // Substantial sprint (6+ tool calls) or error->recovery turn (3+ calls with errors)
+                if tool_calls >= 6 || (tool_calls >= 3 && tool_errors >= 1) {
+                    let replace = best_by_agent
+                        .get(&aid)
+                        .map(|(_, _, prev_calls, _)| tool_calls >= *prev_calls)
+                        .unwrap_or(true);
+                    if replace {
+                        best_by_agent.insert(aid, (id, sid, tool_calls, tool_errors));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(i64, String, String, i64, i64)> = best_by_agent
+        .into_iter()
+        .map(|(aid, (span_id, sid, calls, errs))| (span_id, aid, sid, calls, errs))
+        .collect();
+    out.sort_by_key(|(span_id, _, _, _, _)| *span_id);
+    (out, max_seen)
+}
+
+/// Advances the specialist local reflection watermark monotonically.
+pub fn advance_specialist_reflect_watermark(db: &SharedSqlite, span_id: i64) {
+    if span_id <= 0 {
+        return;
+    }
+    if let Ok(conn) = db.lock() {
+        let prev = read_watermark_i64(&conn, WM_SPECIALIST_REFLECT_SPAN_ID);
+        if span_id > prev {
+            write_watermark(&conn, WM_SPECIALIST_REFLECT_SPAN_ID, &span_id.to_string());
+        }
+    }
+}
+
+/// Deep read-only drilldown into a specific agent/session's recent chat history and tool spans
+/// so the back-brain evolution plugin can inspect real evidence instead of truncated summaries.
+pub fn inspect_session_trace(
+    db: &SharedSqlite,
+    agent_id: &str,
+    session_id: Option<&str>,
+    limit: usize,
+) -> Result<Value, String> {
+    let clean_agent = agent_id.trim();
+    if clean_agent.is_empty() {
+        return Err("agent_id is required".to_owned());
+    }
+    let cap = limit.clamp(1, 60) as i64;
+    let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+
+    let resolved_session: String = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_owned(),
+        None => conn
+            .query_row(
+                "SELECT session_id FROM chat_history WHERE agent_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![clean_agent],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("resolve latest session: {e}"))?
+            .unwrap_or_else(|| "main".to_owned()),
+    };
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT seq, role, content, created_at
+         FROM chat_history
+         WHERE agent_id = ?1 AND session_id = ?2
+         ORDER BY seq DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![clean_agent, resolved_session, cap], |r| {
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "content": truncate_str(&r.get::<_, String>(2)?, 800),
+                "created_at": r.get::<_, String>(3).unwrap_or_default(),
+            }))
+        }) {
+            messages = rows.filter_map(|r| r.ok()).collect();
+            messages.reverse();
+        }
+    }
+
+    let mut tool_spans: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, kind, name, status, error_code, duration_ms, input_summary_json, output_summary_json, metrics_json, created_at
+         FROM trace_spans
+         WHERE agent_id = ?1 AND session_id = ?2
+         ORDER BY id DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![clean_agent, resolved_session, cap], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "status": r.get::<_, String>(3)?,
+                "error_code": r.get::<_, String>(4).unwrap_or_default(),
+                "duration_ms": r.get::<_, i64>(5).unwrap_or(0),
+                "input": truncate_str(&r.get::<_, String>(6).unwrap_or_default(), 320),
+                "output": truncate_str(&r.get::<_, String>(7).unwrap_or_default(), 420),
+                "metrics": serde_json::from_str::<Value>(&r.get::<_, String>(8).unwrap_or_default()).unwrap_or_else(|_| json!({})),
+                "created_at": r.get::<_, String>(9).unwrap_or_default(),
+            }))
+        }) {
+            tool_spans = rows.filter_map(|r| r.ok()).collect();
+            tool_spans.reverse();
+        }
+    }
+
+    Ok(json!({
+        "agent_id": clean_agent,
+        "session_id": resolved_session,
+        "messages_count": messages.len(),
+        "messages": messages,
+        "spans_count": tool_spans.len(),
+        "spans": tool_spans,
+    }))
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DirectGeneCommitInput {
+    pub action: String, // guide_clause | memory_rule | sop_card | plugin_evolve | code_job
+    #[serde(default)]
+    pub target_scope: String,
+    #[serde(default)]
+    pub target_agent_id: String,
+    #[serde(default)]
+    pub work_dir: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub content_markdown: String,
+    #[serde(default)]
+    pub guide_op: String,
+    #[serde(default)]
+    pub match_pattern: String,
+    #[serde(default)]
+    pub compact_clauses: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub source_job_ids: Vec<String>,
+    #[serde(default)]
+    pub bypass_cooldown: bool,
+    #[serde(default)]
+    pub trigger_reason: String,
+}
+
+/// Allows the equipped back-brain (`brain-ops` + `backbrain-evolution` plugin) to commit a
+/// verified gene directly through the exact same safety rails (`GUIDE.md` managed zone,
+/// 6h cooldown, `rollback_snapshot`, `gene_fitness` ledger, and `evolution_runs` audit log).
+pub async fn commit_direct_gene_from_backbrain(
+    db: &SharedSqlite,
+    jobs: &JobStore,
+    fitness: &GeneStore,
+    runtime: &Runtime,
+    experiences: &ExperienceService,
+    input: DirectGeneCommitInput,
+) -> Result<EvolutionRunRecord, String> {
+    let started = Instant::now();
+    let action = input.action.trim().to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "guide_clause" | "memory_rule" | "sop_card" | "plugin_evolve" | "code_job"
+    ) {
+        return Err(format!(
+            "unsupported direct gene action `{action}` (expected guide_clause|memory_rule|sop_card|plugin_evolve|code_job)"
+        ));
+    }
+    if input.title.trim().is_empty() {
+        return Err("gene title cannot be empty".to_owned());
+    }
+
+    let run_id = format!("evo-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = Utc::now().to_rfc3339();
+    let trigger = if input.trigger_reason.trim().is_empty() {
+        "backbrain_dynamic_decision"
+    } else {
+        input.trigger_reason.trim()
+    };
+
+    {
+        let conn = db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+        conn.execute_batch(AUTONOMY_SCHEMA_SQL)
+            .map_err(|e| format!("ensure evolution_runs schema: {e}"))?;
+        conn.execute(
+            "INSERT INTO evolution_runs (
+                id, trigger_reason, digest_json, proposer_brain, guardian_brain, status, created_at, updated_at
+             ) VALUES (?1, ?2, '{}', 'brain-ops-plugin', 'backbrain-self-audit', 'running', ?3, ?3)",
+            params![run_id, trigger, now],
+        )
+        .map_err(|e| format!("insert direct evolution_run: {e}"))?;
+    }
+
+    let proposal = EvolutionProposal {
+        action: action.clone(),
+        target_scope: if input.target_scope.trim().is_empty() {
+            "global".to_owned()
+        } else {
+            input.target_scope.trim().to_owned()
+        },
+        target_agent_id: input.target_agent_id.clone(),
+        work_dir: input.work_dir.clone(),
+        title: input.title.clone(),
+        summary: input.summary.clone(),
+        content_markdown: input.content_markdown.clone(),
+        guide_op: input.guide_op.clone(),
+        match_pattern: input.match_pattern.clone(),
+        compact_clauses: input.compact_clauses.clone(),
+        tags: input.tags.clone(),
+        reasoning: input.reasoning.clone(),
+    };
+
+    let commit_res = commit_approved_proposal(
+        db,
+        &proposal,
+        &input.source_job_ids,
+        input.bypass_cooldown,
+        jobs,
+        fitness,
+        runtime,
+        experiences,
+    )
+    .await;
+
+    let dur = started.elapsed().as_millis() as i64;
+    match commit_res {
+        Ok((gene_id, staging_job_id, status)) => {
+            if !input.source_job_ids.is_empty() {
+                let _ = jobs.mark_golden_harvested(&input.source_job_ids);
+            }
+            let _ = fitness.compute_and_store_daily_fitness();
+            finish_evolution_run(
+                db,
+                &run_id,
+                &action,
+                &proposal.title,
+                "approve",
+                if proposal.reasoning.trim().is_empty() {
+                    "committed directly by back-brain evolution plugin"
+                } else {
+                    proposal.reasoning.trim()
+                },
+                gene_id.as_deref(),
+                staging_job_id.as_deref(),
+                &status,
+                dur,
+            )?;
+            get_evolution_run(db, &run_id)?.ok_or_else(|| "direct evolution run missing".to_owned())
+        }
+        Err(err) => {
+            let _ = finish_evolution_run(
+                db,
+                &run_id,
+                &action,
+                &proposal.title,
+                "reject",
+                &format!("direct commit failed: {err}"),
+                None,
+                None,
+                "failed",
+                dur,
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Public watermark settlement helper for back-brain dynamic patrol cycles.
+pub fn advance_evolution_watermarks(
+    db: &SharedSqlite,
+    jobs: &JobStore,
+    max_span_id: i64,
+    max_chat_seq: i64,
+    golden_job_ids: &[String],
+) -> Result<(), String> {
+    if !golden_job_ids.is_empty() {
+        let _ = jobs.mark_golden_harvested(golden_job_ids);
+    }
+    advance_chat_watermarks(db, max_span_id, max_chat_seq);
+    Ok(())
 }
 
 pub fn get_evolution_run(db: &SharedSqlite, id: &str) -> Result<Option<EvolutionRunRecord>, String> {
@@ -2097,5 +2674,92 @@ mod tests {
             "stale demoted_genes alone must NOT trigger LLM evolution runs"
         );
         assert_eq!(digest.guide_cooldown_agents, vec!["proj-astmora".to_owned()]);
+    }
+
+    #[test]
+    fn specialist_reflection_seeds_watermark_on_cold_start_and_classifies_attention_gate() {
+        assert_eq!(
+            normalize_tool_error_sig("bash", "exec_nonzero", "[Attention Gate] 调用干活工具前必须先设置窗口当前焦点"),
+            "bash:attention_gate"
+        );
+        assert_eq!(
+            normalize_tool_error_sig("bash", "exec_nonzero", "security policy denied `bash` (risk=medium)"),
+            "bash:policy_denied"
+        );
+
+        let db = setup_test_db();
+        let now_ts = Utc::now().to_rfc3339();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, metrics_json, created_at)
+                 VALUES ('sp_old', 't_old', 'coder-a', 'main', 'turn', 'glm-5', 'ok', '{\"tool_calls\": 15, \"tool_errors\": 2}', ?1)",
+                params![now_ts],
+            )
+            .unwrap();
+        }
+        // Cold start (watermark == 0) must seed at MAX(id) and return empty (no thundering herd).
+        let (cold, tip) = find_specialist_reflection_candidates(&db);
+        assert!(cold.is_empty(), "cold start must not replay existing spans");
+        assert!(tip >= 1);
+
+        // Fresh turn after cold start IS detected and ordered cleanly.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, metrics_json, created_at)
+                 VALUES ('sp_new', 't_new', 'coder-b', 'main', 'turn', 'glm-5', 'ok', '{\"tool_calls\": 8, \"tool_errors\": 1}', ?1)",
+                params![now_ts],
+            )
+            .unwrap();
+        }
+        let (fresh, max_seen) = find_specialist_reflection_candidates(&db);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].1, "coder-b");
+        assert_eq!(fresh[0].3, 8);
+        advance_specialist_reflect_watermark(&db, max_seen);
+        let (after, _) = find_specialist_reflection_candidates(&db);
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn proactive_opportunities_dedup_audited_slow_turns_after_watermark_advance() {
+        let db = setup_test_db();
+        let jobs = JobStore::from_shared(db.clone()).unwrap();
+        let fitness = GeneStore::open(db.clone()).unwrap();
+        let proposals = ProposalStore::open(db.clone()).unwrap();
+        let now_ts = Utc::now().to_rfc3339();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trace_spans (span_id, trace_id, agent_id, session_id, kind, name, status, duration_ms, metrics_json, created_at)
+                 VALUES ('sp_slow', 't_slow', 'intelligence-hub', 'fork-1', 'turn', 'glm-5', 'ok', 90000, '{\"rounds\": 12, \"tool_calls\": 15, \"tool_errors\": 0}', ?1)",
+                params![now_ts],
+            )
+            .unwrap();
+        }
+        let first = scan_proactive_opportunities(&db, &jobs, &fitness, &proposals).unwrap();
+        assert!(first.has_any_opportunity);
+        assert_eq!(first.slow_or_bloated_turns.len(), 1);
+        assert_eq!(first.high_value_completed_sessions.len(), 1);
+        assert!(first.base_digest.max_harvested_span_id > 0);
+
+        // Once patrol finishes and advances evolution_last_span_id, the exact same turn MUST NOT
+        // re-trigger idle proactive patrols for the next 24h (true 0-Token idle convergence).
+        advance_evolution_watermarks(
+            &db,
+            &jobs,
+            first.base_digest.max_harvested_span_id,
+            first.base_digest.max_harvested_chat_seq,
+            &[],
+        )
+        .unwrap();
+        let second = scan_proactive_opportunities(&db, &jobs, &fitness, &proposals).unwrap();
+        assert!(
+            !second.has_any_opportunity,
+            "already-audited turns must not keep idle patrol firing: {second:?}"
+        );
+        assert!(second.slow_or_bloated_turns.is_empty());
+        assert!(second.high_value_completed_sessions.is_empty());
     }
 }

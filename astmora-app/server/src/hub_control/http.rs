@@ -52,13 +52,15 @@ pub struct UpdateHubAutonomyBody {
     #[serde(default)]
     pub allow_self_evolution: Option<bool>,
     #[serde(default)]
-    pub allow_auto_circuit_reset: Option<bool>,
-    #[serde(default)]
-    pub hub_only_orchestration: Option<bool>,
-    #[serde(default)]
     pub fixed_brain_windows: Option<bool>,
     #[serde(default)]
     pub auto_promote_long_term: Option<bool>,
+    #[serde(default)]
+    pub proactive_patrol_enabled: Option<bool>,
+    #[serde(default)]
+    pub proactive_patrol_idle_mins: Option<u64>,
+    #[serde(default)]
+    pub proactive_patrol_daily_cap: Option<u32>,
     #[serde(default)]
     pub research_model: Option<String>,
     #[serde(default)]
@@ -233,17 +235,20 @@ pub async fn update_hub_autonomy(
     if let Some(v) = body.allow_self_evolution {
         next.allow_self_evolution = v;
     }
-    if let Some(v) = body.allow_auto_circuit_reset {
-        next.allow_auto_circuit_reset = v;
-    }
-    if let Some(v) = body.hub_only_orchestration {
-        next.hub_only_orchestration = v;
-    }
     if let Some(v) = body.fixed_brain_windows {
         next.fixed_brain_windows = v;
     }
     if let Some(v) = body.auto_promote_long_term {
         next.auto_promote_long_term = v;
+    }
+    if let Some(v) = body.proactive_patrol_enabled {
+        next.proactive_patrol_enabled = v;
+    }
+    if let Some(v) = body.proactive_patrol_idle_mins {
+        next.proactive_patrol_idle_mins = v;
+    }
+    if let Some(v) = body.proactive_patrol_daily_cap {
+        next.proactive_patrol_daily_cap = v;
     }
     if let Some(v) = body.research_model {
         let trimmed = v.trim();

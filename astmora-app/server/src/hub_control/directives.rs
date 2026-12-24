@@ -552,7 +552,23 @@ impl DirectiveStore {
         .unwrap_or(0)
         .max(0) as usize
     }
+}
 
+/// Outcome of attempting to transition a directive via `directive_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveReportTransition {
+    /// Normal transition from a non-terminal status (`queued`/`running`/`waiting_decision`).
+    Updated,
+    /// First-time late `Done` delivery reconciling a `Failed(timed_out)` directive so SQLite and
+    /// Hub main events stay consistent; subsequent reports will observe `Done` (`AlreadyTerminal`).
+    LateDeliveryAfterTimeout,
+    /// Directive was already in a terminal status (`done`/`cancelled`, or non-reconcilable
+    /// `failed`); DB was left untouched and callers must NOT enqueue duplicate/contradictory
+    /// main events.
+    AlreadyTerminal,
+}
+
+impl DirectiveStore {
     pub fn mark_directive_reported(
         &self,
         id: &str,
@@ -561,15 +577,54 @@ impl DirectiveStore {
         artifacts: Vec<String>,
         last_error: Option<&str>,
     ) -> Result<HubDirectiveRecord, String> {
+        self.mark_directive_reported_checked(id, status, summary, artifacts, last_error)
+            .map(|(rec, _)| rec)
+    }
+
+    pub fn mark_directive_reported_checked(
+        &self,
+        id: &str,
+        status: DirectiveStatus,
+        summary: &str,
+        artifacts: Vec<String>,
+        last_error: Option<&str>,
+    ) -> Result<(HubDirectiveRecord, DirectiveReportTransition), String> {
         let id = id.trim();
         let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
         let existing = get_directive_locked(&conn, id)?
             .ok_or_else(|| format!("directive not found: {id}"))?;
-        if existing.status.is_terminal() {
-            return Ok(existing);
-        }
         let now = Utc::now().to_rfc3339();
         let artifacts_json = serde_json::to_string(&artifacts).unwrap_or_else(|_| "[]".to_owned());
+
+        if existing.status.is_terminal() {
+            // Only allow a single one-way reconciliation from `Failed(timed_out)` -> `Done` so a
+            // legitimate late delivery does not split DB (`failed`) vs Hub chat (`done`), while
+            // every subsequent report (e.g. redundant `waiting_decision`/`done`/`failed`) is
+            // blocked as `AlreadyTerminal`.
+            let is_late_delivery_after_timeout = existing.status == DirectiveStatus::Failed
+                && status == DirectiveStatus::Done
+                && existing.last_error.to_ascii_lowercase().contains("timed_out");
+            if !is_late_delivery_after_timeout {
+                return Ok((existing, DirectiveReportTransition::AlreadyTerminal));
+            }
+            let reconciled_err = format!("late_delivery_after_timeout: {}", existing.last_error.trim());
+            conn.execute(
+                "UPDATE hub_directives
+                 SET status = 'done',
+                     result_summary = ?2,
+                     artifacts_json = ?3,
+                     last_error = ?4,
+                     finished_at = COALESCE(finished_at, ?5),
+                     updated_at = ?5
+                 WHERE id = ?1",
+                params![id, summary.trim(), artifacts_json, reconciled_err, now],
+            )
+            .map_err(|e| format!("reconcile late directive {id}: {e}"))?;
+            let rec = get_directive_locked(&conn, id)?
+                .ok_or_else(|| format!("directive missing after late reconcile: {id}"))?;
+            return Ok((rec, DirectiveReportTransition::LateDeliveryAfterTimeout));
+        }
+
         let err_str = last_error.map(str::trim).unwrap_or("");
         let finished_at = if status.is_terminal() {
             Some(now.clone())
@@ -596,9 +651,13 @@ impl DirectiveStore {
             ],
         )
         .map_err(|e| format!("update reported directive {id}: {e}"))?;
-        get_directive_locked(&conn, id)?
-            .ok_or_else(|| format!("directive missing after report: {id}"))
+        let rec = get_directive_locked(&conn, id)?
+            .ok_or_else(|| format!("directive missing after report: {id}"))?;
+        Ok((rec, DirectiveReportTransition::Updated))
     }
+}
+
+impl DirectiveStore {
 
     pub fn cancel_directive(&self, id: &str, reason: &str) -> Result<HubDirectiveRecord, String> {
         let id = id.trim();
@@ -1405,5 +1464,74 @@ mod tests {
             store.list_agents_with_pending_main_events().unwrap(),
             vec!["specialist-alpha".to_owned()]
         );
+    }
+
+    #[test]
+    fn directive_report_checked_reconciles_single_late_timeout_delivery_and_blocks_duplicates() {
+        let store = DirectiveStore::open_in_memory().unwrap();
+        let dir = store
+            .enqueue_directive(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "fix bug".into(),
+                goal: "apply patch".into(),
+                priority: Some(80),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = store.claim_next_for_brain(BRAIN_OPS_SESSION_ID).unwrap();
+
+        // 1. Timeout marks directive failed.
+        let (failed, t1) = store
+            .mark_directive_reported_checked(
+                &dir.id,
+                DirectiveStatus::Failed,
+                "执行失败：timed_out",
+                vec![],
+                Some("执行失败：timed_out"),
+            )
+            .unwrap();
+        assert_eq!(t1, DirectiveReportTransition::Updated);
+        assert_eq!(failed.status, DirectiveStatus::Failed);
+
+        // 2. Duplicate Failed or WaitingDecision on timed_out directive is blocked.
+        let (dup_wait, t_wait) = store
+            .mark_directive_reported_checked(
+                &dir.id,
+                DirectiveStatus::WaitingDecision,
+                "extra question",
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert_eq!(t_wait, DirectiveReportTransition::AlreadyTerminal);
+        assert_eq!(dup_wait.status, DirectiveStatus::Failed);
+
+        // 3. First-time late Done reconciles DB cleanly to Done and preserves timeout trace.
+        let (reconciled, t2) = store
+            .mark_directive_reported_checked(
+                &dir.id,
+                DirectiveStatus::Done,
+                "patch finished late",
+                vec!["patch.diff".into()],
+                None,
+            )
+            .unwrap();
+        assert_eq!(t2, DirectiveReportTransition::LateDeliveryAfterTimeout);
+        assert_eq!(reconciled.status, DirectiveStatus::Done);
+        assert!(reconciled.last_error.starts_with("late_delivery_after_timeout:"));
+        assert_eq!(reconciled.artifacts, vec!["patch.diff"]);
+
+        // 4. Any subsequent report (3rd event) sees Done and is strictly rejected as AlreadyTerminal.
+        let (after, t3) = store
+            .mark_directive_reported_checked(
+                &dir.id,
+                DirectiveStatus::WaitingDecision,
+                "follow-up decision spam",
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert_eq!(t3, DirectiveReportTransition::AlreadyTerminal);
+        assert_eq!(after.status, DirectiveStatus::Done);
     }
 }

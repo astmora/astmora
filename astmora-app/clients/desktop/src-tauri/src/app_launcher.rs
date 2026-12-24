@@ -91,14 +91,74 @@ fn open_url_in_system_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        spawn_detached("cmd", &["/C".into(), "start".into(), String::new(), url.to_owned()])?;
-        Ok(())
+        windows_shell_open(url)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = url;
         Err("当前系统暂不支持外部浏览器拉起".to_owned())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_open(target: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let op: Vec<u16> = "open"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = target
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Direct ShellExecuteW avoids cmd.exe, which splits URLs at `&` and mangles `%XX` escapes.
+    let com_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if com_hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    if rc <= 32 {
+        return Err(format!("ShellExecuteW 打开目标失败 (code={rc})"));
+    }
+    Ok(())
 }
 
 fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
@@ -652,10 +712,7 @@ pub fn launch_local_target(raw_target: &str) -> Result<String, String> {
         }
         #[cfg(target_os = "windows")]
         {
-            spawn_detached(
-                "cmd",
-                &["/C".into(), "start".into(), String::new(), target.to_owned()],
-            )?;
+            windows_shell_open(target)?;
             return Ok(target.to_owned());
         }
     }

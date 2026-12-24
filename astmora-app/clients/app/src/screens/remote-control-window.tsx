@@ -82,6 +82,7 @@ import {
   type DesktopDisplayInfo,
   type ScreenAssetSource,
 } from '@/lib/virtual-screen-store'
+import { useDesktopWindowDrag } from '@/lib/window-drag'
 import {
   apiUrl,
   controlCurrentDesktopWindow,
@@ -92,6 +93,7 @@ import {
   openNativeRemoteControlWindow,
   readDesktopClipboardText,
   resizeCurrentRemoteControlWindow,
+  setRemoteWindowPipMode,
   writeDesktopClipboardText,
 } from '@/server-base'
 
@@ -162,7 +164,7 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
     (typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) >= 500)
   const defaults: PersistedRemotePrefs = {
     liveFps: 60,
-    phoneBitrateMbps: 8,
+    phoneBitrateMbps: 12,
     desktopBitrateMbps: 12,
     fitMode: 'contain',
     matchLocalResolution: defaultMatchLocal,
@@ -175,9 +177,9 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
     if (!raw) return defaults
     const parsed = JSON.parse(raw) as Partial<PersistedRemotePrefs>
     const fps = [30, 60, 90, 120].includes(Number(parsed.liveFps)) ? Number(parsed.liveFps) : 60
-    const phoneMbps = [4, 6, 8, 12, 20].includes(Number(parsed.phoneBitrateMbps))
+    const phoneMbps = [4, 6, 8, 12, 20, 32].includes(Number(parsed.phoneBitrateMbps))
       ? Number(parsed.phoneBitrateMbps)
-      : 8
+      : 12
     const desktopMbps = [4, 6, 8, 12, 20, 32].includes(Number(parsed.desktopBitrateMbps))
       ? Number(parsed.desktopBitrateMbps)
       : 12
@@ -273,6 +275,8 @@ type InitialTargetParams = {
   source: ScreenAssetSource
   display: string
   displayId: number
+  compact: boolean
+  alwaysOnTop: boolean
 }
 
 function parseInitialTarget(): InitialTargetParams {
@@ -285,6 +289,8 @@ function parseInitialTarget(): InitialTargetParams {
       source: 'control',
       display: 'auto',
       displayId: 0,
+      compact: false,
+      alwaysOnTop: false,
     }
   }
   const sp = new URLSearchParams(window.location.search)
@@ -302,6 +308,8 @@ function parseInitialTarget(): InitialTargetParams {
   const display = (sp.get('display') || 'auto').trim() || 'auto'
   const parsedDisplayId = Number.parseInt(sp.get('displayId') || '0', 10)
   const displayId = Number.isFinite(parsedDisplayId) && parsedDisplayId > 0 ? parsedDisplayId : 0
+  const compact = !isPhone && (sp.get('compact') === '1' || sp.get('compact') === 'true')
+  const alwaysOnTop = sp.get('alwaysOnTop') === '1' || sp.get('alwaysOnTop') === 'true' || compact
   return {
     assetId,
     name,
@@ -310,6 +318,8 @@ function parseInitialTarget(): InitialTargetParams {
     source,
     display,
     displayId,
+    compact,
+    alwaysOnTop,
   }
 }
 
@@ -320,7 +330,13 @@ export function RemoteControlWindowScreen() {
   const toastTimerRef = useRef<number | null>(null)
 
   const [target, setTarget] = useState<InitialTargetParams>(parseInitialTarget)
-  const [interactive, setInteractive] = useState(true)
+  const [isCompactPip, setIsCompactPip] = useState(() => parseInitialTarget().compact)
+  const [autoHideOnIdle, setAutoHideOnIdle] = useState(() => parseInitialTarget().compact)
+  const [pipHovered, setPipHovered] = useState(false)
+  const lastActivityAtRef = useRef<number>(Date.now())
+  const [idleCountdownSec, setIdleCountdownSec] = useState<number | null>(null)
+  // Auto-popped compact PiP opens in watch-only mode so hovering/accidental clicks never hijack AI.
+  const [interactive, setInteractive] = useState(() => !parseInitialTarget().compact)
   const [streamStatus, setStreamStatus] = useState<VirtualScreenStatus>('connecting')
   const [meta, setMeta] = useState<VirtualScreenMeta | null>(null)
   const [stats, setStats] = useState<VirtualScreenStats>({ fps: 0, kbps: 0, backend: 'none' })
@@ -334,6 +350,7 @@ export function RemoteControlWindowScreen() {
   const [phoneWorkbenchTab, setPhoneWorkbenchTab] = useState<PhoneWorkbenchTab>('apps')
   const [phoneImeOpen, setPhoneImeOpen] = useState(false)
   const [phoneImeText, setPhoneImeText] = useState('')
+  const [projectionRequesting, setProjectionRequesting] = useState(false)
   const [phoneScreenOff, setPhoneScreenOff] = useState(false)
   const initialPrefsRef = useRef<PersistedRemotePrefs | null>(null)
   if (!initialPrefsRef.current) {
@@ -366,7 +383,7 @@ export function RemoteControlWindowScreen() {
     const label = desktopWebviewLabel()
     return !label || label === 'main' || label.startsWith('remote-')
   }, [])
-  const [alwaysOnTop, setAlwaysOnTop] = useState(false)
+  const [alwaysOnTop, setAlwaysOnTop] = useState(() => parseInitialTarget().alwaysOnTop)
   const [isMaximized, setIsMaximized] = useState(false)
   const appliedWorkbenchWidthRef = useRef(0)
   const desktopHeaderRef = useRef<HTMLElement | null>(null)
@@ -512,7 +529,9 @@ export function RemoteControlWindowScreen() {
       if (!p || typeof p !== 'object') return
       const nextId = typeof p.assetId === 'string' && p.assetId.trim() ? p.assetId.trim() : ''
       if (!nextId) return
+      const nextCompact = typeof p.compact === 'boolean' ? p.compact : undefined
       setTarget((prev) => ({
+        ...prev,
         assetId: nextId,
         name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : prev.name,
         isPhone: typeof p.isPhone === 'boolean' ? p.isPhone : prev.isPhone,
@@ -531,7 +550,13 @@ export function RemoteControlWindowScreen() {
           typeof p.displayId === 'number' && Number.isFinite(p.displayId) && p.displayId >= 0
             ? Math.floor(p.displayId)
             : prev.displayId,
+        compact: nextCompact ?? prev.compact,
       }))
+      if (typeof nextCompact === 'boolean') {
+        setIsCompactPip(nextCompact)
+      }
+      lastActivityAtRef.current = Date.now()
+      setIdleCountdownSec(null)
     })
       .then((fn) => {
         if (cancelled) fn()
@@ -596,6 +621,54 @@ export function RemoteControlWindowScreen() {
   const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
   const displayTitle = target.name || resolvedAsset?.name || target.assetId || '远程控制'
 
+  // Reset idle auto-hide timer whenever frames are actively changing or AI updates controlState.
+  useEffect(() => {
+    if (stats.fps > 1 || controlState?.updated_at) {
+      lastActivityAtRef.current = Date.now()
+      setIdleCountdownSec(null)
+    }
+  }, [stats.fps, controlState?.updated_at])
+
+  // Keep compact PiP open while user watches or talks to the pet; user can close with × or voice "关闭小窗".
+  useEffect(() => {
+    setIdleCountdownSec(null)
+  }, [autoHideOnIdle, interactive, isCompactPip, isDesktopNative, isHumanTakeover, isPhone, pipHovered])
+
+  const handleTogglePipMode = useCallback(
+    async (nextCompact: boolean) => {
+      setIsCompactPip(nextCompact)
+      setAlwaysOnTop(nextCompact)
+      if (!nextCompact) {
+        setAutoHideOnIdle(false)
+        setInteractive(true)
+      } else {
+        setDesktopPopover('none')
+        setShowTextBar(false)
+        if (!isHumanTakeover) {
+          setInteractive(false)
+        }
+      }
+      if (isDesktopNative) {
+        await setRemoteWindowPipMode(nextCompact)
+      }
+    },
+    [isDesktopNative, isHumanTakeover],
+  )
+
+  const handleEmergencyStop = useCallback(() => {
+    if (!resolvedAsset) return
+    stageRef.current?.sendControl('human_takeover', undefined, '小窗急停')
+    void fetch(apiUrl('/api/live-control/emergency-stop'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: resolvedAsset.id,
+        reason: '虚拟屏小窗急停',
+      }),
+    }).catch(() => undefined)
+    showToast('已急停 AI 并释放全部键鼠')
+  }, [resolvedAsset, showToast])
+
   // Sync native floating window transparency class on <html>.
   useEffect(() => {
     document.documentElement.classList.toggle('remote-floating-transparent', isFloatingPhone)
@@ -604,22 +677,27 @@ export function RemoteControlWindowScreen() {
     }
   }, [isFloatingPhone])
 
-  // Hydrate native always-on-top & maximize states on mount.
+  // Hydrate native always-on-top & maximize states on mount and keep maximize synced on resize.
   useEffect(() => {
     if (!isDesktopNative) return
     let cancelled = false
+    const syncMaximized = () => {
+      void controlCurrentDesktopWindow('is_maximized').then((res) => {
+        if (!cancelled && typeof res?.maximized === 'boolean') {
+          setIsMaximized(res.maximized)
+        }
+      })
+    }
     void controlCurrentDesktopWindow('is_always_on_top').then((res) => {
       if (!cancelled && typeof res?.always_on_top === 'boolean') {
         setAlwaysOnTop(res.always_on_top)
       }
     })
-    void controlCurrentDesktopWindow('is_maximized').then((res) => {
-      if (!cancelled && typeof res?.maximized === 'boolean') {
-        setIsMaximized(res.maximized)
-      }
-    })
+    syncMaximized()
+    window.addEventListener('resize', syncMaximized)
     return () => {
       cancelled = true
+      window.removeEventListener('resize', syncMaximized)
     }
   }, [isDesktopNative])
 
@@ -648,6 +726,16 @@ export function RemoteControlWindowScreen() {
       setIsMaximized(res.maximized)
     }
   }, [isDesktopNative])
+
+  const handleStartWindowDrag = useCallback(() => {
+    void controlCurrentDesktopWindow('start_dragging')
+  }, [])
+
+  const desktopHeaderDragHandlers = useDesktopWindowDrag({
+    enabled: isDesktopNative && !isFullscreen,
+    onStartDrag: handleStartWindowDrag,
+    onToggleMaximize: handleToggleMaximize,
+  })
 
   const handleMinimizeWindow = useCallback(() => {
     void controlCurrentDesktopWindow('minimize')
@@ -1167,6 +1255,33 @@ export function RemoteControlWindowScreen() {
     }
   }, [displays, meta?.display, openDisplayWindow, showToast, target.display])
 
+  const handleRequestPhoneProjection = useCallback(async () => {
+    if (!resolvedAsset || !isPhone || projectionRequesting) return
+    setProjectionRequesting(true)
+    try {
+      const res = await invokeDeviceAction('screen.projection.request', {})
+      const msg =
+        typeof res.message === 'string' && res.message.trim()
+          ? res.message.trim()
+          : '已在手机发起投屏授权，请在手机点击「立即开始」'
+      showToast(msg)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发起流畅投屏授权失败')
+    } finally {
+      setProjectionRequesting(false)
+    }
+  }, [invokeDeviceAction, isPhone, projectionRequesting, resolvedAsset, showToast])
+
+  const handleStopPhoneProjection = useCallback(async () => {
+    if (!resolvedAsset || !isPhone) return
+    try {
+      await invokeDeviceAction('screen.projection.stop', {})
+      showToast('已停止手机流畅投屏授权')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '停止投屏授权失败')
+    }
+  }, [invokeDeviceAction, isPhone, resolvedAsset, showToast])
+
   // ═══════════════════════════════════════════════════════════════════════════
   // PHONE STUDIO WINDOW (Frameless Transparent Floating Mode + Two-Section Right Rail)
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1340,6 +1455,10 @@ export function RemoteControlWindowScreen() {
               fitMode={fitMode}
               onSelectFitMode={setFitMode}
               activeBackend={stats.backend}
+              streamSource={meta?.source || ''}
+              projectionRequesting={projectionRequesting}
+              onRequestProjection={() => void handleRequestPhoneProjection()}
+              onStopProjection={() => void handleStopPhoneProjection()}
               onRefreshIdr={() => {
                 stageRef.current?.requestKeyframe()
                 showToast('已请求刷新关键帧')
@@ -1443,6 +1562,12 @@ export function RemoteControlWindowScreen() {
                       onStatsChange={setStats}
                       onControlChange={(cs) => setControlState(cs)}
                       onNotice={showToast}
+                      onReleaseControl={() => {
+                        setInteractive(false)
+                        setKeyboardGrabActive(false)
+                        if (isFullscreen) setGrabReleasedInFs(true)
+                        showToast('已双击 Alt 释放鼠键控制（已切为只读，点击「只读」可恢复）')
+                      }}
                     />
                   ) : (
                     <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
@@ -1987,10 +2112,146 @@ export function RemoteControlWindowScreen() {
       : ''
   const hideDesktopHeader = isFullscreen || desktopMinimalFloat
 
-  const desktopHeaderContent = (
+  const isIsolatedScreen =
+    (typeof meta?.display === 'string' && meta.display.toUpperCase() === 'ISO-X11') ||
+    target.display.toUpperCase() === 'ISO-X11' ||
+    target.display === '@virtual' ||
+    meta?.source === 'isolated_x11'
+
+  const desktopHeaderContent = isCompactPip ? (
     <header
       ref={desktopHeaderRef}
-      data-tauri-drag-region={isDesktopNative && !isFullscreen ? 'deep' : undefined}
+      {...desktopHeaderDragHandlers}
+      className="relative z-30 flex h-8 shrink-0 items-center justify-between gap-1 border-b border-white/[0.08] bg-[#0b101b]/95 px-2 text-[11px] text-slate-100 backdrop-blur-xl"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            isHumanTakeover
+              ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)]'
+              : streamStatus === 'live'
+                ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                : streamStatus === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-red-500'
+          }`}
+        />
+        <span className="min-w-0 truncate font-medium text-white">{displayTitle}</span>
+        {!isPhone && (
+          <button
+            type="button"
+            title={
+              isIsolatedScreen
+                ? '当前为常驻隔离屏（多智能体复用、不抢主屏键鼠）· 点击切换到主屏幕'
+                : '当前为主屏幕 · 点击切回常驻隔离屏（ISO-X11）'
+            }
+            onClick={() => {
+              const nextDisp = isIsolatedScreen ? 'main' : 'ISO-X11'
+              setTarget((prev) => ({ ...prev, display: nextDisp }))
+              showToast(nextDisp === 'ISO-X11' ? '已切到常驻隔离屏' : '已切到主屏幕')
+            }}
+            className={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
+              isIsolatedScreen
+                ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                : 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+            }`}
+          >
+            {isIsolatedScreen ? '隔离屏' : '主屏'}
+          </button>
+        )}
+        {streamStatus === 'live' && stats.fps > 0 && (
+          <span className="shrink-0 font-mono text-[9.5px] text-slate-400 tabular-nums">
+            {stats.fps}fps
+          </span>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1">
+        {resolvedAsset && (
+          <button
+            type="button"
+            title={
+              isHumanTakeover
+                ? '点击交还控制权给 AI（切回只读观看）'
+                : '接管当前画面并开启鼠键控制'
+            }
+            onClick={() => {
+              if (isHumanTakeover) {
+                stageRef.current?.sendControl('resume_agent', undefined, '')
+                setInteractive(false)
+                showToast('已交还 AI（切回观看模式）')
+              } else {
+                setInteractive(true)
+                stageRef.current?.sendControl('human_takeover', undefined, '小窗接管')
+                showToast('已接管画面，可直接点击或打字')
+              }
+            }}
+            className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors ${
+              isHumanTakeover
+                ? 'border-amber-400/50 bg-amber-500/25 text-amber-200 hover:bg-amber-500/35'
+                : 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+            }`}
+          >
+            <Hand size={10.5} />
+            <span>{isHumanTakeover ? '交还 AI' : '接管'}</span>
+          </button>
+        )}
+
+        {resolvedAsset && (
+          <button
+            type="button"
+            title="急停：立刻中止 AI 动作并松开键鼠"
+            onClick={handleEmergencyStop}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-red-400/40 bg-red-500/20 text-red-200 transition-colors hover:bg-red-500/35"
+          >
+            <Square size={9.5} fill="currentColor" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          title="展开为完整远控大窗 (1280×760)"
+          onClick={() => void handleTogglePipMode(false)}
+          className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-white/[0.05] text-slate-200 transition-colors hover:bg-white/15 hover:text-white"
+        >
+          <Maximize2 size={11} />
+        </button>
+
+        {isDesktopNative && (
+          <button
+            type="button"
+            title={alwaysOnTop ? '取消置顶' : '置顶小窗'}
+            onClick={() => void handleToggleAlwaysOnTop()}
+            className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+              alwaysOnTop
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            {alwaysOnTop ? <Pin size={11} /> : <PinOff size={11} />}
+          </button>
+        )}
+
+        <button
+          type="button"
+          title="关闭小窗"
+          onClick={() => {
+            if (isDesktopNative) {
+              void controlCurrentDesktopWindow('close')
+            } else {
+              window.close()
+            }
+          }}
+          className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-red-500/30 hover:text-red-100"
+        >
+          <X size={11.5} />
+        </button>
+      </div>
+    </header>
+  ) : (
+    <header
+      ref={desktopHeaderRef}
+      {...desktopHeaderDragHandlers}
       onMouseLeave={() => {
         if (hideDesktopHeader && desktopPopover === 'none') {
           setFsHeaderVisible(false)
@@ -2265,7 +2526,7 @@ export function RemoteControlWindowScreen() {
 
         <button
           type="button"
-          title={interactive ? '切为只读观看' : '开启交互控制'}
+          title={interactive ? '双击 Alt 释放鼠键，或点击切为只读观看' : '开启交互控制'}
           onClick={() => setInteractive((v) => !v)}
           className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
             interactive
@@ -2395,6 +2656,18 @@ export function RemoteControlWindowScreen() {
           {keyboardGrabActive ? <Lock size={12} /> : <Unlock size={12} />}
           <span className="hidden lg:inline">{keyboardGrabActive ? '已锁键' : '锁键盘'}</span>
         </button>
+
+        {!isFullscreen && (
+          <button
+            type="button"
+            title="缩回右下角画中画小窗 (520×324)"
+            onClick={() => void handleTogglePipMode(true)}
+            className="hidden h-7 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white sm:inline-flex"
+          >
+            <Minimize2 size={12} />
+            <span className="hidden lg:inline">小窗</span>
+          </button>
+        )}
 
         {!isFullscreen && (
           <button
@@ -3132,7 +3405,11 @@ export function RemoteControlWindowScreen() {
                 type="button"
                 onClick={() => {
                   setLocalCursorMode(true)
-                  showToast('已开启本地零延迟光标（需远端支持隐藏光标）')
+                  showToast(
+                    resolvedAsset?.host_platform === 'linux'
+                      ? '已开启本地零延迟光标（Linux Wayland 暂不同步光标形状）'
+                      : '已开启本地零延迟光标（需远端支持隐藏光标）',
+                  )
                 }}
                 className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
                   localCursorMode
@@ -3260,6 +3537,12 @@ export function RemoteControlWindowScreen() {
   return (
     <div
       ref={rootRef}
+      onMouseEnter={() => {
+        setPipHovered(true)
+        lastActivityAtRef.current = Date.now()
+        setIdleCountdownSec(null)
+      }}
+      onMouseLeave={() => setPipHovered(false)}
       className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#070a11] text-slate-100 select-none"
     >
       {hideDesktopHeader && !fsHeaderVisible && desktopPopover === 'none' && (
@@ -3282,6 +3565,13 @@ export function RemoteControlWindowScreen() {
         onPointerDown={() => {
           if (desktopPopover !== 'none') setDesktopPopover('none')
           if (rdpPopoverOpen) setRdpPopoverOpen(false)
+        }}
+        onDoubleClick={() => {
+          if (isCompactPip && !interactive && resolvedAsset) {
+            setInteractive(true)
+            stageRef.current?.sendControl('human_takeover', undefined, '双击小窗接管')
+            showToast('已进入接管模式，操作完点「交还 AI」恢复')
+          }
         }}
         className="relative flex min-h-0 flex-1 flex-col bg-black"
       >
@@ -3308,6 +3598,12 @@ export function RemoteControlWindowScreen() {
               setKeyboardGrabActive(false)
               if (isFullscreen) setGrabReleasedInFs(true)
               showToast('已双击 Win 退回本机焦点（点击画面可重新接管）')
+            }}
+            onReleaseControl={() => {
+              setInteractive(false)
+              setKeyboardGrabActive(false)
+              if (isFullscreen) setGrabReleasedInFs(true)
+              showToast('已双击 Alt 释放鼠键控制（已切为只读，点击「只读」可恢复）')
             }}
             onKeyboardGrabReacquire={() => {
               if (isFullscreen && fullscreenAutoGrab && grabReleasedInFs) {
@@ -3336,6 +3632,25 @@ export function RemoteControlWindowScreen() {
           </div>
         )}
 
+        {isCompactPip && streamStatus === 'live' && (
+          <div className="pointer-events-none absolute right-2 bottom-2 left-2 z-20 flex items-center justify-between gap-2">
+            <span className="truncate rounded-full border border-white/12 bg-black/70 px-2.5 py-0.5 text-[10px] text-slate-200 backdrop-blur-md">
+              {isHumanTakeover
+                ? '人工接管中 · 点右上角「交还 AI」恢复'
+                : interactive
+                  ? '交互已开启 · 双击 Alt 切回只读'
+                  : isIsolatedScreen
+                    ? '观看模式（零抢主屏鼠标）· 双击画面接管'
+                    : '观看模式 · 双击画面接管'}
+            </span>
+            {idleCountdownSec !== null && (
+              <span className="shrink-0 rounded-full border border-sky-400/30 bg-black/75 px-2 py-0.5 text-[10px] text-sky-200 backdrop-blur-md">
+                {idleCountdownSec}s 后自动收起
+              </span>
+            )}
+          </div>
+        )}
+
         {toast && (
           <div className="pointer-events-none absolute top-3 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-[#0c1220]/92 px-3.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
             {toast}
@@ -3343,8 +3658,8 @@ export function RemoteControlWindowScreen() {
         )}
       </main>
 
-      {/* Mobile / Narrow Web Touch Control Bar */}
-      {!isFullscreen && (
+      {/* Mobile / Narrow Web Touch Control Bar (hidden in compact desktop PiP) */}
+      {!isFullscreen && !isCompactPip && (
         <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-t border-white/[0.08] bg-[#0b101b]/95 px-2 text-[11px] text-slate-200 sm:hidden">
           <div className="flex items-center gap-1">
             <button

@@ -685,7 +685,131 @@ impl GeneStore {
                 }
             }
         }
+        // Also sync real 1v1 chat recall/utility stats for `memory_rule` and `sop_card` genes
+        // so everyday chat usage feeds back into `gene_fitness` (preventing false-positive stale culling).
+        let _ = self.sync_chat_memory_and_experience_hits(runtime, experiences);
         Ok(auto_rolled_back)
+    }
+
+    /// 0-Token chat-level feedback bridge for `memory_rule` and `sop_card` genes:
+    /// reads real `memory_records` (`hit_count`/`useful_count`/`negative_count`) and
+    /// `experience_cards` (`hits`) counters and reflects deltas into `gene_fitness`.
+    pub fn sync_chat_memory_and_experience_hits(
+        &self,
+        _runtime: &Runtime,
+        experiences: &ExperienceService,
+    ) -> Result<usize, String> {
+        let active_genes = self.list_genes(Some("active"), 80)?;
+        let mut synced = 0usize;
+        let now = Utc::now().to_rfc3339();
+
+        for g in active_genes {
+            if g.target_ref.trim().is_empty() {
+                continue;
+            }
+            match g.kind.as_str() {
+                "memory_rule" => {
+                    let mem_counts: Option<(i64, i64, i64)> = {
+                        let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+                        conn.query_row(
+                            "SELECT hit_count, useful_count, negative_count
+                             FROM memory_records WHERE id = ?1",
+                            params![g.target_ref],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .ok()
+                    };
+                    let Some((hits, useful, neg)) = mem_counts else {
+                        continue;
+                    };
+                    let prev_hits = g
+                        .rollback_snapshot
+                        .get("last_synced_mem_hits")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let prev_useful = g
+                        .rollback_snapshot
+                        .get("last_synced_mem_useful")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let prev_neg = g
+                        .rollback_snapshot
+                        .get("last_synced_mem_neg")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let d_hits = (hits - prev_hits).max(0);
+                    let d_useful = (useful - prev_useful).max(0);
+                    let d_neg = (neg - prev_neg).max(0);
+                    if d_hits == 0 && d_useful == 0 && d_neg == 0 {
+                        continue;
+                    }
+                    let mut snap = g.rollback_snapshot.clone();
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("last_synced_mem_hits".to_owned(), json!(hits));
+                        obj.insert("last_synced_mem_useful".to_owned(), json!(useful));
+                        obj.insert("last_synced_mem_neg".to_owned(), json!(neg));
+                    }
+                    let snap_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+                    let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+                    let _ = conn.execute(
+                        "UPDATE gene_fitness
+                         SET inject_count = inject_count + ?2,
+                             positive_hits = positive_hits + ?3,
+                             negative_hits = negative_hits + ?4,
+                             rollback_snapshot_json = ?5,
+                             updated_at = ?6
+                         WHERE gene_id = ?1 AND status = 'active'",
+                        params![g.gene_id, d_hits, d_useful, d_neg, snap_json, now],
+                    );
+                    if let Ok((inj, pos, total_neg)) = conn.query_row(
+                        "SELECT inject_count, positive_hits, negative_hits FROM gene_fitness WHERE gene_id = ?1",
+                        params![g.gene_id],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                    ) {
+                        if (inj >= 10 && total_neg > pos) || (total_neg >= 3 && pos == 0) {
+                            let _ = conn.execute(
+                                "UPDATE gene_fitness SET status = 'demoted', updated_at = ?2 WHERE gene_id = ?1",
+                                params![g.gene_id, now],
+                            );
+                        }
+                    }
+                    synced += 1;
+                }
+                "sop_card" => {
+                    let Ok(Some(card)) = experiences.get(&g.target_ref) else {
+                        continue;
+                    };
+                    let hits = card.hits as i64;
+                    let prev_hits = g
+                        .rollback_snapshot
+                        .get("last_synced_exp_hits")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let d_hits = (hits - prev_hits).max(0);
+                    if d_hits == 0 {
+                        continue;
+                    }
+                    let mut snap = g.rollback_snapshot.clone();
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("last_synced_exp_hits".to_owned(), json!(hits));
+                    }
+                    let snap_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+                    let conn = self.db.lock().map_err(|_| "autonomy sqlite mutex poisoned")?;
+                    let _ = conn.execute(
+                        "UPDATE gene_fitness
+                         SET inject_count = inject_count + ?2,
+                             positive_hits = positive_hits + ?2,
+                             rollback_snapshot_json = ?3,
+                             updated_at = ?4
+                         WHERE gene_id = ?1 AND status = 'active'",
+                        params![g.gene_id, d_hits, snap_json, now],
+                    );
+                    synced += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(synced)
     }
 
     pub fn compute_and_store_daily_fitness(&self) -> Result<FitnessDailySnapshot, String> {
@@ -1146,5 +1270,134 @@ mod tests {
             after_replace_rb.contains("Rule C"),
             "replace rollback must not clobber subsequent edits: {after_replace_rb}"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_chat_memory_and_experience_hits_updates_gene_fitness_and_demotes_regressed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let data_dir = ws.join(".data");
+        let paths = astmora_core::domain::DataPaths::from_data_dir(data_dir.clone());
+        let shared_db = astmora_core::domain::open_shared_in_memory().unwrap();
+        let agents = astmora_core::domain::AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let runtime = astmora_core::runtime::Runtime::from_llm_hub(
+            &astmora_core::llm::LlmHub::new(
+                std::sync::Arc::new(
+                    astmora_core::llm::ApiLlmClient::new(
+                        Some(astmora_core::llm::LlmStore::open_in_memory().unwrap()),
+                        "mock",
+                    )
+                    .unwrap(),
+                ),
+                astmora_core::llm::AcpRuntime::default(),
+            ),
+            agents,
+            astmora_core::domain::SessionStore::new(paths.clone()),
+            astmora_core::domain::ArchiveStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::memory::MemoryStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::HubTaskStore::from_shared(paths.clone(), shared_db.clone())
+                .unwrap(),
+            astmora_core::domain::ScheduleStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::domain::CollabStore::from_shared(shared_db.clone()).unwrap(),
+            astmora_core::capability::CapabilityRegistry::new(ws.join("caps")),
+            astmora_core::runtime::CompactPolicy::default(),
+            &ws,
+        );
+        let lib = crate::library::LibraryEngine::open_with_llm(
+            data_dir,
+            ws.clone(),
+            runtime.memory().clone(),
+            runtime.memory_embedder(),
+            false,
+            None,
+        )
+        .unwrap();
+        let store = GeneStore::open(shared_db.clone()).unwrap();
+
+        // 1. Memory rule gene gets real chat hits & useful feedback -> gene_fitness reflects it.
+        let (mem_good, _, _) = runtime
+            .memory()
+            .write_memory_with_options(
+                &astmora_core::memory::MemoryScope::User,
+                astmora_core::memory::MemoryKind::Rule,
+                "Use UTC+8 for all daily reports",
+                astmora_core::memory::MemoryTier::Hot,
+                astmora_core::memory::MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        let gene_good = store
+            .create_gene(CreateGeneReq {
+                kind: "memory_rule".into(),
+                target_scope: "global".into(),
+                target_ref: mem_good.id.clone(),
+                title: "UTC+8 reporting".into(),
+                summary: "Use UTC+8".into(),
+                content_markdown: "Use UTC+8".into(),
+                tags: vec![],
+                source_job_ids: vec![],
+                rollback_snapshot: json!({ "memory_id": mem_good.id }),
+            })
+            .unwrap();
+
+        // 2. Bad memory rule gene gets 3 negative chat hits -> auto-demoted.
+        let (mem_bad, _, _) = runtime
+            .memory()
+            .write_memory_with_options(
+                &astmora_core::memory::MemoryScope::User,
+                astmora_core::memory::MemoryKind::Rule,
+                "Bad noisy rule",
+                astmora_core::memory::MemoryTier::Hot,
+                astmora_core::memory::MemoryWriteOptions::default(),
+            )
+            .unwrap();
+        let gene_bad = store
+            .create_gene(CreateGeneReq {
+                kind: "memory_rule".into(),
+                target_scope: "global".into(),
+                target_ref: mem_bad.id.clone(),
+                title: "Noisy rule".into(),
+                summary: "bad".into(),
+                content_markdown: "bad".into(),
+                tags: vec![],
+                source_job_ids: vec![],
+                rollback_snapshot: json!({ "memory_id": mem_bad.id }),
+            })
+            .unwrap();
+
+        {
+            let conn = shared_db.lock().unwrap();
+            conn.execute(
+                "UPDATE memory_records SET hit_count = 4, useful_count = 3, negative_count = 0 WHERE id = ?1",
+                params![mem_good.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE memory_records SET hit_count = 3, useful_count = 0, negative_count = 3 WHERE id = ?1",
+                params![mem_bad.id],
+            )
+            .unwrap();
+        }
+
+        let synced = store
+            .sync_chat_memory_and_experience_hits(&runtime, &lib.state().experiences)
+            .unwrap();
+        assert_eq!(synced, 2);
+
+        let good_after = store.get_gene(&gene_good.gene_id).unwrap().unwrap();
+        assert_eq!(good_after.inject_count, 4);
+        assert_eq!(good_after.positive_hits, 3);
+        assert_eq!(good_after.status, "active");
+
+        let bad_after = store.get_gene(&gene_bad.gene_id).unwrap().unwrap();
+        assert_eq!(bad_after.negative_hits, 3);
+        assert_eq!(bad_after.status, "demoted");
+
+        // Second sync with unchanged counters must be idempotent (delta = 0).
+        let synced_again = store
+            .sync_chat_memory_and_experience_hits(&runtime, &lib.state().experiences)
+            .unwrap();
+        assert_eq!(synced_again, 0);
     }
 }

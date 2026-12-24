@@ -109,6 +109,8 @@ public class AstmoraBridgeService extends Service {
     private volatile long connectingSince;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private final Object powerLockGuard = new Object();
+    private int activeCommandLockRefs;
     private ExecutorService executor;
     private ExecutorService controlExecutor;
     private AndroidControlExecutor controlEngine;
@@ -208,8 +210,9 @@ public class AstmoraBridgeService extends Service {
         super.onCreate();
         activeInstance = this;
         ServerEndpointStore.init(this);
+        // Application-level watchdog already sends {"type":"ping"} every 20s and verifies
+        // lastPongAt > 45_000L; omit duplicate OkHttp protocol-level pingInterval to cut radio wakeups.
         client = new OkHttpClient.Builder()
-            .pingInterval(20, TimeUnit.SECONDS)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build();
@@ -227,11 +230,13 @@ public class AstmoraBridgeService extends Service {
         startNotification();
         createAgentNotificationChannel(this);
         createDecisionNotificationChannel(this);
+        // Prepare locks without acquiring them permanently: holding PARTIAL_WAKE_LOCK and
+        // WIFI_MODE_FULL_HIGH_PERF/LOW_LATENCY 24/7 prevents Android deep sleep (0% APSS sleep)
+        // and disables Wi-Fi DTIM power saving. Acquire briefly only during active commands.
         PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (power != null) {
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "astmora:device-bridge");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
         }
         WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
         if (wifi != null) {
@@ -240,7 +245,46 @@ public class AstmoraBridgeService extends Service {
                 "astmora:device-bridge-network"
             );
             wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
+        }
+    }
+
+    private void acquireActiveCommandLocks() {
+        synchronized (powerLockGuard) {
+            activeCommandLockRefs += 1;
+            if (wakeLock != null) {
+                try {
+                    wakeLock.acquire(30_000L);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                try {
+                    wifiLock.acquire();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void releaseActiveCommandLocks() {
+        synchronized (powerLockGuard) {
+            if (activeCommandLockRefs > 0) {
+                activeCommandLockRefs -= 1;
+            }
+            if (activeCommandLockRefs == 0) {
+                if (wakeLock != null && wakeLock.isHeld()) {
+                    try {
+                        wakeLock.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (wifiLock != null && wifiLock.isHeld()) {
+                    try {
+                        wifiLock.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
         }
     }
 
@@ -517,6 +561,18 @@ public class AstmoraBridgeService extends Service {
                 }
             }
             if (!relevant) return;
+            if (failedUrl != null
+                    && (failedUrl.contains("://127.0.0.1:") || failedUrl.contains("://localhost:"))) {
+                ai.astmora.workbench.BridgeMeshTunnelHealer.healAsync(
+                        AstmoraBridgeService.this,
+                        () -> {
+                            synchronized (AstmoraBridgeService.this) {
+                                syncServerUrls(null, null);
+                            }
+                            resetConnection();
+                        }
+                );
+            }
             handleDisconnected();
             scheduleReconnect();
         }
@@ -1100,6 +1156,7 @@ public class AstmoraBridgeService extends Service {
         AndroidControlExecutor engine = controlEngine;
         if (pool == null || engine == null) return;
         pool.execute(() -> {
+            acquireActiveCommandLocks();
             org.json.JSONObject result;
             boolean ok;
             try {
@@ -1109,12 +1166,23 @@ public class AstmoraBridgeService extends Service {
                     int bitrateBps = args != null ? args.optInt("bitrateBps", args.optInt("bitrate_bps", 12_000_000)) : 12_000_000;
                     int maxEdge = args != null ? args.optInt("maxEdge", args.optInt("max_edge", 1920)) : 1920;
                     int displayId = args != null ? Math.max(0, args.optInt("displayId", args.optInt("display_id", 0))) : 0;
+                    boolean audioEnabled = args != null && args.optBoolean("audio", false);
+                    List<String> lanUplinkUrls = new ArrayList<>();
+                    if (args != null) {
+                        JSONArray lanArr = args.optJSONArray("lanUplinkUrls");
+                        if (lanArr != null) {
+                            for (int i = 0; i < lanArr.length(); i++) {
+                                String u = lanArr.optString(i, "").trim();
+                                if (!u.isEmpty()) lanUplinkUrls.add(u);
+                            }
+                        }
+                    }
                     String wsUrl;
                     synchronized (AstmoraBridgeService.this) {
                         wsUrl = serverUrl;
                     }
                     String token = wsUrl != null ? ServerEndpointStore.INSTANCE.tokenForUrl(wsUrl) : "";
-                    result = MobileStreamUplink.start(AstmoraBridgeService.this, wsUrl, token, streamId, fps, bitrateBps, maxEdge, displayId);
+                    result = MobileStreamUplink.start(AstmoraBridgeService.this, wsUrl, token, streamId, fps, bitrateBps, maxEdge, displayId, audioEnabled, lanUplinkUrls);
                     ok = result != null && result.optBoolean("ok", false);
                 } else if ("screen.stream.stop".equals(command)) {
                     String streamId = args != null ? args.optString("streamId", args.optString("stream_id", "")).trim() : "";
@@ -1134,6 +1202,8 @@ public class AstmoraBridgeService extends Service {
                     result.put("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName());
                 } catch (Throwable ignored) {
                 }
+            } finally {
+                releaseActiveCommandLocks();
             }
             try {
                 org.json.JSONObject reply = new org.json.JSONObject();

@@ -1,0 +1,394 @@
+package ai.astmora.workbench.launcher
+
+import android.content.Context
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+internal enum class LauncherBackdropStyle(val key: String, val label: String) {
+    Translucent("translucent", "通透壁纸"),
+    Balanced("balanced", "平衡毛玻璃"),
+    Immersive("immersive", "深邃沉浸");
+
+    companion object {
+        fun fromKey(raw: String?): LauncherBackdropStyle =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Balanced
+    }
+}
+
+internal enum class LauncherWidgetSize(val key: String, val label: String, val heightDp: Int) {
+    Compact("compact", "紧凑", 124),
+    Medium("medium", "标准", 204),
+    Tall("tall", "宽大", 316);
+
+    fun next(): LauncherWidgetSize = when (this) {
+        Compact -> Medium
+        Medium -> Tall
+        Tall -> Compact
+    }
+
+    companion object {
+        fun fromKey(raw: String?): LauncherWidgetSize =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Medium
+    }
+}
+
+internal data class LauncherWidgetEntry(
+    val appWidgetId: Int,
+    val size: LauncherWidgetSize = LauncherWidgetSize.Medium,
+)
+
+@Serializable
+internal data class LauncherFolderEntry(
+    val id: String,
+    val name: String,
+    val packages: List<String> = emptyList(),
+)
+
+internal data class LauncherConfig(
+    val backdropStyle: LauncherBackdropStyle = LauncherBackdropStyle.Balanced,
+    val defaultHomePage: Int = 1,
+    val autoStandByOnCharge: Boolean = true,
+    val keepScreenOnCharging: Boolean = false,
+    val doubleTapToLock: Boolean = true,
+    val swipeDownNotifications: Boolean = true,
+    val showDockLabels: Boolean = false,
+    val homeAppsInitialized: Boolean = false,
+    val homeApps: List<String> = emptyList(),
+    val hiddenPackages: Set<String> = emptySet(),
+    val widgets: List<LauncherWidgetEntry> = emptyList(),
+    val folders: List<LauncherFolderEntry> = emptyList(),
+)
+
+internal object AstmoraLauncherPreferences {
+    private const val PREFS_NAME = "astmora_launcher_prefs"
+    private const val KEY_BACKDROP_STYLE = "backdrop_style"
+    private const val KEY_DEFAULT_HOME_PAGE = "default_home_page"
+    private const val KEY_HUB_3PAGE_MIGRATED = "hub_3page_migrated_v1"
+    private const val KEY_AUTO_STANDBY_ON_CHARGE = "auto_standby_on_charge"
+    private const val KEY_KEEP_SCREEN_ON_CHARGING = "keep_screen_on_charging"
+    private const val KEY_DOUBLE_TAP_LOCK = "double_tap_lock"
+    private const val KEY_SWIPE_DOWN_NOTIFICATIONS = "swipe_down_notifications"
+    private const val KEY_SHOW_DOCK_LABELS = "show_dock_labels"
+    private const val KEY_HOME_APPS_INIT = "home_apps_initialized"
+    private const val KEY_HOME_APPS = "home_apps"
+    private const val KEY_HIDDEN_APPS = "hidden_apps"
+    private const val KEY_WIDGETS = "widgets"
+    private const val KEY_FOLDERS = "folders_json"
+
+    private val folderJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun read(context: Context): LauncherConfig {
+        val sp = prefs(context)
+        val defaultPage = if (!sp.getBoolean(KEY_HUB_3PAGE_MIGRATED, false)) {
+            val prev = sp.getInt(KEY_DEFAULT_HOME_PAGE, 0)
+            val migrated = if (prev == 1) 2 else 1
+            sp.edit()
+                .putInt(KEY_DEFAULT_HOME_PAGE, migrated)
+                .putBoolean(KEY_HUB_3PAGE_MIGRATED, true)
+                .apply()
+            migrated
+        } else {
+            sp.getInt(KEY_DEFAULT_HOME_PAGE, 1).coerceIn(0, 2)
+        }
+        return LauncherConfig(
+            backdropStyle = LauncherBackdropStyle.fromKey(sp.getString(KEY_BACKDROP_STYLE, null)),
+            defaultHomePage = defaultPage,
+            autoStandByOnCharge = sp.getBoolean(KEY_AUTO_STANDBY_ON_CHARGE, true),
+            keepScreenOnCharging = sp.getBoolean(KEY_KEEP_SCREEN_ON_CHARGING, false),
+            doubleTapToLock = sp.getBoolean(KEY_DOUBLE_TAP_LOCK, true),
+            swipeDownNotifications = sp.getBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, true),
+            showDockLabels = sp.getBoolean(KEY_SHOW_DOCK_LABELS, false),
+            homeAppsInitialized = sp.getBoolean(KEY_HOME_APPS_INIT, false),
+            homeApps = parseLines(sp.getString(KEY_HOME_APPS, "")),
+            hiddenPackages = parseLines(sp.getString(KEY_HIDDEN_APPS, "")).toSet(),
+            widgets = parseWidgets(sp.getString(KEY_WIDGETS, "")),
+            folders = parseFoldersJson(sp.getString(KEY_FOLDERS, "")),
+        )
+    }
+
+    fun setBackdropStyle(context: Context, style: LauncherBackdropStyle) {
+        prefs(context).edit().putString(KEY_BACKDROP_STYLE, style.key).apply()
+    }
+
+    fun setDefaultHomePage(context: Context, page: Int) {
+        prefs(context).edit()
+            .putInt(KEY_DEFAULT_HOME_PAGE, page.coerceIn(0, 2))
+            .putBoolean(KEY_HUB_3PAGE_MIGRATED, true)
+            .apply()
+    }
+
+    fun setAutoStandByOnCharge(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_STANDBY_ON_CHARGE, enabled).apply()
+    }
+
+    fun setKeepScreenOnCharging(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_KEEP_SCREEN_ON_CHARGING, enabled).apply()
+    }
+
+    fun setDoubleTapToLock(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DOUBLE_TAP_LOCK, enabled).apply()
+    }
+
+    fun setSwipeDownNotifications(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, enabled).apply()
+    }
+
+    fun setShowDockLabels(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_DOCK_LABELS, enabled).apply()
+    }
+
+    fun saveHomeApps(context: Context, packages: List<String>) {
+        val cleaned = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(24)
+        prefs(context).edit()
+            .putBoolean(KEY_HOME_APPS_INIT, true)
+            .putString(KEY_HOME_APPS, cleaned.joinToString("\n"))
+            .apply()
+    }
+
+    fun toggleHomeApp(
+        context: Context,
+        packageName: String,
+        currentVisibleGridPackages: List<String>,
+    ): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return false
+        val base = if (read(context).homeAppsInitialized) {
+            read(context).homeApps.toMutableList()
+        } else {
+            currentVisibleGridPackages.toMutableList()
+        }
+        val added = if (base.contains(pkg)) {
+            base.remove(pkg)
+            false
+        } else {
+            base.add(pkg)
+            true
+        }
+        saveHomeApps(context, base)
+        return added
+    }
+
+    fun moveHomeApp(
+        context: Context,
+        packageName: String,
+        delta: Int,
+        currentVisibleGridPackages: List<String>,
+    ): List<String> {
+        val base = if (read(context).homeAppsInitialized) {
+            read(context).homeApps
+        } else {
+            currentVisibleGridPackages
+        }
+        val reordered = reorderPackage(base, packageName, delta)
+        saveHomeApps(context, reordered)
+        return reordered
+    }
+
+    fun toggleHiddenPackage(context: Context, packageName: String): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return false
+        val cur = read(context).hiddenPackages.toMutableSet()
+        val nowHidden = if (cur.contains(pkg)) {
+            cur.remove(pkg)
+            false
+        } else {
+            cur.add(pkg)
+            true
+        }
+        prefs(context).edit().putString(KEY_HIDDEN_APPS, cur.sorted().joinToString("\n")).apply()
+        return nowHidden
+    }
+
+    fun unhidePackage(context: Context, packageName: String) {
+        val cur = read(context).hiddenPackages.toMutableSet()
+        if (cur.remove(packageName.trim())) {
+            prefs(context).edit().putString(KEY_HIDDEN_APPS, cur.sorted().joinToString("\n")).apply()
+        }
+    }
+
+    fun saveWidgets(context: Context, widgets: List<LauncherWidgetEntry>) {
+        prefs(context).edit().putString(KEY_WIDGETS, serializeWidgets(widgets)).apply()
+    }
+
+    fun addWidget(context: Context, appWidgetId: Int, size: LauncherWidgetSize = LauncherWidgetSize.Medium) {
+        if (appWidgetId <= 0) return
+        val current = read(context).widgets.filterNot { it.appWidgetId == appWidgetId }
+        saveWidgets(context, current + LauncherWidgetEntry(appWidgetId, size))
+    }
+
+    fun removeWidget(context: Context, appWidgetId: Int) {
+        val current = read(context).widgets.filterNot { it.appWidgetId == appWidgetId }
+        saveWidgets(context, current)
+    }
+
+    fun cycleWidgetSize(context: Context, appWidgetId: Int): LauncherWidgetSize {
+        var nextSize = LauncherWidgetSize.Medium
+        val updated = read(context).widgets.map { entry ->
+            if (entry.appWidgetId == appWidgetId) {
+                nextSize = entry.size.next()
+                entry.copy(size = nextSize)
+            } else {
+                entry
+            }
+        }
+        saveWidgets(context, updated)
+        return nextSize
+    }
+
+    internal fun reorderPackage(items: List<String>, target: String, delta: Int): List<String> {
+        val idx = items.indexOf(target)
+        if (idx < 0 || delta == 0) return items
+        val nextIdx = (idx + delta).coerceIn(0, items.lastIndex)
+        if (nextIdx == idx) return items
+        val out = items.toMutableList()
+        val moved = out.removeAt(idx)
+        out.add(nextIdx, moved)
+        return out
+    }
+
+    internal fun parseLines(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty()) seen.add(trimmed)
+        }
+        return seen.toList()
+    }
+
+    internal fun parseWidgets(raw: String?): List<LauncherWidgetEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val seen = HashSet<Int>()
+        val result = ArrayList<LauncherWidgetEntry>()
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val parts = trimmed.split(':')
+            val id = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: continue
+            if (id <= 0 || !seen.add(id)) continue
+            val size = LauncherWidgetSize.fromKey(parts.getOrNull(1))
+            result.add(LauncherWidgetEntry(appWidgetId = id, size = size))
+        }
+        return result
+    }
+
+    internal fun serializeWidgets(widgets: List<LauncherWidgetEntry>): String =
+        widgets
+            .filter { it.appWidgetId > 0 }
+            .distinctBy { it.appWidgetId }
+            .joinToString("\n") { "${it.appWidgetId}:${it.size.key}" }
+
+    fun saveFolders(context: Context, folders: List<LauncherFolderEntry>) {
+        val cleaned = folders
+            .map { f ->
+                f.copy(
+                    name = f.name.trim().ifEmpty { "文件夹" }.take(12),
+                    packages = f.packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(16),
+                )
+            }
+            .filter { it.id.isNotBlank() && it.packages.isNotEmpty() }
+            .take(12)
+        prefs(context).edit().putString(KEY_FOLDERS, serializeFoldersJson(cleaned)).apply()
+    }
+
+    fun createFolder(
+        context: Context,
+        name: String,
+        initialPackages: List<String>,
+    ): LauncherFolderEntry? {
+        val pkgs = initialPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(16)
+        if (pkgs.isEmpty()) return null
+        val cleanName = name.trim().ifEmpty { "文件夹" }.take(12)
+        val entry = LauncherFolderEntry(
+            id = "folder_${System.currentTimeMillis()}",
+            name = cleanName,
+            packages = pkgs,
+        )
+        // Remove newly added packages from any previous folder so every app lives cleanly in one place
+        val updated = read(context).folders
+            .map { existing -> existing.copy(packages = existing.packages.filterNot { pkgs.contains(it) }) }
+            .filter { it.packages.isNotEmpty() } + entry
+        saveFolders(context, updated)
+        return entry
+    }
+
+    fun renameFolder(context: Context, folderId: String, newName: String) {
+        val clean = newName.trim().take(12)
+        if (clean.isEmpty()) return
+        val updated = read(context).folders.map { f ->
+            if (f.id == folderId) f.copy(name = clean) else f
+        }
+        saveFolders(context, updated)
+    }
+
+    fun addAppToFolder(context: Context, folderId: String, packageName: String) {
+        val updated = addPackageToFolderList(read(context).folders, folderId, packageName)
+        saveFolders(context, updated)
+    }
+
+    fun removeAppFromFolder(context: Context, folderId: String, packageName: String) {
+        val updated = removePackageFromFolderList(read(context).folders, folderId, packageName)
+        saveFolders(context, updated)
+    }
+
+    fun deleteFolder(context: Context, folderId: String) {
+        val updated = read(context).folders.filterNot { it.id == folderId }
+        saveFolders(context, updated)
+    }
+
+    internal fun addPackageToFolderList(
+        folders: List<LauncherFolderEntry>,
+        folderId: String,
+        packageName: String,
+    ): List<LauncherFolderEntry> {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return folders
+        return folders.mapNotNull { folder ->
+            when {
+                folder.id == folderId -> {
+                    val next = (folder.packages.filterNot { it == pkg } + pkg).take(16)
+                    folder.copy(packages = next)
+                }
+                folder.packages.contains(pkg) -> {
+                    val next = folder.packages.filterNot { it == pkg }
+                    if (next.isEmpty()) null else folder.copy(packages = next)
+                }
+                else -> folder
+            }
+        }
+    }
+
+    internal fun removePackageFromFolderList(
+        folders: List<LauncherFolderEntry>,
+        folderId: String,
+        packageName: String,
+    ): List<LauncherFolderEntry> {
+        val pkg = packageName.trim()
+        return folders.mapNotNull { folder ->
+            if (folder.id != folderId) {
+                folder
+            } else {
+                val next = folder.packages.filterNot { it == pkg }
+                if (next.isEmpty()) null else folder.copy(packages = next)
+            }
+        }
+    }
+
+    internal fun parseFoldersJson(raw: String?): List<LauncherFolderEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            folderJson.decodeFromString<List<LauncherFolderEntry>>(raw)
+                .filter { it.id.isNotBlank() && it.packages.isNotEmpty() }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun serializeFoldersJson(folders: List<LauncherFolderEntry>): String =
+        runCatching { folderJson.encodeToString(folders) }.getOrDefault("[]")
+}

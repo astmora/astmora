@@ -117,9 +117,9 @@ impl LibraryEngine {
             );
         }
         let experiences = ExperienceService::new(store.clone(), &data_dir, workspace_root.clone())?;
-        // Ensure any existing KB documents and media assets are materialized into Markdown SSOT.
-        let _ = doc_vault::materialize_existing_docs_to_disk(&store, &data_dir);
-        let _ = media_vault::materialize_all_sidecars(&store, &data_dir);
+        // Markdown SSOT materialization (`materialize_existing_docs_to_disk` /
+        // `materialize_all_sidecars`) is intentionally deferred into `EnduranceService::reconcile_on_startup`
+        // so server boot binds the HTTP listener immediately without walking thousands of files first.
 
         let studio_dir = data_dir.join("library-studio");
         let base_team = match shared_llm {

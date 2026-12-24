@@ -109,7 +109,7 @@ final class ShellH264Streamer {
                 JSONObject opts = new JSONObject(paramsJson);
                 reqFps = clamp(opts.optInt("fps", 60), 15, 120);
                 reqBitrate = clamp(opts.optInt("bitrateBps", opts.optInt("bitrate_bps", 12_000_000)), 1_000_000, 32_000_000);
-                reqMaxEdge = clamp(opts.optInt("maxEdge", opts.optInt("max_edge", 1920)), 720, 2400);
+                reqMaxEdge = clamp(opts.optInt("maxEdge", opts.optInt("max_edge", 1920)), 720, 3200);
                 reqDisplayId = Math.max(0, opts.optInt("displayId", opts.optInt("display_id", 0)));
                 initAudioEnabled = opts.optBoolean("audio", false);
             }
@@ -234,7 +234,7 @@ final class ShellH264Streamer {
                     synchronized (inputWake) {
                         if (!stop.get() && discreteInputQueue.isEmpty() && latestTouchMove.get() == null) {
                             try {
-                                inputWake.wait(50L);
+                                inputWake.wait(1000L);
                             } catch (InterruptedException ignored) {
                             }
                         }
@@ -266,22 +266,20 @@ final class ShellH264Streamer {
                         long nowKf = System.currentTimeMillis();
                         boolean applied = false;
                         synchronized (codecLock) {
-                            if (nowKf - lastKeyframeAtMs[0] < KEYFRAME_COOLDOWN_MS) {
-                                applied = true;
-                            } else {
-                                MediaCodec live = activeCodecRef.get();
-                                if (live != null) {
-                                    try {
-                                        Bundle kp = new Bundle();
-                                        kp.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-                                        live.setParameters(kp);
-                                        lastKeyframeAtMs[0] = nowKf;
-                                        applied = true;
-                                    } catch (Throwable ignored) {
-                                    }
+                            MediaCodec live = activeCodecRef.get();
+                            if (live != null && nowKf - lastKeyframeAtMs[0] >= KEYFRAME_COOLDOWN_MS) {
+                                try {
+                                    Bundle kp = new Bundle();
+                                    kp.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                    live.setParameters(kp);
+                                    lastKeyframeAtMs[0] = nowKf;
+                                    applied = true;
+                                } catch (Throwable ignored) {
                                 }
                             }
                         }
+                        // Never silently drop a keyframe request during cooldown: defer it to the
+                        // encoder loop so it executes as soon as the cooldown window expires.
                         if (!applied) {
                             keyframeRequested.set(true);
                         }
@@ -416,6 +414,7 @@ final class ShellH264Streamer {
                     boolean pokedInitial = false;
                     boolean pokedSecond = false;
                     long startedMs = System.currentTimeMillis();
+                    long lastFrameAtMs = startedMs;
                     long lastVirtualCheckMs = startedMs;
                     long lastVirtualTouchMs = startedMs;
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -461,16 +460,40 @@ final class ShellH264Streamer {
                             }
                         }
 
-                        if (keyframeRequested.getAndSet(false)) {
-                            try {
-                                Bundle kp = new Bundle();
-                                kp.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-                                enc.setParameters(kp);
-                            } catch (Throwable ignored) {
+                        if (keyframeRequested.get()) {
+                            long nowKf = System.currentTimeMillis();
+                            boolean fireNow = false;
+                            synchronized (codecLock) {
+                                if (nowKf - lastKeyframeAtMs[0] >= KEYFRAME_COOLDOWN_MS) {
+                                    lastKeyframeAtMs[0] = nowKf;
+                                    fireNow = true;
+                                }
+                            }
+                            if (fireNow && keyframeRequested.compareAndSet(true, false)) {
+                                try {
+                                    Bundle kp = new Bundle();
+                                    kp.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                    enc.setParameters(kp);
+                                } catch (Throwable ignored) {
+                                }
                             }
                         }
 
-                        int outIdx = enc.dequeueOutputBuffer(info, 4_000L);
+                        // Adaptive poll timeout: MediaCodec returns immediately when an encoded frame
+                        // is ready, so extending the timeout on static/screen-off intervals adds zero
+                        // frame latency while cutting idle wakeups from 250Hz down to 4-10Hz.
+                        long idleSinceFrameMs = Math.max(0L, nowMs - lastFrameAtMs);
+                        long dequeueTimeoutUs;
+                        if (!sentAnyFrame || idleSinceFrameMs < 500L) {
+                            dequeueTimeoutUs = 16_000L;
+                        } else if (idleSinceFrameMs < 3_000L) {
+                            dequeueTimeoutUs = 50_000L;
+                        } else if (!isVirtual && !ShellDisplayControl.isInteractive()) {
+                            dequeueTimeoutUs = 250_000L;
+                        } else {
+                            dequeueTimeoutUs = 100_000L;
+                        }
+                        int outIdx = enc.dequeueOutputBuffer(info, dequeueTimeoutUs);
                         if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                             long elapsed = System.currentTimeMillis() - startedMs;
                             if (!sentAnyFrame && !pokedInitial && elapsed >= 100L) {
@@ -486,41 +509,41 @@ final class ShellH264Streamer {
                             }
                             continue;
                         }
-                        if (outIdx < 0) {
-                            continue;
-                        }
+                        while (outIdx >= 0 && !stop.get()) {
+                            try {
+                                if (info.size > 0) {
+                                    ByteBuffer buf = enc.getOutputBuffer(outIdx);
+                                    if (buf != null) {
+                                        buf.position(info.offset);
+                                        buf.limit(info.offset + info.size);
+                                        byte[] raw = new byte[info.size];
+                                        buf.get(raw);
 
-                        try {
-                            if (info.size > 0) {
-                                ByteBuffer buf = enc.getOutputBuffer(outIdx);
-                                if (buf != null) {
-                                    buf.position(info.offset);
-                                    buf.limit(info.offset + info.size);
-                                    byte[] raw = new byte[info.size];
-                                    buf.get(raw);
+                                        boolean isCsd = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                                        boolean isIdr = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
 
-                                    boolean isCsd = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                                    boolean isIdr = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-
-                                    if (isCsd) {
-                                        cachedCsd = raw;
-                                    } else {
-                                        byte[] annexB;
-                                        if (isIdr && cachedCsd != null && !containsSpsNal(raw)) {
-                                            annexB = new byte[cachedCsd.length + raw.length];
-                                            System.arraycopy(cachedCsd, 0, annexB, 0, cachedCsd.length);
-                                            System.arraycopy(raw, 0, annexB, cachedCsd.length, raw.length);
+                                        if (isCsd) {
+                                            cachedCsd = raw;
                                         } else {
-                                            annexB = raw;
+                                            byte[] annexB;
+                                            if (isIdr && cachedCsd != null && !containsSpsNal(raw)) {
+                                                annexB = new byte[cachedCsd.length + raw.length];
+                                                System.arraycopy(cachedCsd, 0, annexB, 0, cachedCsd.length);
+                                                System.arraycopy(raw, 0, annexB, cachedCsd.length, raw.length);
+                                            } else {
+                                                annexB = raw;
+                                            }
+                                            byte[] pkt = buildWsH264Packet(isIdr, encW, encH, info.presentationTimeUs, annexB);
+                                            writeRecord(outLock, out, FRAME_TYPE_H264, pkt);
+                                            sentAnyFrame = true;
+                                            lastFrameAtMs = System.currentTimeMillis();
                                         }
-                                        byte[] pkt = buildWsH264Packet(isIdr, encW, encH, info.presentationTimeUs, annexB);
-                                        writeRecord(outLock, out, FRAME_TYPE_H264, pkt);
-                                        sentAnyFrame = true;
                                     }
                                 }
+                            } finally {
+                                enc.releaseOutputBuffer(outIdx, false);
                             }
-                        } finally {
-                            enc.releaseOutputBuffer(outIdx, false);
+                            outIdx = enc.dequeueOutputBuffer(info, 0L);
                         }
                     }
                 } finally {
@@ -652,8 +675,9 @@ final class ShellH264Streamer {
             int[] outDims,
             String[] outCodecName) throws IOException {
         int[] edges = new int[] {
-            Math.min(maxEdge, 2160),
-            Math.min(maxEdge, 1600),
+            Math.min(maxEdge, 3200),
+            Math.min(maxEdge, 2400),
+            Math.min(maxEdge, 1920),
             1280,
         };
         IOException lastErr = null;
@@ -687,7 +711,7 @@ final class ShellH264Streamer {
             return fallback;
         }
         outCodecName[0] = hwName;
-        int[] profileLevel = findBestAvcProfileLevel(hwName);
+        int[] profileLevel = findBestAvcProfileLevel(hwName, w, h, fps);
         if (profileLevel != null) {
             MediaCodec high = MediaCodec.createByCodecName(hwName);
             try {
@@ -739,10 +763,10 @@ final class ShellH264Streamer {
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(fps * 2, 120));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Cap SurfaceFlinger push rate on 120Hz/144Hz LTPO displays to requested stream fps
-                // so encoder bit budget and downstream queues stay smooth instead of flooding at 90-120fps.
-                fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && fps < 120) {
+                // Leave ~8% headroom above target fps so 120Hz/144Hz LTPO displays with slight
+                // vsync jitter (e.g. 16.4ms) aren't rejected by GraphicBufferSource down to ~45fps.
+                fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps * 1.08f);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
@@ -770,8 +794,21 @@ final class ShellH264Streamer {
         return null;
     }
 
-    private static int[] findBestAvcProfileLevel(String codecName) {
+    private static int chooseDesiredAvcLevel(int w, int h, int fps) {
+        int maxEdge = Math.max(w, h);
+        long mbPerSec = ((long) ((w + 15) / 16)) * ((long) ((h + 15) / 16)) * Math.max(fps, 30);
+        if (maxEdge > 2400 || mbPerSec > 983_040L) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel52;
+        }
+        if (maxEdge > 2160 || mbPerSec > 522_240L) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel51;
+        }
+        return MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+    }
+
+    private static int[] findBestAvcProfileLevel(String codecName, int w, int h, int fps) {
         try {
+            int desiredLevel = chooseDesiredAvcLevel(w, h, fps);
             MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             for (MediaCodecInfo info : list.getCodecInfos()) {
                 if (!info.isEncoder() || !codecName.equals(info.getName())) continue;
@@ -789,13 +826,13 @@ final class ShellH264Streamer {
                 if (bestHigh > 0) {
                     return new int[] {
                         MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                        Math.min(bestHigh, MediaCodecInfo.CodecProfileLevel.AVCLevel51),
+                        Math.min(bestHigh, desiredLevel),
                     };
                 }
                 if (bestMain > 0) {
                     return new int[] {
                         MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
-                        Math.min(bestMain, MediaCodecInfo.CodecProfileLevel.AVCLevel51),
+                        Math.min(bestMain, desiredLevel),
                     };
                 }
             }

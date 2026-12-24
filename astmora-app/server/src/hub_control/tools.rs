@@ -44,7 +44,7 @@ pub(super) fn hub_control_tool_scope(name: &str) -> Option<HubToolScope> {
         | "hub_decide_choice"
         | "hub_decide_approval"
         | "hub_escalate_to_user" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
-        "hub_trigger_evolution" | "hub_strategic_mind" | "hub_manage_autonomy" => {
+        "hub_strategic_mind" | "hub_manage_autonomy" => {
             Some(HubToolScope::OPS_BRAIN)
         }
         "hub_manage_experts" | "hub_manage_plugins" => Some(HubToolScope::FORK_FORGE),
@@ -106,7 +106,6 @@ impl ToolProvider for HubControlToolProvider {
             def_hub_overview(),
             def_hub_manage_experts(),
             def_hub_manage_plugins(),
-            def_hub_trigger_evolution(),
             def_hub_strategic_mind(),
             def_hub_manage_schedules(),
             def_hub_manage_autonomy(),
@@ -158,7 +157,6 @@ impl ToolProvider for HubControlToolProvider {
                 | "hub_overview"
                 | "hub_manage_experts"
                 | "hub_manage_plugins"
-                | "hub_trigger_evolution"
                 | "hub_strategic_mind"
                 | "hub_manage_schedules"
                 | "hub_manage_autonomy"
@@ -191,7 +189,6 @@ impl ToolProvider for HubControlToolProvider {
             "hub_overview" => self.exec_overview(arguments).await,
             "hub_manage_experts" => self.exec_manage_experts(arguments).await,
             "hub_manage_plugins" => self.exec_manage_plugins(arguments).await,
-            "hub_trigger_evolution" => self.exec_trigger_evolution(arguments).await,
             "hub_strategic_mind" => self.exec_strategic_mind(arguments),
             "hub_manage_schedules" => self.exec_manage_schedules(arguments),
             "hub_manage_autonomy" => self.exec_manage_autonomy(arguments).await,
@@ -663,7 +660,6 @@ impl HubControlToolProvider {
                     "category": a.effective_category(),
                     "model": a.model,
                     "plugins": a.plugins,
-                    "review_enabled": a.review_enabled,
                     "trigger": a.trigger,
                     "owned_projects": a.owned_projects,
                 })
@@ -674,13 +670,21 @@ impl HubControlToolProvider {
         let (plugin_stats, _) = inner.plugins.list_all().await;
         let devices = inner.devices.list().unwrap_or_default();
         let include_offline = req_bool(args, "include_offline").unwrap_or(false);
-        let verbose_triad = req_bool(args, "verbose_triad").unwrap_or(false);
         let friction_limit = parse_friction_limit(args);
         let verbose_friction = req_bool(args, "verbose_friction").unwrap_or(false);
         let (devices_json, devices_offline_count) =
             device_overview_slice(&devices, include_offline);
-        let triad_overview_raw = inner.triad.global_overview(None).await.ok();
-        let triad_overview = triad_overview_payload(triad_overview_raw, verbose_triad);
+        let evolution_overview = self.service.autonomy_kernel().map(|kernel| {
+            let active_genes = kernel.fitness().list_genes(Some("active"), 10).unwrap_or_default();
+            let recent_runs =
+                crate::autonomy::evolution::list_evolution_runs(kernel.db(), 6).unwrap_or_default();
+            let today_fitness = kernel.daily_fitness().ok();
+            json!({
+                "active_genes_count": active_genes.len(),
+                "recent_runs": recent_runs,
+                "today_fitness": today_fitness,
+            })
+        });
         let svc = self.service.clone();
         let sensor = tokio::task::spawn_blocking(move || svc.sense_system())
             .await
@@ -721,9 +725,8 @@ impl HubControlToolProvider {
             "devices_online_count": devices.len() - devices_offline_count,
             "devices_offline_count": devices_offline_count,
             "devices": devices_json,
-            "triad_overview": triad_overview,
+            "evolution_overview": evolution_overview,
             "llm_health": sensor.llm_health,
-            "triad_circuits_open": sensor.open_triad_circuits,
             "active_schedules": active_schedules,
             "recent_friction": recent_friction,
             "recent_friction_total": recent_friction_total,
@@ -755,7 +758,6 @@ impl HubControlToolProvider {
                             "device_id": a.device_id,
                             "workspace": a.workspace,
                             "plugins": a.plugins,
-                            "review_enabled": a.review_enabled,
                             "trigger": a.trigger,
                             "owned_projects": a.owned_projects,
                         })
@@ -803,9 +805,6 @@ impl HubControlToolProvider {
                 if let Some(dev) = args.get("device_id").and_then(Value::as_str) {
                     let trimmed = dev.trim();
                     cfg.device_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                }
-                if let Some(re) = args.get("review_enabled").and_then(Value::as_bool) {
-                    cfg.review_enabled = re;
                 }
                 if let Some(trig_raw) = args.get("trigger").and_then(Value::as_str) {
                     cfg.trigger = match trig_raw.trim().to_ascii_lowercase().as_str() {
@@ -953,152 +952,6 @@ impl HubControlToolProvider {
             }
             other => {
                 ToolExecutionOutput::err(format!("unknown hub_manage_plugins action `{other}`"))
-            }
-        }
-    }
-
-    async fn exec_trigger_evolution(&self, args: &Value) -> ToolExecutionOutput {
-        let triad = &self.service.0.triad;
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("overview");
-        let target = args
-            .get("target_agent_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match action {
-            "overview" => match triad.global_overview(target).await {
-                Ok(ov) => json_out(json!({ "ok": true, "overview": ov })),
-                Err(err) => ToolExecutionOutput::err(err),
-            },
-            "propose" => {
-                let proposal_kind = args
-                    .get("proposal_kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("experience");
-                let project = args
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let title = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let trigger = args
-                    .get("trigger")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("hub_unified_review")
-                    .to_owned();
-                match triad
-                    .submit_hub_proposal(proposal_kind, target, project, title, content, trigger)
-                    .await
-                {
-                    Ok(promoted) => {
-                        let rec = HubDecisionRecord::new(
-                            HubDecisionKind::Evolution,
-                            target.unwrap_or(HUB_AGENT_ID),
-                            project.unwrap_or(target.unwrap_or(HUB_AGENT_ID)),
-                            format!("中枢统一提案（{proposal_kind}）：{title}"),
-                            HubDecisionStatus::AutoResolved,
-                            promoted.clone(),
-                            reason,
-                            false,
-                        );
-                        self.service.record_decision(&rec);
-                        json_out(json!({ "ok": true, "proposal": promoted }))
-                    }
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "trigger" => {
-                let Some(aid) = target else {
-                    return ToolExecutionOutput::err("missing target_agent_id");
-                };
-                let focus = args
-                    .get("focus")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("hub_command")
-                    .to_owned();
-                let session_id = args
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(MAIN_SESSION_ID);
-                match triad
-                    .run_cycle(aid, session_id, vec![reason], focus, false)
-                    .await
-                {
-                    Ok(run) => json_out(json!({ "ok": true, "run": run })),
-                    Err(err) => ToolExecutionOutput::err(err),
-                }
-            }
-            "reset_circuit" => {
-                let Some(aid) = target else {
-                    return ToolExecutionOutput::err("missing target_agent_id (or `*`)");
-                };
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("hub_reset_circuit")
-                    .to_owned();
-                let mut reset_ids = Vec::new();
-                if aid == "*" || aid.eq_ignore_ascii_case("all") {
-                    let agents = self.service.0.runtime.agents().list().unwrap_or_default();
-                    for a in agents {
-                        if triad.guard_status(&a.id).circuit_open {
-                            if let Err(err) = triad.reset_circuit_breaker(&a.id) {
-                                return ToolExecutionOutput::err(err);
-                            }
-                            reset_ids.push(a.id);
-                        }
-                    }
-                } else {
-                    if let Err(err) = self.service.0.runtime.agents().get(aid) {
-                        return ToolExecutionOutput::err(err.to_string());
-                    }
-                    if let Err(err) = triad.reset_circuit_breaker(aid) {
-                        return ToolExecutionOutput::err(err);
-                    }
-                    reset_ids.push(aid.to_owned());
-                }
-                let rec = HubDecisionRecord::new(
-                    HubDecisionKind::Evolution,
-                    aid,
-                    aid,
-                    format!("中枢复位 Triad 熔断器：{}", reset_ids.join(", ")),
-                    HubDecisionStatus::AutoResolved,
-                    json!({ "action": "reset_circuit", "reset_agents": reset_ids }),
-                    reason,
-                    false,
-                );
-                self.service.record_decision(&rec);
-                json_out(json!({ "ok": true, "reset_agents": reset_ids }))
-            }
-            other => {
-                ToolExecutionOutput::err(format!("unknown hub_trigger_evolution action `{other}`"))
             }
         }
     }
@@ -1319,20 +1172,20 @@ impl HubControlToolProvider {
                 if let Some(v) = args.get("allow_self_evolution").and_then(Value::as_bool) {
                     next.allow_self_evolution = v;
                 }
-                if let Some(v) = args
-                    .get("allow_auto_circuit_reset")
-                    .and_then(Value::as_bool)
-                {
-                    next.allow_auto_circuit_reset = v;
-                }
-                if let Some(v) = args.get("hub_only_orchestration").and_then(Value::as_bool) {
-                    next.hub_only_orchestration = v;
-                }
                 if let Some(v) = args.get("fixed_brain_windows").and_then(Value::as_bool) {
                     next.fixed_brain_windows = v;
                 }
                 if let Some(v) = args.get("auto_promote_long_term").and_then(Value::as_bool) {
                     next.auto_promote_long_term = v;
+                }
+                if let Some(v) = args.get("proactive_patrol_enabled").and_then(Value::as_bool) {
+                    next.proactive_patrol_enabled = v;
+                }
+                if let Some(v) = args.get("proactive_patrol_idle_mins").and_then(Value::as_u64) {
+                    next.proactive_patrol_idle_mins = v;
+                }
+                if let Some(v) = args.get("proactive_patrol_daily_cap").and_then(Value::as_u64) {
+                    next.proactive_patrol_daily_cap = v as u32;
                 }
                 if let Some(v) = args.get("research_model").and_then(Value::as_str) {
                     let trimmed = v.trim();
@@ -1693,8 +1546,6 @@ pub const REFLECTION_LOG_MAX_BYTES: usize = 32 * 1024;
 pub const REFLECTION_LOG_KEEP_TAIL_BYTES: usize = 12 * 1024;
 const ARCHIVE_POINTER_PREFIX: &str = "> 归档索引：";
 
-const COMPACT_TRIAD_RUNS_LIMIT: usize = 6;
-const COMPACT_TRIAD_TEXT_MAX_CHARS: usize = 180;
 const DEFAULT_FRICTION_LIMIT: usize = 8;
 const MAX_FRICTION_LIMIT: usize = 50;
 const COMPACT_FRICTION_SAMPLES_LIMIT: usize = 2;
@@ -1763,74 +1614,6 @@ fn device_overview_slice(
         (json!(all), offline_count)
     } else {
         (json!(online), offline_count)
-    }
-}
-
-/// Compact the `triad_overview` payload for `hub_overview`: keep the status summary and a
-/// short list of recent runs (default 6 runs with `id / agent_id / status / proposal_title /
-/// outcome_reason / updated_at / step_count`), UTF-8 safe truncating long text fields to at
-/// most 180 chars, stripping every agent's `role_lessons` details and each run's long
-/// `steps[].summary` bodies. The full view stays available via `verbose_triad=true` or
-/// `hub_trigger_evolution(action="overview")`.
-fn compact_triad_overview(overview: crate::triad::TriadGlobalOverview) -> Value {
-    let agents: Vec<Value> = overview
-        .agents
-        .iter()
-        .map(|a| {
-            let mut guard_status = a.guard_status.clone();
-            guard_status.circuit_reason =
-                truncate_utf8_chars(&guard_status.circuit_reason, COMPACT_TRIAD_TEXT_MAX_CHARS);
-            json!({
-                "agent_id": a.agent_id,
-                "agent_name": a.agent_name,
-                "is_hub": a.is_hub,
-                "enabled": a.enabled,
-                "baton": a.baton,
-                "guard_status": guard_status,
-                "role_lesson_counts": a
-                    .role_lessons
-                    .iter()
-                    .map(|(role, lessons)| (role.clone(), lessons.len()))
-                    .collect::<std::collections::BTreeMap<String, usize>>(),
-            })
-        })
-        .collect();
-    let runs: Vec<Value> = overview
-        .runs
-        .iter()
-        .take(COMPACT_TRIAD_RUNS_LIMIT)
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "agent_id": r.agent_id,
-                "status": r.status,
-                "phase": r.phase,
-                "proposal_kind": r.proposal_kind,
-                "proposal_title": truncate_utf8_chars(&r.proposal_title, COMPACT_TRIAD_TEXT_MAX_CHARS),
-                "outcome_reason": truncate_utf8_chars(&r.outcome_reason, COMPACT_TRIAD_TEXT_MAX_CHARS),
-                "updated_at": r.updated_at,
-                "step_count": r.steps.len(),
-            })
-        })
-        .collect();
-    json!({
-        "target_agent_id": overview.target_agent_id,
-        "device_branch": overview.device_branch,
-        "max_lessons_per_role": overview.max_lessons_per_role,
-        "agents": agents,
-        "runs": runs,
-        "runs_total": overview.runs.len(),
-        "compact": true,
-    })
-}
-
-fn triad_overview_payload(
-    overview: Option<crate::triad::TriadGlobalOverview>,
-    verbose_triad: bool,
-) -> Option<Value> {
-    match overview {
-        Some(ov) if !verbose_triad => Some(compact_triad_overview(ov)),
-        other => other.map(|o| serde_json::to_value(o).unwrap_or(Value::Null)),
     }
 }
 
@@ -2181,12 +1964,11 @@ fn json_out(v: Value) -> ToolExecutionOutput {
 fn def_hub_overview() -> ToolDefinition {
     ToolDefinition {
         name: "hub_overview".into(),
-        description: "获取系统全局只读态势快照（中枢守护策略、待决选择与审批、专家团、插件、项目、工单自治、在线设备与三方进化概览）。默认精简：devices 仅在线设备（附 devices_online_count/devices_offline_count/devices_count 摘要），triad_overview 剥离 role_lessons 明细与 runs[].steps 全文（最近 6 条 run 截断长文本至 180 字符，附 runs_total，完整细节用 verbose_triad=true 或 hub_trigger_evolution(action=\"overview\")），recent_friction 默认返回最近 8 条且 detail.samples 限 2 条×120 字符（附 recent_friction_total）。include_offline=true 返回全量设备；verbose_triad=true 返回完整三方进化概览；friction_limit(默认8，最大50)/verbose_friction=true 控制摩擦事件详情。".into(),
+        description: "获取系统全局只读态势快照（中枢守护策略、待决选择与审批、专家团、插件、在线设备、Autonomy v3 自进化概览与近期摩擦事件）。默认精简：devices 仅在线设备（附 devices_online_count/devices_offline_count/devices_count 摘要），recent_friction 默认返回最近 8 条且 detail.samples 限 2 条×120 字符（附 recent_friction_total）。include_offline=true 返回全量设备；friction_limit(默认8，最大50)/verbose_friction=true 控制摩擦事件详情。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "include_offline": { "type": "boolean", "default": false, "description": "包含离线设备（默认仅在线设备）" },
-                "verbose_triad": { "type": "boolean", "default": false, "description": "返回完整 triad_overview（默认紧凑摘要，最近 6 条 run）" },
                 "friction_limit": { "type": "integer", "default": 8, "minimum": 0, "maximum": 50, "description": "返回 recent_friction 条数上限（默认 8，最大 50）" },
                 "verbose_friction": { "type": "boolean", "default": false, "description": "返回完整 recent_friction detail.samples（默认每条最多 2 条样本、单条 120 字符）" }
             }
@@ -2197,7 +1979,7 @@ fn def_hub_overview() -> ToolDefinition {
 fn def_hub_manage_experts() -> ToolDefinition {
     ToolDefinition {
         name: "hub_manage_experts".into(),
-        description: "统管业务智能体：list / inspect / update_config（改名称、昵称、模型、工作区、设备、plugins、review_enabled、trigger、owned_projects）/ open_session / retire（自动保护治理官与中枢）。".into(),
+        description: "统管业务智能体：list / inspect / update_config（改名称、昵称、模型、工作区、设备、plugins、trigger、owned_projects）/ open_session / retire（自动保护中枢）。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -2209,7 +1991,6 @@ fn def_hub_manage_experts() -> ToolDefinition {
                 "model": { "type": "string" },
                 "workspace": { "type": "string" },
                 "device_id": { "type": "string" },
-                "review_enabled": { "type": "boolean" },
                 "trigger": { "type": "string", "enum": ["event_only", "condition_probe", "proactive_pulse"] },
                 "owned_projects": { "type": "array", "items": { "type": "string" } },
                 "plugins": { "type": "array", "items": { "type": "string" } },
@@ -2233,29 +2014,6 @@ fn def_hub_manage_plugins() -> ToolDefinition {
                 "version": { "type": "string" },
                 "enabled": { "type": "boolean" },
                 "values": { "type": "object" }
-            },
-            "required": ["action"]
-        }),
-    }
-}
-
-fn def_hub_trigger_evolution() -> ToolDefinition {
-    ToolDefinition {
-        name: "hub_trigger_evolution".into(),
-        description: "智能中枢统一复盘与提案入口：查看全局复盘与摩擦态势（overview）、由中枢直接发起并落盘标准化提案（propose：支持 experience 经验卡 / memory 规则热记忆 / issue 看板工单派发）、手动触发指定智能体进入三方复盘（trigger），或复位已熔断的 Triad 保护器（reset_circuit，支持 `*` 批量复位）。".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": { "type": "string", "enum": ["overview", "propose", "trigger", "reset_circuit"] },
-                "proposal_kind": { "type": "string", "enum": ["experience", "memory", "issue"], "description": "action=propose 时的提案类型：experience（发布复盘经验卡）、memory（写入目标角色/项目规则热记忆）、issue（直接创建标准看板工单并派发给项目负责人）" },
-                "target_agent_id": { "type": "string", "description": "目标智能体 ID（propose 时默认 intelligence-hub；reset_circuit 时可传 `*` 批量复位所有熔断中的智能体）" },
-                "project": { "type": "string", "description": "action=propose 时的目标项目 slug（如 astmora）" },
-                "title": { "type": "string", "description": "action=propose 时的提案标题" },
-                "content": { "type": "string", "description": "action=propose 时的提案正文、规则要点或工单描述" },
-                "trigger": { "type": "string", "description": "action=propose 且 proposal_kind=experience 时的触发场景说明（可选）" },
-                "session_id": { "type": "string", "description": "trigger 复盘来源会话 ID（默认 main）" },
-                "focus": { "type": "string" },
-                "reason": { "type": "string" }
             },
             "required": ["action"]
         }),
@@ -2456,8 +2214,6 @@ fn def_hub_manage_autonomy() -> ToolDefinition {
                 "self_heal_cooldown_secs": { "type": "integer" },
                 "cycle_timeout_secs": { "type": "integer" },
                 "allow_self_evolution": { "type": "boolean" },
-                "allow_auto_circuit_reset": { "type": "boolean" },
-                "hub_only_orchestration": { "type": "boolean", "description": "开启「仅由智能中枢统一统筹」模式" },
                 "fixed_brain_windows": { "type": "boolean", "description": "启用常驻后台窗口（`brain-ops`）与动态记忆共享 Context Fork 分支" },
                 "auto_promote_long_term": { "type": "boolean", "description": "默认关闭：允许 4c 泵在长期队列有货时自动唤醒 brain-ops 晋升 long_term 编码任务（需老板显式授权开启）" },
                 "research_model": { "type": "string", "description": "research 角色 Fork 推荐模型覆盖（传空串恢复默认）" },
@@ -2534,11 +2290,6 @@ fn def_hub_decide_approval() -> ToolDefinition {
 mod overview_payload_tests {
     use super::*;
     use crate::devices::DeviceSummary;
-    use crate::triad::{
-        TriadAgentSummary, TriadGlobalOverview, TriadRunRecord, TriadStepRecord,
-    };
-    use crate::triad::lessons::RoleLesson;
-    use std::collections::HashMap;
 
     fn device(id: &str, online: bool) -> DeviceSummary {
         DeviceSummary {
@@ -2580,178 +2331,6 @@ mod overview_payload_tests {
         let arr = sliced.as_array().unwrap();
         assert_eq!(arr.len(), 2, "include_offline=true returns full list");
         assert_eq!(offline_count, 1);
-    }
-
-    fn run(id: &str, steps: usize) -> TriadRunRecord {
-        TriadRunRecord {
-            id: id.into(),
-            agent_id: "proj-astmora".into(),
-            source_session_id: "main".into(),
-            from_seq: 1,
-            to_seq: 9,
-            trigger_reasons: vec!["timer".into()],
-            phase: "done".into(),
-            status: "promoted".into(),
-            proposal_kind: "sop".into(),
-            proposal_title: format!("proposal-{id}"),
-            topic_key: "topic".into(),
-            proposal_summary: "long summary body that must be stripped in compact view".into(),
-            base_head_sha: "abc".into(),
-            worktree_path: "/tmp/wt".into(),
-            worktree_branch: "triad/x".into(),
-            test_command: "cargo test".into(),
-            test_exit_code: Some(0),
-            a_revisions: 1,
-            c_reworks: 0,
-            outcome_reason: "".into(),
-            promoted_target_kind: "experience".into(),
-            promoted_target_id: "exp1".into(),
-            can_rollback: false,
-            rolled_back: false,
-            created_at: "2026-12-08T00:00:00Z".into(),
-            updated_at: "2026-12-08T01:00:00Z".into(),
-            steps: (0..steps)
-                .map(|i| TriadStepRecord {
-                    id: format!("s{i}"),
-                    run_id: id.into(),
-                    step_seq: i as i64,
-                    phase: "review".into(),
-                    role: "reviewer".into(),
-                    decision: "ok".into(),
-                    summary: "very long step summary text that must not leak".into(),
-                    upstream_fault: "".into(),
-                    lesson_updated: false,
-                    lesson_note: "".into(),
-                    created_at: "2026-12-08T00:00:01Z".into(),
-                })
-                .collect(),
-        }
-    }
-
-    fn overview() -> TriadGlobalOverview {
-        let mut role_lessons = HashMap::new();
-        role_lessons.insert(
-            "reviewer".to_owned(),
-            vec![RoleLesson {
-                id: "l1".into(),
-                agent_id: "proj-astmora".into(),
-                role: "reviewer".into(),
-                ordinal: 1,
-                text: "lesson detail text".into(),
-                reason: "why".into(),
-                source_run: "r1".into(),
-                updated_at: "2026-12-08T00:00:00Z".into(),
-            }],
-        );
-        let agents = vec![TriadAgentSummary {
-            agent_id: "proj-astmora".into(),
-            agent_name: "Astmora 项目负责人".into(),
-            is_hub: false,
-            enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
-            baton: crate::triad::TriadBatonState {
-                active: false,
-                run_id: None,
-                active_role: None,
-                active_session_id: None,
-                active_phase: None,
-                pending_coalesced: false,
-            },
-            guard_status: crate::triad::TriadGuardStatus {
-                auto_runs_today: 0,
-                daily_budget: 4,
-                consecutive_failures: 0,
-                circuit_open: false,
-                circuit_reason: "".into(),
-            },
-            role_lessons,
-            max_lessons_per_role: 8,
-        }];
-        TriadGlobalOverview {
-            target_agent_id: None,
-            device_branch: "main".into(),
-            max_lessons_per_role: 8,
-            agents,
-            runs: vec![run("r1", 4), run("r2", 2)],
-        }
-    }
-
-    #[test]
-    fn compact_triad_overview_strips_lessons_and_step_bodies() {
-        let compact = compact_triad_overview(overview());
-        let text = compact.to_string();
-        assert_eq!(compact["compact"], Value::Bool(true));
-        // steps[].summary 全文必须剥离
-        assert!(!text.contains("very long step summary text"));
-        // role_lessons 明细必须剥离，只留计数
-        assert!(!text.contains("lesson detail text"));
-        let counts = &compact["agents"][0]["role_lesson_counts"];
-        assert_eq!(counts["reviewer"], json!(1));
-        // runs 只保留紧凑字段 + step_count
-        let runs = compact["runs"].as_array().unwrap();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0]["step_count"], json!(4));
-        assert_eq!(runs[0]["proposal_title"], json!("proposal-r1"));
-        assert!(runs[0].get("steps").is_none(), "steps must be stripped");
-        assert_eq!(compact["runs_total"], json!(2));
-    }
-
-    #[test]
-    fn compact_triad_overview_caps_runs_at_6_and_truncates_utf8_long_fields() {
-        let mut ov = overview();
-        let long_cn_reason = "中文故障根因说明".repeat(40); // 320 chars > 180
-        let long_cn_title = "三方进化长标题提案".repeat(30); // 270 chars > 180
-        ov.agents[0].guard_status.circuit_reason = long_cn_reason.clone();
-        ov.runs = (0..10)
-            .map(|i| {
-                let mut r = run(&format!("r{i}"), 3);
-                r.outcome_reason = format!("第{i}轮：{long_cn_reason}");
-                r.proposal_title = format!("提案{i}：{long_cn_title}");
-                r
-            })
-            .collect();
-
-        let compact = triad_overview_payload(Some(ov.clone()), false).unwrap();
-        assert_eq!(compact["compact"], Value::Bool(true));
-        assert_eq!(compact["runs_total"], json!(10));
-        let runs = compact["runs"].as_array().unwrap();
-        assert_eq!(runs.len(), COMPACT_TRIAD_RUNS_LIMIT);
-        for r in runs {
-            let reason = r["outcome_reason"].as_str().unwrap();
-            assert!(
-                reason.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS,
-                "outcome_reason exceeded 180 chars: {}",
-                reason.chars().count()
-            );
-            assert!(reason.ends_with('…'));
-
-            let title = r["proposal_title"].as_str().unwrap();
-            assert!(
-                title.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS,
-                "proposal_title exceeded 180 chars: {}",
-                title.chars().count()
-            );
-            assert!(title.ends_with('…'));
-        }
-        let circuit_reason = compact["agents"][0]["guard_status"]["circuit_reason"]
-            .as_str()
-            .unwrap();
-        assert!(circuit_reason.chars().count() <= COMPACT_TRIAD_TEXT_MAX_CHARS);
-        assert!(circuit_reason.ends_with('…'));
-
-        // verbose_triad=true keeps full runs, untruncated text, steps, and role_lessons
-        let verbose = triad_overview_payload(Some(ov), true).unwrap();
-        assert!(verbose.get("compact").is_none());
-        let verbose_runs = verbose["runs"].as_array().unwrap();
-        assert_eq!(verbose_runs.len(), 10);
-        assert_eq!(
-            verbose_runs[0]["outcome_reason"].as_str().unwrap(),
-            format!("第0轮：{long_cn_reason}")
-        );
-        assert_eq!(verbose_runs[0]["steps"].as_array().unwrap().len(), 3);
-        assert!(verbose["agents"][0]["role_lessons"].is_object());
     }
 
     fn friction_row(id: i64, sample_count: usize, sample_body: &str) -> FrictionEventRow {
@@ -2825,7 +2404,7 @@ mod overview_payload_tests {
         let def = def_hub_overview();
         let props = def.parameters["properties"].as_object().unwrap();
         assert!(props.contains_key("include_offline"));
-        assert!(props.contains_key("verbose_triad"));
+        assert!(!props.contains_key("verbose_triad"));
         assert!(props.contains_key("friction_limit"));
         assert!(props.contains_key("verbose_friction"));
     }
@@ -2839,11 +2418,11 @@ mod reflection_log_rotation_tests {
 
     fn sample_reflection_header() -> String {
         "# 智能中枢 · 反思自省与自我迭代账本（REFLECTION_LOG）\n\n\
-         > 定位：中枢对自身代决准确率、超时归因、工具摩擦、Triad 进化效果与自我改进动作的持续复盘。\n\n\
+         > 定位：中枢对自身代决准确率、超时归因、工具摩擦、自进化效果与自我改进动作的持续复盘。\n\n\
          ## 复盘准则\n\
          1. 每次后台分诊超时、误判或升级延迟，必须追查根因并提出具体改进措施；\n\
          2. 发现系统级缺陷时立即向对应项目提报结构化 Bug 任务或调整策略参数；\n\
-         3. 提炼可复用的判断偏好写入热记忆，并将需要内核自进化的洞见同步喂给 Triad。\n"
+         3. 提炼可复用的判断偏好写入热记忆，并将需要内核自进化的洞见同步写入进化上下文。\n"
             .to_owned()
     }
 
@@ -3051,7 +2630,6 @@ mod reflection_log_rotation_tests {
             def_hub_overview(),
             def_hub_manage_experts(),
             def_hub_manage_plugins(),
-            def_hub_trigger_evolution(),
             def_hub_strategic_mind(),
             def_hub_manage_schedules(),
             def_hub_manage_autonomy(),

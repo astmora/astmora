@@ -7,7 +7,7 @@ use std::{
     convert::Infallible,
     hash::{Hash, Hasher},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -15,13 +15,13 @@ use std::{
 
 use astmora_control::{
     recv_raw_stream_packet, send_stream_command, ControlRpcRequest, ControlStreamStart,
-    RawControlStreamPacket, VIDEO_FLAG_KEYFRAME, WS_BIN_H264_MAGIC,
+    RawControlStreamPacket, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC, WS_BIN_H264_MAGIC,
 };
 use axum::{
     body::Bytes,
     extract::{
         ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade},
-        Extension, Path, Query, Request, State,
+        Extension, FromRequestParts, Path, Query, Request, State,
     },
     http::StatusCode,
     response::{
@@ -52,6 +52,7 @@ use crate::{
         DeviceHub,
     },
     mesh::{
+        is_local_or_same_account_mesh_or_trusted_web, is_local_or_trusted_web_request,
         is_true_local_request, ControlConsentCheck, ControlConsentError, MeshManager,
         MeshPeerContext,
     },
@@ -114,6 +115,8 @@ fn default_desktop_actions() -> Vec<Value> {
         "desktop.control",
         "display.virtual.status",
         "display.virtual.apply",
+        "virtual.ensure",
+        "browser.cdp",
         "screen.capture",
         "input.action",
         "desktop.ui",
@@ -141,6 +144,7 @@ fn default_phone_actions() -> Vec<Value> {
         "ui.steps",
         "android.apps",
         "list_apps",
+        "virtual.ensure",
         "virtual.open",
         "virtual.list",
         "virtual.show",
@@ -440,8 +444,10 @@ fn emit_control_bus_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_arbiter_control_command(
     device_id: &str,
+    also_local: bool,
     params: &Value,
     bus: Option<&AttentionBus>,
     has_desktop_client: bool,
@@ -463,6 +469,9 @@ fn handle_arbiter_control_command(
                 .get("reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if also_local {
+                let _ = arbiter.set_human_takeover("local", reason.clone());
+            }
             let s = arbiter.set_human_takeover(device_id, reason);
             emit_control_bus_event(
                 bus,
@@ -481,6 +490,9 @@ fn handle_arbiter_control_command(
             s
         }
         "resume_agent" | "release_takeover" | "hand_to_agent" => {
+            if also_local {
+                let _ = arbiter.resume_agent("local");
+            }
             let s = arbiter.resume_agent(device_id);
             emit_control_bus_event(
                 bus,
@@ -513,6 +525,8 @@ pub struct OpenRdpTunnelBody {
     pub host: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub bind_lan: bool,
 }
 
 /// `POST /api/control/devices/{id}/rdp-tunnel`
@@ -522,8 +536,14 @@ pub struct OpenRdpTunnelBody {
 pub async fn open_rdp_tunnel(
     Path(device_id): Path<String>,
     mesh: Option<Extension<MeshManager>>,
-    body: Option<Json<OpenRdpTunnelBody>>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机客户端建立 RDP 隧道",
+        ));
+    }
     let raw_id = device_id.trim().to_owned();
     if raw_id.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "缺少目标设备 ID"));
@@ -534,14 +554,22 @@ pub async fn open_rdp_tunnel(
             "Astmora Mesh 未启用，无法建立 RDP 隧道",
         ));
     };
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    let remote_host = req
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败：{e}")))?;
+    let body: OpenRdpTunnelBody = if bytes.is_empty() {
+        OpenRdpTunnelBody::default()
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("无效的 JSON：{e}")))?
+    };
+    let remote_host = body
         .host
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1");
-    let remote_port = req.port.filter(|&p| p > 0).unwrap_or(3389);
+    let remote_port = body.port.filter(|&p| p > 0).unwrap_or(3389);
 
     if mesh.is_local_control_target(&raw_id) {
         return Ok(Json(json!({
@@ -554,7 +582,7 @@ pub async fn open_rdp_tunnel(
     }
 
     let local_port = mesh
-        .open_ephemeral_tcp_forward(&raw_id, remote_host, remote_port)
+        .open_ephemeral_tcp_forward_with_bind(&raw_id, remote_host, remote_port, body.bind_lan)
         .await
         .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err))?;
 
@@ -626,6 +654,8 @@ pub async fn invoke_device(
     let bus_ref = bus.as_ref().map(|Extension(b)| b);
     let has_desktop_client = devices_hub.has_online_desktop_client();
     let is_mobile_bridge = devices_hub.device_has_control(&raw_id);
+    let is_local_control = mesh.is_local_control_target(&raw_id);
+    let also_local = is_local_control && raw_id != "local";
     let (dev_name, dev_kind, dev_platform) = if is_mobile_bridge {
         (
             devices_hub
@@ -634,7 +664,7 @@ pub async fn invoke_device(
             "phone".to_owned(),
             "android".to_owned(),
         )
-    } else if mesh.is_local_control_target(&raw_id) {
+    } else if is_local_control {
         let (_sid, sname) = mesh.local_device_identity().await;
         let os = normalize_os(astmora_control::host_platform());
         (
@@ -668,6 +698,7 @@ pub async fn invoke_device(
     if action == "device.control" || (action == "desktop.control" && is_mobile_bridge) {
         let res = handle_arbiter_control_command(
             &raw_id,
+            also_local,
             &params,
             bus_ref,
             has_desktop_client,
@@ -685,6 +716,7 @@ pub async fn invoke_device(
     if action == "desktop.control" {
         let _ = handle_arbiter_control_command(
             &raw_id,
+            also_local,
             &params,
             bus_ref,
             has_desktop_client,
@@ -912,6 +944,45 @@ pub async fn invoke_device(
             resp.error.unwrap_or_else(|| format!("执行 {action} 失败")),
         ));
     }
+    if action == "virtual.ensure"
+        && resp.result.get("active").and_then(Value::as_bool) == Some(true)
+    {
+        DeviceTakeoverArbiter::global().set_virtual_screen_active(&raw_id, true);
+        if also_local {
+            DeviceTakeoverArbiter::global().set_virtual_screen_active("local", true);
+        }
+        if body.ai {
+            let vdisp = resp.result.get("display").and_then(Value::as_str);
+            let vdid = extract_display_id_hint(&resp.result);
+            let snap = DeviceTakeoverArbiter::global().record_ai_activity(&raw_id, &action, vdid);
+            emit_control_bus_event(
+                bus_ref,
+                has_desktop_client,
+                "ai_activity",
+                &raw_id,
+                &dev_name,
+                &dev_kind,
+                &dev_platform,
+                vdisp,
+                vdid,
+                &action,
+                &snap,
+                None,
+            );
+        }
+    } else if action == "display.virtual.apply"
+        && resp
+            .result
+            .get("virtualDisplay")
+            .and_then(|v| v.get("active"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        DeviceTakeoverArbiter::global().set_virtual_screen_active(&raw_id, false);
+        if also_local {
+            DeviceTakeoverArbiter::global().set_virtual_screen_active("local", false);
+        }
+    }
     Ok(Json(json!({
         "ok": true,
         "device_id": raw_id,
@@ -1095,6 +1166,20 @@ fn is_ws_h264_keyframe(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == WS_BIN_H264_MAGIC && (bytes[1] & VIDEO_FLAG_KEYFRAME) != 0
 }
 
+fn is_ws_audio_packet(bytes: &[u8]) -> bool {
+    bytes.len() > 16 && bytes[0] == WS_BIN_AUDIO_MAGIC
+}
+
+fn extract_ws_h264_pts_us(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 14 || bytes[0] != WS_BIN_H264_MAGIC {
+        return None;
+    }
+    let pts = u64::from_be_bytes([
+        bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
+    ]);
+    if pts > 0 { Some(pts) } else { None }
+}
+
 fn format_mesh_transport_event(conn: &astmora_mesh::Connection) -> Value {
     let (path_kind, rtt_opt) = astmora_mesh::observe_connection_path(conn);
     let path_str = match path_kind {
@@ -1127,6 +1212,7 @@ pub async fn screen_stream_ws(
     State(devices_hub): State<DeviceHub>,
     Extension(mesh): Extension<MeshManager>,
     bus: Option<Extension<AttentionBus>>,
+    daemon_opt: Option<Extension<crate::daemon::DaemonManager>>,
     mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(raw_id): Path<String>,
     Query(query): Query<ControlStreamQuery>,
@@ -1134,6 +1220,10 @@ pub async fn screen_stream_ws(
 ) -> Result<Response, ApiError> {
     let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let bus_opt = bus.map(|Extension(b)| b);
+    let lan_http_origins = daemon_opt
+        .map(|Extension(d)| d.lan_http_origins())
+        .unwrap_or_default();
+    let viewer_via_mesh = mesh_peer.is_some();
     let incoming_cross_group_peer = mesh_peer.and_then(|Extension(ctx)| {
         if ctx.is_trusted_mesh() {
             None
@@ -1275,9 +1365,35 @@ pub async fn screen_stream_ws(
             };
 
             if is_mobile_bridge {
-                bridge_ws_and_mobile_device(socket, devices_hub, raw_id, label, query, bus_opt)
-                    .await;
+                bridge_ws_and_mobile_device(
+                    socket,
+                    devices_hub,
+                    raw_id,
+                    label,
+                    query,
+                    bus_opt,
+                    lan_http_origins,
+                    viewer_via_mesh,
+                )
+                .await;
             } else if is_local {
+                let req_disp = query.display.as_deref().map(str::trim);
+                let want_isolated_x11 = astmora_control::isolated_x11::is_isolated_display_alias(req_disp)
+                    || (req_disp.is_some_and(|d| {
+                        d.eq_ignore_ascii_case("@virtual") || d.eq_ignore_ascii_case("virtual")
+                    }) && (astmora_control::isolated_x11::is_active()
+                        || astmora_control::isolated_x11::is_background_isolated_preferred()));
+                if want_isolated_x11 {
+                    bridge_ws_and_isolated_x11(
+                        socket,
+                        label,
+                        query,
+                        bus_opt,
+                        Some(devices_hub),
+                    )
+                    .await;
+                    return;
+                }
                 let (client_io, server_io) = tokio::io::duplex(512 * 1024);
                 let (c_read, c_write) = tokio::io::split(client_io);
                 let (s_read, s_write) = tokio::io::split(server_io);
@@ -1347,6 +1463,291 @@ async fn send_ws_fatal_error(mut socket: WebSocket, message: String) {
     let _ = socket.close().await;
 }
 
+/// Streams the local zero-mouse-hijack Linux isolated X11 desktop (`ISO-X11` / `Xvfb :99`) over
+/// the standard `VirtualScreenStage` WebSocket protocol (JPEG binary frames + isolated `xdotool`
+/// input + live `DeviceTakeoverArbiter` sync).
+async fn bridge_ws_and_isolated_x11(
+    socket: WebSocket,
+    label: DeviceStreamLabel,
+    query: ControlStreamQuery,
+    bus: Option<AttentionBus>,
+    devices: Option<DeviceHub>,
+) {
+    let (disp_name, init_w, init_h) = match tokio::task::spawn_blocking(|| {
+        astmora_control::isolated_x11::ensure_started(None, None)
+    })
+    .await
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            send_ws_fatal_error(socket, format!("启动隔离虚拟桌面失败：{err}")).await;
+            return;
+        }
+        Err(err) => {
+            send_ws_fatal_error(socket, format!("启动隔离虚拟桌面任务异常：{err}")).await;
+            return;
+        }
+    };
+    tracing::info!(
+        device_id = %label.id,
+        display = %disp_name,
+        width = init_w,
+        height = init_h,
+        "connected small-window stream to isolated X11 virtual desktop"
+    );
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(24);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let wake = Arc::new(tokio::sync::Notify::new());
+
+    let init_fps = query.fps.unwrap_or(12).clamp(1, 20);
+    let init_quality = query.quality.unwrap_or(76).clamp(35, 92);
+    let cfg = Arc::new(tokio::sync::Mutex::new((init_fps, init_quality, true)));
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    let _ = out_tx
+        .send(Message::Text(
+            json!({
+                "type": "transport",
+                "path": "local",
+                "rtt_ms": 0,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let _ = out_tx
+        .send(Message::Text(
+            json!({
+                "type": "meta",
+                "assetId": label.id,
+                "name": label.name,
+                "kind": label.kind,
+                "platform": label.platform,
+                "codec": "jpeg",
+                "screenWidth": init_w,
+                "screenHeight": init_h,
+                "imageWidth": init_w,
+                "imageHeight": init_h,
+                "display": disp_name,
+                "displayId": 0,
+                "source": "isolated_x11",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let displays = astmora_control::desktop::list_local_displays().await;
+    let init_snap = DeviceTakeoverArbiter::global().snapshot(&label.id);
+    let _ = out_tx
+        .send(Message::Text(
+            json!({
+                "type": "control",
+                "controlState": init_snap.to_control_state_json(),
+                "displays": displays,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let mut takeover_rx = DeviceTakeoverArbiter::global().subscribe();
+    let mut gesture_rx = DeviceTakeoverArbiter::global().subscribe_gestures();
+
+    // Capture loop: ~15ms JPEG snapshots with fingerprint deduplication + adaptive idle pacing.
+    let cap_cfg = Arc::clone(&cfg);
+    let cap_wake = Arc::clone(&wake);
+    let cap_tx = out_tx.clone();
+    let mut cap_stop = stop_rx.clone();
+    let capture_task = tokio::spawn(async move {
+        let mut last_fp: Option<u64> = None;
+        let mut idle_streak: u32 = 0;
+
+        loop {
+            if *cap_stop.borrow() || cap_tx.is_closed() {
+                break;
+            }
+            let (fps, quality, force) = {
+                let mut g = cap_cfg.lock().await;
+                let snap = *g;
+                g.2 = false;
+                snap
+            };
+            let base_ms = (1000 / u64::from(fps.clamp(1, 20))).max(50);
+
+            let next_delay_ms = match astmora_control::isolated_x11::capture_jpeg(quality as u8).await {
+                Ok((bytes, _, _)) => {
+                    let fp = mobile_frame_fingerprint(&bytes);
+                    if force || last_fp != Some(fp) {
+                        last_fp = Some(fp);
+                        idle_streak = 0;
+                        match cap_tx.try_send(Message::Binary(Bytes::from(bytes))) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                        base_ms
+                    } else {
+                        idle_streak = idle_streak.saturating_add(1);
+                        if idle_streak >= 10 {
+                            450
+                        } else {
+                            (base_ms * 2).min(260)
+                        }
+                    }
+                }
+                Err(_) => 500,
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(next_delay_ms)) => {}
+                _ = cap_wake.notified() => {}
+                _ = cap_stop.changed() => break,
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            biased;
+            Ok(snap) = takeover_rx.recv() => {
+                if snap.device_id == label.id || snap.device_id == "local" {
+                    let _ = out_tx.try_send(Message::Text(
+                        json!({
+                            "type": "control",
+                            "controlState": snap.to_control_state_json(),
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
+            Ok(gesture) = gesture_rx.recv() => {
+                if gesture.device_id == label.id || gesture.device_id == "local" {
+                    let _ = out_tx.try_send(Message::Text(
+                        json!({
+                            "type": "ai_gesture",
+                            "gesture": gesture,
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                    wake.notify_one();
+                }
+            }
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        let msg_type = cmd.get("type").and_then(Value::as_str).unwrap_or("");
+                        match msg_type {
+                            "frame_ack" | "ping" => {}
+                            "refresh" | "keyframe" => {
+                                cfg.lock().await.2 = true;
+                                wake.notify_one();
+                            }
+                            "config" | "set_fps" => {
+                                let mut g = cfg.lock().await;
+                                if let Some(f) = cmd.get("fps").and_then(Value::as_u64) {
+                                    g.0 = f.clamp(1, 20) as _;
+                                }
+                                if let Some(q) = cmd.get("quality").and_then(Value::as_u64) {
+                                    g.1 = q.clamp(35, 92) as _;
+                                }
+                                g.2 = true;
+                                wake.notify_one();
+                            }
+                            "control" => {
+                                let has_desktop = devices
+                                    .as_ref()
+                                    .is_some_and(DeviceHub::has_online_desktop_client);
+                                let res = handle_arbiter_control_command(
+                                    &label.id,
+                                    label.id != "local",
+                                    &cmd,
+                                    bus.as_ref(),
+                                    has_desktop,
+                                    &label.name,
+                                    &label.kind,
+                                    &label.platform,
+                                );
+                                let _ = out_tx.try_send(Message::Text(
+                                    json!({
+                                        "type": "control",
+                                        "controlState": res.get("controlState").cloned().unwrap_or(Value::Null),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                                wake.notify_one();
+                            }
+                            "input" => {
+                                let passive_hover = is_passive_desktop_hover_input(&cmd);
+                                if !passive_hover {
+                                    if let Some(auto_snap) =
+                                        DeviceTakeoverArbiter::global().on_human_input(&label.id)
+                                    {
+                                        if label.id != "local" {
+                                            let _ = DeviceTakeoverArbiter::global().on_human_input("local");
+                                        }
+                                        let has_desktop = devices
+                                            .as_ref()
+                                            .is_some_and(DeviceHub::has_online_desktop_client);
+                                        emit_control_bus_event(
+                                            bus.as_ref(),
+                                            has_desktop,
+                                            "takeover_changed",
+                                            &label.id,
+                                            &label.name,
+                                            &label.kind,
+                                            &label.platform,
+                                            Some(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME),
+                                            0,
+                                            "human_takeover",
+                                            &auto_snap,
+                                            None,
+                                        );
+                                    }
+                                    let payload = cmd.get("payload").cloned().unwrap_or(cmd);
+                                    let wake_c = Arc::clone(&wake);
+                                    tokio::spawn(async move {
+                                        let _ = astmora_control::isolated_x11::dispatch_input(&payload).await;
+                                        wake_c.notify_one();
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = out_tx.try_send(Message::Pong(p));
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = stop_tx.send(true);
+    wake.notify_one();
+    capture_task.abort();
+    drop(out_tx);
+    writer_task.abort();
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bridge_ws_and_control_stream<W, R>(
     socket: WebSocket,
@@ -1362,11 +1763,11 @@ async fn bridge_ws_and_control_stream<W, R>(
     R: AsyncRead + Unpin + Send + 'static,
 {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    // Bounded 3-slot IDR-flushing video queue + coalesced hover-move + receiver ACK feedback so
-    // normal 2-3 packet QUIC bursts never drop P-frames while interactive clicks stay zero-backlog.
+    // Bounded 4-slot IDR-flushing video queue + coalesced hover-move + receiver ACK feedback so
+    // normal Wi-Fi / QUIC bursts never drop P-frames while interactive clicks stay zero-backlog.
     let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
     let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(24);
-    let (video_tx, mut video_rx) = frame_queue_channel::<(Message, Option<u64>)>(3);
+    let (video_tx, mut video_rx) = frame_queue_channel::<(Message, Option<u64>)>(4);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(64);
     let latest_hover_move: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
     let hover_notify = Arc::new(tokio::sync::Notify::new());
@@ -1453,8 +1854,11 @@ async fn bridge_ws_and_control_stream<W, R>(
                         }
                     }
                     _ = ack_notify.notified() => {
+                        // `biased;` already drains `cmd_rx` and `hover_notify` ahead of ACKs;
+                        // never discard a pending ACK permit when a command races in, otherwise
+                        // a peer's `FramePacingTracker` can starve and stop emitting frames.
                         let pts = latest_ack_pts.load(Ordering::Acquire);
-                        if pts > last_acked_pts && cmd_rx.is_empty() {
+                        if pts > last_acked_pts {
                             last_acked_pts = pts;
                             if send_stream_command(
                                 &mut ctrl_send,
@@ -1483,9 +1887,14 @@ async fn bridge_ws_and_control_stream<W, R>(
         let label = label.clone();
         tokio::spawn(async move {
             let mut need_keyframe_recovery = false;
+            let mut last_recovery_kf_at = Instant::now() - Duration::from_secs(5);
+            let mut active_display_id: i32 = 0;
+            let mut last_ring_ingest_at = Instant::now() - Duration::from_secs(5);
+            let ring_ingest_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
             while let Ok(pkt) = recv_raw_stream_packet(&mut ctrl_recv).await {
                 match pkt {
                     RawControlStreamPacket::Meta(meta) => {
+                        active_display_id = meta.display_id.unwrap_or(0);
                         let meta_msg = json!({
                             "type": "meta",
                             "assetId": label.id,
@@ -1524,8 +1933,14 @@ async fn bridge_ws_and_control_stream<W, R>(
                         ws_packet,
                     } => {
                         // If a previous P-frame was dropped due to WS backpressure, drop further
-                        // P-frames until the requested IDR arrives so WebCodecs/MSE never glitches.
+                        // P-frames until the requested IDR arrives so WebCodecs/MSE never glitches,
+                        // and re-request a keyframe periodically so a cooldown-swallowed request
+                        // can never wedge the stream permanently.
                         if need_keyframe_recovery && !keyframe {
+                            if last_recovery_kf_at.elapsed() >= Duration::from_millis(450) {
+                                last_recovery_kf_at = Instant::now();
+                                let _ = cmd_tx.try_send(json!({ "type": "keyframe" }));
+                            }
                             continue;
                         }
                         let msg = Message::Binary(ws_packet.into());
@@ -1539,13 +1954,50 @@ async fn bridge_ws_and_control_stream<W, R>(
                                 Ok(()) => {}
                                 Err(WsQueueTrySendError::Full) => {
                                     need_keyframe_recovery = true;
-                                    let _ = cmd_tx.try_send(json!({ "type": "keyframe" }));
+                                    if last_recovery_kf_at.elapsed() >= Duration::from_millis(450) {
+                                        last_recovery_kf_at = Instant::now();
+                                        let _ = cmd_tx.try_send(json!({ "type": "keyframe" }));
+                                    }
                                 }
                                 Err(WsQueueTrySendError::Closed) => break,
                             }
                         }
                     }
                     RawControlStreamPacket::Image(img) => {
+                        let ring_dev = if is_local {
+                            "local".to_owned()
+                        } else {
+                            label.id.clone()
+                        };
+                        let min_gap = if crate::devices::live_vision::LiveFrameRing::global()
+                            .is_in_action_burst(&ring_dev, active_display_id)
+                        {
+                            Duration::from_millis(120)
+                        } else {
+                            Duration::from_millis(350)
+                        };
+                        if last_ring_ingest_at.elapsed() >= min_gap
+                            && !ring_ingest_busy.swap(true, Ordering::AcqRel)
+                        {
+                            last_ring_ingest_at = Instant::now();
+                            let bytes_copy = img.data.clone();
+                            let disp_id = active_display_id;
+                            let busy_flag = Arc::clone(&ring_ingest_busy);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = crate::devices::live_vision::LiveFrameRing::global()
+                                    .ingest_frame_bytes(
+                                        &ring_dev,
+                                        disp_id,
+                                        &bytes_copy,
+                                        0.8,
+                                        None,
+                                        None,
+                                        1280,
+                                        78,
+                                    );
+                                busy_flag.store(false, Ordering::Release);
+                            });
+                        }
                         if video_tx.send_latest((Message::Binary(img.data.into()), None)).is_err() {
                             break;
                         }
@@ -1645,12 +2097,20 @@ async fn bridge_ws_and_control_stream<W, R>(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(mut cmd) = serde_json::from_str::<Value>(&text) {
                             let msg_type = cmd.get("type").and_then(Value::as_str).unwrap_or("");
+                            // `frame_ack` is only for ws_bridge mobile uplinks; control-stream
+                            // peers already receive coalesced `ack` from `writer_task` via
+                            // `latest_ack_pts`. Forwarding `frame_ack` into `cmd_tx` would only
+                            // waste QUIC frames and contend with discrete input/ACK commands.
+                            if msg_type == "frame_ack" {
+                                continue;
+                            }
                             if msg_type == "control" {
                                 let has_desktop = devices
                                     .as_ref()
                                     .is_some_and(DeviceHub::has_online_desktop_client);
                                 let res = handle_arbiter_control_command(
                                     &label.id,
+                                    is_local && label.id != "local",
                                     &cmd,
                                     bus.as_ref(),
                                     has_desktop,
@@ -1670,34 +2130,45 @@ async fn bridge_ws_and_control_stream<W, R>(
                                     continue;
                                 }
                             } else if msg_type == "input" {
-                                if let Some(auto_snap) =
-                                    DeviceTakeoverArbiter::global().on_human_input(&label.id)
+                                let passive_hover = is_passive_desktop_hover_input(&cmd);
+                                if !passive_hover {
+                                    if let Some(auto_snap) =
+                                        DeviceTakeoverArbiter::global().on_human_input(&label.id)
+                                    {
+                                        let has_desktop = devices
+                                            .as_ref()
+                                            .is_some_and(DeviceHub::has_online_desktop_client);
+                                        emit_control_bus_event(
+                                            bus.as_ref(),
+                                            has_desktop,
+                                            "takeover_changed",
+                                            &label.id,
+                                            &label.name,
+                                            &label.kind,
+                                            &label.platform,
+                                            None,
+                                            auto_snap.last_ai_display_id,
+                                            "human_takeover",
+                                            &auto_snap,
+                                            None,
+                                        );
+                                        let _ = text_tx.try_send(Message::Text(
+                                            json!({
+                                                "type": "control",
+                                                "controlState": auto_snap.to_control_state_json(),
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ));
+                                    }
+                                } else if DeviceTakeoverArbiter::global()
+                                    .is_ai_recently_active(&label.id)
                                 {
-                                    let has_desktop = devices
-                                        .as_ref()
-                                        .is_some_and(DeviceHub::has_online_desktop_client);
-                                    emit_control_bus_event(
-                                        bus.as_ref(),
-                                        has_desktop,
-                                        "takeover_changed",
-                                        &label.id,
-                                        &label.name,
-                                        &label.kind,
-                                        &label.platform,
-                                        None,
-                                        auto_snap.last_ai_display_id,
-                                        "human_takeover",
-                                        &auto_snap,
-                                        None,
-                                    );
-                                    let _ = text_tx.try_send(Message::Text(
-                                        json!({
-                                            "type": "control",
-                                            "controlState": auto_snap.to_control_state_json(),
-                                        })
-                                        .to_string()
-                                        .into(),
-                                    ));
+                                    // Passive hover over the live viewer while AI is actively
+                                    // driving should neither trigger human takeover nor yank the
+                                    // AI's pointer; any click, scroll, or keypress still takes
+                                    // over instantaneously.
+                                    continue;
                                 }
                             } else if msg_type == "config" {
                                 if let Some(kbps) = cmd.get("bitrate_kbps").and_then(Value::as_u64) {
@@ -1752,6 +2223,25 @@ async fn bridge_ws_and_control_stream<W, R>(
     ctrl_reader_task.abort();
     cmd_writer_task.abort();
     let _ = writer_task.await;
+}
+
+fn is_passive_desktop_hover_input(cmd: &Value) -> bool {
+    if cmd.get("type").and_then(Value::as_str) != Some("input") {
+        return false;
+    }
+    cmd.get("payload").is_some_and(|p| {
+        let is_mouse = p
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("mouse")
+            .eq_ignore_ascii_case("mouse");
+        let is_move = p
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("move"));
+        let buttons_held = p.get("buttons").and_then(Value::as_u64).unwrap_or(0) > 0;
+        is_mouse && is_move && !buttons_held
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1907,8 +2397,10 @@ async fn push_mobile_virtual_sessions(
 
 struct MobileUplinkHandle {
     video_rx: FrameQueueRx<Bytes>,
+    audio_rx: mpsc::Receiver<Bytes>,
     meta_rx: mpsc::Receiver<Value>,
     cmd_tx: mpsc::Sender<String>,
+    via_mesh: bool,
 }
 
 fn mobile_uplink_slots(
@@ -1921,13 +2413,15 @@ fn mobile_uplink_slots(
 
 /// `GET /api/control/mobile-uplink/{stream_id}` (WebSocket)
 /// Dedicated binary reverse stream opened on demand by an Android phone's `MobileStreamUplink`
-/// to push raw `0x02` hardware H.264 frames directly from `AstmoraShellHostMain` without
-/// blocking or Base64-encoding over the main `/ws` chat/control channel.
+/// to push raw `0x02` hardware H.264 frames directly from `AstmoraShellHostMain` or
+/// `ControlMediaProjectionService` without blocking or Base64-encoding over `/ws`.
 pub async fn mobile_uplink_ws(
     Path(stream_id): Path<String>,
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uplink_via_mesh = mesh_peer.is_some();
     let ready_tx = {
         let mut map = mobile_uplink_slots()
             .lock()
@@ -1940,20 +2434,30 @@ pub async fn mobile_uplink_ws(
             "mobile stream slot not found or expired",
         ));
     };
+    tracing::info!(
+        stream_id = %stream_id,
+        via_mesh = uplink_via_mesh,
+        "mobile H.264 uplink connected"
+    );
 
     Ok(ws
         .on_upgrade(move |socket| async move {
             let (mut ws_tx, mut ws_rx) = socket.split();
-            // Depth-4 IDR-flushing uplink queue absorbs normal WiFi TCP bursts without dropping
-            // P-frames or triggering IDR storms while IDR still flushes stale frames immediately.
+            // Depth-4 IDR-flushing uplink queue absorbs normal 2–3 frame Wi-Fi/QUIC bursts without
+            // falsely dropping P-frames or triggering IDR storms, while IDR still flushes stale
+            // frames immediately. Audio (`0x03`) uses an isolated channel so 50Hz PCM never collides
+            // with video.
             let (video_tx, video_rx) = frame_queue_channel::<Bytes>(4);
-            let (meta_tx, meta_rx) = mpsc::channel::<Value>(16);
+            let (audio_tx, audio_rx) = mpsc::channel::<Bytes>(24);
+            let (meta_tx, meta_rx) = mpsc::channel::<Value>(32);
             let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
             if ready_tx
                 .send(MobileUplinkHandle {
                     video_rx,
+                    audio_rx,
                     meta_rx,
                     cmd_tx,
+                    via_mesh: uplink_via_mesh,
                 })
                 .is_err()
             {
@@ -2001,6 +2505,12 @@ pub async fn mobile_uplink_ws(
                     maybe_msg = ws_rx.next() => {
                         match maybe_msg {
                             Some(Ok(Message::Binary(bytes))) => {
+                                if is_ws_audio_packet(&bytes) {
+                                    if audio_tx.try_send(bytes).is_err() && audio_tx.is_closed() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let is_idr = is_ws_h264_keyframe(&bytes);
                                 if need_keyframe_recovery && !is_idr {
                                     continue;
@@ -2039,6 +2549,7 @@ pub async fn mobile_uplink_ws(
             }
 
             drop(internal_cmd_tx);
+            drop(audio_tx);
             drop(video_tx);
             drop(meta_tx);
             let _ = writer_task.await;
@@ -2046,11 +2557,18 @@ pub async fn mobile_uplink_ws(
         .into_response())
 }
 
+enum MobileH264OpenOutcome {
+    Opened(String, MobileUplinkHandle),
+    NeedsProjection,
+    FallbackJpeg,
+}
+
 async fn try_open_mobile_h264_uplink(
     devices: &DeviceHub,
     device_id: &str,
     query: &ControlStreamQuery,
-) -> Option<(String, MobileUplinkHandle)> {
+    lan_http_origins: &[String],
+) -> MobileH264OpenOutcome {
     let stream_id = uuid::Uuid::new_v4().to_string();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<MobileUplinkHandle>();
     {
@@ -2064,9 +2582,34 @@ async fn try_open_mobile_h264_uplink(
     let bitrate_bps = query
         .bitrate_kbps
         .map(|kb| kb.clamp(1000, 32_000) * 1000)
-        .unwrap_or(10_000_000);
-    let max_edge = query.max_edge.unwrap_or(1920).clamp(720, 2400);
+        .unwrap_or(12_000_000);
+    let max_edge = query.max_edge.unwrap_or(2160).clamp(720, 3200);
     let display_id = query.display_id.unwrap_or(0).max(0);
+    let audio_enabled = query.audio.unwrap_or(false);
+    tracing::info!(
+        device_id = %device_id,
+        stream_id = %stream_id,
+        fps,
+        bitrate_kbps = bitrate_bps / 1000,
+        max_edge,
+        display_id,
+        audio = audio_enabled,
+        lan_candidates = lan_http_origins.len(),
+        "requesting mobile H.264 uplink"
+    );
+    let lan_uplink_urls: Vec<String> = lan_http_origins
+        .iter()
+        .filter_map(|origin| {
+            let trimmed = origin.trim().trim_end_matches('/');
+            if let Some(rest) = trimmed.strip_prefix("http://") {
+                Some(format!("ws://{rest}/api/control/mobile-uplink/{stream_id}"))
+            } else if let Some(rest) = trimmed.strip_prefix("https://") {
+                Some(format!("wss://{rest}/api/control/mobile-uplink/{stream_id}"))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let start_res = devices
         .call_control_command(
@@ -2078,15 +2621,22 @@ async fn try_open_mobile_h264_uplink(
                 "bitrateBps": bitrate_bps,
                 "maxEdge": max_edge,
                 "displayId": display_id,
+                "audio": audio_enabled,
+                "lanUplinkUrls": lan_uplink_urls,
             }),
             Duration::from_secs(3),
         )
         .await;
 
+    let mut needs_projection = false;
     let started = match start_res {
         Ok(val) => {
             let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if !ok {
+                let err_str = val.get("error").and_then(Value::as_str).unwrap_or("");
+                if display_id == 0 && err_str.contains("shell_host_unavailable") {
+                    needs_projection = true;
+                }
                 false
             } else if display_id > 0 {
                 // Ensure the remote APK actually honored displayId rather than ignoring it and
@@ -2116,18 +2666,27 @@ async fn try_open_mobile_h264_uplink(
                 true
             }
         }
-        Err(_) => false,
+        Err(err) => {
+            if display_id == 0 && err.contains("shell_host_unavailable") {
+                needs_projection = true;
+            }
+            false
+        }
     };
     if !started {
         let mut map = mobile_uplink_slots()
             .lock()
             .expect("mobile uplink slots poisoned");
         map.remove(&stream_id);
-        return None;
+        return if needs_projection {
+            MobileH264OpenOutcome::NeedsProjection
+        } else {
+            MobileH264OpenOutcome::FallbackJpeg
+        };
     }
 
     match tokio::time::timeout(Duration::from_secs(3), ready_rx).await {
-        Ok(Ok(handle)) => Some((stream_id, handle)),
+        Ok(Ok(handle)) => MobileH264OpenOutcome::Opened(stream_id, handle),
         _ => {
             let mut map = mobile_uplink_slots()
                 .lock()
@@ -2146,52 +2705,39 @@ async fn try_open_mobile_h264_uplink(
                     )
                     .await;
             });
-            None
+            MobileH264OpenOutcome::FallbackJpeg
         }
     }
 }
 
-enum MobileH264Exit {
+enum MobileProjectionWaitExit {
     Closed,
-    SwitchDisplay(ControlStreamQuery),
-    SwitchToJpeg(ControlStreamQuery),
+    Ready,
 }
 
-async fn run_mobile_h264_relay(
+async fn wait_for_mobile_projection_ready(
     mut ws_tx: futures::stream::SplitSink<WebSocket, Message>,
     mut ws_rx: futures::stream::SplitStream<WebSocket>,
-    stream_id: String,
-    mut handle: MobileUplinkHandle,
     devices: DeviceHub,
     device_id: String,
     label: DeviceStreamLabel,
-    mut query: ControlStreamQuery,
-    bus: Option<AttentionBus>,
+    auto_prompt: bool,
 ) -> Option<(
-    MobileH264Exit,
+    MobileProjectionWaitExit,
     futures::stream::SplitSink<WebSocket, Message>,
     futures::stream::SplitStream<WebSocket>,
 )> {
-    let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
-    let (video_tx, mut video_rx) = frame_queue_channel::<Message>(4);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
     let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
-    let latest_touch_move: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
-    let touch_move_notify = Arc::new(Notify::new());
+
     let writer_task = tokio::spawn(async move {
         let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_ticker.tick().await;
         loop {
             tokio::select! {
-                biased;
-                maybe_text = text_rx.recv() => {
-                    let Some(msg) = maybe_text else { break };
-                    if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
-                        break;
-                    }
-                }
-                maybe_video = video_rx.recv() => {
-                    let Some(msg) = maybe_video else { break };
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
                     if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
                         break;
                     }
@@ -2206,6 +2752,383 @@ async fn run_mobile_h264_relay(
         let _ = writer_closed_tx.send(());
         ws_tx
     });
+
+    let mut prompt_sent = false;
+    let mut launched_direct = false;
+    let mut prompt_message = String::new();
+    let mut apk_outdated = false;
+    let mut accessibility_connected = true;
+    let mut last_error = String::new();
+
+    match devices
+        .call_control_command(
+            &device_id,
+            "screen.projection.status",
+            json!({}),
+            Duration::from_secs(3),
+        )
+        .await
+    {
+        Ok(st) => {
+            if st.get("projectionActive").and_then(Value::as_bool) == Some(true)
+                || st.get("shellPrivileged").and_then(Value::as_bool) == Some(true)
+            {
+                drop(out_tx);
+                let ws_tx = writer_task.await.ok()?;
+                return Some((MobileProjectionWaitExit::Ready, ws_tx, ws_rx));
+            }
+            accessibility_connected = st
+                .get("accessibilityConnected")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            last_error = st
+                .get("lastProjectionError")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+        }
+        Err(err) => {
+            if err.contains("不支持的控制命令") {
+                apk_outdated = true;
+                last_error = "请先将手机端 Astmora 升级至最新版本（>= 1.0.20261218.2），即可免 Root 开启 60fps 流畅远控".to_owned();
+            }
+        }
+    }
+
+    if auto_prompt && !apk_outdated {
+        if let Ok(req_res) = devices
+            .call_control_command(
+                &device_id,
+                "screen.projection.request",
+                json!({}),
+                Duration::from_secs(4),
+            )
+            .await
+        {
+            if req_res.get("projectionActive").and_then(Value::as_bool) == Some(true)
+                || req_res.get("shellPrivileged").and_then(Value::as_bool) == Some(true)
+            {
+                drop(out_tx);
+                let ws_tx = writer_task.await.ok()?;
+                return Some((MobileProjectionWaitExit::Ready, ws_tx, ws_rx));
+            }
+            prompt_sent = req_res
+                .get("promptRequested")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            launched_direct = req_res
+                .get("launchedDirect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(msg) = req_res.get("message").and_then(Value::as_str) {
+                prompt_message = msg.to_owned();
+            }
+            last_error.clear();
+        }
+    }
+
+    let build_status_msg = |prompt_sent: bool,
+                            launched_direct: bool,
+                            prompt_message: &str,
+                            apk_outdated: bool,
+                            accessibility_connected: bool,
+                            last_error: &str| {
+        let default_msg = if apk_outdated {
+            "手机端版本过旧，请先更新手机 Astmora 后再启用免 Root 60fps 流畅投屏"
+        } else if prompt_sent {
+            if !prompt_message.is_empty() {
+                prompt_message
+            } else {
+                "已在手机发起屏幕投屏授权，请在手机上点击「立即开始」"
+            }
+        } else {
+            "免 Root / 免 Shizuku 手机需在手机点一次「立即开始」授权屏幕投屏，以启用 60fps 硬件 H.264 流畅远控"
+        };
+        json!({
+            "type": "projection_required",
+            "assetId": label.id,
+            "deviceName": label.name,
+            "promptSent": prompt_sent,
+            "launchedDirect": launched_direct,
+            "apkOutdated": apk_outdated,
+            "accessibilityConnected": accessibility_connected,
+            "lastError": last_error,
+            "message": default_msg,
+        })
+        .to_string()
+    };
+
+    let mut last_sent_payload = build_status_msg(
+        prompt_sent,
+        launched_direct,
+        &prompt_message,
+        apk_outdated,
+        accessibility_connected,
+        &last_error,
+    );
+    let _ = out_tx.send(Message::Text(last_sent_payload.clone().into())).await;
+
+    let mut poll_ticker = tokio::time::interval(Duration::from_millis(750));
+    poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll_ticker.tick().await;
+
+    let exit;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut writer_closed_rx => {
+                exit = MobileProjectionWaitExit::Closed;
+                break;
+            }
+            _ = poll_ticker.tick() => {
+                if apk_outdated {
+                    continue;
+                }
+                match devices
+                    .call_control_command(
+                        &device_id,
+                        "screen.projection.status",
+                        json!({}),
+                        Duration::from_secs(3),
+                    )
+                    .await
+                {
+                    Ok(st) => {
+                        if st.get("projectionActive").and_then(Value::as_bool) == Some(true)
+                            || st.get("shellPrivileged").and_then(Value::as_bool) == Some(true)
+                        {
+                            let _ = out_tx.try_send(Message::Text(
+                                json!({
+                                    "type": "projection_ready",
+                                    "message": "已获得手机投屏授权，正在建立 60fps H.264 画面…",
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                            exit = MobileProjectionWaitExit::Ready;
+                            break;
+                        }
+                        let next_a11y = st
+                            .get("accessibilityConnected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(accessibility_connected);
+                        let next_err = st
+                            .get("lastProjectionError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !next_err.is_empty() && next_err != last_error {
+                            prompt_sent = false;
+                        }
+                        accessibility_connected = next_a11y;
+                        last_error = next_err;
+                        let next_payload = build_status_msg(
+                            prompt_sent,
+                            launched_direct,
+                            &prompt_message,
+                            apk_outdated,
+                            accessibility_connected,
+                            &last_error,
+                        );
+                        if next_payload != last_sent_payload {
+                            last_sent_payload = next_payload.clone();
+                            let _ = out_tx.try_send(Message::Text(next_payload.into()));
+                        }
+                    }
+                    Err(err) => {
+                        if err.contains("offline") || err.contains("closed") {
+                            let _ = out_tx.try_send(Message::Text(
+                                json!({
+                                    "type": "error",
+                                    "message": "手机控制连接已断开，请确认手机在线后重试",
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                            exit = MobileProjectionWaitExit::Closed;
+                            break;
+                        }
+                    }
+                }
+            }
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "ping" => {
+                                let pong = if let Some(t) = val.get("t") {
+                                    json!({ "type": "pong", "t": t })
+                                } else {
+                                    json!({ "type": "pong" })
+                                };
+                                let _ = out_tx.try_send(Message::Text(pong.to_string().into()));
+                            }
+                            "request_projection" | "refresh" => {
+                                if apk_outdated {
+                                    continue;
+                                }
+                                match devices
+                                    .call_control_command(
+                                        &device_id,
+                                        "screen.projection.request",
+                                        json!({}),
+                                        Duration::from_secs(4),
+                                    )
+                                    .await
+                                {
+                                    Ok(req_res) => {
+                                        if req_res.get("projectionActive").and_then(Value::as_bool) == Some(true)
+                                            || req_res.get("shellPrivileged").and_then(Value::as_bool) == Some(true)
+                                        {
+                                            let _ = out_tx.try_send(Message::Text(
+                                                json!({
+                                                    "type": "projection_ready",
+                                                    "message": "已获得手机投屏授权，正在建立 60fps H.264 画面…",
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ));
+                                            exit = MobileProjectionWaitExit::Ready;
+                                            break;
+                                        }
+                                        prompt_sent = true;
+                                        launched_direct = req_res
+                                            .get("launchedDirect")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        prompt_message = req_res
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("已在手机发起投屏授权，请在手机点击「立即开始」")
+                                            .to_owned();
+                                        last_error.clear();
+                                    }
+                                    Err(err) => {
+                                        prompt_sent = false;
+                                        last_error = err;
+                                    }
+                                }
+                                let next_payload = build_status_msg(
+                                    prompt_sent,
+                                    launched_direct,
+                                    &prompt_message,
+                                    apk_outdated,
+                                    accessibility_connected,
+                                    &last_error,
+                                );
+                                last_sent_payload = next_payload.clone();
+                                let _ = out_tx.try_send(Message::Text(next_payload.into()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        exit = MobileProjectionWaitExit::Closed;
+                        break;
+                    }
+                    Some(Ok(Message::Binary(_))) => {}
+                }
+            }
+        }
+    }
+
+    drop(out_tx);
+    let ws_tx = writer_task.await.ok()?;
+    Some((exit, ws_tx, ws_rx))
+}
+
+enum MobileH264Exit {
+    Closed,
+    SwitchDisplay(ControlStreamQuery),
+    SwitchToJpeg {
+        query: ControlStreamQuery,
+        user_forced: bool,
+    },
+}
+
+enum MobileJpegExit {
+    Closed,
+    UpgradeToH264(ControlStreamQuery),
+}
+
+async fn run_mobile_h264_relay(
+    mut ws_tx: futures::stream::SplitSink<WebSocket, Message>,
+    mut ws_rx: futures::stream::SplitStream<WebSocket>,
+    stream_id: String,
+    mut handle: MobileUplinkHandle,
+    devices: DeviceHub,
+    device_id: String,
+    label: DeviceStreamLabel,
+    mut query: ControlStreamQuery,
+    bus: Option<AttentionBus>,
+    viewer_via_mesh: bool,
+) -> Option<(
+    MobileH264Exit,
+    futures::stream::SplitSink<WebSocket, Message>,
+    futures::stream::SplitStream<WebSocket>,
+)> {
+    let (text_tx, mut text_rx) = mpsc::channel::<Message>(32);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Message>(24);
+    // Depth-4 IDR-flushing downlink queue absorbs Wi-Fi/QUIC packet coalescing bursts cleanly
+    // without tripping keyframe recovery while keeping worst-case server buffering <=66ms @60fps.
+    let (video_tx, mut video_rx) = frame_queue_channel::<(Message, Option<u64>)>(4);
+    let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let latest_touch_move: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let touch_move_notify = Arc::new(Notify::new());
+    let viewer_ack_active = Arc::new(AtomicBool::new(false));
+    let latest_ack_pts = Arc::new(AtomicU64::new(0));
+    let ack_notify = Arc::new(Notify::new());
+    let writer_task = {
+        let viewer_ack_active = Arc::clone(&viewer_ack_active);
+        let latest_ack_pts = Arc::clone(&latest_ack_pts);
+        let ack_notify = Arc::clone(&ack_notify);
+        tokio::spawn(async move {
+            let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_text = text_rx.recv() => {
+                        let Some(msg) = maybe_text else { break };
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_audio = audio_rx.recv() => {
+                        let Some(msg) = maybe_audio else { break };
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_video = video_rx.recv() => {
+                        let Some((msg, maybe_pts)) = maybe_video else { break };
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await.is_err() {
+                            break;
+                        }
+                        // Fallback ACK pacing for older viewers that don't emit explicit `frame_ack`.
+                        if let Some(pts_us) = maybe_pts {
+                            if pts_us > 0 && !viewer_ack_active.load(Ordering::Acquire) {
+                                latest_ack_pts.store(pts_us, Ordering::Release);
+                                ack_notify.notify_one();
+                            }
+                        }
+                    }
+                    _ = ping_ticker.tick() => {
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = writer_closed_tx.send(());
+            ws_tx
+        })
+    };
 
     let mut last_sessions_json = String::new();
     push_mobile_virtual_sessions(&devices, &device_id, &text_tx, &mut last_sessions_json).await;
@@ -2228,9 +3151,27 @@ async fn run_mobile_h264_relay(
     let exit;
     let mut need_relay_idr = false;
     let mut last_relay_kf_req = Instant::now() - Duration::from_secs(5);
+    let mut last_sent_ack_pts = 0u64;
+    let mut phone_supports_pong = false;
+    let mut pending_ping: Option<(Option<Value>, Instant)> = None;
+    let mut ping_fallback_tick = tokio::time::interval(Duration::from_millis(120));
+    ping_fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_fallback_tick.tick().await;
+    let transport_path = if viewer_via_mesh || handle.via_mesh {
+        "direct"
+    } else {
+        "local"
+    };
     let _ = text_tx.try_send(Message::Text(
-        json!({ "type": "transport", "path": "local" }).to_string().into(),
+        json!({ "type": "transport", "path": transport_path })
+            .to_string()
+            .into(),
     ));
+    if query.audio.unwrap_or(false) {
+        let _ = handle
+            .cmd_tx
+            .try_send(json!({ "type": "audio", "enabled": true }).to_string());
+    }
 
     loop {
         tokio::select! {
@@ -2265,41 +3206,79 @@ async fn run_mobile_h264_relay(
             }
             maybe_meta = handle.meta_rx.recv() => {
                 let Some(val) = maybe_meta else {
-                    // Phone uplink closed unexpectedly: gracefully fall back to snappy JPEG loop.
-                    query.codec = Some("jpeg".to_owned());
-                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
-                    query.quality = Some(query.quality.unwrap_or(65).min(68));
-                    query.fps = Some(query.fps.unwrap_or(15).min(15));
-                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    // Phone uplink closed unexpectedly: keep original H.264 query intact so a
+                    // reconnect on display 0 or later H.264 upgrade never gets stuck at 960px/15fps.
+                    exit = MobileH264Exit::SwitchToJpeg {
+                        query,
+                        user_forced: false,
+                    };
                     break;
                 };
+                if val.get("type").and_then(Value::as_str) == Some("pong") {
+                    phone_supports_pong = true;
+                    pending_ping = None;
+                    let _ = text_tx.try_send(Message::Text(val.to_string().into()));
+                    continue;
+                }
+                if val.get("type").and_then(Value::as_str) == Some("input_error")
+                    || val.get("type").and_then(Value::as_str) == Some("notice")
+                {
+                    let _ = text_tx.try_send(Message::Text(val.to_string().into()));
+                    continue;
+                }
                 if val.get("type").and_then(Value::as_str) == Some("error") {
                     let err_msg = val
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("Android H.264 硬件串流启动失败");
                     tracing::warn!(device_id = %device_id, error = %err_msg, "mobile H.264 uplink reported error; falling back to JPEG");
+                    let notice_msg = if active_did > 0 {
+                        format!("手机 H.264 硬件串流不可用，已回退兼容模式：{err_msg}")
+                    } else {
+                        format!("手机 H.264 投屏已中断：{err_msg}")
+                    };
                     let _ = text_tx.try_send(Message::Text(
                         json!({
                             "type": "notice",
-                            "message": format!("手机 H.264 硬件串流不可用，已回退兼容模式：{err_msg}"),
+                            "message": notice_msg,
                         })
                         .to_string()
                         .into(),
                     ));
-                    query.codec = Some("jpeg".to_owned());
-                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
-                    query.quality = Some(query.quality.unwrap_or(65).min(68));
-                    query.fps = Some(query.fps.unwrap_or(15).min(15));
-                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    exit = MobileH264Exit::SwitchToJpeg {
+                        query,
+                        user_forced: false,
+                    };
                     break;
                 }
+                let meta_w = val.get("width").and_then(Value::as_u64).unwrap_or(0);
+                let meta_h = val.get("height").and_then(Value::as_u64).unwrap_or(0);
+                let meta_fps = val.get("fps").and_then(Value::as_u64).unwrap_or(0);
+                let meta_bps = val.get("bitrateBps").and_then(Value::as_u64).unwrap_or(0);
+                let meta_backend = val.get("backend").and_then(Value::as_str).unwrap_or("");
+                let meta_tier = val.get("tuningTier").and_then(Value::as_str).unwrap_or("");
+                tracing::info!(
+                    device_id = %device_id,
+                    stream_id = %stream_id,
+                    width = meta_w,
+                    height = meta_h,
+                    fps = meta_fps,
+                    bitrate_bps = meta_bps,
+                    backend = meta_backend,
+                    tuning_tier = meta_tier,
+                    "mobile H.264 stream meta"
+                );
                 let reported_did = val
                     .get("displayId")
                     .or_else(|| val.get("display_id"))
                     .and_then(Value::as_i64)
                     .map(|v| (v as i32).max(0))
                     .unwrap_or(active_did);
+                let reported_source = val
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let mut enriched = val.as_object().cloned().unwrap_or_default();
                 enriched.insert("type".to_owned(), json!("meta"));
                 enriched.insert("assetId".to_owned(), json!(label.id));
@@ -2310,7 +3289,11 @@ async fn run_mobile_h264_relay(
                 enriched.insert("displayId".to_owned(), json!(reported_did));
                 enriched.insert(
                     "source".to_owned(),
-                    json!(if reported_did > 0 { "android_virtual_h264" } else { "android_h264" }),
+                    json!(if reported_did > 0 {
+                        "android_virtual_h264"
+                    } else {
+                        reported_source.unwrap_or("android_h264")
+                    }),
                 );
                 if let Some(w) = enriched.get("width").cloned() {
                     enriched.entry("imageWidth".to_owned()).or_insert(w);
@@ -2320,28 +3303,36 @@ async fn run_mobile_h264_relay(
                 }
                 let _ = text_tx.try_send(Message::Text(Value::Object(enriched).to_string().into()));
             }
+            maybe_audio = handle.audio_rx.recv() => {
+                if let Some(bytes) = maybe_audio {
+                    if audio_tx.try_send(Message::Binary(bytes)).is_err() && audio_tx.is_closed() {
+                        exit = MobileH264Exit::Closed;
+                        break;
+                    }
+                }
+            }
             maybe_video = handle.video_rx.recv() => {
                 let Some(bytes) = maybe_video else {
-                    query.codec = Some("jpeg".to_owned());
-                    query.max_edge = Some(query.max_edge.unwrap_or(960).min(960));
-                    query.quality = Some(query.quality.unwrap_or(65).min(68));
-                    query.fps = Some(query.fps.unwrap_or(15).min(15));
-                    exit = MobileH264Exit::SwitchToJpeg(query);
+                    exit = MobileH264Exit::SwitchToJpeg {
+                        query,
+                        user_forced: false,
+                    };
                     break;
                 };
                 let is_idr = is_ws_h264_keyframe(&bytes);
                 if need_relay_idr && !is_idr {
                     continue;
                 }
+                let pts_us = extract_ws_h264_pts_us(&bytes);
                 let msg = Message::Binary(bytes);
                 if is_idr {
-                    if video_tx.send_idr(msg).is_err() {
+                    if video_tx.send_idr((msg, pts_us)).is_err() {
                         exit = MobileH264Exit::Closed;
                         break;
                     }
                     need_relay_idr = false;
                 } else {
-                    match video_tx.try_send_delta(msg) {
+                    match video_tx.try_send_delta((msg, pts_us)) {
                         Ok(()) => {}
                         Err(WsQueueTrySendError::Full) => {
                             need_relay_idr = true;
@@ -2357,10 +3348,35 @@ async fn run_mobile_h264_relay(
                     }
                 }
             }
+            _ = ack_notify.notified() => {
+                let pts = latest_ack_pts.load(Ordering::Acquire);
+                if pts > 0 && pts != last_sent_ack_pts {
+                    last_sent_ack_pts = pts;
+                    let _ = handle.cmd_tx.try_send(
+                        json!({ "type": "ack", "pts_us": pts }).to_string(),
+                    );
+                }
+            }
             _ = touch_move_notify.notified() => {
                 let mv = latest_touch_move.lock().ok().and_then(|mut s| s.take());
                 if let Some(txt) = mv {
                     let _ = handle.cmd_tx.try_send(txt);
+                }
+            }
+            _ = ping_fallback_tick.tick() => {
+                if !phone_supports_pong {
+                    if let Some((_, sent_at)) = pending_ping.as_ref() {
+                        if sent_at.elapsed() >= Duration::from_millis(350) {
+                            if let Some((t_opt, _)) = pending_ping.take() {
+                                let pong = if let Some(t) = t_opt {
+                                    json!({ "type": "pong", "t": t })
+                                } else {
+                                    json!({ "type": "pong" })
+                                };
+                                let _ = text_tx.try_send(Message::Text(pong.to_string().into()));
+                            }
+                        }
+                    }
                 }
             }
             _ = sessions_ticker.tick() => {
@@ -2373,13 +3389,36 @@ async fn run_mobile_h264_relay(
                             continue;
                         };
                         match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "frame_ack" | "ack" => {
+                                let pts = val
+                                    .get("pts_us")
+                                    .or_else(|| val.get("pts"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if pts > 0 {
+                                    viewer_ack_active.store(true, Ordering::Release);
+                                    latest_ack_pts.store(pts, Ordering::Release);
+                                    ack_notify.notify_one();
+                                }
+                            }
                             "ping" => {
-                                let pong = if let Some(t) = val.get("t") {
-                                    json!({ "type": "pong", "t": t })
+                                let t_opt = val.get("t").cloned();
+                                let ping_msg = if let Some(ref t) = t_opt {
+                                    json!({ "type": "ping", "t": t })
                                 } else {
-                                    json!({ "type": "pong" })
+                                    json!({ "type": "ping" })
                                 };
-                                let _ = text_tx.try_send(Message::Text(pong.to_string().into()));
+                                let forwarded = handle.cmd_tx.try_send(ping_msg.to_string()).is_ok();
+                                if forwarded {
+                                    pending_ping = Some((t_opt, Instant::now()));
+                                } else {
+                                    let pong = if let Some(t) = t_opt {
+                                        json!({ "type": "pong", "t": t })
+                                    } else {
+                                        json!({ "type": "pong" })
+                                    };
+                                    let _ = text_tx.try_send(Message::Text(pong.to_string().into()));
+                                }
                             }
                             "keyframe" | "refresh" => {
                                 let _ = handle.cmd_tx.try_send(json!({"type":"keyframe"}).to_string());
@@ -2399,7 +3438,10 @@ async fn run_mobile_h264_relay(
                                         query.display_id = Some(d);
                                     }
                                     query.codec = Some("jpeg".to_owned());
-                                    exit = MobileH264Exit::SwitchToJpeg(query);
+                                    exit = MobileH264Exit::SwitchToJpeg {
+                                        query,
+                                        user_forced: true,
+                                    };
                                     break;
                                 }
                                 if let Some(d) = req_did {
@@ -2411,16 +3453,29 @@ async fn run_mobile_h264_relay(
                                 }
                                 let mut fwd = val.as_object().cloned().unwrap_or_default();
                                 if let Some(kbps) = fwd.get("bitrate_kbps").and_then(Value::as_u64) {
+                                    let clamped = kbps.clamp(500, 32_000) as u32;
+                                    query.bitrate_kbps = Some(clamped);
                                     fwd.insert(
                                         "bitrate_bps".to_owned(),
-                                        json!(kbps.clamp(500, 32_000) * 1000),
+                                        json!(u64::from(clamped) * 1000),
                                     );
+                                }
+                                if let Some(fps) = fwd.get("fps").and_then(Value::as_u64) {
+                                    query.fps = Some(fps.clamp(15, 120) as u32);
+                                }
+                                if let Some(edge) = fwd
+                                    .get("max_edge")
+                                    .or_else(|| fwd.get("maxEdge"))
+                                    .and_then(Value::as_u64)
+                                {
+                                    query.max_edge = Some(edge.clamp(720, 3200) as u32);
                                 }
                                 let _ = handle.cmd_tx.try_send(Value::Object(fwd).to_string());
                             }
                             "control" => {
                                 let res = handle_arbiter_control_command(
                                     &device_id,
+                                    false,
                                     &val,
                                     bus.as_ref(),
                                     devices.has_online_desktop_client(),
@@ -2492,6 +3547,7 @@ async fn run_mobile_h264_relay(
                                     .get("enabled")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
+                                query.audio = Some(enabled);
                                 let _ = handle.cmd_tx.try_send(
                                     json!({
                                         "type": "audio",
@@ -2530,64 +3586,27 @@ async fn run_mobile_h264_relay(
     });
 
     drop(text_tx);
+    drop(audio_tx);
     drop(video_tx);
     let ws_tx = writer_task.await.ok()?;
     Some((exit, ws_tx, ws_rx))
 }
 
-async fn bridge_ws_and_mobile_device(
-    socket: WebSocket,
+async fn run_mobile_jpeg_relay(
+    mut ws_tx: futures::stream::SplitSink<WebSocket, Message>,
+    mut ws_rx: futures::stream::SplitStream<WebSocket>,
     devices: DeviceHub,
     device_id: String,
     label: DeviceStreamLabel,
-    mut query: ControlStreamQuery,
+    query: ControlStreamQuery,
     bus: Option<AttentionBus>,
-) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
-    loop {
-        let want_h264 = !query
-            .codec
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("jpeg"));
-        if !want_h264 {
-            break;
-        }
-        let Some((stream_id, handle)) =
-            try_open_mobile_h264_uplink(&devices, &device_id, &query).await
-        else {
-            break;
-        };
-        let Some((exit, returned_tx, returned_rx)) = run_mobile_h264_relay(
-            ws_tx,
-            ws_rx,
-            stream_id,
-            handle,
-            devices.clone(),
-            device_id.clone(),
-            label.clone(),
-            query.clone(),
-            bus.clone(),
-        )
-        .await
-        else {
-            return;
-        };
-        ws_tx = returned_tx;
-        ws_rx = returned_rx;
-        match exit {
-            MobileH264Exit::Closed => return,
-            MobileH264Exit::SwitchDisplay(next_q) => {
-                query = next_q;
-                continue;
-            }
-            MobileH264Exit::SwitchToJpeg(next_q) => {
-                query = next_q;
-                break;
-            }
-        }
-    }
-
+    allow_auto_h264_upgrade: bool,
+    last_h264_fallback_at: Instant,
+) -> Option<(
+    MobileJpegExit,
+    futures::stream::SplitSink<WebSocket, Message>,
+    futures::stream::SplitStream<WebSocket>,
+)> {
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(10);
     let (writer_closed_tx, mut writer_closed_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -2613,11 +3632,14 @@ async fn bridge_ws_and_mobile_device(
             }
         }
         let _ = writer_closed_tx.send(());
+        ws_tx
     });
 
     let cfg = Arc::new(Mutex::new(MobileStreamConfig::from_query(&query)));
     let wake = Arc::new(Notify::new());
-    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (upgrade_tx, mut upgrade_rx) = tokio::sync::oneshot::channel::<i32>();
+    let upgrade_tx = Arc::new(StdMutex::new(Some(upgrade_tx)));
 
     let init_did = { cfg.lock().await.display_id };
     let _ = out_tx
@@ -2656,20 +3678,26 @@ async fn bridge_ws_and_mobile_device(
     let cap_devices = devices.clone();
     let cap_dev_id = device_id.clone();
     let cap_label = label.clone();
+    let cap_upgrade_tx = Arc::clone(&upgrade_tx);
+    let mut cap_stop_rx = stop_rx.clone();
 
     let capture_task = tokio::spawn(async move {
         let mut last_meta_json = String::new();
         let mut last_sessions_json = String::new();
         let mut last_fp: Option<u64> = None;
         let mut idle_streak: u32 = 0;
+        let mut had_any_frame = false;
+        let mut consecutive_errors: u32 = 0;
         let mut last_error: Option<(String, Instant)> = None;
+        let mut last_secure_notice: Option<Instant> = None;
+        let mut accessibility_paced = false;
 
         push_mobile_virtual_sessions(&cap_devices, &cap_dev_id, &cap_tx, &mut last_sessions_json)
             .await;
         let mut last_aux_refresh = Instant::now();
 
         loop {
-            if *stop_rx.borrow() || cap_tx.is_closed() {
+            if *cap_stop_rx.borrow() || cap_tx.is_closed() {
                 break;
             }
             let snapshot = {
@@ -2678,7 +3706,7 @@ async fn bridge_ws_and_mobile_device(
                 guard.force_frame = false;
                 s
             };
-            let interval_ms = (1000 / u64::from(snapshot.fps.clamp(1, 15))).max(65);
+            let base_interval_ms = (1000 / u64::from(snapshot.fps.clamp(1, 15))).max(65);
 
             if snapshot.force_frame || last_aux_refresh.elapsed() >= Duration::from_secs(3) {
                 push_mobile_virtual_sessions(
@@ -2695,6 +3723,8 @@ async fn bridge_ws_and_mobile_device(
                 "displayId": snapshot.display_id,
                 "maxLongEdge": snapshot.max_edge,
                 "quality": snapshot.quality,
+                "streamPoll": true,
+                "allowCached": !snapshot.force_frame,
             });
             let delay = match cap_devices
                 .call_control_command(
@@ -2706,6 +3736,7 @@ async fn bridge_ws_and_mobile_device(
                 .await
             {
                 Ok(res) => {
+                    consecutive_errors = 0;
                     last_error = None;
                     let screen_w = pick_u32_field(&res, &["screenWidth", "screen_width", "width"]);
                     let screen_h =
@@ -2717,7 +3748,63 @@ async fn bridge_ws_and_mobile_device(
                         .or_else(|| res.get("display_id"))
                         .and_then(Value::as_i64)
                         .unwrap_or(i64::from(snapshot.display_id));
+                    let capture_source = res
+                        .get("captureSource")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let min_interval_ms = res
+                        .get("minIntervalMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let shell_privileged = res
+                        .get("shellPrivileged")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let projection_active = res
+                        .get("projectionActive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let h264_ready = res
+                        .get("h264Ready")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
 
+                    let is_a11y = capture_source.eq_ignore_ascii_case("accessibility")
+                        || min_interval_ms >= 900;
+                    if is_a11y {
+                        accessibility_paced = true;
+                    } else if capture_source.eq_ignore_ascii_case("shell") {
+                        accessibility_paced = false;
+                    }
+
+                    if allow_auto_h264_upgrade
+                        && active_did == 0
+                        && h264_ready
+                        && last_h264_fallback_at.elapsed() >= Duration::from_secs(3)
+                    {
+                        let _ = cap_tx.try_send(Message::Text(
+                            json!({
+                                "type": "notice",
+                                "message": "手机流畅投屏已就绪，正在自动切换 H.264…",
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                        if let Ok(mut slot) = cap_upgrade_tx.lock() {
+                            if let Some(tx) = slot.take() {
+                                let _ = tx.send(snapshot.display_id);
+                            }
+                        }
+                        break;
+                    }
+
+                    let meta_source = if active_did > 0 {
+                        "android_virtual"
+                    } else if is_a11y {
+                        "android_a11y"
+                    } else {
+                        "android_main"
+                    };
                     let meta_msg = json!({
                         "type": "meta",
                         "assetId": cap_label.id,
@@ -2731,7 +3818,10 @@ async fn bridge_ws_and_mobile_device(
                         "imageHeight": image_h,
                         "display": Value::Null,
                         "displayId": active_did,
-                        "source": if active_did > 0 { "android_virtual" } else { "android_main" },
+                        "source": meta_source,
+                        "shellPrivileged": shell_privileged,
+                        "projectionActive": projection_active,
+                        "projectionAvailable": !shell_privileged && active_did == 0,
                     });
                     let meta_key = meta_msg.to_string();
                     if meta_key != last_meta_json {
@@ -2740,6 +3830,7 @@ async fn bridge_ws_and_mobile_device(
                     }
 
                     if let Some(bytes) = extract_mobile_frame_bytes(&res) {
+                        had_any_frame = true;
                         let fp = mobile_frame_fingerprint(&bytes);
                         if snapshot.force_frame || last_fp != Some(fp) {
                             last_fp = Some(fp);
@@ -2753,40 +3844,98 @@ async fn bridge_ws_and_mobile_device(
                         }
                     }
 
-                    let effective_ms = if idle_streak >= 10 {
-                        interval_ms.max(600)
+                    let effective_ms = if is_a11y || accessibility_paced {
+                        let floor = min_interval_ms.max(1050);
+                        if idle_streak >= 10 {
+                            floor.max(1400)
+                        } else {
+                            floor
+                        }
+                    } else if idle_streak >= 10 {
+                        base_interval_ms.max(600)
                     } else {
-                        interval_ms
+                        base_interval_ms
                     };
                     Duration::from_millis(effective_ms)
                 }
                 Err(err) => {
-                    let should_emit = match &last_error {
-                        Some((prev, at)) => prev != &err || at.elapsed() >= Duration::from_secs(10),
-                        None => true,
-                    };
-                    if should_emit {
-                        last_error = Some((err.clone(), Instant::now()));
-                        let _ = cap_tx.try_send(Message::Text(
-                            json!({ "type": "error", "message": err }).to_string().into(),
-                        ));
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let is_secure_page = err.contains("screen_capture_secure");
+                    let is_rate_limited = err.contains("screen_capture_rate_limited");
+                    let is_actionable_perm = err.contains("accessibility_disabled")
+                        || err.contains("accessibility_no_screenshot_permission")
+                        || err.contains("android_sdk_too_old");
+
+                    if is_secure_page && had_any_frame {
+                        let should_notice = match last_secure_notice {
+                            Some(at) => at.elapsed() >= Duration::from_secs(15),
+                            None => true,
+                        };
+                        if should_notice {
+                            last_secure_notice = Some(Instant::now());
+                            let _ = cap_tx.try_send(Message::Text(
+                                json!({
+                                    "type": "notice",
+                                    "message": "当前页面受系统隐私保护（FLAG_SECURE），无障碍画面已暂停",
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                        Duration::from_millis(1400)
+                    } else if is_rate_limited {
+                        accessibility_paced = true;
+                        Duration::from_millis(1150)
+                    } else if !is_actionable_perm && had_any_frame && consecutive_errors < 3 {
+                        if err.contains("screen_capture_failed") {
+                            accessibility_paced = true;
+                        }
+                        Duration::from_millis(if accessibility_paced { 1200 } else { 700 })
+                    } else {
+                        let should_emit = match &last_error {
+                            Some((prev, at)) => {
+                                prev != &err || at.elapsed() >= Duration::from_secs(10)
+                            }
+                            None => true,
+                        };
+                        if should_emit {
+                            last_error = Some((err.clone(), Instant::now()));
+                            let _ = cap_tx.try_send(Message::Text(
+                                json!({ "type": "error", "message": err })
+                                    .to_string()
+                                    .into(),
+                            ));
+                        }
+                        Duration::from_millis(2000)
                     }
-                    Duration::from_millis(2000)
                 }
             };
 
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = cap_wake.notified() => {}
-                _ = stop_rx.changed() => break,
+                _ = cap_stop_rx.changed() => break,
             }
         }
     });
 
+    let exit;
     loop {
         tokio::select! {
             biased;
-            _ = &mut writer_closed_rx => break,
+            _ = &mut writer_closed_rx => {
+                exit = MobileJpegExit::Closed;
+                break;
+            }
+            Ok(upgrade_did) = &mut upgrade_rx => {
+                let mut next_q = query.clone();
+                next_q.codec = Some("h264".to_owned());
+                next_q.display_id = Some(upgrade_did.max(0));
+                next_q.fps = None;
+                next_q.max_edge = None;
+                exit = MobileJpegExit::UpgradeToH264(next_q);
+                break;
+            }
             Ok(snap) = takeover_rx.recv() => {
                 if snap.device_id == device_id {
                     let _ = out_tx.try_send(Message::Text(
@@ -2820,6 +3969,26 @@ async fn bridge_ws_and_mobile_device(
                         };
                         match val.get("type").and_then(Value::as_str).unwrap_or("") {
                             "config" => {
+                                let req_codec = val
+                                    .get("codec")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase());
+                                if req_codec.as_deref() == Some("h264") {
+                                    let cur_did = { cfg.lock().await.display_id };
+                                    let next_did = val
+                                        .get("display_id")
+                                        .or_else(|| val.get("displayId"))
+                                        .and_then(Value::as_i64)
+                                        .map(|v| (v as i32).max(0))
+                                        .unwrap_or(cur_did);
+                                    let mut next_q = query.clone();
+                                    next_q.codec = Some("h264".to_owned());
+                                    next_q.display_id = Some(next_did);
+                                    next_q.fps = None;
+                                    next_q.max_edge = None;
+                                    exit = MobileJpegExit::UpgradeToH264(next_q);
+                                    break;
+                                }
                                 let mut guard = cfg.lock().await;
                                 if let Some(did) = val.get("display_id").or_else(|| val.get("displayId")).and_then(Value::as_i64) {
                                     guard.display_id = (did as i32).max(0);
@@ -2847,6 +4016,7 @@ async fn bridge_ws_and_mobile_device(
                             "control" => {
                                 let res = handle_arbiter_control_command(
                                     &device_id,
+                                    false,
                                     &val,
                                     bus.as_ref(),
                                     devices.has_online_desktop_client(),
@@ -2892,11 +4062,14 @@ async fn bridge_ws_and_mobile_device(
                                         .into(),
                                     ));
                                 }
-                                let Some(params) =
+                                let Some(mut params) =
                                     normalize_mobile_jpeg_ui_action_params(&payload, cur_did)
                                 else {
                                     continue;
                                 };
+                                if let Some(obj) = params.as_object_mut() {
+                                    obj.insert("humanDirect".to_owned(), json!(true));
+                                }
                                 let dev_hub = devices.clone();
                                 let dev_id = device_id.clone();
                                 let tx = out_tx.clone();
@@ -2921,7 +4094,7 @@ async fn bridge_ws_and_mobile_device(
                                             .into(),
                                         ));
                                     } else {
-                                        tokio::time::sleep(Duration::from_millis(70)).await;
+                                        tokio::time::sleep(Duration::from_millis(180)).await;
                                         {
                                             let mut guard = cfg_clone.lock().await;
                                             guard.force_frame = true;
@@ -2934,7 +4107,10 @@ async fn bridge_ws_and_mobile_device(
                         }
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        exit = MobileJpegExit::Closed;
+                        break;
+                    }
                     Some(Ok(Message::Binary(_))) => {}
                 }
             }
@@ -2944,7 +4120,166 @@ async fn bridge_ws_and_mobile_device(
     let _ = stop_tx.send(true);
     capture_task.abort();
     drop(out_tx);
-    let _ = writer_task.await;
+    let ws_tx = writer_task.await.ok()?;
+    Some((exit, ws_tx, ws_rx))
+}
+
+fn make_mobile_jpeg_fallback_query(base: &ControlStreamQuery) -> ControlStreamQuery {
+    let mut jpeg = base.clone();
+    jpeg.codec = Some("jpeg".to_owned());
+    jpeg.max_edge = Some(jpeg.max_edge.unwrap_or(960).min(960));
+    jpeg.quality = Some(jpeg.quality.unwrap_or(65).min(68));
+    jpeg.fps = Some(jpeg.fps.unwrap_or(15).min(15));
+    jpeg
+}
+
+fn restore_mobile_h264_query(
+    h264_base: &ControlStreamQuery,
+    display_id: Option<i32>,
+) -> ControlStreamQuery {
+    let mut restored = h264_base.clone();
+    restored.codec = Some("h264".to_owned());
+    if let Some(d) = display_id {
+        restored.display_id = Some(d);
+    }
+    restored
+}
+
+async fn bridge_ws_and_mobile_device(
+    socket: WebSocket,
+    devices: DeviceHub,
+    device_id: String,
+    label: DeviceStreamLabel,
+    mut query: ControlStreamQuery,
+    bus: Option<AttentionBus>,
+    lan_http_origins: Vec<String>,
+    viewer_via_mesh: bool,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut user_forced_jpeg = query
+        .codec
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("jpeg"));
+    // Keep the viewer's full H.264 stream settings separate from JPEG fallback clamps (960px/15fps)
+    // so transient uplink reconnects or JPEG->H.264 upgrades never downgrade H.264 resolution/FPS.
+    let mut h264_query = query.clone();
+    let mut last_h264_fallback_at = Instant::now() - Duration::from_secs(10);
+    let mut auto_prompt_projection = true;
+
+    loop {
+        let want_h264 = !user_forced_jpeg
+            && !query
+                .codec
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("jpeg"));
+        if want_h264 {
+            match try_open_mobile_h264_uplink(&devices, &device_id, &query, &lan_http_origins).await {
+                MobileH264OpenOutcome::Opened(stream_id, handle) => {
+                    let Some((exit, returned_tx, returned_rx)) = run_mobile_h264_relay(
+                        ws_tx,
+                        ws_rx,
+                        stream_id,
+                        handle,
+                        devices.clone(),
+                        device_id.clone(),
+                        label.clone(),
+                        query.clone(),
+                        bus.clone(),
+                        viewer_via_mesh,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    ws_tx = returned_tx;
+                    ws_rx = returned_rx;
+                    match exit {
+                        MobileH264Exit::Closed => return,
+                        MobileH264Exit::SwitchDisplay(next_q) => {
+                            h264_query = next_q.clone();
+                            query = next_q;
+                            continue;
+                        }
+                        MobileH264Exit::SwitchToJpeg {
+                            query: next_q,
+                            user_forced,
+                        } => {
+                            h264_query = next_q.clone();
+                            if !user_forced && next_q.display_id.unwrap_or(0) == 0 {
+                                // Stream stopped (e.g. user revoked MediaProjection on phone or
+                                // transient uplink drop): re-check H.264 with full H.264 settings
+                                // after a brief backoff so reconnects never downgrade to 960px/15fps
+                                // or tight-loop when two viewers switch.
+                                query = h264_query.clone();
+                                query.codec = None;
+                                auto_prompt_projection = false;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            query = next_q;
+                            user_forced_jpeg = user_forced;
+                            last_h264_fallback_at = Instant::now();
+                        }
+                    }
+                }
+                MobileH264OpenOutcome::NeedsProjection => {
+                    let Some((wait_exit, returned_tx, returned_rx)) =
+                        wait_for_mobile_projection_ready(
+                            ws_tx,
+                            ws_rx,
+                            devices.clone(),
+                            device_id.clone(),
+                            label.clone(),
+                            auto_prompt_projection,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    ws_tx = returned_tx;
+                    ws_rx = returned_rx;
+                    auto_prompt_projection = false;
+                    match wait_exit {
+                        MobileProjectionWaitExit::Closed => return,
+                        MobileProjectionWaitExit::Ready => {
+                            query = restore_mobile_h264_query(&h264_query, query.display_id);
+                            continue;
+                        }
+                    }
+                }
+                MobileH264OpenOutcome::FallbackJpeg => {
+                    last_h264_fallback_at = Instant::now();
+                }
+            }
+        }
+
+        let jpeg_query = make_mobile_jpeg_fallback_query(&query);
+        let Some((jpeg_exit, returned_tx, returned_rx)) = run_mobile_jpeg_relay(
+            ws_tx,
+            ws_rx,
+            devices.clone(),
+            device_id.clone(),
+            label.clone(),
+            jpeg_query,
+            bus.clone(),
+            !user_forced_jpeg,
+            last_h264_fallback_at,
+        )
+        .await
+        else {
+            return;
+        };
+        ws_tx = returned_tx;
+        ws_rx = returned_rx;
+        match jpeg_exit {
+            MobileJpegExit::Closed => return,
+            MobileJpegExit::UpgradeToH264(next_q) => {
+                user_forced_jpeg = false;
+                query = restore_mobile_h264_query(&h264_query, next_q.display_id);
+                continue;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2974,10 +4309,10 @@ pub async fn get_control_invites(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端查看或管理本机远控邀请码",
+            "仅允许本机原生客户端或可信 Web 会话查看或管理本机远控邀请码",
         ));
     }
     let resp = mesh
@@ -2996,10 +4331,10 @@ pub async fn refresh_control_invite(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端刷新本机远控邀请码",
+            "仅允许本机原生客户端或可信 Web 会话刷新本机远控邀请码",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -3022,10 +4357,10 @@ pub async fn update_control_invite(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端启停本机远控邀请码",
+            "仅允许本机原生客户端或可信 Web 会话启停本机远控邀请码",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -3049,10 +4384,10 @@ pub async fn control_events_sse(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机客户端订阅远控事件流",
+            "仅允许本机客户端、同账号接入端或可信 Web 会话订阅远控事件流",
         ));
     }
     let rx = mesh.subscribe_control_events();
@@ -3086,10 +4421,10 @@ pub async fn connect_control_by_code(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端使用远控邀请码连接主机",
+            "仅允许本机原生客户端或可信 Web 会话使用远控邀请码连接主机",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
@@ -3117,10 +4452,10 @@ pub async fn list_control_sessions(
     Extension(mesh): Extension<MeshManager>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端查看远控会话列表",
+            "仅允许本机原生客户端、同账号接入端或可信 Web 会话查看远控会话列表",
         ));
     }
     let (inbound, outbound, hub_sessions) = mesh
@@ -3141,10 +4476,10 @@ pub async fn close_control_session(
     Path(session_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机原生客户端断开远控会话",
+            "仅允许本机原生客户端或可信 Web 会话断开远控会话",
         ));
     }
     let clean = session_id.trim();
@@ -3164,10 +4499,10 @@ pub async fn invoke_control_session(
     Path(session_id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    if !is_true_local_request(req.extensions()) {
+    if !is_local_or_trusted_web_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机客户端调用远控会话指令",
+            "仅允许本机客户端或可信 Web 会话调用远控会话指令",
         ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
@@ -3213,18 +4548,20 @@ pub async fn invoke_control_session(
 /// remote control session (`ALPN_CONTROL` with signed ticket auth, zero Mesh discovery).
 pub async fn control_session_stream_ws(
     Extension(mesh): Extension<MeshManager>,
-    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(session_id): Path<String>,
     Query(query): Query<ControlStreamQuery>,
-    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    req: Request,
 ) -> Result<Response, ApiError> {
-    if mesh_peer.is_some() {
+    if !is_true_local_request(req.extensions()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "仅允许本机客户端打开远控邀请码画面流",
         ));
     }
-    let ws = ws.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (mut parts, _) = req.into_parts();
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let session = mesh
         .get_outbound_control_session_view(&session_id)
         .ok_or_else(|| {
@@ -3465,5 +4802,134 @@ mod tests {
             tx.try_send_delta(Bytes::from_static(b"p4")),
             Err(WsQueueTrySendError::Closed)
         );
+    }
+
+    #[tokio::test]
+    async fn rdp_tunnel_and_session_stream_reject_non_local_callers() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::in_memory().expect("config store");
+        let mesh = MeshManager::new(store, dir.path().join("mesh-home"));
+        let app = Router::new()
+            .route("/api/control/devices/{id}/rdp-tunnel", post(open_rdp_tunnel))
+            .route(
+                "/api/control/sessions/{session_id}/screen/stream",
+                get(control_session_stream_ws),
+            )
+            .layer(Extension(mesh));
+
+        for (label, add_ext) in [
+            (
+                "mesh_peer",
+                Box::new(|ext: &mut axum::http::Extensions| {
+                    ext.insert(MeshPeerContext {
+                        remote_node_id: "peer-1".to_owned(),
+                        account_id: "acct".to_owned(),
+                        is_same_account: true,
+                        is_same_mesh_group: false,
+                        scopes: vec!["workbench".to_owned()],
+                    });
+                }) as Box<dyn Fn(&mut axum::http::Extensions)>,
+            ),
+            (
+                "forwarded_web",
+                Box::new(|ext: &mut axum::http::Extensions| {
+                    ext.insert(crate::mesh::ForwardedWebAccessRequest);
+                }),
+            ),
+            (
+                "lan_peer",
+                Box::new(|ext: &mut axum::http::Extensions| {
+                    ext.insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 77], 54321))));
+                }),
+            ),
+        ] {
+            let mut rdp_req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/control/devices/local/rdp-tunnel")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"port":3389}"#))
+                .unwrap();
+            add_ext(rdp_req.extensions_mut());
+            let rdp_resp = app.clone().oneshot(rdp_req).await.unwrap();
+            assert_eq!(
+                rdp_resp.status(),
+                StatusCode::FORBIDDEN,
+                "rdp-tunnel must reject {label}"
+            );
+
+            let mut ws_req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/control/sessions/sess-1/screen/stream")
+                .body(Body::empty())
+                .unwrap();
+            add_ext(ws_req.extensions_mut());
+            let ws_resp = app.clone().oneshot(ws_req).await.unwrap();
+            assert_eq!(
+                ws_resp.status(),
+                StatusCode::FORBIDDEN,
+                "control_session_stream_ws must reject {label}"
+            );
+        }
+
+        // True local request to `local` target still succeeds on rdp-tunnel.
+        let mut local_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/control/devices/local/rdp-tunnel")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"port":3389}"#))
+            .unwrap();
+        local_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        let local_resp = app.oneshot(local_req).await.unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn extract_ws_h264_pts_us_reads_be64_header() {
+        let mut pkt = vec![0u8; 18];
+        pkt[0] = WS_BIN_H264_MAGIC;
+        pkt[1] = VIDEO_FLAG_KEYFRAME;
+        let expected = 1_234_567_890_123u64;
+        pkt[6..14].copy_from_slice(&expected.to_be_bytes());
+        assert_eq!(extract_ws_h264_pts_us(&pkt), Some(expected));
+        assert_eq!(extract_ws_h264_pts_us(&pkt[..13]), None);
+        pkt[0] = 0x03;
+        assert_eq!(extract_ws_h264_pts_us(&pkt), None);
+        assert!(is_ws_audio_packet(&pkt));
+        assert!(!is_ws_h264_keyframe(&pkt));
+    }
+
+    #[test]
+    fn mobile_h264_query_never_inherits_jpeg_960_15fps_clamp() {
+        let orig = ControlStreamQuery {
+            display: None,
+            display_id: Some(0),
+            codec: Some("h264".to_owned()),
+            fps: Some(90),
+            bitrate_kbps: Some(20_000),
+            max_edge: Some(3200),
+            quality: Some(82),
+            audio: Some(true),
+            hide_cursor: None,
+            target_width: None,
+            target_height: None,
+            target_scale_percent: None,
+        };
+        let jpeg = make_mobile_jpeg_fallback_query(&orig);
+        assert_eq!(jpeg.codec.as_deref(), Some("jpeg"));
+        assert_eq!(jpeg.max_edge, Some(960));
+        assert_eq!(jpeg.fps, Some(15));
+        assert_eq!(jpeg.quality, Some(68));
+
+        let restored = restore_mobile_h264_query(&orig, Some(0));
+        assert_eq!(restored.codec.as_deref(), Some("h264"));
+        assert_eq!(restored.max_edge, Some(3200));
+        assert_eq!(restored.fps, Some(90));
+        assert_eq!(restored.bitrate_kbps, Some(20_000));
+        assert_eq!(restored.audio, Some(true));
     }
 }

@@ -45,6 +45,8 @@ const CONFIG_PATTERNS: RegExp[] = [
   /missing api key/i,
   /api key/i,
   /unauthorized/i,
+  /chatgpt\.tokens\.use\.direct/i,
+  /openai 登录已过期/i,
   /\b401\b/,
   /\b403\b/,
   /provider circuit open/i,
@@ -52,15 +54,54 @@ const CONFIG_PATTERNS: RegExp[] = [
 
 const NETWORK_PATTERNS: RegExp[] = [
   /connection refused/i,
+  /upstream unreachable/i,
+  /connect probe/i,
   /dns/i,
   /error sending request/i,
   /timed? ?out/i,
   /timeout/i,
   /network/i,
-  /upstream http/i,
+  /upstream http 5\d\d/i,
   /\b5\d\d\b/,
   /stream stalled/i,
 ]
+
+function extractUpstreamHttp4xx(text: string): { status: number; detail: string } | null {
+  const match = text.match(/upstream http (4\d\d)\s*:\s*([\s\S]*)/i)
+  if (!match) return null
+  const status = Number(match[1])
+  const body = (match[2] ?? '').trim()
+  let detail = ''
+  if (body.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(body) as {
+        detail?: unknown
+        message?: unknown
+        error?: { message?: unknown; detail?: unknown } | string
+      }
+      const candidate =
+        (typeof parsed.detail === 'string' && parsed.detail) ||
+        (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.message === 'string'
+          ? parsed.error.message
+          : '') ||
+        (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.detail === 'string'
+          ? parsed.error.detail
+          : '') ||
+        (typeof parsed.error === 'string' ? parsed.error : '') ||
+        (typeof parsed.message === 'string' ? parsed.message : '')
+      detail = candidate.trim()
+    } catch {
+      // fall back to trimmed raw text
+    }
+  }
+  if (!detail) detail = body
+  return { status, detail: trimErrorTail(detail) }
+}
+
+function extractUnreachableHost(text: string): string {
+  const match = text.match(/connect probe (?:failed|timeout after \d+s) for ([A-Za-z0-9._:\-[\]]+)/i)
+  return match?.[1]?.trim() ?? ''
+}
 
 /**
  * 将内核/传输层冒泡的错误文本分类为可行动的中文指引。
@@ -75,6 +116,14 @@ export function classifyChatError(raw: string): ClassifiedChatError {
       action: 'none',
     }
   }
+  if (/subscription_sharing_usage_limit_exceeded/i.test(text)) {
+    return {
+      kind: 'config',
+      message:
+        'ChatGPT 订阅共享额度已达上限。请前往 ChatGPT「设置 → Usage → App limits」调高限额，或在「设置 → 模型与引擎」切换其他渠道。',
+      action: 'settings',
+    }
+  }
   if (CONFIG_PATTERNS.some((re) => re.test(text))) {
     return {
       kind: 'config',
@@ -82,10 +131,32 @@ export function classifyChatError(raw: string): ClassifiedChatError {
       action: 'settings',
     }
   }
+  const http4xx = extractUpstreamHttp4xx(text)
+  if (http4xx) {
+    if (http4xx.status === 429) {
+      return {
+        kind: 'config',
+        message: http4xx.detail
+          ? `模型服务触发限流或额度不足：${http4xx.detail}`
+          : '模型服务触发限流或额度不足，请稍后重试或切换其他模型渠道。',
+        action: 'settings',
+      }
+    }
+    return {
+      kind: 'other',
+      message: http4xx.detail
+        ? `模型请求被拒绝（HTTP ${http4xx.status}）：${http4xx.detail}`
+        : `模型请求被拒绝（HTTP ${http4xx.status}），请检查所选模型与渠道协议。`,
+      action: 'settings',
+    }
+  }
   if (NETWORK_PATTERNS.some((re) => re.test(text))) {
+    const host = extractUnreachableHost(text)
     return {
       kind: 'network',
-      message: '无法连接模型服务。请检查网络、模型端点地址是否可达后重试。',
+      message: host
+        ? `无法连接模型服务（${host}）。请检查该端点是否已启动、网络或代理是否可达后重试。`
+        : '无法连接模型服务。请检查网络、模型端点地址是否可达后重试。',
       action: 'network',
     }
   }

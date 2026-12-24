@@ -22,7 +22,7 @@ use crate::{
     llm::{LlmHub, LlmStore},
     memory::MemoryStore,
     mesh::MeshManager,
-    runtime::{record_process_panic, CompactPolicy, Runtime, RuntimeMode, SchedulerConfig},
+    runtime::{record_process_panic, CompactPolicy, Runtime, RuntimePolicy, SchedulerConfig},
     web_access::{ServerWebAccess, ServerWebAccessConfig},
     wecom::WeComBridge,
 };
@@ -177,6 +177,29 @@ fn load_daemon_file_config(home: &Path) -> DaemonFileConfig {
         return DaemonFileConfig::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Discover layered capability roots for `astmora-server`:
+/// 1. Primary workspace root (`<workspace>/_ai`, or `ASTMORA_CAPABILITIES_DIR`)
+/// 2. Optional explicit app fallback (`ASTMORA_APP_CAPABILITIES_DIR`)
+/// 3. Built-in server capabilities (`astmora-app/server/capabilities/`, e.g. `backbrain-evolution`)
+/// 4. Core built-in fallback roots (`ASTMORA_CORE_CAPABILITIES_DIR`, `astmora-core/capabilities/`)
+pub fn discover_app_capabilities(workspace_root: &Path) -> CapabilityRegistry {
+    let mut reg = CapabilityRegistry::discover(workspace_root);
+    if let Ok(raw) = std::env::var("ASTMORA_APP_CAPABILITIES_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                reg = reg.with_fallback_root(p);
+            }
+        }
+    }
+    let app_builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+    if app_builtin.is_dir() {
+        reg = reg.with_fallback_root(app_builtin);
+    }
+    reg
 }
 
 pub fn resolve_runtime_env() -> String {
@@ -387,7 +410,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         .map_err(|e| format!("init devices bridge hub: {e}"))?;
     let credentials = CredentialStore::from_shared(paths.data_dir(), shared_db.clone())
         .map_err(|e| format!("init credentials vault store: {e}"))?;
-    let capabilities = CapabilityRegistry::discover(&workspace_root);
+    let capabilities = discover_app_capabilities(&workspace_root);
     let compact_policy = CompactPolicy::from_env();
 
     let runtime = Runtime::from_llm_hub(
@@ -404,7 +427,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         &workspace_root,
     )
     .with_credentials(credentials.clone())
-    .with_runtime_mode(RuntimeMode::ConsumerApp)
+    .with_runtime_policy(RuntimePolicy::managed_workbench())
     .with_capability_plugin_enabled(false);
     {
         match config.load_security_policy() {
@@ -463,10 +486,6 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let addr: SocketAddr = bind
         .parse()
         .map_err(|e| format!("invalid bind address '{bind}': {e}"))?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("bind astmora server on {addr}: {e}"))?;
-    let bound_addr = listener.local_addr().unwrap_or(addr);
 
     let web_access = ServerWebAccess::new(config.clone(), &workspace_root);
     let mesh_caps = {
@@ -490,11 +509,19 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         }
     };
     let mesh = MeshManager::new_with_capabilities(config.clone(), home.clone(), mesh_caps);
+    {
+        let mesh_for_ingress = mesh.clone();
+        web_access
+            .set_ingress_port_callback(std::sync::Arc::new(move |port| {
+                mesh_for_ingress.set_web_ui_ingress_port(port);
+            }))
+            .await;
+    }
     let daemon = DaemonManager::new(
         config.clone(),
         workspace_root.clone(),
-        bound_addr.port(),
-        bound_addr.to_string(),
+        addr.port(),
+        addr.to_string(),
     );
     daemon.set_initial_overrides(
         file_cfg.name,
@@ -504,20 +531,6 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
             Some(file_cfg.public_urls)
         },
     );
-    daemon.set_runtime_bind(bound_addr);
-    let lan_discovery = {
-        let acp_llm = llm.clone();
-        let lister: crate::lan_discovery::AcpLister = std::sync::Arc::new(move || {
-            acp_llm
-                .acp()
-                .list_agents()
-                .into_iter()
-                .filter(|a| a.available)
-                .map(|a| a.id)
-                .collect()
-        });
-        crate::lan_discovery::spawn_responder(daemon.clone(), bound_addr, lister).await
-    };
 
     let runtime_ws_root = workspace_root.display().to_string();
     let groups = GroupManager::new(config.clone(), mesh.clone(), bus.clone());
@@ -545,8 +558,12 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         groups.clone(),
         wecom.clone(),
         channels.clone(),
-    );
+    )
+    .layer(axum::Extension(
+        crate::http::daemon::AccountAuthPolicy::from_env_for_daemon(),
+    ));
     astmora_control::init_platform_desktop();
+    crate::devices::live_browser::register_local_browser_cdp_action();
     mesh.attach_router(app.clone()).await;
     let _group_bell_task = groups.spawn_bell_listener();
     let mesh_peer_sync_task = mesh.spawn_peer_sync();
@@ -577,6 +594,31 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     };
     web_access.attach_api_router(app.clone()).await;
     web_access.apply_on_startup(opts.web_access_override).await;
+
+    // Bind the HTTP API listener only after router, engines, and web access are initialized so
+    // desktop/browser clients never connect to a port before `axum::serve` is accepting requests.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind astmora server on {addr}: {e}"))?;
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    daemon.set_runtime_bind(bound_addr);
+    let lan_discovery = {
+        let acp_llm = llm.clone();
+        let lister: crate::lan_discovery::AcpLister = std::sync::Arc::new(move || {
+            acp_llm
+                .acp()
+                .list_agents()
+                .into_iter()
+                .filter(|a| a.available)
+                .map(|a| a.id)
+                .collect()
+        });
+        crate::lan_discovery::spawn_responder(daemon.clone(), bound_addr, lister).await
+    };
+
+    // Proactively warm upstream `/models` discovery in the background so UI catalog requests
+    // return immediately without stalling on external provider latency.
+    let _ = llm.api().spawn_background_upstream_scan();
 
     let bridge_host = if bound_addr.ip().is_unspecified() {
         "127.0.0.1".to_owned()
@@ -614,7 +656,11 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         tracing::warn!(%err, "failed to write daemon.runtime.json discovery file");
     }
 
+    astmora_mesh::forward::register_blocked_local_jump_port(bound_addr.port());
     let web_view = web_access.state_view(false).await;
+    if web_view.port != 0 {
+        astmora_mesh::forward::register_blocked_local_jump_port(web_view.port);
+    }
     tracing::info!(
         %bound_addr,
         env = %runtime_env,

@@ -225,31 +225,15 @@ pub fn hub_mind_role_goal(session_id: &str) -> &'static str {
         .unwrap_or("中枢执行脑 · 固定窗口")
 }
 
-pub fn evolve_session_id(target_agent_id: &str) -> String {
-    format!("{EVOLVE_SESSION_PREFIX}{}", target_agent_id.trim())
-}
-
-pub fn parse_evolve_target_id(session_id: &str) -> Option<&str> {
-    session_id
-        .strip_prefix(EVOLVE_SESSION_PREFIX)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
+/// Matches legacy Triad session IDs (`review`/`guardian`/`builder`/`coach`/`evolve-*`)
+/// retained strictly to exclude historical rows from telemetry, archiving, and hooks.
 pub fn is_triad_session_id(session_id: &str) -> bool {
     matches!(
         session_id,
         REVIEW_SESSION_ID | GUARDIAN_SESSION_ID | BUILDER_SESSION_ID | COACH_SESSION_ID
-    ) || parse_evolve_target_id(session_id).is_some()
-}
-
-pub fn triad_role_goal(session_id: &str) -> &'static str {
-    match session_id {
-        GUARDIAN_SESSION_ID => "守门 · 风险拦截与把关",
-        BUILDER_SESSION_ID => "实作 · 隔离执行与自测",
-        REVIEW_SESSION_ID | COACH_SESSION_ID => "审校 · 提案与最终复核",
-        _ => "治理复核窗口",
-    }
+    ) || session_id
+        .strip_prefix(EVOLVE_SESSION_PREFIX)
+        .is_some_and(|rest| !rest.trim().is_empty())
 }
 
 const SYSTEM_TITLE_SKIP_PREFIXES: &[&str] = &[
@@ -560,50 +544,6 @@ impl HotSession {
         }
     }
 
-    pub fn new_triad(agent_id: impl Into<String>, session_id: &str) -> Self {
-        let now = Utc::now();
-        let (canonical_id, goal) = if let Some(target) = parse_evolve_target_id(session_id) {
-            (session_id.to_owned(), format!("进化复核 · {target}"))
-        } else {
-            let cid = match session_id {
-                GUARDIAN_SESSION_ID => GUARDIAN_SESSION_ID,
-                BUILDER_SESSION_ID => BUILDER_SESSION_ID,
-                COACH_SESSION_ID => COACH_SESSION_ID,
-                _ => REVIEW_SESSION_ID,
-            };
-            (cid.to_owned(), triad_role_goal(cid).to_owned())
-        };
-        Self {
-            id: canonical_id,
-            agent_id: agent_id.into(),
-            kind: SessionKind::Review,
-            engine: SessionEngine::Api,
-            model: None,
-            target_device: None,
-            acp_device: None,
-            acp_host_device: None,
-            acp_session_id: None,
-            acp_pending_sync_seqs: Vec::new(),
-            acp_synced_guide_hash: None,
-            acp_mode: None,
-            acp_model: None,
-            acp_usage: None,
-            parent_session_id: Some(MAIN_SESSION_ID.to_owned()),
-            goal: Some(goal),
-            cwd: None,
-            capability: None,
-            background: false,
-            keep_open: true,
-            status: SessionStatus::Active,
-            summary: None,
-            watermark_seq: 0,
-            activated_tool_groups: Vec::new(),
-            entries: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
     pub fn new_hub_mind(agent_id: impl Into<String>, session_id: &str) -> Self {
         let now = Utc::now();
         let canonical = HubBrainRole::from_session_id(session_id)
@@ -853,31 +793,6 @@ impl SessionStore {
         Ok(session)
     }
 
-    pub async fn load_or_create_triad(
-        &self,
-        agent_id: &str,
-        session_id: &str,
-    ) -> Result<HotSession, DomainError> {
-        validate_id(agent_id)?;
-        validate_id(session_id)?;
-        if !is_triad_session_id(session_id) {
-            return Err(DomainError::InvalidInput(format!(
-                "invalid triad session id '{session_id}'"
-            )));
-        }
-        let lock = self.session_lock(agent_id, session_id);
-        let _guard = lock.lock().await;
-        let path = self.paths.session_json_path(agent_id, session_id);
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
-            let session: HotSession = serde_json::from_str(&raw)?;
-            return Ok(session);
-        }
-        let session = HotSession::new_triad(agent_id, session_id);
-        atomic_write_json(&path, &session)?;
-        Ok(session)
-    }
-
     pub async fn load_or_create_hub_mind(
         &self,
         agent_id: &str,
@@ -895,6 +810,17 @@ impl SessionStore {
         let path = self.paths.session_json_path(agent_id, session_id);
         if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
+            if raw.trim().is_empty() {
+                // Auto-heal 0-byte corrupted hub mind session file instead of crashing forever.
+                let bak = path.with_extension(format!(
+                    "json.corrupt-{}",
+                    Utc::now().format("%Y%m%d%H%M%S")
+                ));
+                let _ = std::fs::copy(&path, &bak);
+                let session = HotSession::new_hub_mind(agent_id, session_id);
+                atomic_write_json(&path, &session)?;
+                return Ok(session);
+            }
             let mut session: HotSession = serde_json::from_str(&raw)?;
             let mut migrated = false;
             if session.parent_session_id.is_some() {
@@ -1854,8 +1780,9 @@ impl SessionStore {
         Ok(recovered)
     }
 
-    /// Clean up orphaned ephemeral `bg-*.json` background session files left behind after a restart.
-    /// Full transcripts remain permanently archived in SQLite `chat_history`.
+    /// Clean up orphaned ephemeral `bg-*.json` and `job-*.json` background session files left
+    /// behind after a restart or completed autonomy job. Full transcripts remain permanently
+    /// archived in SQLite `chat_history`.
     pub async fn cleanup_orphan_background_sessions(
         &self,
         agent_id: &str,
@@ -1873,7 +1800,7 @@ impl SessionStore {
                 continue;
             }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if stem.starts_with("bg-") {
+                if stem.starts_with("bg-") || stem.starts_with("job-") {
                     stale_ids.push(stem.to_owned());
                 }
             }
@@ -2153,15 +2080,12 @@ mod tests {
     }
 
     #[test]
-    fn evolve_session_ids_preserve_target_and_pass_triad_check() {
-        let sid = evolve_session_id("intelligence-hub");
-        assert_eq!(sid, "evolve-intelligence-hub");
-        assert!(is_triad_session_id(&sid));
-        assert_eq!(parse_evolve_target_id(&sid), Some("intelligence-hub"));
-        let sess = HotSession::new_triad("audit-officer", &sid);
-        assert_eq!(sess.id, sid);
-        assert_eq!(sess.kind, SessionKind::Review);
-        assert_eq!(sess.goal.as_deref(), Some("进化复核 · intelligence-hub"));
+    fn legacy_triad_session_ids_remain_excluded_from_introspection() {
+        assert!(is_triad_session_id("review"));
+        assert!(is_triad_session_id("guardian"));
+        assert!(is_triad_session_id("builder"));
+        assert!(is_triad_session_id("evolve-intelligence-hub"));
+        assert!(!is_triad_session_id("main"));
     }
 
     #[tokio::test]

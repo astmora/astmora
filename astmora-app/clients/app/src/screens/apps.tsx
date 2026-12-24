@@ -410,6 +410,8 @@ export function AppsScreen() {
           void navigate({ to: '/library' })
         } else if (isLegacyDevicesRoutePath(path)) {
           void navigate({ to: '/settings', search: { tab: 'devices' } })
+        } else if (path === '/triggers') {
+          void navigate({ to: '/triggers' })
         } else if (path === '/credentials') {
           void navigate({ to: '/credentials' })
         } else if (path === '/settings') {

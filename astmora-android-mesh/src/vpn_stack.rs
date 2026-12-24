@@ -37,6 +37,7 @@ pub unsafe fn start_vpn_stack_with_raw_fd(
         ExitStackOptions {
             bypass_socket_mark: None,
             traffic_counters,
+            dns_resolver: None,
         },
     )
 }

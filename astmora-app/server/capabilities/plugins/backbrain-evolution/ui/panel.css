@@ -1,0 +1,69 @@
+.p-backbrain-evolution-panel {
+  height: 100%;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.p-backbrain-evolution-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.p-backbrain-evolution-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p-backbrain-evolution-panel-empty {
+  padding: 18px 8px;
+  text-align: center;
+  color: var(--muted-foreground, #71717a);
+}
+
+.p-backbrain-evolution-panel-card {
+  border: 1px solid var(--border, #e4e4e7);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.p-backbrain-evolution-panel-title {
+  font-weight: 600;
+}
+
+.p-backbrain-evolution-panel-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground, #71717a);
+}
+
+.p-backbrain-evolution-panel-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.p-backbrain-evolution-panel-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #e4e4e7);
+  background: var(--background, #ffffff);
+  color: var(--foreground, #18181b);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.p-backbrain-evolution-panel-primary {
+  border-color: transparent;
+  background: var(--primary, #20744a);
+  color: #ffffff;
+}

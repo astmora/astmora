@@ -24,7 +24,7 @@ if (versionSequence !in 1..99) {
 val defaultApiBase: String = (System.getenv("ASTMORA_API_BASE_URL") ?: "http://127.0.0.1:8000")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
-val defaultReleasesBase: String = (System.getenv("ASTMORA_RELEASES_BASE_URL") ?: "")
+val defaultReleasesBase: String = (System.getenv("ASTMORA_RELEASES_BASE_URL") ?: "https://dl.astmora.ai")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 val defaultReleasesAppSlug: String = (System.getenv("ASTMORA_RELEASES_APP_SLUG") ?: "astmora")

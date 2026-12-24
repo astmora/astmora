@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Send,
   Smartphone,
+  Square,
   X,
 } from 'lucide-react'
 import {
@@ -57,7 +58,7 @@ import {
   type DesktopControlState,
   type DesktopDisplayInfo,
 } from '@/lib/virtual-screen-store'
-import { isTauriDesktop } from '@/server-base'
+import { apiUrl, isTauriDesktop } from '@/server-base'
 
 export function GlobalVirtualScreenPip() {
   const state = useVirtualScreenState()
@@ -112,7 +113,7 @@ export function GlobalVirtualScreenPip() {
       const now = Date.now()
       if (
         lastAutoOpenRef.current.key === key &&
-        now - lastAutoOpenRef.current.at < 8_000 &&
+        now - lastAutoOpenRef.current.at < 2_500 &&
         (state.pipOpen || isTauriDesktop())
       ) {
         return
@@ -126,11 +127,13 @@ export function GlobalVirtualScreenPip() {
         display,
         displayId,
         isPhone: isPhoneEv,
-        // On Tauri desktop, launch a floating always-on-top native window without stealing focus;
-        // on regular Web browsers, open the inline draggable PiP (never blocked by popup blockers).
+        // On Tauri desktop, launch a compact corner PiP window without stealing focus;
+        // on regular Web browsers, open inline PiP in watch-only mode so hover/clicks don't hijack AI.
         forceInlinePip: !isTauriDesktop(),
         alwaysOnTop: true,
         focus: false,
+        compactPip: !isPhoneEv,
+        interactive: false,
       })
     }
     window.addEventListener('astmora:device-control', onDeviceControl)
@@ -225,8 +228,8 @@ export function GlobalVirtualScreenPip() {
       ? `#${state.displayId}`
       : '主屏'
     : state.display && state.display !== 'auto'
-      ? state.display === '@virtual'
-        ? '@virtual'
+      ? state.display === '@virtual' || state.display.toUpperCase() === 'ISO-X11'
+        ? '隔离屏'
         : state.display.replace(/^\\\\\.\\/, '')
       : '主屏'
 
@@ -236,7 +239,7 @@ export function GlobalVirtualScreenPip() {
         className={`fixed right-4 bottom-4 z-40 flex items-center gap-2 rounded-full border border-border bg-card/95 px-3 py-1.5 shadow-xl backdrop-blur-md ${
           statusBarVisible ? 'md:hidden' : ''
         }`}
-        aria-label="已最小化的虚拟屏小窗"
+        aria-label="已最小化的隔离屏小窗"
       >
         <span className="size-2 shrink-0 rounded-full bg-emerald-500" />
         {isPhone ? (
@@ -245,14 +248,14 @@ export function GlobalVirtualScreenPip() {
           <Laptop size={13.5} className="shrink-0 text-muted-foreground" />
         )}
         <span className="max-w-[140px] truncate text-xs font-medium text-foreground">
-          {activeAsset?.name ?? '虚拟屏'}
+          {activeAsset?.name ?? '隔离屏'}
         </span>
         <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
           {targetLabel}
         </span>
         <button
           type="button"
-          title="展开虚拟屏小窗"
+          title="展开隔离屏小窗"
           onClick={() => setVirtualScreenPipMinimized(false)}
           className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
         >
@@ -268,7 +271,7 @@ export function GlobalVirtualScreenPip() {
         </button>
         <button
           type="button"
-          title="关闭虚拟屏小窗"
+          title="关闭隔离屏小窗"
           onClick={() => closeVirtualScreenPip()}
           className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
         >
@@ -364,7 +367,7 @@ export function GlobalVirtualScreenPip() {
 
   return (
     <section
-      aria-label="虚拟屏画中画小窗"
+      aria-label="隔离屏画中画小窗"
       style={{
         left: rect.position.x,
         top: rect.position.y,
@@ -398,7 +401,7 @@ export function GlobalVirtualScreenPip() {
             <Laptop size={12.5} className="shrink-0 text-zinc-400" />
           )}
           <span className="min-w-0 truncate text-xs font-medium">
-            {activeAsset?.name ?? (state.assetId || '虚拟屏')}
+            {activeAsset?.name ?? (state.assetId || '隔离屏')}
           </span>
           {!isNarrowPip && (
             !isPhone && displays.length > 1 ? (
@@ -413,7 +416,7 @@ export function GlobalVirtualScreenPip() {
                 <option value="auto">主屏</option>
                 {displays.map((d, idx) => (
                   <option key={d.name} value={d.name}>
-                    {d.is_virtual ? `虚拟${idx + 1}` : d.primary ? '主屏' : d.name.replace(/^\\\\\.\\/, '')}
+                    {d.is_virtual ? `隔离屏${idx + 1}` : d.primary ? '主屏幕' : d.name.replace(/^\\\\\.\\/, '')}
                   </option>
                 ))}
               </Select>
@@ -441,13 +444,15 @@ export function GlobalVirtualScreenPip() {
                     ? 'AI 正在操控中，点击立即人工接管'
                     : '人工接管'
               }
-              onClick={() =>
-                stageRef.current?.sendControl(
-                  isHumanTakeover ? 'resume_agent' : 'human_takeover',
-                  undefined,
-                  isHumanTakeover ? '' : '悬浮窗人工接管',
-                )
-              }
+              onClick={() => {
+                if (isHumanTakeover) {
+                  stageRef.current?.sendControl('resume_agent', undefined, '')
+                  updateVirtualScreenPrefs({ interactive: false })
+                } else {
+                  updateVirtualScreenPrefs({ interactive: true })
+                  stageRef.current?.sendControl('human_takeover', undefined, '悬浮窗人工接管')
+                }
+              }}
               className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-medium ${
                 isHumanTakeover
                   ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
@@ -462,16 +467,37 @@ export function GlobalVirtualScreenPip() {
                   {isHumanTakeover
                     ? '交还 AI'
                     : controlState?.owner === 'agent'
-                      ? 'AI操控·接管'
+                      ? '接管'
                       : '接管'}
                 </span>
               )}
             </button>
           )}
 
+          {activeAsset && (
+            <button
+              type="button"
+              title="立即急停 AI 操作并释放全部键鼠"
+              onClick={() => {
+                stageRef.current?.sendControl('human_takeover', undefined, '悬浮窗急停')
+                void fetch(apiUrl('/api/live-control/emergency-stop'), {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    device_id: activeAsset.id,
+                    reason: '隔离屏小窗急停',
+                  }),
+                }).catch(() => undefined)
+              }}
+              className="inline-flex size-6 items-center justify-center rounded bg-red-500/20 text-red-300 hover:bg-red-500/35 hover:text-red-100"
+            >
+              <Square size={10} fill="currentColor" />
+            </button>
+          )}
+
           <button
             type="button"
-            title={state.interactive ? '切为只读观看' : '开启点击/输入控制'}
+            title={state.interactive ? '双击 Alt 释放鼠键，或点击切为只读观看' : '开启点击/输入控制'}
             onClick={() => updateVirtualScreenPrefs({ interactive: !state.interactive })}
             className={`inline-flex size-6 items-center justify-center rounded ${
               state.interactive
@@ -567,13 +593,14 @@ export function GlobalVirtualScreenPip() {
           onVirtualSessionsChange={setVirtualSessions}
           onStatusChange={setStreamStatus}
           onStatsChange={setStats}
+          onReleaseControl={() => updateVirtualScreenPrefs({ interactive: false })}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-xs text-zinc-400">
           {assetsQuery.isLoading ? (
             <>
               <Loader2 className="size-4 animate-spin text-primary" />
-              <span>正在连接虚拟屏设备…</span>
+              <span>正在连接隔离屏设备…</span>
             </>
           ) : (
             <span>未检测到在线屏幕设备，请检查设备连接状态</span>
@@ -602,7 +629,7 @@ export function GlobalVirtualScreenPip() {
             ))}
             {virtualSessions.length > 0 && (
               <Select
-                aria-label="切换手机虚拟屏"
+                aria-label="切换手机隔离屏"
                 variant="compact"
                 surface="dark"
                 value={state.displayId}

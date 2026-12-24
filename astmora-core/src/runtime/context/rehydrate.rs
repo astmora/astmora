@@ -69,13 +69,15 @@ impl ContextManager {
             }
         }
         let disabled = self.current_disabled_plugins();
-        let scoped = self.capabilities.render_scoped_skills_for_window(
+        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
+        let scoped = self.capabilities.render_scoped_skills_for_session(
             self.memory.paths(),
             agent,
             SessionKind::Fork,
             &disabled,
             include_host_paths,
             capability.is_none(),
+            is_back_brain,
         )?;
         if !scoped.trim().is_empty() {
             sections.push(scoped);
@@ -293,7 +295,7 @@ impl ContextManager {
             let role = render_agent_role_section(
                 agent,
                 session,
-                self.current_runtime_mode(),
+                self.current_runtime_policy().as_mode(),
                 self.current_capability_plugin_enabled(),
             );
             format!(
@@ -354,28 +356,23 @@ impl ContextManager {
         } else if let Some(custom) = legacy_custom {
             identity.push_str(&format!("\n\n{custom}"));
         }
-        if agent.is_hub {
-            if let Some(constitution) =
-                crate::runtime::guide::load_hub_constitution_for_session(
-                    &self.workspace_root,
-                    &session.id,
-                    session.kind,
-                )
-            {
-                let heading = if session.kind == SessionKind::Main
-                    && session.id == crate::domain::MAIN_SESSION_ID
-                {
-                    "## Companion Memory & Charter (陪伴记忆与宪章)"
-                } else {
-                    "## Hub Strategic Charter (战略宪章)"
-                };
-                identity.push_str(&format!("\n\n{heading}\n{constitution}"));
+        if let Some(constitution) = self.extensions.resolve_session_constitution(
+            agent,
+            &session.id,
+            session.kind,
+            &self.workspace_root,
+        ) {
+            let heading = constitution.heading.trim();
+            if heading.is_empty() {
+                identity.push_str(&format!("\n\n{}", constitution.content.trim()));
+            } else {
+                identity.push_str(&format!("\n\n{heading}\n{}", constitution.content.trim()));
             }
         }
         if agent.is_hub {
             if session.kind == SessionKind::Main {
                 identity.push_str("\n\n");
-                if self.current_runtime_mode() == RuntimeMode::ConsumerApp {
+                if self.current_runtime_policy().split_front_back_planes {
                     identity.push_str(HUB_DECISION_MAIN_DISCIPLINE);
                 } else {
                     identity.push_str(HUB_MAIN_SESSION_DISCIPLINE);
@@ -404,15 +401,17 @@ impl ContextManager {
         };
 
         let disabled = self.current_disabled_plugins();
+        let is_back_brain = crate::domain::HubBrainRole::from_session_id(&session.id).is_some();
         let include_agent_plugins =
-            session.kind == SessionKind::Main || effective_cap.is_none();
-        let scoped = self.capabilities.render_scoped_skills_for_window(
+            session.kind == SessionKind::Main || is_back_brain || effective_cap.is_none();
+        let scoped = self.capabilities.render_scoped_skills_for_session(
             self.memory.paths(),
             agent,
             session.kind,
             &disabled,
             include_host_paths,
             include_agent_plugins,
+            is_back_brain,
         )?;
         let raw_mem = self.memory.render_agent_hot_context(agent)?;
         let (hot_memory, hot_memory_truncated) =
@@ -434,8 +433,14 @@ impl ContextManager {
         session: &HotSession,
         capability: Option<&str>,
     ) -> Vec<crate::capability::McpServerSpec> {
-        let mut servers =
-            super::super::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
+        let disabled = self.current_disabled_plugins();
+        let mut servers = super::super::mcp::resolve_session_mcp_servers_with_caps(
+            self.memory.paths(),
+            Some(&self.capabilities),
+            Some(&disabled),
+            agent,
+            session,
+        );
         if let Some(scope) = crate::domain::HubForkRole::plugin_capability(capability)
             .and_then(crate::capability::parse_capability_id)
         {

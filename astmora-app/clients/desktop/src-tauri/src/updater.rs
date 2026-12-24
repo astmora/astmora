@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
-const DEFAULT_RELEASES_URL: &str = "";
+const DEFAULT_RELEASES_URL: &str = "https://dl.astmora.ai";
 const DEFAULT_APP_SLUG: &str = "astmora";
 const DEFAULT_CHANNEL: &str = "stable";
 

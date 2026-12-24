@@ -8,10 +8,13 @@ import {
 import {
   activePluginRuntimeBaseUrl,
   apiUrl,
+  extractPluginIdFromPath,
   isConnectedToRemoteHost,
   pluginApiUrl,
   saveConnectionProfile,
+  setPluginRuntimeLocationLocalCache,
   shouldRunPluginsLocally,
+  syncPluginRuntimeLocations,
 } from './src/server-base.ts'
 
 function createMemoryStorage() {
@@ -32,7 +35,7 @@ function createMemoryStorage() {
   }
 }
 
-test('Local-First Plugin Execution routes plugin APIs to local daemon while agents stay on Host A', async () => {
+test('Dual-Track Plugin Execution defaults to server_proxied on Host A and routes client_local plugins to local daemon', async () => {
   const prevWindow = globalThis.window
   const prevStorage = globalThis.localStorage
   const prevFetch = globalThis.fetch
@@ -89,11 +92,40 @@ test('Local-First Plugin Execution routes plugin APIs to local daemon while agen
 
   try {
     resetPeerPluginSyncState()
-    assert.equal(shouldRunPluginsLocally(), true)
+    syncPluginRuntimeLocations([
+      { manifest: { id: 'crm-app', runtime_location: 'server_proxied' }, runtime_location: 'server_proxied' },
+      { manifest: { id: 'ops-studio', runtime_location: 'client_local' }, runtime_location: 'client_local' },
+    ])
+
     assert.equal(isConnectedToRemoteHost(), true)
-    assert.equal(activePluginRuntimeBaseUrl(), 'http://127.0.0.1:8000')
-    // Plugin execution hits Client B's local daemon so "直连" uses Client B's real IP
-    assert.equal(pluginApiUrl('/api/plugins/ops-studio/rpc'), 'http://127.0.0.1:8000/api/plugins/ops-studio/rpc')
+    assert.equal(extractPluginIdFromPath('/api/plugins/ops-studio/rpc'), 'ops-studio')
+    assert.equal(extractPluginIdFromPath('/api/plugins/market'), null)
+
+    // Default (`server_proxied`) plugins proxy transparently to Host A with zero local runtime deps
+    assert.equal(shouldRunPluginsLocally('crm-app'), false)
+    assert.equal(activePluginRuntimeBaseUrl('crm-app'), 'http://127.0.0.1:54321')
+    assert.equal(
+      pluginApiUrl('/api/plugins/crm-app/app/dashboard'),
+      'http://127.0.0.1:54321/api/plugins/crm-app/app/dashboard',
+    )
+    // Catalog listing always reads from active Host A in Attach mode
+    assert.equal(pluginApiUrl('/api/plugins'), 'http://127.0.0.1:54321/api/plugins')
+
+    // Explicitly marked `client_local` plugins hit Client B's local daemon so "直连" uses Client B's real IP
+    assert.equal(shouldRunPluginsLocally('ops-studio'), true)
+    assert.equal(activePluginRuntimeBaseUrl('ops-studio'), 'http://127.0.0.1:8000')
+    assert.equal(
+      pluginApiUrl('/api/plugins/ops-studio/rpc'),
+      'http://127.0.0.1:8000/api/plugins/ops-studio/rpc',
+    )
+
+    // Live override flips plugin back to server_proxied immediately
+    setPluginRuntimeLocationLocalCache('ops-studio', 'server_proxied')
+    assert.equal(
+      pluginApiUrl('/api/plugins/ops-studio/rpc'),
+      'http://127.0.0.1:54321/api/plugins/ops-studio/rpc',
+    )
+
     // Agent/Chat/Workspace traffic still targets Host A
     assert.equal(apiUrl('/api/agent'), 'http://127.0.0.1:54321/api/agent')
 
@@ -107,13 +139,14 @@ test('Local-First Plugin Execution routes plugin APIs to local daemon while agen
     assert.equal(calls[0].body.peer_host_id, 'host-a-home-server')
     assert.equal(calls[0].body.sync_now, true)
 
-    // Switch back to pure local mode -> detaches peer sync cleanly
+    // Switch back to pure local mode -> all plugins run locally & detach peer sync cleanly
     saveConnectionProfile({
       mode: 'local',
       localUrl: 'http://127.0.0.1:8000',
       serverUrl: '',
     })
     assert.equal(isConnectedToRemoteHost(), false)
+    assert.equal(shouldRunPluginsLocally('crm-app'), true)
     await syncPluginPeerWithActiveHost({ syncNow: true })
     assert.equal(calls.length, 2)
     assert.equal(calls[1].body.peer_base_url, null)
@@ -129,7 +162,7 @@ test('Local-First Plugin Execution routes plugin APIs to local daemon while agen
       localUrl: '',
       serverUrl: 'https://host-a.example.com',
     })
-    assert.equal(shouldRunPluginsLocally(), false)
+    assert.equal(shouldRunPluginsLocally('ops-studio'), false)
     assert.equal(isConnectedToRemoteHost(), false)
     assert.equal(
       pluginApiUrl('/api/plugins/ops-studio/rpc'),

@@ -5,7 +5,7 @@ use crate::{
     llm::ToolDefinition,
 };
 
-use super::engine::RuntimeMode;
+use super::engine::{RuntimeMode, RuntimePolicy};
 
 pub const OPTIONAL_TOOL_GROUPS: &[&str] = &[
     "web",
@@ -65,7 +65,7 @@ pub struct ToolAssemblyProfile {
     pub allow_fork: bool,
     pub has_mcp_servers: bool,
     pub allow_direct_exec: bool,
-    pub mode: RuntimeMode,
+    pub policy: RuntimePolicy,
     pub include_web_tools: bool,
     pub include_browser_tools: bool,
     pub include_credential_tool: bool,
@@ -144,7 +144,7 @@ pub fn tool_definitions_for_session_with_options(
         allow_fork,
         has_mcp_servers,
         allow_direct_exec,
-        mode,
+        policy: mode.policy(),
         include_web_tools: true,
         include_browser_tools: true,
         include_credential_tool: true,
@@ -223,8 +223,8 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
             p.hub_fork_role,
             None | Some(HubForkRole::Forge | HubForkRole::General)
         ) {
-            defs.push(def_capability_registry_for_mode(p.mode));
-            defs.push(def_capability_forge_for_mode(p.mode));
+            defs.push(def_capability_registry_for_policy(p.policy));
+            defs.push(def_capability_forge_for_policy(p.policy));
         }
         if p.hub_fork_role == Some(HubForkRole::Forge) {
             defs.push(def_agent_foundry());
@@ -234,8 +234,8 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
         && p.include_orchestration_tools
     {
         defs.push(def_shared_memory());
-        defs.push(def_capability_registry_for_mode(p.mode));
-        defs.push(def_capability_forge_for_mode(p.mode));
+        defs.push(def_capability_registry_for_policy(p.policy));
+        defs.push(def_capability_forge_for_policy(p.policy));
         defs.push(def_agent_foundry());
         defs.push(def_hub_orchestrate());
         defs.push(def_hub_session_list());
@@ -245,7 +245,7 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
         defs.push(def_hub_patrol_sessions());
     } else if !p.is_hub
         && ((p.kind == SessionKind::Background && p.hub_brain.is_some())
-            || (p.mode == RuntimeMode::ConsumerApp
+            || (p.policy.split_front_back_planes
                 && matches!(p.kind, SessionKind::Main | SessionKind::Fork)))
     {
         // Dynamic front/back brain working memory shared across a specialist's main, back-brain,
@@ -355,12 +355,16 @@ pub fn append_optional_tool_group(
             push_if_missing_name(defs, def_session_open());
             push_if_missing_name(defs, def_session_status());
             push_if_missing_name(defs, def_session_close());
+            if p.kind == SessionKind::Main {
+                push_if_missing_name(defs, def_plan_mode());
+            }
         }
         "orchestration" if p.include_orchestration_tools => {
             push_if_missing_name(defs, def_window_attention());
             match p.kind {
                 SessionKind::Main => {
                     push_if_missing_name(defs, def_dag_board());
+                    push_if_missing_name(defs, def_plan_mode());
                     push_if_missing_name(defs, def_schedule());
                     if p.allow_fork {
                         push_if_missing_name(defs, def_session_open());
@@ -757,21 +761,70 @@ fn def_window_attention() -> ToolDefinition {
     }
 }
 
-fn def_dag_board() -> ToolDefinition {
+fn def_plan_mode() -> ToolDefinition {
     ToolDefinition {
-        name: "dag_board".into(),
-        description: "Main-session-only DAG execution graph manager. Create multi-step dependency DAGs, bind nodes to execution windows (`main` / `fork-xxx` / specialist windows), track start & completion times, auto-unlock downstream nodes, and auto-archive the DAG once all nodes complete.".into(),
+        name: "plan_mode".into(),
+        description: "Main-session Plan Mode & multi-window Wave-DAG controller. Use `enter` to escalate a complex task into read-only parallel scouting (`session_open(read_only=true, background=true)`), `submit` to register a Wave DAG with disjoint `write_scope` and `exec_mode` (auto-executes up to 5 concurrent isolated worktree windows and auto-merges upstream waves), `dispatch`/`approve` to launch ready waves, `status` to inspect progress, or `exit` to return to direct execution.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "add_node", "start_node", "complete_node", "fail_node", "cancel_node", "archive", "delete"]
+                    "enum": ["status", "enter", "submit", "approve", "dispatch", "exit"]
+                },
+                "title": { "type": "string", "description": "Overall plan title (required for `submit`)." },
+                "detail": { "type": "string", "description": "Optional architecture notes or acceptance criteria." },
+                "dag_id": { "type": "string", "description": "Optional target DAG ID for `approve`/`dispatch`." },
+                "auto_execute": { "type": "boolean", "description": "Auto-dispatch ready waves immediately on submit (defaults to runtime config `true`)." },
+                "max_parallel_windows": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max concurrent windows for this DAG (defaults to 5)." },
+                "nodes": {
+                    "type": "array",
+                    "description": "Ordered compact 3-Wave DAG nodes for `submit`: Wave 0 shared interface/schema contracts (`worktree_write`), Wave 1 parallel disjoint-scope modules (`worktree_write`, kernel-fenced to `write_scope`), and Wave 2 combined test-writing + acceptance verification (`qa_verify` — do NOT split test writing and test execution into two serial waves).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "detail": { "type": "string" },
+                            "depends_on": { "type": "array", "items": { "type": "string" } },
+                            "exec_mode": {
+                                "type": "string",
+                                "enum": ["worktree_write", "main_write", "read_only", "qa_verify"],
+                                "description": "Defaults to `worktree_write` when `write_scope` is provided, else `main_write`. Always use `worktree_write` for Wave 0 contracts and disjoint parallel Wave 1 nodes—do NOT probe `.git` with `glob` (hidden `.git` is skipped by `glob`; the kernel detects Git automatically and falls back safely in non-Git workspaces)."
+                            },
+                            "write_scope": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Relative directory/file paths this node will edit (disjoint scopes run in parallel worktrees)."
+                            },
+                            "capability": { "type": "string" },
+                            "target_model": { "type": "string" }
+                        },
+                        "required": ["title"]
+                    }
+                }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+fn def_dag_board() -> ToolDefinition {
+    ToolDefinition {
+        name: "dag_board".into(),
+        description: "Main-session-only DAG execution graph manager. Create multi-step dependency DAGs (optionally with `exec_mode` and disjoint `write_scope` for Wave concurrency), bind nodes to execution windows (`main` / `fork-xxx` / specialist windows), dispatch ready waves (`dispatch_wave`), track start & completion times, auto-unlock downstream nodes, and auto-archive the DAG once all nodes complete.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "create", "add_node", "start_node", "complete_node", "fail_node", "cancel_node", "dispatch_wave", "archive", "delete"]
                 },
                 "dag_id": { "type": "string", "description": "Target DAG ID." },
                 "node_id": { "type": "string", "description": "Target node ID within the DAG." },
                 "title": { "type": "string", "description": "DAG or node title." },
                 "detail": { "type": "string", "description": "Optional DAG or node detail." },
+                "max_parallel_windows": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Optional concurrency cap for `dispatch_wave` (default 5)." },
                 "nodes": {
                     "type": "array",
                     "description": "Initial nodes when creating a DAG.",
@@ -781,7 +834,11 @@ fn def_dag_board() -> ToolDefinition {
                             "id": { "type": "string", "description": "Optional short node ID (e.g. 'plan', 'impl', 'qa')." },
                             "title": { "type": "string" },
                             "detail": { "type": "string" },
-                            "depends_on": { "type": "array", "items": { "type": "string" } }
+                            "depends_on": { "type": "array", "items": { "type": "string" } },
+                            "exec_mode": { "type": "string", "enum": ["worktree_write", "main_write", "read_only", "qa_verify"] },
+                            "write_scope": { "type": "array", "items": { "type": "string" } },
+                            "capability": { "type": "string" },
+                            "target_model": { "type": "string" }
                         },
                         "required": ["title"]
                     }
@@ -1322,11 +1379,11 @@ fn def_collab_send() -> ToolDefinition {
     }
 }
 
-fn def_capability_registry_for_mode(mode: RuntimeMode) -> ToolDefinition {
-    if mode == RuntimeMode::ConsumerApp {
+fn def_capability_registry_for_policy(policy: RuntimePolicy) -> ToolDefinition {
+    if !policy.allow_local_forge {
         return ToolDefinition {
             name: "capability_registry".into(),
-            description: "Hub meta-tool (ConsumerApp read-only): search, list, or inspect locally installed plugins, global skills, MCP servers, and expert blueprints.".into(),
+            description: "Hub meta-tool (read-only): search, list, or inspect locally installed plugins, global skills, MCP servers, and expert blueprints.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1365,7 +1422,7 @@ fn def_capability_registry() -> ToolDefinition {
                 "query": { "type": "string", "description": "Natural-language task or capability query for `search`." },
                 "kind": { "type": "string", "enum": ["all", "plugin", "skill", "blueprint"], "description": "Optional capability kind filter for `search`." },
                 "limit": { "type": "integer", "description": "Maximum search hits to return (default 6, max 20)." },
-                "plugin_id": { "type": "string", "description": "Plugin ID (e.g. 'browser', 'web', 'product-experience')." },
+                "plugin_id": { "type": "string", "description": "Plugin ID (e.g. 'browser', 'web', 'coding')." },
                 "skill_id": { "type": "string", "description": "Global skill ID when inspecting a shared skill." },
                 "blueprint_id": { "type": "string", "description": "Blueprint ID when inspecting or saving a specialist blueprint." },
                 "name": { "type": "string", "description": "Human-readable name for the blueprint." },
@@ -1393,13 +1450,16 @@ fn def_capability_registry() -> ToolDefinition {
     }
 }
 
-fn def_capability_forge_for_mode(mode: RuntimeMode) -> ToolDefinition {
-    if mode == RuntimeMode::ConsumerApp {
+fn def_capability_forge_for_policy(policy: RuntimePolicy) -> ToolDefinition {
+    if !policy.allow_local_forge {
+        let transport_enum = if policy.allow_stdio_mcp_forge {
+            json!(["stdio", "http"])
+        } else {
+            json!(["http"])
+        };
         return ToolDefinition {
             name: "capability_forge".into(),
-            description:
-                "Hub meta-tool (ConsumerApp): connect local/private MCP servers (`connect_mcp`)."
-                    .into(),
+            description: "Hub meta-tool: connect local/private MCP servers (`connect_mcp`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1410,7 +1470,7 @@ fn def_capability_forge_for_mode(mode: RuntimeMode) -> ToolDefinition {
                     },
                     "mcp_id": { "type": "string", "description": "Unique MCP server ID for `connect_mcp`." },
                     "description": { "type": "string", "description": "One-line description for the MCP server." },
-                    "transport": { "type": "string", "enum": ["stdio", "http"], "description": "MCP transport for `connect_mcp`." },
+                    "transport": { "type": "string", "enum": transport_enum, "description": "MCP transport for `connect_mcp`." },
                     "command": { "type": "string", "description": "Executable command for stdio MCP server." },
                     "args": { "type": "array", "items": { "type": "string" }, "description": "CLI arguments for stdio MCP server." },
                     "url": { "type": "string", "description": "Endpoint URL for HTTP MCP server." },
@@ -1501,10 +1561,6 @@ fn def_agent_foundry() -> ToolDefinition {
                 "device_id": { "type": "string", "description": "Bound P2P remote device ID for file/shell tools (pass empty string '' to run on local host)." },
                 "workspace": { "type": "string", "description": "Soft-default working directory on the bound device (pass empty string '' to clear)." },
                 "model": { "type": "string", "description": "Optional model override." },
-                "review_enabled": { "type": "boolean", "description": "Whether async Triad self-evolution is enabled for this agent." },
-                "reviewer_model": { "type": "string", "description": "Optional dedicated model for Triad Reviewer (A); pass empty string '' to clear." },
-                "guardian_model": { "type": "string", "description": "Optional dedicated model for Triad Guardian (B); pass empty string '' to clear." },
-                "builder_model": { "type": "string", "description": "Optional dedicated model for Triad Builder (C); pass empty string '' to clear." },
                 "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." },
                 "engine": { "type": "string", "description": "Optional default execution engine for main session: 'api' (default) or 'acp:<agent_id>' (e.g. 'acp:claude', 'acp:codex')." },
                 "permission_mode": { "type": "string", "enum": ["read_only", "workspace_write"], "description": "Optional downward-only per-agent permission ceiling ('read_only' or 'workspace_write'; pass empty string in `update` to inherit host policy)." },
@@ -1698,7 +1754,7 @@ mod kv_prefix_invariance_tests {
             allow_fork: true,
             has_mcp_servers: has_mcp,
             allow_direct_exec: true,
-            mode: RuntimeMode::Standalone,
+            policy: RuntimePolicy::standalone(),
             include_web_tools: false,
             include_browser_tools: false,
             include_credential_tool: include_credential,

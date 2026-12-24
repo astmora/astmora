@@ -7,10 +7,15 @@ import { ensureInitialPeerPluginSync, syncPluginPeerWithActiveHost } from '@/lib
 import { fetchPluginUiBundleWithCache } from '@/lib/plugin-ui-cache'
 import {
   activePluginRuntimeBaseUrl,
+  apiUrl,
+  getPluginRuntimeLocation,
   hasLocalDaemonEndpoint,
   isConnectedToRemoteHost,
   localApiUrl,
   pluginApiUrl,
+  setPluginRuntimeLocationLocalCache,
+  syncPluginRuntimeLocations,
+  type PluginRuntimeLocation,
 } from '@/server-base'
 
 export type PluginCapability = 'tools' | 'prompt' | 'guard' | 'channel' | 'ui'
@@ -179,6 +184,8 @@ export type PluginStatusSnapshot = {
 export type PluginRecord = {
   manifest: PluginManifest
   status: PluginStatusSnapshot
+  runtime_location?: PluginRuntimeLocation
+  runtime_location_overridden?: boolean
   skill_body?: string
   html_body?: string
 }
@@ -276,7 +283,6 @@ export type UpsertSkillPluginPayload = {
 }
 
 export async function fetchPlugins(): Promise<PluginsListResponse> {
-  await ensureInitialPeerPluginSync()
   const response = await fetch(pluginApiUrl('/api/plugins'), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
@@ -284,18 +290,54 @@ export async function fetchPlugins(): Promise<PluginsListResponse> {
   if (!response.ok) {
     throw new Error('无法读取插件列表')
   }
-  return (await response.json()) as PluginsListResponse
+  const data = (await response.json()) as PluginsListResponse
+  syncPluginRuntimeLocations(data.plugins ?? [])
+  return data
+}
+
+export async function updatePluginRuntimeLocation(
+  id: string,
+  runtimeLocation: PluginRuntimeLocation | null,
+): Promise<{ ok: boolean; plugin_id: string; runtime_location: PluginRuntimeLocation; overridden: boolean }> {
+  const response = await fetch(apiUrl(`/api/plugins/${encodeURIComponent(id)}/runtime-location`), {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ runtime_location: runtimeLocation }),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | { ok?: boolean; plugin_id?: string; runtime_location?: PluginRuntimeLocation; overridden?: boolean; message?: string; error?: string }
+    | null
+  if (!response.ok || !payload?.runtime_location) {
+    throw new Error(payload?.message || payload?.error || '更新插件运行位置失败')
+  }
+  setPluginRuntimeLocationLocalCache(id, payload.runtime_location)
+  if (payload.runtime_location === 'client_local' && isConnectedToRemoteHost()) {
+    void syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(
+      () => null,
+    )
+  }
+  return {
+    ok: true,
+    plugin_id: id,
+    runtime_location: payload.runtime_location,
+    overridden: Boolean(payload.overridden),
+  }
 }
 
 export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
-  await ensureInitialPeerPluginSync()
-  let response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
+  if (getPluginRuntimeLocation(id) === 'client_local') {
+    await ensureInitialPeerPluginSync()
+  }
+  let response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`, id), {
     headers: { accept: 'application/json' },
     cache: 'no-store',
   })
-  if (response.status === 404 && isConnectedToRemoteHost()) {
+  if (response.status === 404 && isConnectedToRemoteHost() && getPluginRuntimeLocation(id) === 'client_local') {
     await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
-    response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`), {
+    response = await fetch(pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}`, id), {
       headers: { accept: 'application/json' },
       cache: 'no-store',
     })
@@ -306,6 +348,7 @@ export async function fetchPluginDetail(id: string): Promise<PluginRecord> {
   if (!response.ok || !payload?.plugin) {
     throw new Error(payload?.error || '读取插件详情失败')
   }
+  syncPluginRuntimeLocations([payload.plugin])
   return payload.plugin
 }
 
@@ -314,11 +357,14 @@ export async function fetchPluginUiBundle(
   entry?: string,
   options?: { forceRefresh?: boolean },
 ): Promise<BundledPluginUiResponse> {
-  await ensureInitialPeerPluginSync()
+  const isClientLocal = getPluginRuntimeLocation(id) === 'client_local'
+  if (isClientLocal) {
+    await ensureInitialPeerPluginSync()
+  }
   const qs = entry && entry.trim() ? `?entry=${encodeURIComponent(entry.trim())}` : ''
   const req = {
-    url: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/ui${qs}`),
-    hostBase: activePluginRuntimeBaseUrl(),
+    url: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/ui${qs}`, id),
+    hostBase: activePluginRuntimeBaseUrl(id),
     pluginId: id,
     entry,
     forceRefresh: options?.forceRefresh,
@@ -326,7 +372,7 @@ export async function fetchPluginUiBundle(
   try {
     return await fetchPluginUiBundleWithCache(req)
   } catch (err) {
-    if (isConnectedToRemoteHost()) {
+    if (isConnectedToRemoteHost() && isClientLocal) {
       await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
       return fetchPluginUiBundleWithCache({ ...req, forceRefresh: true })
     }
@@ -339,13 +385,16 @@ export async function fetchPluginUiModule(
   entry?: string,
   options?: { forceRefresh?: boolean },
 ): Promise<NativePluginModulePayload> {
-  await ensureInitialPeerPluginSync()
+  const isClientLocal = getPluginRuntimeLocation(id) === 'client_local'
+  if (isClientLocal) {
+    await ensureInitialPeerPluginSync()
+  }
   const trimmedEntry = entry?.trim() ?? ''
   const qs = trimmedEntry ? `?entry=${encodeURIComponent(trimmedEntry)}` : ''
   const canUseLocalDaemon = hasLocalDaemonEndpoint()
   const fetchParams = {
-    hostModuleUrl: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/module${qs}`),
-    hostBase: activePluginRuntimeBaseUrl(),
+    hostModuleUrl: pluginApiUrl(`/api/plugins/${encodeURIComponent(id)}/module${qs}`, id),
+    hostBase: activePluginRuntimeBaseUrl(id),
     pluginId: id,
     entry: trimmedEntry || undefined,
     localModuleGetUrl: canUseLocalDaemon
@@ -357,7 +406,7 @@ export async function fetchPluginUiModule(
   try {
     return await syncAndFetchNativePluginModule(fetchParams)
   } catch (err) {
-    if (isConnectedToRemoteHost()) {
+    if (isConnectedToRemoteHost() && isClientLocal) {
       await syncPluginPeerWithActiveHost({ syncNow: true, pluginIds: [id], force: true }).catch(() => null)
       return syncAndFetchNativePluginModule({ ...fetchParams, forceRefresh: true })
     }

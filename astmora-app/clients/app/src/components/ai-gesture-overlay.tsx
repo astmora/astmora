@@ -3,17 +3,38 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import type { VirtualScreenFitMode } from '@/components/virtual-screen-stage'
 
 export type AiGesturePayload = {
+  id?: string
   device_id?: string
   display_id?: number
-  kind: 'tap' | 'long_press' | 'swipe' | 'type' | 'key' | 'move' | string
+  kind:
+    | 'tap'
+    | 'long_press'
+    | 'swipe'
+    | 'type'
+    | 'key'
+    | 'move'
+    | 'point'
+    | 'circle'
+    | 'arrow'
+    | 'highlight'
+    | 'clear'
+    | string
   x?: number | null
   y?: number | null
   x2?: number | null
   y2?: number | null
+  radius?: number | null
+  width?: number | null
+  height?: number | null
   normalized?: boolean
   duration_ms?: number | null
+  ttl_ms?: number | null
+  color?: string | null
+  dry_run?: boolean
   label?: string
 }
+
+export type OverlayDrawPayload = AiGesturePayload
 
 export type AiGestureOverlayHandle = {
   pushGesture: (payload: AiGesturePayload) => void
@@ -22,11 +43,15 @@ export type AiGestureOverlayHandle = {
 
 type ActiveGesture = {
   id: number
-  kind: 'tap' | 'long_press' | 'swipe' | 'type' | 'key'
+  kind: 'tap' | 'long_press' | 'swipe' | 'type' | 'key' | 'point' | 'circle' | 'arrow' | 'highlight'
   nx1: number
   ny1: number
   nx2: number
   ny2: number
+  radiusNorm: number
+  widthNorm: number
+  heightNorm: number
+  dryRun: boolean
   label: string
   accent: string
   startMs: number
@@ -40,12 +65,12 @@ type VirtualCursor = {
   updatedAt: number
 }
 
-function clamp01(v: number): number {
+export function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0.5
   return Math.max(0, Math.min(1, v))
 }
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
+export function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)))
   return t * t * (3 - 2 * t)
 }
@@ -101,7 +126,7 @@ function drawRoundedRectPath(
   ctx.closePath()
 }
 
-function drawMicroPill(
+export function drawMicroPill(
   ctx: CanvasRenderingContext2D,
   label: string,
   cx: number,
@@ -139,6 +164,168 @@ function drawMicroPill(
   ctx.textBaseline = 'middle'
   ctx.fillText(label, left + pillW / 2, top + pillH / 2 + 0.5, pillW - padX * 1.4)
   ctx.restore()
+}
+
+export type LiveGuideDrawInput = {
+  kind: 'point' | 'circle' | 'arrow' | 'highlight'
+  nx1: number
+  ny1: number
+  nx2: number
+  ny2: number
+  radiusNorm: number
+  widthNorm: number
+  heightNorm: number
+  label: string
+  accent: string
+  dryRun: boolean
+}
+
+export function drawGuideAnnotation(
+  ctx: CanvasRenderingContext2D,
+  ev: LiveGuideDrawInput,
+  ox: number,
+  oy: number,
+  vw: number,
+  vh: number,
+  cw: number,
+  ch: number,
+  elapsed: number,
+  totalMs: number,
+) {
+  const t = Math.min(1, Math.max(0, elapsed / Math.max(1, totalMs)))
+  const fade = 1 - smoothstep(0.76, 1.0, t)
+  const pulse = 0.5 + 0.5 * Math.sin(elapsed * 0.008)
+  const accent = ev.accent || (ev.dryRun ? '#f59e0b' : '#10b981')
+
+  if (ev.kind === 'point') {
+    const cx = ox + ev.nx1 * vw
+    const cy = oy + ev.ny1 * vh
+    ctx.save()
+    ctx.globalAlpha = fade
+    if (ev.dryRun) ctx.setLineDash([5, 4])
+
+    // Pulsing outer beacon
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 2.4
+    ctx.beginPath()
+    ctx.arc(cx, cy, 14 + 10 * pulse, 0, Math.PI * 2)
+    ctx.stroke()
+
+    ctx.setLineDash([])
+    ctx.fillStyle = accent
+    ctx.beginPath()
+    ctx.arc(cx, cy, 6.5, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#ffffff'
+    ctx.beginPath()
+    ctx.arc(cx, cy, 2.8, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+
+    if (ev.label) {
+      drawMicroPill(ctx, ev.label, cx, cy - 30, cw, ch, fade, accent)
+    }
+  } else if (ev.kind === 'circle') {
+    const cx = ox + ev.nx1 * vw
+    const cy = oy + ev.ny1 * vh
+    const r = Math.max(18, ev.radiusNorm * Math.min(vw, vh))
+    ctx.save()
+    ctx.globalAlpha = fade
+    if (ev.dryRun) ctx.setLineDash([7, 5])
+    ctx.shadowColor = accent
+    ctx.shadowBlur = 12
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    ctx.arc(cx, cy, r + 3 * pulse, 0, Math.PI * 2)
+    ctx.stroke()
+
+    ctx.shadowBlur = 0
+    ctx.fillStyle = accent
+    ctx.globalAlpha = fade * 0.1
+    ctx.fill()
+    ctx.restore()
+
+    if (ev.label) {
+      drawMicroPill(ctx, ev.label, cx, cy - r - 18, cw, ch, fade, accent)
+    }
+  } else if (ev.kind === 'arrow') {
+    const x1 = ox + ev.nx1 * vw
+    const y1 = oy + ev.ny1 * vh
+    const x2 = ox + ev.nx2 * vw
+    const y2 = oy + ev.ny2 * vh
+    const prog = Math.min(1, elapsed / 320)
+    const hx = x1 + (x2 - x1) * prog
+    const hy = y1 + (y2 - y1) * prog
+
+    ctx.save()
+    ctx.globalAlpha = fade
+    if (ev.dryRun) ctx.setLineDash([7, 5])
+    ctx.shadowColor = accent
+    ctx.shadowBlur = 10
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 3.5
+    ctx.lineCap = 'round'
+    ctx.beginPath()
+    ctx.moveTo(x1, y1)
+    ctx.lineTo(hx, hy)
+    ctx.stroke()
+
+    ctx.setLineDash([])
+    const angle = Math.atan2(y2 - y1, x2 - x1)
+    const headLen = 13
+    ctx.beginPath()
+    ctx.moveTo(hx - headLen * Math.cos(angle - Math.PI / 6), hy - headLen * Math.sin(angle - Math.PI / 6))
+    ctx.lineTo(hx, hy)
+    ctx.lineTo(hx - headLen * Math.cos(angle + Math.PI / 6), hy - headLen * Math.sin(angle + Math.PI / 6))
+    ctx.stroke()
+    ctx.restore()
+
+    if (ev.label) {
+      drawMicroPill(ctx, ev.label, (x1 + x2) / 2, Math.min(y1, y2) - 22, cw, ch, fade, accent)
+    }
+  } else if (ev.kind === 'highlight') {
+    const bx = ox + ev.nx1 * vw
+    const by = oy + ev.ny1 * vh
+    const bw = Math.max(24, ev.widthNorm * vw)
+    const bh = Math.max(20, ev.heightNorm * vh)
+
+    ctx.save()
+    ctx.globalAlpha = fade * 0.14
+    ctx.fillStyle = accent
+    drawRoundedRectPath(ctx, bx, by, bw, bh, 8)
+    ctx.fill()
+
+    ctx.globalAlpha = fade
+    if (ev.dryRun) ctx.setLineDash([7, 5])
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 2.4
+    drawRoundedRectPath(ctx, bx, by, bw, bh, 8)
+    ctx.stroke()
+
+    // Crisp corner brackets
+    ctx.setLineDash([])
+    ctx.lineWidth = 3.2
+    const cLen = Math.min(14, bw * 0.25, bh * 0.25)
+    const corners: Array<[number, number, number, number]> = [
+      [bx, by, 1, 1],
+      [bx + bw, by, -1, 1],
+      [bx, by + bh, 1, -1],
+      [bx + bw, by + bh, -1, -1],
+    ]
+    for (const [cx, cy, sx, sy] of corners) {
+      ctx.beginPath()
+      ctx.moveTo(cx + sx * cLen, cy)
+      ctx.lineTo(cx, cy)
+      ctx.lineTo(cx, cy + sy * cLen)
+      ctx.stroke()
+    }
+    ctx.restore()
+
+    if (ev.label) {
+      drawMicroPill(ctx, ev.label, bx + bw / 2, by - 16, cw, ch, fade, accent)
+    }
+  }
 }
 
 /**
@@ -400,6 +587,13 @@ export const AiGestureOverlay = forwardRef<
           const cx = ev.kind === 'type' ? ox + ev.nx1 * vw : cw / 2
           const cy = ev.kind === 'type' ? oy + ev.ny1 * vh : ch - 46
           drawMicroPill(ctx, ev.label, cx, cy, cw, ch, fade, '#22d3ee')
+        } else if (
+          ev.kind === 'point' ||
+          ev.kind === 'circle' ||
+          ev.kind === 'arrow' ||
+          ev.kind === 'highlight'
+        ) {
+          drawGuideAnnotation(ctx, { ...ev, kind: ev.kind }, ox, oy, vw, vh, cw, ch, elapsed, ev.totalMs)
         }
       }
       gesturesRef.current = remaining
@@ -428,6 +622,14 @@ export const AiGestureOverlay = forwardRef<
 
       const now = performance.now()
       const kind = payload.kind
+
+      if (kind === 'clear') {
+        gesturesRef.current = gesturesRef.current.filter(
+          (g) => g.kind !== 'point' && g.kind !== 'circle' && g.kind !== 'arrow' && g.kind !== 'highlight',
+        )
+        scheduleDraw()
+        return
+      }
 
       if (kind === 'move') {
         cursorRef.current = {
@@ -459,17 +661,55 @@ export const AiGestureOverlay = forwardRef<
               ? 'type'
               : kind === 'key'
                 ? 'key'
-                : 'tap'
+                : kind === 'point'
+                  ? 'point'
+                  : kind === 'circle'
+                    ? 'circle'
+                    : kind === 'arrow'
+                      ? 'arrow'
+                      : kind === 'highlight'
+                        ? 'highlight'
+                        : 'tap'
+
+      const isGuideKind =
+        normKind === 'point' ||
+        normKind === 'circle' ||
+        normKind === 'arrow' ||
+        normKind === 'highlight'
+
+      const rawRadius = typeof payload.radius === 'number' && payload.radius > 0 ? payload.radius : 42
+      const radiusNorm =
+        payload.normalized || (rawRadius > 0 && rawRadius <= 1)
+          ? rawRadius
+          : rawRadius / Math.max(1, Math.min(sw || 1920, sh || 1080))
+
+      const rawW = typeof payload.width === 'number' && payload.width > 0 ? payload.width : 140
+      const rawH = typeof payload.height === 'number' && payload.height > 0 ? payload.height : 52
+      const widthNorm =
+        payload.normalized || (rawW > 0 && rawW <= 1) ? rawW : rawW / Math.max(1, sw || 1920)
+      const heightNorm =
+        payload.normalized || (rawH > 0 && rawH <= 1) ? rawH : rawH / Math.max(1, sh || 1080)
 
       const dur = Math.max(180, Math.min(1400, Number(payload.duration_ms || 0) || (normKind === 'long_press' ? 580 : 340)))
-      const totalMs =
-        normKind === 'swipe'
+      const totalMs = isGuideKind
+        ? Math.max(1000, Math.min(30000, Number(payload.ttl_ms || 0) || 4500))
+        : normKind === 'swipe'
           ? dur + 900
           : normKind === 'long_press'
             ? 1450
             : normKind === 'type'
               ? 1400
               : 1250
+
+      const defaultAccent = isGuideKind
+        ? payload.dry_run
+          ? '#f59e0b'
+          : '#10b981'
+        : normKind === 'long_press'
+          ? '#a855f7'
+          : normKind === 'type'
+            ? '#22d3ee'
+            : '#38bdf8'
 
       const next: ActiveGesture = {
         id: seqRef.current++,
@@ -478,13 +718,17 @@ export const AiGestureOverlay = forwardRef<
         ny1,
         nx2,
         ny2,
+        radiusNorm,
+        widthNorm,
+        heightNorm,
+        dryRun: Boolean(payload.dry_run),
         label: (payload.label || '').trim(),
-        accent: normKind === 'long_press' ? '#a855f7' : normKind === 'type' ? '#22d3ee' : '#38bdf8',
+        accent: payload.color?.trim() || defaultAccent,
         startMs: now,
         gestureMs: dur,
         totalMs,
       }
-      gesturesRef.current = [...gesturesRef.current.slice(-6), next]
+      gesturesRef.current = [...gesturesRef.current.slice(-16), next]
       scheduleDraw()
     },
     clear: () => {

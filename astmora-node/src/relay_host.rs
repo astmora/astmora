@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -12,7 +13,8 @@ use astmora_mesh::{
 };
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig,
+    Access, AccessControl, ClientRateLimit, ClientRequest, QuicConfig, RelayConfig, RelayUrls,
+    Server, ServerConfig,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::{
@@ -24,7 +26,11 @@ use tracing::{debug, info, warn};
 
 const RELAY_HEARTBEAT_SECS: u64 = 90;
 const GLOBAL_ACL_ALLOW_TTL: Duration = Duration::from_secs(60);
-const GLOBAL_ACL_DENY_TTL: Duration = Duration::from_secs(10);
+const GLOBAL_ACL_DENY_TTL: Duration = Duration::from_secs(30);
+const GLOBAL_ACL_ERROR_TTL: Duration = Duration::from_secs(5);
+const GLOBAL_ACL_CACHE_MAX: usize = 4096;
+const GLOBAL_ACL_RATE_WINDOW: Duration = Duration::from_secs(10);
+const GLOBAL_ACL_MAX_LOOKUPS_PER_WINDOW: usize = 60;
 const GROUP_ACL_RESYNC_DEBOUNCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
@@ -70,7 +76,25 @@ struct NodeRelayAccessControl {
     authorizer: Arc<MeshAuthorizer>,
     hub: Arc<HubClient>,
     last_group_resync: Arc<Mutex<Option<Instant>>>,
+    /// `peer_id -> (allowed, expires_at)`
     global_cache: Arc<Mutex<HashMap<String, (bool, Instant)>>>,
+    /// Singleflight map for in-flight Hub lookups so concurrent connects for the same
+    /// unknown `peer_id` only trigger one Hub HTTP request.
+    global_inflight: Arc<Mutex<HashMap<String, watch::Receiver<Option<bool>>>>>,
+    /// Sliding window timestamps of recent Hub lookups to prevent unknown-key flood amplification.
+    global_lookup_window: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+struct InflightGuard {
+    map: Arc<Mutex<HashMap<String, watch::Receiver<Option<bool>>>>>,
+    peer_id: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.peer_id);
+    }
 }
 
 impl std::fmt::Debug for NodeRelayAccessControl {
@@ -79,6 +103,62 @@ impl std::fmt::Debug for NodeRelayAccessControl {
             .field("local_node_id", &self.local_node_id)
             .field("scope", &self.scope)
             .finish()
+    }
+}
+
+impl NodeRelayAccessControl {
+    fn check_global_cache(&self, peer_id: &str, now: Instant) -> Option<bool> {
+        let guard = self
+            .global_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let &(allowed, expires_at) = guard.get(peer_id)?;
+        if now < expires_at {
+            Some(allowed)
+        } else {
+            None
+        }
+    }
+
+    fn insert_global_cache(&self, peer_id: String, allowed: bool, ttl: Duration) {
+        let now = Instant::now();
+        let mut guard = self
+            .global_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= GLOBAL_ACL_CACHE_MAX && !guard.contains_key(&peer_id) {
+            guard.retain(|_, &mut (_, exp)| exp > now);
+            if guard.len() >= GLOBAL_ACL_CACHE_MAX {
+                // Evict the entry expiring soonest so the cache stays strictly bounded.
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, &(_, exp))| exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(peer_id, (allowed, now + ttl));
+    }
+
+    fn try_consume_lookup_budget(&self, now: Instant) -> bool {
+        let mut window = self
+            .global_lookup_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some(&front) = window.front() {
+            if now.duration_since(front) >= GLOBAL_ACL_RATE_WINDOW {
+                window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if window.len() >= GLOBAL_ACL_MAX_LOOKUPS_PER_WINDOW {
+            return false;
+        }
+        window.push_back(now);
+        true
     }
 }
 
@@ -91,7 +171,9 @@ impl AccessControl for NodeRelayAccessControl {
 
         match self.scope {
             RelayScope::Group => {
-                if self.authorizer.is_peer_allowed(&peer_id) {
+                // SECURITY: Only admit trusted Mesh peers (same account or same Mesh group),
+                // NOT public chat-group strangers (`GroupPeer`).
+                if self.authorizer.is_trusted_mesh_peer(&peer_id) {
                     return Access::Allow;
                 }
                 let should_resync = {
@@ -110,7 +192,7 @@ impl AccessControl for NodeRelayAccessControl {
                 };
                 if should_resync {
                     let _ = self.authorizer.sync_from_hub(&self.hub).await;
-                    if self.authorizer.is_peer_allowed(&peer_id) {
+                    if self.authorizer.is_trusted_mesh_peer(&peer_id) {
                         return Access::Allow;
                     }
                 }
@@ -124,47 +206,69 @@ impl AccessControl for NodeRelayAccessControl {
             }
             RelayScope::Global => {
                 let now = Instant::now();
-                {
-                    let guard = self
-                        .global_cache
+                if let Some(allowed) = self.check_global_cache(&peer_id, now) {
+                    return if allowed {
+                        Access::Allow
+                    } else {
+                        Access::Deny {
+                            reason: Some("device is not registered or has been revoked".into()),
+                        }
+                    };
+                }
+
+                // Singleflight deduplication for concurrent lookups of the same peer_id.
+                let waiter_rx = {
+                    let mut inflight = self
+                        .global_inflight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if let Some(&(allowed, checked_at)) = guard.get(&peer_id) {
-                        let ttl = if allowed {
+                    if let Some(existing) = inflight.get(&peer_id) {
+                        Ok(existing.clone())
+                    } else {
+                        let (tx, rx) = watch::channel(None);
+                        inflight.insert(peer_id.clone(), rx);
+                        Err(tx)
+                    }
+                };
+
+                let leader_tx = match waiter_rx {
+                    Ok(mut rx) => {
+                        let res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            rx.wait_for(|v| v.is_some()),
+                        )
+                        .await;
+                        return match res {
+                            Ok(Ok(val)) if *val == Some(true) => Access::Allow,
+                            _ => Access::Deny {
+                                reason: Some("device is not registered or has been revoked".into()),
+                            },
+                        };
+                    }
+                    Err(tx) => tx,
+                };
+                let _inflight_guard = InflightGuard {
+                    map: Arc::clone(&self.global_inflight),
+                    peer_id: peer_id.clone(),
+                };
+
+                if !self.try_consume_lookup_budget(Instant::now()) {
+                    let _ = leader_tx.send(Some(false));
+                    warn!(%peer_id, "global relay ACL lookup rate-limited");
+                    return Access::Deny {
+                        reason: Some("relay authorization rate limit exceeded".into()),
+                    };
+                }
+
+                match self.hub.check_relay_peer_active(&peer_id).await {
+                    Ok(active) => {
+                        let ttl = if active {
                             GLOBAL_ACL_ALLOW_TTL
                         } else {
                             GLOBAL_ACL_DENY_TTL
                         };
-                        if now.duration_since(checked_at) < ttl {
-                            return if allowed {
-                                Access::Allow
-                            } else {
-                                Access::Deny {
-                                    reason: Some(
-                                        "device is not registered or has been revoked".into(),
-                                    ),
-                                }
-                            };
-                        }
-                    }
-                }
-                match self.hub.check_relay_peer_active(&peer_id).await {
-                    Ok(active) => {
-                        let mut guard = self
-                            .global_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if guard.len() > 4096 {
-                            guard.retain(|_, &mut (allow, ts)| {
-                                let ttl = if allow {
-                                    GLOBAL_ACL_ALLOW_TTL
-                                } else {
-                                    GLOBAL_ACL_DENY_TTL
-                                };
-                                now.duration_since(ts) < ttl
-                            });
-                        }
-                        guard.insert(peer_id.clone(), (active, now));
+                        self.insert_global_cache(peer_id.clone(), active, ttl);
+                        let _ = leader_tx.send(Some(active));
                         if active {
                             Access::Allow
                         } else {
@@ -177,6 +281,8 @@ impl AccessControl for NodeRelayAccessControl {
                     }
                     Err(err) => {
                         warn!(%peer_id, %err, "hub relay peer auth check failed");
+                        self.insert_global_cache(peer_id.clone(), false, GLOBAL_ACL_ERROR_TTL);
+                        let _ = leader_tx.send(Some(false));
                         Access::Deny {
                             reason: Some("relay authorization lookup failed".into()),
                         }
@@ -228,12 +334,19 @@ impl RunningNodeRelay {
             hub: Arc::clone(&hub),
             last_group_resync: Arc::new(Mutex::new(None)),
             global_cache: Arc::new(Mutex::new(HashMap::new())),
+            global_inflight: Arc::new(Mutex::new(HashMap::new())),
+            global_lookup_window: Arc::new(Mutex::new(VecDeque::new())),
         };
 
         let mut relay_cfg = RelayConfig::from_http_listener(std_listener)
             .map_err(|e| format!("configure relay http listener: {e}"))?;
         relay_cfg.access = Arc::new(acl);
         relay_cfg.key_cache_capacity = Some(4096);
+        let mut client_rx = ClientRateLimit::new(
+            NonZeroU32::new(50 * 1024 * 1024).expect("non-zero relay rate limit"),
+        );
+        client_rx.max_burst_bytes = NonZeroU32::new(10 * 1024 * 1024);
+        relay_cfg.limits.client_rx = Some(client_rx);
         relay_cfg.relay_urls = Some(
             RelayUrls::new([public_url.clone()])
                 .map_err(|e| format!("invalid relay url list: {e}"))?,
@@ -431,14 +544,28 @@ fn load_or_generate_qad_tls(
 
     if std::fs::create_dir_all(cert_dir).is_ok() {
         let _ = std::fs::write(&cert_path, &cert_der);
-        let _ = std::fs::write(&key_path, &key_der);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = write_secret_file(&key_path, &key_der);
         let _ = std::fs::write(&sans_path, &sans_marker);
     }
 
     Ok((B64_STD.encode(&cert_der), cfg))
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }

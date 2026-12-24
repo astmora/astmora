@@ -61,7 +61,59 @@ CREATE TABLE IF NOT EXISTS dag_nodes (
 
 CREATE INDEX IF NOT EXISTS idx_dag_nodes_dag_ord
     ON dag_nodes (dag_id, ord ASC);
+
+CREATE TABLE IF NOT EXISTS session_plan_state (
+    agent_id             TEXT NOT NULL,
+    session_id           TEXT NOT NULL,
+    phase                TEXT NOT NULL DEFAULT 'none',
+    active_dag_id        TEXT,
+    auto_execute         INTEGER NOT NULL DEFAULT 1,
+    max_parallel_windows INTEGER NOT NULL DEFAULT 5,
+    updated_at           TEXT NOT NULL,
+    PRIMARY KEY (agent_id, session_id)
+);
 "#;
+
+/// Idempotently add Wave-DAG planning columns onto existing `dag_nodes` tables.
+fn ensure_dag_node_plan_columns(conn: &Connection) -> Result<(), DomainError> {
+    let mut existing: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(dag_nodes)")
+            .map_err(|e| DomainError::Storage(format!("pragma dag_nodes: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| DomainError::Storage(format!("query dag_nodes table_info: {e}")))?;
+        for row in rows {
+            existing.insert(row.map_err(|e| DomainError::Storage(e.to_string()))?);
+        }
+    }
+    let migrations: &[(&str, &str)] = &[
+        (
+            "exec_mode",
+            "ALTER TABLE dag_nodes ADD COLUMN exec_mode TEXT NOT NULL DEFAULT 'main_write'",
+        ),
+        (
+            "write_scope_json",
+            "ALTER TABLE dag_nodes ADD COLUMN write_scope_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "capability",
+            "ALTER TABLE dag_nodes ADD COLUMN capability TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "target_model",
+            "ALTER TABLE dag_nodes ADD COLUMN target_model TEXT NOT NULL DEFAULT ''",
+        ),
+    ];
+    for (col, ddl) in migrations {
+        if !existing.contains(*col) {
+            conn.execute_batch(ddl)
+                .map_err(|e| DomainError::Storage(format!("migrate dag_nodes.{col}: {e}")))?;
+        }
+    }
+    Ok(())
+}
 
 /// One focused unit of work inside a window's Attention state (`current_focus` or `deferred_stack`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +250,133 @@ impl DagNodeStatus {
     }
 }
 
+/// Lifecycle phase of Plan Mode for a single Main window `(agent_id, session_id)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPlanPhase {
+    /// Normal execution (no active planning session).
+    #[default]
+    None,
+    /// Read-only main window conducting parallel scouting before submitting a Wave DAG.
+    Drafting,
+    /// Wave DAG submitted and paused awaiting explicit user confirmation.
+    AwaitingApproval,
+    /// Wave DAG approved / auto-executing across concurrent Fork windows.
+    Executing,
+    /// All implementation waves finished; merging isolated worktrees and running QA verification.
+    Merging,
+}
+
+impl SessionPlanPhase {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drafting" => Self::Drafting,
+            "awaiting_approval" | "awaiting" => Self::AwaitingApproval,
+            "executing" | "running" => Self::Executing,
+            "merging" | "qa" => Self::Merging,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Drafting => "drafting",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Executing => "executing",
+            Self::Merging => "merging",
+        }
+    }
+
+    /// True while direct workspace mutations on the Main session are locked (read-only scouting).
+    pub const fn is_read_only_locked(self) -> bool {
+        matches!(self, Self::Drafting | Self::AwaitingApproval)
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Persisted Plan Mode state for one session window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPlanState {
+    pub agent_id: String,
+    pub session_id: String,
+    pub phase: SessionPlanPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_dag_id: Option<String>,
+    pub auto_execute: bool,
+    pub max_parallel_windows: usize,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SessionPlanState {
+    pub fn inactive(agent_id: impl Into<String>, session_id: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            session_id: session_id.into(),
+            phase: SessionPlanPhase::None,
+            active_dag_id: None,
+            auto_execute: true,
+            max_parallel_windows: 5,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+/// Execution isolation mode for a single Wave DAG node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DagNodeExecMode {
+    /// Runs in main checkout (serialized against other `main_write` nodes and overlapping scopes).
+    #[default]
+    MainWrite,
+    /// Runs in an isolated Git worktree (`session_open(worktree=true)`), auto-merged on completion.
+    WorktreeWrite,
+    /// Strictly read-only scouting/research fork (`session_open(read_only=true)`).
+    ReadOnly,
+    /// Independent QA / verification window (runs after upstream implementation & merge nodes).
+    QaVerify,
+}
+
+impl DagNodeExecMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "worktree_write" | "worktree" | "parallel_write" => Self::WorktreeWrite,
+            "read_only" | "readonly" | "scout" | "research" => Self::ReadOnly,
+            "qa_verify" | "qa" | "verify" => Self::QaVerify,
+            _ => Self::MainWrite,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MainWrite => "main_write",
+            Self::WorktreeWrite => "worktree_write",
+            Self::ReadOnly => "read_only",
+            Self::QaVerify => "qa_verify",
+        }
+    }
+
+    pub const fn is_mutating(self) -> bool {
+        matches!(self, Self::MainWrite | Self::WorktreeWrite)
+    }
+}
+
+/// Extended scheduling metadata attached to a [`DagNode`] for Wave concurrent dispatch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagNodePlanMeta {
+    #[serde(default)]
+    pub exec_mode: DagNodeExecMode,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    #[serde(default)]
+    pub capability: Option<String>,
+    #[serde(default)]
+    pub target_model: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagNode {
     pub dag_id: String,
@@ -208,6 +387,14 @@ pub struct DagNode {
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub status: DagNodeStatus,
+    #[serde(default)]
+    pub exec_mode: DagNodeExecMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub capability: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub window_agent_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -307,6 +494,7 @@ impl BoardStore {
             guard
                 .execute_batch(BOARD_SCHEMA_SQL)
                 .map_err(|e| DomainError::Storage(format!("init board schema: {e}")))?;
+            ensure_dag_node_plan_columns(&guard)?;
         }
         Ok(Self { conn })
     }
@@ -321,9 +509,173 @@ impl BoardStore {
         .map_err(|e| DomainError::Storage(format!("pragma board sqlite: {e}")))?;
         conn.execute_batch(BOARD_SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init board schema: {e}")))?;
+        ensure_dag_node_plan_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Session Plan Mode State Machine
+    // -------------------------------------------------------------------------
+
+    pub fn get_plan_state(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<SessionPlanState, DomainError> {
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT phase, active_dag_id, auto_execute, max_parallel_windows, updated_at
+                 FROM session_plan_state
+                 WHERE agent_id = ?1 AND session_id = ?2",
+                params![agent_id, session_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("get session_plan_state: {e}")))?;
+        match row {
+            Some((phase_raw, active_dag_id, auto_exec, max_par, updated_raw)) => {
+                Ok(SessionPlanState {
+                    agent_id: agent_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    phase: SessionPlanPhase::parse(&phase_raw),
+                    active_dag_id: active_dag_id
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    auto_execute: auto_exec != 0,
+                    max_parallel_windows: (max_par as usize).clamp(1, 12),
+                    updated_at: parse_ts(&updated_raw),
+                })
+            }
+            None => Ok(SessionPlanState::inactive(agent_id, session_id)),
+        }
+    }
+
+    pub fn set_plan_state(
+        &self,
+        state: &SessionPlanState,
+    ) -> Result<SessionPlanState, DomainError> {
+        let now = Utc::now();
+        let mut updated = state.clone();
+        updated.max_parallel_windows = updated.max_parallel_windows.clamp(1, 12);
+        updated.updated_at = now;
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO session_plan_state (
+                agent_id, session_id, phase, active_dag_id,
+                auto_execute, max_parallel_windows, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(agent_id, session_id) DO UPDATE SET
+                phase = excluded.phase,
+                active_dag_id = excluded.active_dag_id,
+                auto_execute = excluded.auto_execute,
+                max_parallel_windows = excluded.max_parallel_windows,
+                updated_at = excluded.updated_at",
+            params![
+                updated.agent_id,
+                updated.session_id,
+                updated.phase.as_str(),
+                updated.active_dag_id,
+                if updated.auto_execute { 1_i64 } else { 0_i64 },
+                updated.max_parallel_windows as i64,
+                now.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| DomainError::Storage(format!("save session_plan_state: {e}")))?;
+        Ok(updated)
+    }
+
+    pub fn clear_plan_state(&self, agent_id: &str, session_id: &str) -> Result<(), DomainError> {
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        conn.execute(
+            "DELETE FROM session_plan_state WHERE agent_id = ?1 AND session_id = ?2",
+            params![agent_id, session_id],
+        )
+        .map_err(|e| DomainError::Storage(format!("clear session_plan_state: {e}")))?;
+        Ok(())
+    }
+
+    pub fn find_plan_state_by_dag(
+        &self,
+        dag_id: &str,
+    ) -> Result<Option<SessionPlanState>, DomainError> {
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT agent_id, session_id, phase, active_dag_id,
+                        auto_execute, max_parallel_windows, updated_at
+                 FROM session_plan_state
+                 WHERE active_dag_id = ?1
+                 LIMIT 1",
+                params![dag_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("find session_plan_state by dag: {e}")))?;
+        Ok(row.map(
+            |(agent_id, session_id, phase_raw, active_dag_id, auto_exec, max_par, updated_raw)| {
+                SessionPlanState {
+                    agent_id,
+                    session_id,
+                    phase: SessionPlanPhase::parse(&phase_raw),
+                    active_dag_id,
+                    auto_execute: auto_exec != 0,
+                    max_parallel_windows: (max_par as usize).clamp(1, 12),
+                    updated_at: parse_ts(&updated_raw),
+                }
+            },
+        ))
+    }
+
+    pub fn set_dag_node_plan_meta(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        meta: &DagNodePlanMeta,
+    ) -> Result<(), DomainError> {
+        let scope_json =
+            serde_json::to_string(&meta.write_scope).unwrap_or_else(|_| "[]".to_owned());
+        let cap = meta.capability.as_deref().unwrap_or("").trim().to_owned();
+        let model = meta.target_model.as_deref().unwrap_or("").trim().to_owned();
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE dag_nodes
+             SET exec_mode = ?3,
+                 write_scope_json = ?4,
+                 capability = ?5,
+                 target_model = ?6
+             WHERE dag_id = ?1 AND id = ?2",
+            params![
+                dag_id,
+                node_id,
+                meta.exec_mode.as_str(),
+                scope_json,
+                cap,
+                model,
+            ],
+        )
+        .map_err(|e| DomainError::Storage(format!("update dag_node plan meta: {e}")))?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -649,6 +1001,10 @@ impl BoardStore {
                 detail: spec.detail.unwrap_or_default().trim().to_owned(),
                 depends_on: deps,
                 status,
+                exec_mode: DagNodeExecMode::MainWrite,
+                write_scope: Vec::new(),
+                capability: String::new(),
+                target_model: String::new(),
                 window_agent_id: String::new(),
                 window_session_id: String::new(),
                 started_at: None,
@@ -816,6 +1172,10 @@ impl BoardStore {
             detail: spec.detail.unwrap_or_default().trim().to_owned(),
             depends_on: deps,
             status,
+            exec_mode: DagNodeExecMode::MainWrite,
+            write_scope: Vec::new(),
+            capability: String::new(),
+            target_model: String::new(),
             window_agent_id: String::new(),
             window_session_id: String::new(),
             started_at: None,
@@ -855,6 +1215,71 @@ impl BoardStore {
 
         get_dag_locked(&conn, dag_id)?
             .ok_or_else(|| DomainError::Storage("dag disappeared after insert".into()))
+    }
+
+    /// Look up the currently running DAG node bound to a given `(window_agent_id, window_session_id)`,
+    /// if any. Used by runtime security to enforce `write_scope` fences on parallel `worktree_write` forks.
+    pub fn find_running_dag_node_by_window(
+        &self,
+        agent_id: &str,
+        window_session_id: &str,
+    ) -> Result<Option<DagNode>, DomainError> {
+        let aid = agent_id.trim();
+        let sid = window_session_id.trim();
+        if aid.is_empty() || sid.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().expect("board db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT n.dag_id, n.id, n.title, n.detail, n.depends_on_json, n.status,
+                        n.window_agent_id, n.window_session_id, n.started_at, n.finished_at,
+                        n.result_summary, n.created_at, n.updated_at,
+                        n.exec_mode, n.write_scope_json, n.capability, n.target_model
+                 FROM dag_nodes n
+                 JOIN dags d ON d.id = n.dag_id
+                 WHERE d.status = 'active'
+                   AND n.status = 'running'
+                   AND n.window_agent_id = ?1
+                   AND n.window_session_id = ?2
+                 ORDER BY n.updated_at DESC
+                 LIMIT 1",
+                params![aid, sid],
+                |r| {
+                    let deps_raw: String = r.get(4)?;
+                    let status_s: String = r.get(5)?;
+                    let started_s: Option<String> = r.get(8)?;
+                    let finished_s: Option<String> = r.get(9)?;
+                    let created_s: String = r.get(11)?;
+                    let updated_s: String = r.get(12)?;
+                    let exec_mode_s: String = r.get(13)?;
+                    let write_scope_raw: String = r.get(14)?;
+                    let capability: String = r.get(15)?;
+                    let target_model: String = r.get(16)?;
+                    Ok(DagNode {
+                        dag_id: r.get(0)?,
+                        id: r.get(1)?,
+                        title: r.get(2)?,
+                        detail: r.get(3)?,
+                        depends_on: serde_json::from_str(&deps_raw).unwrap_or_default(),
+                        status: DagNodeStatus::parse(&status_s).unwrap_or(DagNodeStatus::Running),
+                        exec_mode: DagNodeExecMode::parse(&exec_mode_s),
+                        write_scope: serde_json::from_str(&write_scope_raw).unwrap_or_default(),
+                        capability,
+                        target_model,
+                        window_agent_id: r.get(6)?,
+                        window_session_id: r.get(7)?,
+                        started_at: started_s.as_deref().map(parse_ts),
+                        finished_at: finished_s.as_deref().map(parse_ts),
+                        result_summary: r.get(10)?,
+                        created_at: parse_ts(&created_s),
+                        updated_at: parse_ts(&updated_s),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(row)
     }
 
     /// Start executing a DAG node and bind it to the executing window `(window_agent_id, window_session_id)`.
@@ -1261,7 +1686,8 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
         .prepare(
             "SELECT dag_id, id, title, detail, depends_on_json, status,
                     window_agent_id, window_session_id, started_at, finished_at,
-                    result_summary, created_at, updated_at
+                    result_summary, created_at, updated_at,
+                    exec_mode, write_scope_json, capability, target_model
              FROM dag_nodes
              WHERE dag_id = ?1
              ORDER BY ord ASC, created_at ASC",
@@ -1275,6 +1701,10 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
             let finished_s: Option<String> = r.get(9)?;
             let created_s: String = r.get(11)?;
             let updated_s: String = r.get(12)?;
+            let exec_mode_s: String = r.get(13)?;
+            let write_scope_raw: String = r.get(14)?;
+            let capability: String = r.get(15)?;
+            let target_model: String = r.get(16)?;
             Ok(DagNode {
                 dag_id: r.get(0)?,
                 id: r.get(1)?,
@@ -1282,6 +1712,10 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
                 detail: r.get(3)?,
                 depends_on: serde_json::from_str(&deps_raw).unwrap_or_default(),
                 status: DagNodeStatus::parse(&status_s).unwrap_or(DagNodeStatus::Ready),
+                exec_mode: DagNodeExecMode::parse(&exec_mode_s),
+                write_scope: serde_json::from_str(&write_scope_raw).unwrap_or_default(),
+                capability,
+                target_model,
                 window_agent_id: r.get(6)?,
                 window_session_id: r.get(7)?,
                 started_at: started_s.as_deref().map(parse_ts),

@@ -26,6 +26,8 @@ public final class OverlayPreferences {
     public static final String ACTION_SCREEN_INSPECT = "screen_inspect";
     public static final String ACTION_REGION_CROP = "region_crop";
     public static final String ACTION_SIDEBAR = "sidebar";
+    public static final String ACTION_LIVE_PET = "live_pet";
+    public static final String ACTION_HUB = ACTION_LIVE_PET;
     public static final String ACTION_NONE = "none";
 
     // Gesture preference keys
@@ -44,6 +46,7 @@ public final class OverlayPreferences {
     private static final String KEY_PINNED_APPS = "sidebar_pinned_apps";
     private static final String KEY_RECENT_APPS = "sidebar_recent_apps";
     private static final String KEY_SIDEBAR_ALL_APPS = "sidebar_show_all_apps";
+    private static final String KEY_CORE_ROBOT_ENABLED = "shaniu_pet_enabled";
     private static final String KEY_MIGRATION_TAP_ARC_V1 = "gesture_tap_arc_double_recents_v1";
     private static final String KEY_MIGRATION_TAP_RECENTS_DOUBLE_ARC_V2 = "gesture_tap_recents_double_arc_v2";
 
@@ -104,13 +107,16 @@ public final class OverlayPreferences {
         if (ACTION_SCREEN_INSPECT.equals(action)) return "看当前屏";
         if (ACTION_REGION_CROP.equals(action)) return "区域框选";
         if (ACTION_SIDEBAR.equals(action)) return "半弧应用圈";
+        if (ACTION_LIVE_PET.equals(action)) return "智能中枢";
         return "无";
     }
 
     public static String quickAskAgent(Context context) {
-        if (context == null) return "personal-assistant";
-        String stored = prefs(context).getString(KEY_QUICK_ASK_AGENT, "personal-assistant");
-        if (stored == null || stored.trim().isEmpty()) return "personal-assistant";
+        if (context == null) return "intelligence-hub";
+        String stored = prefs(context).getString(KEY_QUICK_ASK_AGENT, "intelligence-hub");
+        if (stored == null || stored.trim().isEmpty() || "personal-assistant".equals(stored.trim())) {
+            return "intelligence-hub";
+        }
         return stored.trim();
     }
 
@@ -158,6 +164,15 @@ public final class OverlayPreferences {
     public static void setSidebarShowingAllApps(Context context, boolean showAll) {
         if (context == null) return;
         prefs(context).edit().putBoolean(KEY_SIDEBAR_ALL_APPS, showAll).apply();
+    }
+
+    public static boolean isCoreRobotEnabled(Context context) {
+        return context == null || prefs(context).getBoolean(KEY_CORE_ROBOT_ENABLED, true);
+    }
+
+    public static void setCoreRobotEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        prefs(context).edit().putBoolean(KEY_CORE_ROBOT_ENABLED, enabled).apply();
     }
 
     public static List<String> pinnedPackages(Context context) {

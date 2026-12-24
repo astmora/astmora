@@ -218,6 +218,7 @@ export function ProcessBoardSplit({
     void queryClient.invalidateQueries({ queryKey: ['board', agentId] })
     void queryClient.invalidateQueries({ queryKey: ['board', ''] })
     void queryClient.invalidateQueries({ queryKey: ['schedules'] })
+    void queryClient.invalidateQueries({ queryKey: ['triggers'] })
   }
 
   const handleSetGoal = async (rawTitle: string) => {

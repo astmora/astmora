@@ -407,7 +407,7 @@ async fn mesh_in_process_workbench_tunnel_http_ws_and_security() {
 }
 
 #[tokio::test]
-async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
+async fn account_login_and_same_account_tunnel_e2e() {
     let hub = HubServer::start(HubConfig {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         relay_bind: "127.0.0.1:0".parse().unwrap(),
@@ -416,7 +416,7 @@ async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
-        allow_register: false,
+        allow_register: true,
         allow_anonymous_enroll: true,
         access_key: None,
         addr_ttl_secs: 300,
@@ -424,45 +424,52 @@ async fn accountless_enroll_and_same_owner_pair_uri_e2e() {
     .await
     .unwrap();
 
+    // Anonymous connect is disabled on Astmora Workbench; login is required for Mesh.
     let (_app_a, mesh_a, _daemon_a, _dir_a) = build_test_app_with_mesh(true).await;
-    let status_a = mesh_a
+    assert!(mesh_a
         .connect_anonymous(
             Some(hub.http_url().to_string()),
             Some("host-a".into()),
             None,
         )
         .await
-        .expect("host A connects without account");
+        .is_err());
+
+    let status_a = mesh_a
+        .hub_auth(
+            true,
+            Some(hub.http_url().to_string()),
+            "owner_a".into(),
+            "secret1234".into(),
+            Some("host-a".into()),
+        )
+        .await
+        .expect("host A registers account");
     assert_eq!(status_a.status, "ready");
-    assert_eq!(status_a.auth_mode, "anonymous");
+    assert_eq!(status_a.auth_mode, "account");
+    assert_eq!(status_a.account_handle.as_deref(), Some("owner_a"));
 
-    let invite = mesh_a
-        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
-        .await
-        .expect("create SameOwner invite");
-    assert_eq!(invite.mode, PairInviteMode::SameOwner);
-
-    // Fresh Device B is NOT connected yet; redeeming the astmora://mesh-pair? URI auto-enrolls
-    // anonymously to Hub and merges B into A's trust ring.
+    // Device B logs into the same account -> automatically shares the same trust ring.
     let (_app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
-    let grant = mesh_b
-        .redeem_pair_invite(&invite.pair_uri)
+    let status_b = mesh_b
+        .hub_auth(
+            false,
+            Some(hub.http_url().to_string()),
+            "owner_a".into(),
+            "secret1234".into(),
+            Some("host-b".into()),
+        )
         .await
-        .expect("auto-enroll and redeem SameOwner URI");
-    assert_eq!(grant.mode, PairInviteMode::SameOwner);
-
-    let status_b = mesh_b.status_view().await;
+        .expect("host B logs into same account");
     assert_eq!(status_b.status, "ready");
-    assert_eq!(status_b.auth_mode, "anonymous");
-    assert_eq!(
-        status_b.account_id.as_deref(),
-        Some(grant.owner_account_id.as_str())
-    );
+    assert_eq!(status_b.auth_mode, "account");
+    assert_eq!(status_b.account_id, status_a.account_id);
+    assert_eq!(status_b.account_handle.as_deref(), Some("owner_a"));
 
     let tunnel = mesh_b
         .open_tunnel(&status_a.node_id)
         .await
-        .expect("open workbench tunnel across SameOwner trust ring");
+        .expect("open workbench tunnel across same-account devices");
     let http = reqwest::Client::new();
     let health = http
         .get(format!("{}/health", tunnel.local_url))
@@ -492,7 +499,7 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
-        allow_register: false,
+        allow_register: true,
         allow_anonymous_enroll: true,
         access_key: None,
         addr_ttl_secs: 300,
@@ -531,22 +538,29 @@ async fn mesh_remote_hands_rpc_and_security_e2e() {
     let group_only_resp = app_a.clone().oneshot(group_only_req).await.unwrap();
     assert_eq!(group_only_resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Connect Host A & Host B into the same accountless SameOwner trust ring
+    // 3. Connect Host A & Host B into the same password account trust ring
     let status_a = mesh_a
-        .connect_anonymous(
+        .hub_auth(
+            true,
             Some(hub.http_url().to_string()),
+            "hands_owner".into(),
+            "secret1234".into(),
             Some("dev-target".into()),
-            None,
         )
-        .await
-        .unwrap();
-    let invite = mesh_a
-        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
         .await
         .unwrap();
 
     let (app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
-    mesh_b.redeem_pair_invite(&invite.pair_uri).await.unwrap();
+    mesh_b
+        .hub_auth(
+            false,
+            Some(hub.http_url().to_string()),
+            "hands_owner".into(),
+            "secret1234".into(),
+            Some("dev-caller".into()),
+        )
+        .await
+        .unwrap();
     let nodes = mesh_b.list_nodes().await.unwrap();
     assert!(nodes.iter().any(|n| n.node_id == status_a.node_id));
 
@@ -975,7 +989,7 @@ async fn remote_control_same_mesh_zero_auth_and_cross_group_confirm_e2e() {
         public_hub_url: None,
         public_relay_url: None,
         db_path: None,
-        allow_register: false,
+        allow_register: true,
         allow_anonymous_enroll: true,
         access_key: None,
         addr_ttl_secs: 300,
@@ -991,28 +1005,45 @@ async fn remote_control_same_mesh_zero_auth_and_cross_group_confirm_e2e() {
         .insert("control_v1".to_owned(), json!(true));
     mesh_a.update_capabilities(caps_a).await;
     let status_a = mesh_a
-        .connect_anonymous(
+        .hub_auth(
+            true,
             Some(hub.http_url().to_string()),
+            "rc_owner".into(),
+            "secret1234".into(),
             Some("host-a-target".into()),
-            None,
         )
         .await
         .unwrap();
 
-    // Peer B: SAME mesh group (SameOwner) -> zero-auth remote control
-    let invite_same = mesh_a
-        .create_pair_invite(vec![], Some(300), PairInviteMode::SameOwner)
+    // Peer B: SAME account -> zero-auth remote control
+    let (app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
+    mesh_b
+        .hub_auth(
+            false,
+            Some(hub.http_url().to_string()),
+            "rc_owner".into(),
+            "secret1234".into(),
+            Some("host-b-same".into()),
+        )
         .await
         .unwrap();
-    let (app_b, mesh_b, _daemon_b, _dir_b) = build_test_app_with_mesh(true).await;
-    mesh_b.redeem_pair_invite(&invite_same.pair_uri).await.unwrap();
 
-    // Peer C: DIFFERENT mesh group (PeerGrant) -> MUST request authorization & click confirm
+    // Peer C: DIFFERENT account (PeerGrant) -> MUST request authorization & click confirm
     let invite_cross = mesh_a
         .create_pair_invite(vec![], Some(300), PairInviteMode::PeerGrant)
         .await
         .unwrap();
     let (app_c, mesh_c, _daemon_c, _dir_c) = build_test_app_with_mesh(true).await;
+    mesh_c
+        .hub_auth(
+            true,
+            Some(hub.http_url().to_string()),
+            "rc_guest".into(),
+            "secret1234".into(),
+            Some("host-c-guest".into()),
+        )
+        .await
+        .unwrap();
     mesh_c.redeem_pair_invite(&invite_cross.pair_uri).await.unwrap();
     let status_c = mesh_c.status_view().await;
 

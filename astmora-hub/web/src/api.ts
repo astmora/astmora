@@ -1,0 +1,241 @@
+export type AuthProvidersInfo = {
+  password: boolean
+  email_code: boolean
+  google: boolean
+  github: boolean
+  require_email_register?: boolean
+}
+
+export type PublicHubInfo = {
+  version: string
+  relay_url: string
+  relay_quic_port?: number | null
+  addr_ttl_secs: number
+  allow_register: boolean
+  anonymous_enroll: boolean
+  requires_hub_key: boolean
+  blob_backend?: string
+  auth_providers?: AuthProvidersInfo
+}
+
+export type AdminOverview = {
+  server_time: string
+  hub: {
+    public_hub_url: string
+    public_domain_base?: string
+    relay_url: string
+    relay_quic_port?: number | null
+    allow_register: boolean
+    allow_anonymous_enroll: boolean
+    addr_ttl_secs: number
+    auth_providers?: AuthProvidersInfo
+  }
+  stats: {
+    total_accounts: number
+    registered_accounts: number
+    disabled_accounts: number
+    total_devices: number
+    online_devices: number
+    revoked_devices: number
+    exit_nodes_online: number
+    exit_nodes_total: number
+    total_groups: number
+    edge_relays_online: number
+    edge_relays_total: number
+    total_relays_online: number
+    active_control_sessions: number
+  }
+}
+
+export type AdminRelay = {
+  node_id: string
+  name: string
+  mesh_ip?: string | null
+  relay_url: string
+  quic_port?: number | null
+  scope: 'global' | 'group' | string
+  region: string
+  updated_at: string
+  expires_at: string
+  online: boolean
+  advertise_exit: boolean
+  is_builtin: boolean
+}
+
+export type AdminDeviceGroupRef = {
+  id: string
+  name: string
+  role: string
+}
+
+export type AdminDevice = {
+  node_id: string
+  name: string
+  account_id: string
+  account_handle: string
+  account_auth_kind: string
+  mesh_ip?: string | null
+  os: string
+  arch: string
+  app_version: string
+  online: boolean
+  relay_url?: string | null
+  direct_addrs: string[]
+  endpoint_expires_at?: string | null
+  advertise_exit: boolean
+  advertise_routes: string[]
+  allow_jump_lan: boolean
+  is_relay: boolean
+  relay_scope?: string | null
+  relay_region?: string | null
+  groups: AdminDeviceGroupRef[]
+  revoked_at?: string | null
+  created_at: string
+  last_seen_at: string
+}
+
+export type MeshGroupMember = {
+  node_id: string
+  account_id: string
+  device_name?: string
+  name?: string
+  mesh_ip?: string | null
+  role: string
+  online: boolean
+}
+
+export type MeshGroupInvite = {
+  id: string
+  code?: string | null
+  used_count?: number
+  expires_at?: string | null
+}
+
+export type AdminMeshGroup = {
+  id: string
+  name: string
+  description: string
+  is_account_default: boolean
+  owner_account_id?: string | null
+  members: MeshGroupMember[]
+  active_invite?: MeshGroupInvite | null
+  created_at: string
+}
+
+export type AdminAccount = {
+  id: string
+  handle: string
+  auth_kind: string
+  email?: string | null
+  display_name?: string | null
+  created_at: string
+  disabled_at?: string | null
+  device_count: number
+  online_device_count: number
+  default_group_id?: string | null
+}
+
+export type AdminControlSession = {
+  id: string
+  host_node_id: string
+  host_name: string
+  controller_node_id: string
+  controller_name: string
+  invite_kind: string
+  status: string
+  created_at: string
+  expires_at: string
+}
+
+export type AdminAuditLog = {
+  id: number
+  actor_node_id?: string | null
+  actor_name?: string | null
+  action: string
+  target: string
+  detail_json: string
+  created_at: string
+}
+
+export type AdminDomainRoute = {
+  id: string
+  slug: string
+  fqdn: string
+  node_id: string
+  node_name?: string
+  target_kind: string
+  target_host?: string | null
+  target_port: number
+  enabled: boolean
+  node_online?: boolean
+  created_at: string
+  updated_at: string
+}
+
+export class HubApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+export async function fetchPublicHubInfo(): Promise<PublicHubInfo> {
+  const res = await fetch('/api/v1/hub/info', { cache: 'no-store' })
+  if (!res.ok) throw new HubApiError(res.status, `HTTP ${res.status}`)
+  return (await res.json()) as PublicHubInfo
+}
+
+export async function adminApi<T>(
+  adminKey: string,
+  path: string,
+  opts: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(opts.headers)
+  headers.set('X-Astmora-Hub-Key', adminKey)
+  if (opts.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const res = await fetch(path, { ...opts, headers, cache: 'no-store' })
+  let data: Record<string, unknown> | null = null
+  try {
+    data = (await res.json()) as Record<string, unknown>
+  } catch {
+    data = null
+  }
+  if (!res.ok) {
+    const msg =
+      (data && (String(data.message || '') || String(data.error || ''))) ||
+      `HTTP ${res.status}`
+    throw new HubApiError(res.status, msg)
+  }
+  return data as T
+}
+
+export function shortId(id?: string | null): string {
+  if (!id) return '-'
+  return id.length > 14 ? `${id.slice(0, 10)}…${id.slice(-4)}` : id
+}
+
+export function fmtTime(iso?: string | null): string {
+  if (!iso) return '-'
+  if (iso === 'permanent') return '常驻'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
+export function relTime(iso?: string | null): string {
+  if (!iso) return '-'
+  if (iso === 'permanent') return '常驻'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const diff = Math.round((d.getTime() - Date.now()) / 1000)
+  const abs = Math.abs(diff)
+  let txt: string
+  if (abs < 60) txt = `${abs}s`
+  else if (abs < 3600) txt = `${Math.floor(abs / 60)}m`
+  else if (abs < 86400) txt = `${Math.floor(abs / 3600)}h`
+  else txt = `${Math.floor(abs / 86400)}d`
+  return diff >= 0 ? `${txt} 后到期` : `${txt} 前`
+}

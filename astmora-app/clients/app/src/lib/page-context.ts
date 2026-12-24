@@ -20,6 +20,7 @@ export type PageRouteKind =
   | 'library'
   | 'plugins'
   | 'contacts'
+  | 'triggers'
   | 'credentials'
   | 'settings'
   | 'other'
@@ -161,6 +162,10 @@ export function resolveRoutePageContext(
     if (agent) details['智能体'] = agent
     title = agent ? `通讯录 · ${agent}` : '通讯录'
     subtitle = '智能体团队与成员配置'
+  } else if (path.startsWith('/triggers')) {
+    routeKind = 'triggers'
+    title = '触发器'
+    subtitle = '定时与外部事件统一编排'
   } else if (path.startsWith('/credentials')) {
     routeKind = 'credentials'
     title = '凭证管理'

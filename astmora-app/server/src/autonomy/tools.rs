@@ -15,12 +15,41 @@ use astmora_core::{
 
 use super::{
     companion,
-    evolution,
+    evolution::{self, DirectGeneCommitInput},
     jobs::{EnqueueJobInput, JobFilter, JobLane, JobStatus},
+    proposals::SubmitProposalInput,
     pump::AutonomyKernel,
 };
 
 pub const AUTONOMY_TOOL_PROVIDER_ID: &str = "autonomy_v3";
+pub const AUTONOMY_RUNTIME_HOOK_ID: &str = "autonomy-v3-runtime-hook";
+
+/// Declares zero-tool execution planes for Autonomy background synthesis windows
+/// (`bg-companion-*`, `bg-evolve-*`) without hardcoding session prefixes inside `astmora-core`.
+pub struct AutonomyRuntimeHook;
+
+#[async_trait]
+impl astmora_core::runtime::RuntimeHook for AutonomyRuntimeHook {
+    fn id(&self) -> &str {
+        AUTONOMY_RUNTIME_HOOK_ID
+    }
+
+    fn session_plane_override(
+        &self,
+        agent: &AgentConfig,
+        session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::SessionPlaneOverride> {
+        if !agent.is_hub || session.kind != SessionKind::Background {
+            return None;
+        }
+        let is_zero_tool = matches!(
+            session.capability.as_deref().map(str::trim),
+            Some("companion_compose" | "hub_evolution")
+        ) || session.id.starts_with("bg-companion-")
+            || session.id.starts_with("bg-evolve-");
+        is_zero_tool.then_some(astmora_core::runtime::SessionPlaneOverride::ZeroTools)
+    }
+}
 
 pub struct AutonomyToolProvider {
     kernel: AutonomyKernel,
@@ -60,11 +89,14 @@ impl ToolProvider for AutonomyToolProvider {
 
     fn hub_tool_scope(&self, name: &str) -> Option<HubToolScope> {
         match name {
-            "hub_companion" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_ACTION),
+            "hub_companion" => {
+                Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_ACTION | HubToolScope::OPS_BRAIN)
+            }
             "hub_queue" => {
                 Some(HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER)
             }
             "hub_evolve" | "hub_fitness" => Some(HubToolScope::OPS_BRAIN),
+            "queue_suggest_long_term" => Some(HubToolScope::NONE),
             _ => None,
         }
     }
@@ -73,9 +105,21 @@ impl ToolProvider for AutonomyToolProvider {
         if name == "hub_fitness" {
             return ToolSafetyClass::ReadOnlySpeculative;
         }
+        if name == "hub_evolve" {
+            let act = arguments.get("action").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                act,
+                "harvest_digest" | "scan_opportunities" | "inspect_session" | "list_genes" | "list_runs" | "list_proposals"
+            ) {
+                return ToolSafetyClass::ReadOnlySpeculative;
+            }
+        }
         if name == "hub_companion" {
             let act = arguments.get("action").and_then(Value::as_str).unwrap_or("");
-            if matches!(act, "weather" | "memory_read" | "list_proposals") {
+            if matches!(
+                act,
+                "weather" | "memory_read" | "list_proposals" | "list_evolution_proposals"
+            ) {
                 return ToolSafetyClass::ReadOnlySpeculative;
             }
         }
@@ -316,6 +360,264 @@ impl AutonomyToolProvider {
                 Ok(d) => ok_val(&d),
                 Err(e) => ToolExecutionOutput::err(e),
             },
+            "scan_opportunities" => match evolution::scan_proactive_opportunities(
+                self.kernel.db(),
+                self.kernel.jobs(),
+                self.kernel.fitness(),
+                self.kernel.proposals(),
+            ) {
+                Ok(d) => ok_val(&d),
+                Err(e) => ToolExecutionOutput::err(e),
+            },
+            "inspect_session" => {
+                let agent_id = args
+                    .get("agent_id")
+                    .or_else(|| args.get("target_agent_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let session_id = args
+                    .get("session_id")
+                    .or_else(|| args.get("window_id"))
+                    .and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(24) as usize;
+                match evolution::inspect_session_trace(
+                    self.kernel.db(),
+                    agent_id,
+                    session_id,
+                    limit,
+                ) {
+                    Ok(v) => ToolExecutionOutput::ok_json(v),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "apply_gene" => {
+                let input = DirectGeneCommitInput {
+                    action: args
+                        .get("action_kind")
+                        .or_else(|| args.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    target_scope: args
+                        .get("target_scope")
+                        .and_then(Value::as_str)
+                        .unwrap_or("global")
+                        .to_owned(),
+                    target_agent_id: args
+                        .get("target_agent_id")
+                        .or_else(|| args.get("agent_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    work_dir: args
+                        .get("work_dir")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    title: args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    summary: args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    content_markdown: args
+                        .get("content_markdown")
+                        .or_else(|| args.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    guide_op: args
+                        .get("guide_op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("add")
+                        .to_owned(),
+                    match_pattern: args
+                        .get("match_pattern")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    compact_clauses: args
+                        .get("compact_clauses")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    tags: args
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    reasoning: args
+                        .get("reasoning")
+                        .or_else(|| args.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    source_job_ids: args
+                        .get("source_job_ids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    bypass_cooldown: args
+                        .get("bypass_cooldown")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    trigger_reason: args
+                        .get("trigger_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("backbrain_dynamic_decision")
+                        .to_owned(),
+                };
+                match evolution::commit_direct_gene_from_backbrain(
+                    self.kernel.db(),
+                    self.kernel.jobs(),
+                    self.kernel.fitness(),
+                    self.kernel.runtime(),
+                    self.kernel.experiences(),
+                    input,
+                )
+                .await
+                {
+                    Ok(r) => ok_val(&r),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "submit_proposal" => {
+                let input = SubmitProposalInput {
+                    category: args.get("category").and_then(Value::as_str).map(str::to_owned),
+                    title: args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    summary: args.get("summary").and_then(Value::as_str).map(str::to_owned),
+                    evidence_markdown: args
+                        .get("evidence_markdown")
+                        .or_else(|| args.get("evidence"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    action_plan: args
+                        .get("action_plan")
+                        .or_else(|| args.get("prompt"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    target_agent_id: args
+                        .get("target_agent_id")
+                        .or_else(|| args.get("agent_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    work_dir: args.get("work_dir").and_then(Value::as_str).map(str::to_owned),
+                    expected_benefit: args
+                        .get("expected_benefit")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    risk_level: args
+                        .get("risk_level")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    source_brain: args
+                        .get("source_brain")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    dedup_key: args.get("dedup_key").and_then(Value::as_str).map(str::to_owned),
+                    supersedes_gene_id: args
+                        .get("supersedes_gene_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                match self.kernel.submit_proposal(input) {
+                    Ok((proposal, deduped)) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "deduped": deduped,
+                        "proposal": proposal,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "verify_proposal" => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let verified = args
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let note = args.get("note").and_then(Value::as_str);
+                match self.kernel.proposals().verify(proposal_id, verified, note) {
+                    Ok(p) => ok_val(&p),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "list_proposals" => {
+                let status = args.get("status").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                match self.kernel.proposals().list(status, limit) {
+                    Ok(rows) => ToolExecutionOutput::ok_json(json!({ "proposals": rows })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "dismiss_proposal" => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let defer = args.get("defer").and_then(Value::as_bool).unwrap_or(false);
+                let note = args.get("note").and_then(Value::as_str);
+                match self.kernel.proposals().dismiss(proposal_id, defer, note) {
+                    Ok(p) => ok_val(&p),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "advance_watermarks" => {
+                let max_span = args
+                    .get("max_span_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let max_chat = args
+                    .get("max_chat_seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let golden_ids: Vec<String> = args
+                    .get("golden_job_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match evolution::advance_evolution_watermarks(
+                    self.kernel.db(),
+                    self.kernel.jobs(),
+                    max_span,
+                    max_chat,
+                    &golden_ids,
+                ) {
+                    Ok(()) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "advanced_span_id": max_span,
+                        "advanced_chat_seq": max_chat,
+                        "harvested_golden_count": golden_ids.len(),
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
             "run_cycle" => {
                 let reason = args
                     .get("reason")
@@ -547,6 +849,65 @@ impl AutonomyToolProvider {
                     Err(e) => ToolExecutionOutput::err(e),
                 }
             }
+            "list_evolution_proposals" => {
+                let status = args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .or(Some("pending"));
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(15) as usize;
+                match self.kernel.proposals().list(status, limit) {
+                    Ok(rows) => ToolExecutionOutput::ok_json(json!({
+                        "count": rows.len(),
+                        "proposals": rows,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "approve_evolution_proposal" => {
+                if ctx.session_id != astmora_core::domain::MAIN_SESSION_ID
+                    || ctx.session_kind != SessionKind::Main
+                {
+                    return ToolExecutionOutput::err(
+                        "hub_companion(action=\"approve_evolution_proposal\") is restricted to intelligence-hub main session",
+                    );
+                }
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if proposal_id.is_empty() {
+                    return ToolExecutionOutput::err("proposal_id is required");
+                }
+                let note = args.get("note").and_then(Value::as_str);
+                match self.kernel.approve_proposal(proposal_id, note) {
+                    Ok((proposal, job)) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "proposal": proposal,
+                        "job": job,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
+            "dismiss_evolution_proposal" => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if proposal_id.is_empty() {
+                    return ToolExecutionOutput::err("proposal_id is required");
+                }
+                let defer = args.get("defer").and_then(Value::as_bool).unwrap_or(false);
+                let note = args.get("note").and_then(Value::as_str);
+                match self.kernel.proposals().dismiss(proposal_id, defer, note) {
+                    Ok(proposal) => ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "proposal": proposal,
+                    })),
+                    Err(e) => ToolExecutionOutput::err(e),
+                }
+            }
             other => ToolExecutionOutput::err(format!("unknown hub_companion action: {other}")),
         }
     }
@@ -622,18 +983,32 @@ impl AutonomyToolProvider {
 fn def_hub_companion() -> ToolDefinition {
     ToolDefinition {
         name: "hub_companion".into(),
-        description: "Shaniu (傻妞) companion toolkit for intelligence-hub: fetch real-time live weather (`weather`), read/update warm companion memory (`memory_read`, `memory_update`), save boss-approval proposals (`propose`, `list_proposals`), and immediately dispatch an approved proposal to the specialist queue (`authorize`).".into(),
+        description: "Shaniu (傻妞) companion toolkit for intelligence-hub: fetch real-time live weather (`weather`), read/update warm companion memory (`memory_read`, `memory_update`), save/list/authorize boss-approval job proposals (`propose`, `list_proposals`, `authorize`), and review/approve/dismiss back-brain construction proposals (`list_evolution_proposals`, `approve_evolution_proposal`, `dismiss_evolution_proposal`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["weather", "memory_read", "memory_update", "propose", "list_proposals", "authorize"]
+                    "enum": [
+                        "weather",
+                        "memory_read",
+                        "memory_update",
+                        "propose",
+                        "list_proposals",
+                        "authorize",
+                        "list_evolution_proposals",
+                        "approve_evolution_proposal",
+                        "dismiss_evolution_proposal"
+                    ]
                 },
                 "city": { "type": "string", "description": "City name for weather (defaults to boss's city in COMPANION_MEMORY.md, e.g. 深圳)" },
-                "note": { "type": "string", "description": "Short dated note to append into COMPANION_MEMORY.md" },
+                "note": { "type": "string", "description": "Short dated note to append into COMPANION_MEMORY.md or owner decision note for proposal approval/dismissal" },
                 "content": { "type": "string", "description": "Full updated markdown content for COMPANION_MEMORY.md" },
                 "job_id": { "type": "string", "description": "Proposal job_id to authorize for immediate execution" },
+                "proposal_id": { "type": "string", "description": "Back-brain evolution proposal ID (`prop-...`) to approve or dismiss" },
+                "status": { "type": "string", "description": "Optional status filter for `list_evolution_proposals` (pending|approved|dismissed|deferred|all)" },
+                "defer": { "type": "boolean", "description": "When true on `dismiss_evolution_proposal`, marks status `deferred` instead of `dismissed`" },
+                "limit": { "type": "integer" },
                 "agent_id": { "type": "string", "description": "Target specialist agent_id for `propose`" },
                 "title": { "type": "string" },
                 "prompt": { "type": "string" },
@@ -688,17 +1063,61 @@ fn def_hub_queue() -> ToolDefinition {
 fn def_hub_evolve() -> ToolDefinition {
     ToolDefinition {
         name: "hub_evolve".into(),
-        description: "Operate the Hub-Centric Darwinian Evolution Engine: harvest_digest (0-Token), run_cycle (brain-ops 2-step gene commit), list_genes, list_runs, rollback_gene.".into(),
+        description: "Operate the Back-Brain Dynamic Evolution Engine: scan_opportunities (0-Token multi-dimensional scan), inspect_session (deep trace & chat drilldown), apply_gene (commit guide_clause/memory_rule/sop_card/plugin_evolve/code_job with rollback snapshot & fitness tracking), submit_proposal (file structured construction/improvement suggestion for owner approval, optionally linking supersedes_gene_id to auto-retire a temporary L1 patch once executed), verify_proposal (close post-delivery outcome loop on executed proposals), list_proposals, dismiss_proposal, advance_watermarks, harvest_digest, run_cycle, list_genes, list_runs, rollback_gene.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["harvest_digest", "run_cycle", "list_genes", "list_runs", "rollback_gene"]
+                    "enum": [
+                        "scan_opportunities",
+                        "inspect_session",
+                        "apply_gene",
+                        "submit_proposal",
+                        "verify_proposal",
+                        "list_proposals",
+                        "dismiss_proposal",
+                        "advance_watermarks",
+                        "harvest_digest",
+                        "run_cycle",
+                        "list_genes",
+                        "list_runs",
+                        "rollback_gene"
+                    ]
                 },
+                "action_kind": { "type": "string", "description": "For apply_gene: guide_clause | memory_rule | sop_card | plugin_evolve | code_job" },
+                "target_scope": { "type": "string", "description": "For apply_gene: global | agent:<id> | domain:<slug>" },
+                "target_agent_id": { "type": "string" },
+                "agent_id": { "type": "string" },
+                "session_id": { "type": "string" },
+                "category": { "type": "string", "description": "For submit_proposal: new_plugin | new_skill | code_refactor | workflow_automation | architecture | guide_tuning | experience_cleanup | improvement" },
+                "title": { "type": "string" },
+                "summary": { "type": "string" },
+                "content_markdown": { "type": "string" },
+                "evidence_markdown": { "type": "string" },
+                "action_plan": { "type": "string" },
+                "expected_benefit": { "type": "string" },
+                "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+                "guide_op": { "type": "string", "enum": ["add", "replace", "remove", "compact"] },
+                "match_pattern": { "type": "string" },
+                "compact_clauses": { "type": "array", "items": { "type": "string" } },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "work_dir": { "type": "string" },
+                "dedup_key": { "type": "string" },
+                "supersedes_gene_id": { "type": "string", "description": "Optional temporary L1 gene_id to auto-retire once this root-cause proposal executes successfully" },
+                "proposal_id": { "type": "string" },
+                "verified": { "type": "boolean", "description": "For verify_proposal: true if post-delivery metrics/traces confirmed expected benefit, false otherwise" },
+                "defer": { "type": "boolean" },
+                "note": { "type": "string" },
+                "reasoning": { "type": "string" },
                 "reason": { "type": "string" },
                 "status": { "type": "string" },
                 "gene_id": { "type": "string" },
+                "max_span_id": { "type": "integer" },
+                "max_chat_seq": { "type": "integer" },
+                "golden_job_ids": { "type": "array", "items": { "type": "string" } },
+                "source_job_ids": { "type": "array", "items": { "type": "string" } },
+                "bypass_cooldown": { "type": "boolean" },
                 "limit": { "type": "integer" }
             },
             "required": ["action"]

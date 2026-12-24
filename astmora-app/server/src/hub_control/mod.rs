@@ -19,7 +19,7 @@ pub use gatekeeper::HubControlService;
 pub use router_quota::{
     RouterQuotaSeverity, RouterQuotaSnapshot, RouterQuotaThrottlingDecision,
 };
-pub use sensor::{HubSensorReport, OpenTriadCircuitView};
+pub use sensor::HubSensorReport;
 pub use store::{
     approval_red_line_reason, seed_autonomy_if_unset, seed_balanced_if_unset, HubAutonomyPolicy,
     HubDecisionKind, HubDecisionRecord, HubDecisionStatus, HubDecisionStore, HubGatekeeperPolicy,

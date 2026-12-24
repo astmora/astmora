@@ -19,7 +19,7 @@ pub use model_target::CanonicalModelTarget;
 pub use registry::{
     infer_capability_category, parse_capability_id, parse_skill_file, parse_trained_skill_file,
     CapabilityRegistry, DeclarativeHookSpec, DeclarativeMcpServerSpec, EnvKeyDep, LoadedPlugin,
-    PluginActionSpec, PluginCommandContribution, PluginCompatibility,
+    PluginActionSpec, PluginBrainScope, PluginCommandContribution, PluginCompatibility,
     PluginComposerActionContribution, PluginContributes, PluginDependsOn, PluginEvalConfig,
     PluginManifest, PluginPermissions, PluginRuntimeSpec, PluginSlashCommandContribution,
     PluginStatusBarContribution, PluginSummary, PluginWorkbenchPanelContribution,

@@ -97,7 +97,7 @@ fn is_reusable_fork_sid(sid: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-enum ReuseResolution {
+pub(super) enum ReuseResolution {
     Fresh,
     #[allow(dead_code)]
     WarmReopened {
@@ -569,7 +569,7 @@ impl Runtime {
             .get("worktree")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let default_bg = self.runtime_mode() == crate::runtime::RuntimeMode::ConsumerApp
+        let default_bg = self.runtime_policy().split_front_back_planes
             && parent.kind == SessionKind::Main
             && parent.id == MAIN_SESSION_ID;
         let background = args
@@ -1158,7 +1158,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_fork_session(
+    pub(super) async fn prepare_fork_session(
         &self,
         agent: &AgentConfig,
         parent: &HotSession,
@@ -1394,7 +1394,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_background_fork(
+    pub(super) async fn run_background_fork(
         &self,
         agent: AgentConfig,
         parent_session_id: String,
@@ -1471,12 +1471,15 @@ impl Runtime {
         // Timeout teardown: signal cancellation to the (possibly still-running) fork turn,
         // then force-close any residual ACP child process below even when `keep_open == true`.
 
+        // Snapshot external cancellation BEFORE timeout teardown calls `self.stop(...)`;
+        // otherwise timeout-induced stop flips `fork_cancel_rx` to `true`, misclassifying the
+        // timeout as `Cancelled` and suppressing the parent failure callback.
+        let was_cancelled = !timed_out && *fork_cancel_rx.borrow();
         if timed_out {
             // The dropped future never observed the deadline; ask the engine to stop now.
             self.stop(&agent.id, &sid);
         }
         self.clear_cancel(&agent.id, &sid, fork_turn_id);
-        let was_cancelled = *fork_cancel_rx.borrow();
 
         if keep_open {
             if is_acp && timed_out {
@@ -1495,17 +1498,26 @@ impl Runtime {
         self.cleanup_closed_session_state(&agent.id, &sid);
 
         let _ = self.clear_window_attention(&agent.id, &sid, None);
-        let wt_note = match self.worktrees.finalize_after_fork(&sid) {
-            Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
-                "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
-                wt.id,
-                wt.branch,
-                wt.changed_files.len(),
-                wt.additions,
-                wt.deletions,
-                wt.id
-            )),
-            _ => None,
+        let auto_merge_note = if outcome.is_ok() && !was_cancelled {
+            self.maybe_auto_merge_plan_worktree(&sid, dag_id.as_deref(), dag_node_id.as_deref())
+        } else {
+            None
+        };
+        let wt_note = if auto_merge_note.is_some() {
+            auto_merge_note
+        } else {
+            match self.worktrees.finalize_after_fork(&sid) {
+                Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
+                    "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
+                    wt.id,
+                    wt.branch,
+                    wt.changed_files.len(),
+                    wt.additions,
+                    wt.deletions,
+                    wt.id
+                )),
+                _ => None,
+            }
         };
         let finished_at = Utc::now();
         let (ok, summary_text) = match outcome {
@@ -1514,13 +1526,20 @@ impl Runtime {
                     summary.push_str(&note);
                 }
                 if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
-                    let _ = self.finish_dag_node(
+                    if let Ok(Some(mutation)) = self.finish_dag_node(
                         did,
                         nid,
                         crate::domain::DagNodeStatus::Completed,
                         Some(&super::board_ops::compact_one_line(&summary, 240)),
                         None,
-                    );
+                    ) {
+                        self.schedule_next_wave_after_dag_finish(
+                            agent.clone(),
+                            parent_session_id.clone(),
+                            did,
+                            mutation.dag_auto_archived,
+                        );
+                    }
                 }
                 self.forks.mark_finished(
                     &sid,
@@ -1712,9 +1731,61 @@ impl Runtime {
         parent: &HotSession,
         task_id: Option<&str>,
     ) -> (Option<String>, Vec<SessionEntry>) {
+        // Parent-only operational triggers (scheduled wakes, back-brain digests, background fork
+        // callbacks) belong exclusively to the parent turn. If left dangling at the tail of the
+        // inherited history (because the parent is mid-turn and its tool-call-only stubs were
+        // stripped), the child fork mistakes them for an unanswered user task and re-executes
+        // side effects such as `report_feedback` or `schedule`.
+        fn is_parent_operational_trigger(content: &str) -> bool {
+            let trimmed = content.trim_start();
+            [
+                "[Scheduled ",
+                "[定时任务]",
+                "[事件 ·",
+                "[Background Fork Completed]",
+                "[Delegation Completed]",
+                "[System ",
+                "[系统",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        }
+
+        // Check whether the parent's current in-flight turn (entries after the last non-empty
+        // Assistant reply) has already executed side-effect tools (anything beyond read-only
+        // inspection / fork dispatch). If so, the trailing User turn is already being acted on
+        // by the parent and must NOT be re-exposed as an unanswered prompt to the child fork.
+        let last_asst_reply_idx = parent
+            .entries
+            .iter()
+            .rposition(|e| e.role == MessageRole::Assistant && !e.content.trim().is_empty());
+        let inflight_slice = match last_asst_reply_idx {
+            Some(idx) => &parent.entries[idx + 1..],
+            None => parent.entries.as_slice(),
+        };
+        let inflight_has_side_effect_tools = inflight_slice.iter().any(|e| {
+            e.role == MessageRole::Assistant
+                && e.tool_calls.iter().any(|tc| {
+                    !matches!(
+                        tc.name.as_str(),
+                        "session_open"
+                            | "session_status"
+                            | "read"
+                            | "glob"
+                            | "grep"
+                            | "symbols"
+                            | "memory_recall"
+                            | "memory_deep_recall"
+                            | "hub_briefing"
+                            | "hub_overview"
+                            | "shared_memory"
+                    )
+                })
+        });
+
         // Keep clean conversational turns only: drops raw Tool outputs and tool-call-only
         // Assistant stubs (including parent-only tools or in-flight `session_open`).
-        let conversational: Vec<SessionEntry> = parent
+        let mut conversational: Vec<SessionEntry> = parent
             .entries
             .iter()
             .filter(|e| {
@@ -1730,6 +1801,15 @@ impl Runtime {
                 cloned
             })
             .collect();
+
+        // Strip trailing unanswered User messages when they are parent operational triggers or
+        // when the parent already ran side-effect tools in the in-flight turn.
+        while conversational.last().is_some_and(|e| {
+            e.role == MessageRole::User
+                && (inflight_has_side_effect_tools || is_parent_operational_trigger(&e.content))
+        }) {
+            conversational.pop();
+        }
 
         let tail_offset = conversational.len().saturating_sub(INHERITED_PARENT_MAX_ENTRIES);
         let tail = &conversational[tail_offset..];
@@ -2884,15 +2964,21 @@ impl Runtime {
             flushed_callbacks,
             &pending_entries,
         );
-        // API <-> ACP live parity: hot-sync updated `GUIDE.md`, agent display name, and Hub
-        // constitution (`COMPANION_MEMORY.md` + `VISION_ROADMAP.md` Charter) into already-open
+        // API <-> ACP live parity: hot-sync updated `GUIDE.md`, agent display name, and any
+        // host-supplied constitution (`RuntimeHook::session_constitution`) into already-open
         // ACP sessions once per hash change (zero extra tokens on subsequent unchanged turns).
-        let live_guide_bundle = crate::runtime::guide::build_live_guide_sync_bundle_for_session(
+        let session_constitution = self.extensions.resolve_session_constitution(
             agent,
-            &self.workspace_root,
             &session.id,
             session.kind,
+            &self.workspace_root,
         );
+        let live_guide_bundle =
+            crate::runtime::guide::build_live_guide_sync_bundle_with_constitution(
+                agent,
+                &self.workspace_root,
+                session_constitution.as_ref(),
+            );
         let live_guide_hash = live_guide_bundle.as_ref().map(|(h, _)| h.clone());
         if let Some((ref hash, ref bundle_md)) = live_guide_bundle {
             if existing_session_id.is_some()

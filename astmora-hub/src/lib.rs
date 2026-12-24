@@ -3,10 +3,13 @@
 pub mod admin_http;
 pub mod auth;
 pub mod blob_store;
+pub mod domain_routes_http;
 pub mod events;
 pub mod groups_http;
 pub mod http;
+pub mod mailer;
 pub mod mesh_groups_http;
+pub mod oauth;
 pub mod relay;
 pub mod server;
 pub mod store;

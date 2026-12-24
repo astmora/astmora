@@ -108,7 +108,7 @@ export type WorldTelemetry = {
   onlineDevices: number
   totalDevices: number
   openIssues: number
-  triadPromoted24h: number
+  evolutionCommitted24h: number
   activeRuns: number
   totalModelCalls24h: number
 }
@@ -157,8 +157,6 @@ export type LiveOverviewAgentLike = {
   model?: string
   owned_projects?: string[]
   running?: boolean
-  triad_active?: boolean
-  triad_phase?: string | null
   active_sessions?: Array<{
     id: string
     goal?: string | null
@@ -179,9 +177,9 @@ export type LiveOverviewLike = {
       total_24h?: number
     }>
   }
-  triad?: {
+  evolution?: {
     last_24h?: {
-      promoted?: number
+      committed?: number
     }
   }
   activity_feed?: Array<{
@@ -648,7 +646,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
         skinColor: pickPalette(SKIN_PALETTE, key),
         hairColor: pickPalette(HAIR_PALETTE, oa.id),
         accessory: pickWorkerAccessory(oa.id, oa.category || meta?.category),
-        taskTitle: (sess.goal || (oa.triad_active ? `Triad · ${oa.triad_phase || '演进中'}` : '活跃会话')).trim(),
+        taskTitle: (sess.goal || '活跃会话').trim(),
         liveTool,
         liveToolRisks: liveTool ? classifyCommandRisks(liveTool) : undefined,
         model: oa.model || meta?.model,
@@ -870,7 +868,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
       onlineDevices: racks.filter((r) => r.online).length,
       totalDevices: racks.length,
       openIssues: rooms.reduce((sum, r) => sum + r.openIssues, 0),
-      triadPromoted24h: overview?.triad?.last_24h?.promoted ?? 0,
+      evolutionCommitted24h: overview?.evolution?.last_24h?.committed ?? 0,
       activeRuns: liveRuns.length,
       totalModelCalls24h,
     },
@@ -1277,7 +1275,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       actor: '傻妞 · 决策主脑',
       agentId: 'intelligence-hub',
       sessionId: 'main',
-      text: '已通过上下文分支完成调研并派发 #104 至 Astmora 核心研发，Triad 今日完成 3 项知识晋升。',
+      text: '已通过上下文分支完成调研并派发 #104 至 Astmora 核心研发，中枢自进化今日完成 3 项规则晋升。',
       tone: 'ok',
     },
   ]
@@ -1298,7 +1296,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       onlineDevices: racks.filter((r) => r.online).length,
       totalDevices: racks.length,
       openIssues: 7,
-      triadPromoted24h: 3,
+      evolutionCommitted24h: 3,
       activeRuns: 3,
       totalModelCalls24h: 1284,
     },

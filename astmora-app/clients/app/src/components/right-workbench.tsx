@@ -26,6 +26,7 @@ import {
 } from 'react'
 
 import { AssistantPanel } from '@/components/assistant-panel'
+import { AppErrorBoundary } from '@/components/error-boundary'
 import { fetchPlugins } from '@/components/plugins/api'
 import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
 import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
@@ -99,7 +100,7 @@ const BASE_TAB_ITEMS: Array<{ id: RightWorkbenchTab; label: string }> = [
   { id: 'changes', label: '变更' },
   { id: 'terminal', label: '终端' },
   { id: 'browser', label: '浏览器' },
-  { id: 'screen', label: '虚拟屏' },
+  { id: 'screen', label: '隔离屏' },
   { id: 'files', label: '文件' },
 ]
 
@@ -587,45 +588,51 @@ export function RightWorkbench({
             key={panel.tabId}
             className={isActive ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}
           >
-            {panel.uiModule ? (
-              <PluginNativeModulePane
-                pluginId={panel.pluginId}
-                title={panel.title}
-                version={panel.pluginVersion}
-                uiModule={panel.uiModule}
-                compact
-                hidden={!isActive}
-                workbenchContext={workbenchCtx}
-                onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-                onSendPrompt={onQuickReply}
-              />
-            ) : panel.htmlEntry ? (
-              <PluginHtmlSandboxPane
-                pluginId={panel.pluginId}
-                title={panel.title}
-                version={panel.pluginVersion}
-                htmlEntry={panel.htmlEntry}
-                compact
-                hidden={!isActive}
-                workbenchContext={workbenchCtx}
-                onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-                onSendPrompt={onQuickReply}
-              />
-            ) : panel.url?.startsWith('/api/plugins/') ? (
-              <PluginAppFramePane
-                pluginId={panel.pluginId}
-                title={`${panel.pluginName} · ${panel.title}`}
-                url={panel.url}
-                compact
-                hidden={!isActive}
-              />
-            ) : panel.url ? (
-              <iframe
-                src={panel.url}
-                title={`${panel.pluginName} · ${panel.title}`}
-                className="h-full w-full border-0 bg-background"
-              />
-            ) : null}
+            <AppErrorBoundary
+              scope="panel"
+              label={panel.title}
+              resetKeys={[panel.tabId, panel.uiModule, panel.htmlEntry, panel.url]}
+            >
+              {panel.uiModule ? (
+                <PluginNativeModulePane
+                  pluginId={panel.pluginId}
+                  title={panel.title}
+                  version={panel.pluginVersion}
+                  uiModule={panel.uiModule}
+                  compact
+                  hidden={!isActive}
+                  workbenchContext={workbenchCtx}
+                  onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                  onSendPrompt={onQuickReply}
+                />
+              ) : panel.htmlEntry ? (
+                <PluginHtmlSandboxPane
+                  pluginId={panel.pluginId}
+                  title={panel.title}
+                  version={panel.pluginVersion}
+                  htmlEntry={panel.htmlEntry}
+                  compact
+                  hidden={!isActive}
+                  workbenchContext={workbenchCtx}
+                  onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                  onSendPrompt={onQuickReply}
+                />
+              ) : panel.url?.startsWith('/api/plugins/') ? (
+                <PluginAppFramePane
+                  pluginId={panel.pluginId}
+                  title={`${panel.pluginName} · ${panel.title}`}
+                  url={panel.url}
+                  compact
+                  hidden={!isActive}
+                />
+              ) : panel.url ? (
+                <iframe
+                  src={panel.url}
+                  title={`${panel.pluginName} · ${panel.title}`}
+                  className="h-full w-full border-0 bg-background"
+                />
+              ) : null}
+            </AppErrorBoundary>
           </div>
         )
       })}

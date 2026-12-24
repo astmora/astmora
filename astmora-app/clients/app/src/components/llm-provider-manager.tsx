@@ -6,39 +6,52 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
+  ExternalLink,
   KeyRound,
   Loader2,
+  LogIn,
+  LogOut,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   SquareTerminal,
   Trash2,
+  UserCheck,
   Zap,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { groupModelsByPrefix } from '@/lib/model-groups'
 import { formatProtocolLabel } from '@/lib/runtime-stream'
+import { isTauriDesktop } from '@/server-base'
 
 import {
+  cancelOpenAiOAuth,
+  completeOpenAiOAuth,
   deleteLlmModel,
   deleteLlmProvider,
+  getOpenAiOAuthStatus,
   listLlmModels,
   listLlmProviders,
   loadModelCatalog,
+  logoutProviderOAuth,
   probeAcpAgent,
   probeLlmProvider,
   scanLlmProviders,
+  startOpenAiOAuth,
   testLlmProvider,
   upsertLlmModel,
   upsertLlmProvider,
   type LlmProtocol,
+  type LlmProviderOAuthSummary,
   type LlmProviderScanReport,
   type LlmProviderTestReport,
   type LlmProviderView,
   type ModelCatalog,
+  type StartOpenAiOAuthResult,
 } from '@/api'
 import {
   Dialog,
@@ -152,6 +165,42 @@ function formatContextTokens(tokens: number): string {
   return `${Math.round(tokens / 1000)}k`
 }
 
+function isOpenAiOAuthEligible(
+  id: string,
+  vendor: string,
+  baseUrl: string,
+  oauth?: LlmProviderOAuthSummary | null,
+): boolean {
+  if (oauth?.connected) return true
+  const normId = id.trim().toLowerCase()
+  const normVendor = vendor.trim().toLowerCase()
+  const normBase = baseUrl.trim().toLowerCase()
+  return (
+    normVendor === 'openai' ||
+    normId === 'openai' ||
+    normBase.startsWith('https://api.openai.com')
+  )
+}
+
+function openExternalAuthUrl(url: string) {
+  const target = url.trim()
+  if (!target) return
+  if (isTauriDesktop()) {
+    const win = window as unknown as {
+      __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }
+      __TAURI_INTERNALS__?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+    }
+    const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke
+    if (typeof invoke === 'function') {
+      void invoke('open_external_url', { url: target }).catch(() => {
+        window.open(target, '_blank', 'noopener,noreferrer')
+      })
+      return
+    }
+  }
+  window.open(target, '_blank', 'noopener,noreferrer')
+}
+
 export function LlmProviderManager() {
   const queryClient = useQueryClient()
   const providersQuery = useQuery({
@@ -166,6 +215,7 @@ export function LlmProviderManager() {
     queryKey: ['model-catalog'],
     queryFn: () => loadModelCatalog(),
     staleTime: 15_000,
+    refetchInterval: (query) => (query.state.data?.scanning ? 1500 : false),
   })
 
   const [notice, setNotice] = useState('')
@@ -181,6 +231,12 @@ export function LlmProviderManager() {
   const [provVendor, setProvVendor] = useState('')
   const [provBaseUrl, setProvBaseUrl] = useState('')
   const [provApiKey, setProvApiKey] = useState('')
+  const [provAuthMode, setProvAuthMode] = useState<'api_key' | 'oauth'>('api_key')
+  const [provOAuth, setProvOAuth] = useState<LlmProviderOAuthSummary | null>(null)
+  const [oauthFlow, setOAuthFlow] = useState<StartOpenAiOAuthResult | null>(null)
+  const [oauthManualOpen, setOAuthManualOpen] = useState(false)
+  const [oauthManualUrl, setOAuthManualUrl] = useState('')
+  const [oauthCopied, setOAuthCopied] = useState(false)
   const [provProtocol, setProvProtocol] = useState<LlmProtocol>('openai_responses')
   const [provEnabled, setProvEnabled] = useState(true)
   const [provTestModel, setProvTestModel] = useState('')
@@ -288,12 +344,133 @@ export function LlmProviderManager() {
     onError: (err: Error) => setError(err.message),
   })
 
+  const startOpenAiOAuthMutation = useMutation({
+    mutationFn: startOpenAiOAuth,
+    onSuccess: (flow) => {
+      setDialogError('')
+      setOAuthFlow(flow)
+      setOAuthManualOpen(false)
+      setOAuthManualUrl('')
+      setOAuthCopied(false)
+      openExternalAuthUrl(flow.authorizeUrl)
+    },
+    onError: (err: Error) => {
+      setDialogError(err.message)
+    },
+  })
+
+  const completeOpenAiOAuthMutation = useMutation({
+    mutationFn: ({ flowId, callbackUrl }: { flowId: string; callbackUrl: string }) =>
+      completeOpenAiOAuth(flowId, callbackUrl),
+    onSuccess: async (report) => {
+      await handleOAuthStatusReport(report)
+    },
+    onError: (err: Error) => {
+      setDialogError(err.message)
+    },
+  })
+
+  const logoutOAuthMutation = useMutation({
+    mutationFn: logoutProviderOAuth,
+    onSuccess: async () => {
+      setDialogError('')
+      setProvOAuth(null)
+      setOAuthFlow(null)
+      setProbeReport(null)
+      setTestReport(null)
+      setNotice('已退出 OpenAI 账号登录')
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setDialogError(err.message)
+    },
+  })
+
+  async function handleOAuthStatusReport(report: {
+    status: string
+    error: string
+    oauth?: LlmProviderOAuthSummary
+    provider?: LlmProviderView
+  }) {
+    if (report.status === 'pending') return
+    if (report.status === 'succeeded') {
+      const nextId = report.provider?.id || provId.trim() || 'openai'
+      const nextBaseUrl = report.provider?.baseUrl || provBaseUrl.trim() || 'https://api.openai.com/v1'
+      const nextProtocol = report.provider?.defaultProtocol || 'openai_responses'
+      setOAuthFlow(null)
+      setOAuthManualOpen(false)
+      setOAuthManualUrl('')
+      setDialogError('')
+      setEditingExisting(true)
+      setProvId(nextId)
+      setProvVendor('openai')
+      setProvBaseUrl(nextBaseUrl)
+      setProvProtocol(nextProtocol)
+      setProvApiKey('')
+      setProvAuthMode('oauth')
+      setProvOAuth(report.oauth ?? report.provider?.oauth ?? null)
+      const label =
+        report.oauth?.accountEmail || report.oauth?.accountName || 'OpenAI 账号'
+      setNotice(`已登录 ${label}（ChatGPT 订阅额度），正在扫描可用模型…`)
+      await invalidateAll()
+      probeProviderMutation.mutate({
+        id: nextId,
+        vendor: 'openai',
+        base_url: nextBaseUrl,
+        api_key: '',
+        default_protocol: nextProtocol,
+      })
+      return
+    }
+    setOAuthFlow(null)
+    if (report.status !== 'cancelled') {
+      setDialogError(report.error || 'OpenAI 授权未完成，请重试。')
+    }
+  }
+
+  useEffect(() => {
+    if (!providerDialogOpen || !oauthFlow) return
+    let stopped = false
+    const timer = window.setInterval(() => {
+      void getOpenAiOAuthStatus(oauthFlow.flowId)
+        .then((report) => {
+          if (stopped) return
+          if (report.status !== 'pending') {
+            void handleOAuthStatusReport(report)
+          }
+        })
+        .catch(() => {})
+    }, 1200)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [providerDialogOpen, oauthFlow])
+
+  function handleProviderDialogOpenChange(nextOpen: boolean) {
+    if (!nextOpen && oauthFlow) {
+      void cancelOpenAiOAuth(oauthFlow.flowId)
+      setOAuthFlow(null)
+      setOAuthManualOpen(false)
+      setOAuthManualUrl('')
+    }
+    setProviderDialogOpen(nextOpen)
+  }
+
   function openAddProvider(preset?: ProviderPreset) {
+    if (oauthFlow) {
+      void cancelOpenAiOAuth(oauthFlow.flowId)
+    }
     setEditingExisting(false)
     setProvId(preset?.id ?? '')
     setProvVendor(preset?.vendor ?? '')
     setProvBaseUrl(preset?.baseUrl ?? '')
     setProvApiKey('')
+    setProvAuthMode('api_key')
+    setProvOAuth(null)
+    setOAuthFlow(null)
+    setOAuthManualOpen(false)
+    setOAuthManualUrl('')
     setProvProtocol(preset?.protocol ?? 'openai_responses')
     setProvEnabled(true)
     setProvTestModel('')
@@ -305,11 +482,19 @@ export function LlmProviderManager() {
   }
 
   function openEditProvider(item: LlmProviderView) {
+    if (oauthFlow) {
+      void cancelOpenAiOAuth(oauthFlow.flowId)
+    }
     setEditingExisting(true)
     setProvId(item.id)
     setProvVendor(item.vendor)
     setProvBaseUrl(item.baseUrl)
     setProvApiKey('')
+    setProvAuthMode(item.authMode === 'oauth' || item.oauth?.connected ? 'oauth' : 'api_key')
+    setProvOAuth(item.oauth ?? null)
+    setOAuthFlow(null)
+    setOAuthManualOpen(false)
+    setOAuthManualUrl('')
     setProvProtocol(item.defaultProtocol)
     setProvEnabled(item.enabled)
     setProvTestModel('')
@@ -325,7 +510,7 @@ export function LlmProviderManager() {
       id: provId.trim(),
       vendor: provVendor.trim(),
       base_url: provBaseUrl.trim(),
-      api_key: provApiKey.trim(),
+      api_key: provAuthMode === 'oauth' ? '' : provApiKey.trim(),
       default_protocol: provProtocol,
     }
   }
@@ -370,6 +555,7 @@ export function LlmProviderManager() {
   const savedRoutes = modelsQuery.data?.models ?? []
   const savedRouteIds = new Set(savedRoutes.map((m) => m.id))
   const catalogApiModels = catalogQuery.data?.apiModels ?? []
+  const catalogScanning = catalogQuery.data?.scanning === true
   const acpAgents = catalogQuery.data?.acpAgents ?? []
   const availableAcp = acpAgents.filter((a) => a.available)
 
@@ -392,9 +578,15 @@ export function LlmProviderManager() {
             <RefreshCw
               size={12}
               strokeWidth={1.6}
-              className={scanMutation.isPending ? 'animate-spin' : ''}
+              className={scanMutation.isPending || catalogScanning ? 'animate-spin' : ''}
             />
-            <span>{scanMutation.isPending ? '扫描中…' : '扫描模型'}</span>
+            <span>
+              {scanMutation.isPending
+                ? '扫描中…'
+                : catalogScanning
+                  ? '后台扫描中…'
+                  : '扫描模型'}
+            </span>
           </button>
           <button
             type="button"
@@ -483,14 +675,32 @@ export function LlmProviderManager() {
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                           {formatProtocolLabel(item.defaultProtocol) || 'Chat'}
                         </span>
-                        {item.hasApiKey && (
+                        {item.oauth?.connected ? (
+                          <span
+                            title={
+                              item.oauth.accountEmail
+                                ? `已登录 ChatGPT 账号：${item.oauth.accountEmail}`
+                                : '已登录 OpenAI / ChatGPT 账号'
+                            }
+                            className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] ${
+                              item.oauth.needsReauth
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                : 'bg-status-online/12 text-status-online'
+                            }`}
+                          >
+                            <UserCheck size={10} />
+                            <span>
+                              {item.oauth.needsReauth ? '需重新登录' : 'ChatGPT 账号'}
+                            </span>
+                          </span>
+                        ) : item.hasApiKey ? (
                           <span
                             title="已配置 API Key"
                             className="inline-flex items-center gap-0.5 text-[10px] text-status-online"
                           >
                             <KeyRound size={10} />
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
                         {item.baseUrl}
@@ -715,7 +925,7 @@ export function LlmProviderManager() {
       </div>
 
       {/* Add / Edit Provider Dialog */}
-      <Dialog open={providerDialogOpen} onOpenChange={setProviderDialogOpen}>
+      <Dialog open={providerDialogOpen} onOpenChange={handleProviderDialogOpenChange}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
           <form
             className="space-y-3.5"
@@ -726,7 +936,7 @@ export function LlmProviderManager() {
                 id: provId.trim(),
                 vendor: provVendor.trim(),
                 base_url: provBaseUrl.trim(),
-                api_key: provApiKey.trim(),
+                api_key: provAuthMode === 'oauth' ? '' : provApiKey.trim(),
                 default_protocol: provProtocol,
                 enabled: provEnabled,
               })
@@ -750,6 +960,10 @@ export function LlmProviderManager() {
                       setProvVendor(preset.vendor)
                       setProvBaseUrl(preset.baseUrl)
                       setProvProtocol(preset.protocol)
+                      if (preset.id !== 'openai') {
+                        setProvAuthMode('api_key')
+                        setProvOAuth(null)
+                      }
                       setProbeReport(null)
                       setTestReport(null)
                       setDialogError('')
@@ -796,16 +1010,224 @@ export function LlmProviderManager() {
               />
             </label>
 
-            <label className="block space-y-1 text-xs">
-              <span className="text-muted-foreground">API Key</span>
-              <Input
-                type="password"
-                value={provApiKey}
-                onChange={(e) => setProvApiKey(e.target.value)}
-                placeholder={editingExisting ? '留空则保留当前已保存的 Key' : 'sk-...'}
-                className="h-8 font-mono text-xs"
-              />
-            </label>
+            {isOpenAiOAuthEligible(provId, provVendor, provBaseUrl, provOAuth) && (
+              <div className="space-y-1 text-xs">
+                <span className="block text-muted-foreground">认证方式</span>
+                <div className="inline-flex rounded-md border border-border-accent p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProvAuthMode('api_key')
+                      setDialogError('')
+                    }}
+                    className={`rounded px-2.5 py-1 text-[11px] transition-colors ${
+                      provAuthMode === 'api_key'
+                        ? 'bg-muted font-medium text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    API Key
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProvAuthMode('oauth')
+                      if (!provId.trim()) setProvId('openai')
+                      if (!provVendor.trim()) setProvVendor('openai')
+                      if (!provBaseUrl.trim()) setProvBaseUrl('https://api.openai.com/v1')
+                      setProvProtocol('openai_responses')
+                      setDialogError('')
+                    }}
+                    className={`rounded px-2.5 py-1 text-[11px] transition-colors ${
+                      provAuthMode === 'oauth'
+                        ? 'bg-muted font-medium text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    OpenAI / ChatGPT 账号登录
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {provAuthMode === 'oauth' &&
+            isOpenAiOAuthEligible(provId, provVendor, provBaseUrl, provOAuth) ? (
+              <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3">
+                {provOAuth?.connected && !oauthFlow ? (
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                          <UserCheck size={13} className="shrink-0 text-status-online" />
+                          <span className="truncate">
+                            {provOAuth.accountEmail || provOAuth.accountName || '已登录 OpenAI 账号'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          {provOAuth.needsReauth
+                            ? '登录凭证已过期，请点击重新授权。'
+                            : '已授权使用 ChatGPT 订阅额度（Responses 协议，Token 自动续期）。'}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={startOpenAiOAuthMutation.isPending}
+                          onClick={() => {
+                            setDialogError('')
+                            startOpenAiOAuthMutation.mutate({
+                              provider_id: provId.trim() || 'openai',
+                              base_url: provBaseUrl.trim() || 'https://api.openai.com/v1',
+                              default_protocol: 'openai_responses',
+                              enabled: provEnabled,
+                            })
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                        >
+                          <RefreshCw size={11} />
+                          <span>重新授权</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={logoutOAuthMutation.isPending}
+                          onClick={() => logoutOAuthMutation.mutate(provId.trim() || 'openai')}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-40"
+                        >
+                          <LogOut size={11} />
+                          <span>退出登录</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : oauthFlow ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                        <Loader2 size={13} className="animate-spin text-brand" />
+                        <span>等待浏览器完成 OpenAI 授权…</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void cancelOpenAiOAuth(oauthFlow.flowId)
+                          setOAuthFlow(null)
+                          setOAuthManualOpen(false)
+                          setOAuthManualUrl('')
+                        }}
+                        className="text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      请在刚打开的浏览器页面登录 ChatGPT 并勾选允许使用订阅额度；完成后将自动回传至 Astmora。
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openExternalAuthUrl(oauthFlow.authorizeUrl)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-muted"
+                      >
+                        <ExternalLink size={11} />
+                        <span>重新打开授权页</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(oauthFlow.authorizeUrl)
+                          setOAuthCopied(true)
+                          window.setTimeout(() => setOAuthCopied(false), 1800)
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-muted"
+                      >
+                        {oauthCopied ? <Check size={11} className="text-status-online" /> : <Copy size={11} />}
+                        <span>{oauthCopied ? '已复制链接' : '复制授权链接'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOAuthManualOpen((prev) => !prev)}
+                        className="ml-auto text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      >
+                        {oauthManualOpen ? '收起手动回调' : '远程/未自动回跳？手动粘贴回调链接'}
+                      </button>
+                    </div>
+                    {oauthManualOpen && (
+                      <div className="space-y-1.5 rounded-md border border-border bg-background/60 p-2.5">
+                        <p className="text-[10.5px] text-muted-foreground">
+                          若浏览器跳转到 <span className="font-mono">127.0.0.1</span> 提示无法访问（如连接远程主机），请复制地址栏中的完整 URL 粘贴到下方：
+                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            value={oauthManualUrl}
+                            onChange={(e) => setOAuthManualUrl(e.target.value)}
+                            placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=..."
+                            className="h-7.5 flex-1 font-mono text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              completeOpenAiOAuthMutation.isPending || !oauthManualUrl.trim()
+                            }
+                            onClick={() => {
+                              setDialogError('')
+                              completeOpenAiOAuthMutation.mutate({
+                                flowId: oauthFlow.flowId,
+                                callbackUrl: oauthManualUrl.trim(),
+                              })
+                            }}
+                            className="inline-flex h-7.5 shrink-0 items-center rounded-md bg-brand px-2.5 text-[11px] font-medium text-on-brand hover:bg-brand/90 disabled:opacity-40"
+                          >
+                            {completeOpenAiOAuthMutation.isPending ? '验证中…' : '完成登录'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      通过 OpenAI 官方 Sign in with ChatGPT 登录，直接使用你的 ChatGPT Plus / Pro / Team / Enterprise 订阅额度调用模型，无需 API Key，也无需安装 Codex CLI。
+                    </p>
+                    <button
+                      type="button"
+                      disabled={startOpenAiOAuthMutation.isPending}
+                      onClick={() => {
+                        setDialogError('')
+                        startOpenAiOAuthMutation.mutate({
+                          provider_id: provId.trim() || 'openai',
+                          base_url: provBaseUrl.trim() || 'https://api.openai.com/v1',
+                          default_protocol: 'openai_responses',
+                          enabled: provEnabled,
+                        })
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-40"
+                    >
+                      {startOpenAiOAuthMutation.isPending ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <LogIn size={13} />
+                      )}
+                      <span>
+                        {startOpenAiOAuthMutation.isPending
+                          ? '正在准备授权页…'
+                          : '使用 OpenAI / ChatGPT 账号登录'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <label className="block space-y-1 text-xs">
+                <span className="text-muted-foreground">API Key</span>
+                <Input
+                  type="password"
+                  value={provApiKey}
+                  onChange={(e) => setProvApiKey(e.target.value)}
+                  placeholder={editingExisting ? '留空则保留当前已保存的 Key' : 'sk-...'}
+                  className="h-8 font-mono text-xs"
+                />
+              </label>
+            )}
 
             <div className="flex items-center justify-between gap-3">
               <div className="space-y-1 text-xs">
@@ -1022,7 +1444,7 @@ export function LlmProviderManager() {
             <DialogFooter className="gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setProviderDialogOpen(false)}
+                onClick={() => handleProviderDialogOpenChange(false)}
                 className="inline-flex h-8 items-center rounded-lg border border-border-accent px-3 text-xs text-foreground hover:bg-muted"
               >
                 取消

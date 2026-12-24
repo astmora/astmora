@@ -1,14 +1,20 @@
 package ai.astmora.control;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.SparseArray;
@@ -23,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
@@ -65,6 +72,30 @@ public final class ControlAccessibilityEngine {
         JSONObject invoke(JSONObject req);
     }
 
+    private static final long MIN_A11Y_SCREENSHOT_INTERVAL_MS = 1050L;
+    private static final long MAX_A11Y_CACHE_AGE_MS = 15_000L;
+    private static final Object SCREENSHOT_LOCK = new Object();
+    private static long lastScreenshotCallElapsedMs = 0L;
+    private static long cachedScreenshotElapsedMs = 0L;
+    private static int cachedScreenshotDisplayId = Display.DEFAULT_DISPLAY;
+    private static Bitmap cachedScreenshotBitmap = null;
+
+    public static final class ScreenshotOutcome {
+        public final Bitmap bitmap;
+        public final boolean fromCache;
+        public final int errorCode;
+        public final String errorReason;
+        public final long retryAfterMs;
+
+        ScreenshotOutcome(Bitmap bitmap, boolean fromCache, int errorCode, String errorReason, long retryAfterMs) {
+            this.bitmap = bitmap;
+            this.fromCache = fromCache;
+            this.errorCode = errorCode;
+            this.errorReason = errorReason;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
     private static volatile Host host;
     private static final Object AGENT_UI_LOCK = new Object();
     private static int snapshotSeq = 0;
@@ -91,6 +122,17 @@ public final class ControlAccessibilityEngine {
         if (host == h) {
             host = null;
             invalidateCachedSnapshot(-1);
+            clearScreenshotCache();
+        }
+    }
+
+    public static void clearScreenshotCache() {
+        synchronized (SCREENSHOT_LOCK) {
+            if (cachedScreenshotBitmap != null && !cachedScreenshotBitmap.isRecycled()) {
+                cachedScreenshotBitmap.recycle();
+            }
+            cachedScreenshotBitmap = null;
+            cachedScreenshotElapsedMs = 0L;
         }
     }
 
@@ -117,16 +159,104 @@ public final class ControlAccessibilityEngine {
     }
 
     public static Bitmap takeScreenshotBitmapSync(int displayId, long timeoutMs) {
+        ScreenshotOutcome outcome = takeScreenshotDetailedSync(displayId, timeoutMs, false);
+        return outcome != null ? outcome.bitmap : null;
+    }
+
+    public static ScreenshotOutcome takeScreenshotDetailedSync(
+            int displayId, long timeoutMs, boolean allowCached) {
         Host h = host;
         AccessibilityService svc = h == null ? null : h.getService();
-        if (svc == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        if (svc == null) {
+            return new ScreenshotOutcome(
+                    null, false, -1, "accessibility_disabled: 请在手机无障碍设置中启用 Astmora 辅助服务", 0L);
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return new ScreenshotOutcome(
+                    null, false, -2, "android_sdk_too_old: 无障碍截屏需要 Android 11 及以上系统", 0L);
+        }
+        final int targetDisplay = displayId >= 0 ? displayId : Display.DEFAULT_DISPLAY;
+        final long effectiveTimeoutMs = Math.max(500L, timeoutMs);
+
+        synchronized (SCREENSHOT_LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            long sinceLast = lastScreenshotCallElapsedMs > 0L ? (now - lastScreenshotCallElapsedMs) : Long.MAX_VALUE;
+            if (sinceLast < MIN_A11Y_SCREENSHOT_INTERVAL_MS) {
+                long remaining = MIN_A11Y_SCREENSHOT_INTERVAL_MS - sinceLast;
+                if (allowCached) {
+                    Bitmap cachedCopy = copyCachedScreenshotLocked(targetDisplay, now);
+                    if (cachedCopy != null) {
+                        return new ScreenshotOutcome(cachedCopy, true, 0, "", remaining);
+                    }
+                }
+                if (remaining > 0L && remaining <= Math.min(1200L, effectiveTimeoutMs)) {
+                    try {
+                        Thread.sleep(remaining);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        Bitmap cachedCopy = copyCachedScreenshotLocked(targetDisplay, SystemClock.elapsedRealtime());
+                        if (cachedCopy != null) {
+                            return new ScreenshotOutcome(cachedCopy, true, 0, "", remaining);
+                        }
+                        return new ScreenshotOutcome(
+                                null, false, -3, "screen_capture_interrupted: 截屏等待被中断", remaining);
+                    }
+                }
+            }
+
+            ScreenshotOutcome first = invokeAccessibilityTakeScreenshotLocked(svc, targetDisplay, effectiveTimeoutMs);
+            if (first.bitmap != null) {
+                return first;
+            }
+            if (first.errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                Bitmap cachedCopy = copyCachedScreenshotLocked(targetDisplay, SystemClock.elapsedRealtime());
+                if (cachedCopy != null) {
+                    return new ScreenshotOutcome(cachedCopy, true, 0, "", MIN_A11Y_SCREENSHOT_INTERVAL_MS);
+                }
+                if (!allowCached && effectiveTimeoutMs >= 1400L) {
+                    try {
+                        Thread.sleep(MIN_A11Y_SCREENSHOT_INTERVAL_MS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return first;
+                    }
+                    ScreenshotOutcome retry = invokeAccessibilityTakeScreenshotLocked(
+                            svc, targetDisplay, effectiveTimeoutMs);
+                    if (retry.bitmap != null) {
+                        return retry;
+                    }
+                    return retry;
+                }
+            }
+            return first;
+        }
+    }
+
+    private static Bitmap copyCachedScreenshotLocked(int displayId, long nowElapsedMs) {
+        if (cachedScreenshotBitmap == null
+                || cachedScreenshotBitmap.isRecycled()
+                || cachedScreenshotDisplayId != displayId) {
             return null;
         }
+        if (cachedScreenshotElapsedMs <= 0L || (nowElapsedMs - cachedScreenshotElapsedMs) > MAX_A11Y_CACHE_AGE_MS) {
+            return null;
+        }
+        try {
+            return cachedScreenshotBitmap.copy(Bitmap.Config.ARGB_8888, false);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static ScreenshotOutcome invokeAccessibilityTakeScreenshotLocked(
+            AccessibilityService svc, int targetDisplay, long timeoutMs) {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<Bitmap> holder = new AtomicReference<>(null);
+        AtomicInteger errHolder = new AtomicInteger(0);
+        lastScreenshotCallElapsedMs = SystemClock.elapsedRealtime();
         try {
             svc.takeScreenshot(
-                    displayId >= 0 ? displayId : Display.DEFAULT_DISPLAY,
+                    targetDisplay,
                     svc.getMainExecutor(),
                     new AccessibilityService.TakeScreenshotCallback() {
                         @Override
@@ -136,8 +266,11 @@ public final class ControlAccessibilityEngine {
                                 if (hw != null) {
                                     holder.set(hw.copy(Bitmap.Config.ARGB_8888, false));
                                     hw.recycle();
+                                } else {
+                                    errHolder.set(-4);
                                 }
                             } catch (Throwable ignored) {
+                                errHolder.set(-4);
                             } finally {
                                 latch.countDown();
                             }
@@ -145,13 +278,72 @@ public final class ControlAccessibilityEngine {
 
                         @Override
                         public void onFailure(int errorCode) {
+                            errHolder.set(errorCode);
                             latch.countDown();
                         }
                     });
-            latch.await(Math.max(500L, timeoutMs), TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {
+            boolean done = latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            lastScreenshotCallElapsedMs = SystemClock.elapsedRealtime();
+            if (!done) {
+                return new ScreenshotOutcome(
+                        null, false, -3, "screen_capture_timeout: 无障碍截屏超时", 0L);
+            }
+        } catch (Throwable t) {
+            lastScreenshotCallElapsedMs = SystemClock.elapsedRealtime();
+            return new ScreenshotOutcome(
+                    null,
+                    false,
+                    -4,
+                    "screen_capture_exception: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()),
+                    0L);
         }
-        return holder.get();
+
+        Bitmap fresh = holder.get();
+        if (fresh != null) {
+            if (targetDisplay == Display.DEFAULT_DISPLAY) {
+                try {
+                    Bitmap cacheCopy = fresh.copy(Bitmap.Config.ARGB_8888, false);
+                    if (cacheCopy != null) {
+                        if (cachedScreenshotBitmap != null && !cachedScreenshotBitmap.isRecycled()) {
+                            cachedScreenshotBitmap.recycle();
+                        }
+                        cachedScreenshotBitmap = cacheCopy;
+                        cachedScreenshotDisplayId = targetDisplay;
+                        cachedScreenshotElapsedMs = SystemClock.elapsedRealtime();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return new ScreenshotOutcome(fresh, false, 0, "", 0L);
+        }
+        int errCode = errHolder.get();
+        return new ScreenshotOutcome(
+                null,
+                false,
+                errCode,
+                describeScreenshotFailure(errCode, targetDisplay),
+                errCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+                        ? MIN_A11Y_SCREENSHOT_INTERVAL_MS
+                        : 0L);
+    }
+
+    private static String describeScreenshotFailure(int errorCode, int displayId) {
+        switch (errorCode) {
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT:
+                return "screen_capture_rate_limited: 系统限制无障碍截屏频率（1帧/秒）";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS:
+                return "accessibility_no_screenshot_permission: 无障碍服务未授予截屏权限";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY:
+                return "screen_capture_invalid_display: 目标屏幕 displayId=" + displayId + " 不可用";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW:
+                return "screen_capture_invalid_window: 当前窗口不可截取";
+            case 6: // AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW (API 34+)
+                return "screen_capture_secure: 当前页面受系统隐私保护（FLAG_SECURE），无障碍无法截屏";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR:
+                return "screen_capture_internal_error: 系统截屏失败（可能处于锁屏或息屏状态）";
+            default:
+                return "screen_capture_failed: 无法截取 displayId=" + displayId + " 画面 (code=" + errorCode + ")";
+        }
     }
 
     public static JSONObject snapshotDisplaySync(int displayId, int limit) throws Exception {
@@ -284,6 +476,11 @@ public final class ControlAccessibilityEngine {
         // 全局系统按键 / 导航键
         if (isGlobalOrKeyOp(op)) {
             AgentGestureOverlay.showKey(svc, displayId, "AI 按键：" + op);
+            if ("home".equals(op)
+                    && displayId == Display.DEFAULT_DISPLAY
+                    && ai.astmora.workbench.launcher.AstmoraLauncherController.launchHomeIfPreferred(svc)) {
+                return finishActionAndObserve(svc, displayId, op, target, beforeSig, "astmora_home_launcher");
+            }
             if (shellPrivileged && shellInvoker != null) {
                 JSONObject shellArgs = new JSONObject();
                 shellArgs.put("operation", op);
@@ -563,7 +760,7 @@ public final class ControlAccessibilityEngine {
             String method) throws Exception {
         String effect = "settled";
         AccessibilityNodeInfo afterRoot = null;
-        final long[] pollDelaysMs = { 50L, 70L, 90L, 110L };
+        final long[] pollDelaysMs = { 40L, 55L, 70L, 85L };
         for (int poll = 0; poll < pollDelaysMs.length; poll++) {
             try {
                 Thread.sleep(pollDelaysMs[poll]);
@@ -878,9 +1075,368 @@ public final class ControlAccessibilityEngine {
         return false;
     }
 
+    /**
+     * 人类远控低延迟直通无障碍手势/按键/文本输入（无 AI 气泡、无 320ms 树观察等待、无 AI 敏感页拦截）。
+     */
+    private static final RealtimeTouchTracker REALTIME_TOUCH = new RealtimeTouchTracker();
+
+    /**
+     * Real-time continuous touch injection over AccessibilityService (`StrokeDescription.continueStroke`,
+     * Android 8+ / API 26+). Unlike buffered `touch_up`-only swipe synthesis, this chains live
+     * 16ms `willContinue = true` stroke segments as mouse moves arrive so dragging & scrolling on
+     * non-Root phones track the cursor smoothly in real time with natural inertial fling on release.
+     */
+    private static final class RealtimeTouchTracker {
+        private static final long INITIAL_HOLD_MS = 12L;
+        private static final long MIN_MOVE_SEG_MS = 10L;
+        private static final long MAX_MOVE_SEG_MS = 22L;
+        private static final long IDLE_HOLD_MS = 20L;
+        private static final long FINAL_TAP_UP_MS = 8L;
+        private static final long FINAL_DRAG_UP_MS = 12L;
+        private static final long MAX_SESSION_MS = 10_000L;
+
+        private final Object lock = new Object();
+        private HandlerThread callbackThread;
+        private Handler callbackHandler;
+        private boolean active = false;
+        private boolean dispatching = false;
+        private boolean pendingUp = false;
+        private long sessionStartMs = 0L;
+        private long lastStepAtMs = 0L;
+        private int strokeX = 0;
+        private int strokeY = 0;
+        private int latestX = 0;
+        private int latestY = 0;
+        private int upX = 0;
+        private int upY = 0;
+        private GestureDescription.StrokeDescription currentStroke = null;
+        private int sessionSeq = 0;
+
+        private Handler ensureHandlerLocked() {
+            if (callbackHandler == null) {
+                callbackThread = new HandlerThread("astmora-a11y-touch", Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                callbackThread.start();
+                callbackHandler = new Handler(callbackThread.getLooper());
+            }
+            return callbackHandler;
+        }
+
+        boolean handle(AccessibilityService svc, String op, int x, int y) {
+            if (svc == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                return false;
+            }
+            synchronized (lock) {
+                if ("touch_down".equals(op) || "down".equals(op)) {
+                    if (x < 0 || y < 0) return true;
+                    sessionSeq++;
+                    int mySeq = sessionSeq;
+                    active = true;
+                    pendingUp = false;
+                    dispatching = true;
+                    sessionStartMs = SystemClock.uptimeMillis();
+                    lastStepAtMs = sessionStartMs;
+                    strokeX = x;
+                    strokeY = y;
+                    latestX = x;
+                    latestY = y;
+                    upX = x;
+                    upY = y;
+                    Path p = new Path();
+                    p.moveTo(x, y);
+                    GestureDescription.StrokeDescription stroke =
+                            new GestureDescription.StrokeDescription(p, 0L, INITIAL_HOLD_MS, true);
+                    currentStroke = stroke;
+                    dispatchLocked(svc, stroke, mySeq, true);
+                    return true;
+                }
+                if ("touch_move".equals(op) || "move".equals(op)) {
+                    if (active && x >= 0 && y >= 0) {
+                        latestX = x;
+                        latestY = y;
+                    }
+                    return true;
+                }
+                if ("touch_up".equals(op) || "up".equals(op)) {
+                    if (!active) {
+                        if (x >= 0 && y >= 0) {
+                            Path p = new Path();
+                            p.moveTo(x, y);
+                            GestureDescription.StrokeDescription tap =
+                                    new GestureDescription.StrokeDescription(p, 0L, 20L, false);
+                            svc.dispatchGesture(
+                                    new GestureDescription.Builder().addStroke(tap).build(),
+                                    null,
+                                    ensureHandlerLocked());
+                        }
+                        return true;
+                    }
+                    upX = x >= 0 ? x : latestX;
+                    upY = y >= 0 ? y : latestY;
+                    latestX = upX;
+                    latestY = upY;
+                    pendingUp = true;
+                    if (!dispatching) {
+                        stepLocked(svc, sessionSeq);
+                    }
+                    return true;
+                }
+                if ("touch_cancel".equals(op) || "cancel".equals(op)) {
+                    if (active) {
+                        upX = latestX;
+                        upY = latestY;
+                        pendingUp = true;
+                        if (!dispatching) {
+                            stepLocked(svc, sessionSeq);
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        void cancelIfActive() {
+            Host h = host;
+            AccessibilityService svc = h == null ? null : h.getService();
+            synchronized (lock) {
+                if (!active) return;
+                pendingUp = true;
+                upX = latestX;
+                upY = latestY;
+                if (svc != null && !dispatching) {
+                    stepLocked(svc, sessionSeq);
+                } else if (svc == null) {
+                    resetLocked();
+                }
+            }
+        }
+
+        private void stepLocked(AccessibilityService svc, int seq) {
+            if (seq != sessionSeq || !active || currentStroke == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                if (seq == sessionSeq) resetLocked();
+                return;
+            }
+            long nowMs = SystemClock.uptimeMillis();
+            boolean timedOut = (nowMs - sessionStartMs) >= MAX_SESSION_MS;
+            boolean finish = pendingUp || timedOut;
+            int targetX = finish ? upX : latestX;
+            int targetY = finish ? upY : latestY;
+            boolean moved = (targetX != strokeX || targetY != strokeY);
+            Path p = new Path();
+            p.moveTo(strokeX, strokeY);
+            if (moved) {
+                p.lineTo(targetX, targetY);
+            }
+            long dt = Math.max(1L, nowMs - lastStepAtMs);
+            lastStepAtMs = nowMs;
+            long moveSegMs = Math.max(MIN_MOVE_SEG_MS, Math.min(MAX_MOVE_SEG_MS, dt));
+            long durMs = finish
+                    ? (moved ? FINAL_DRAG_UP_MS : FINAL_TAP_UP_MS)
+                    : (moved ? moveSegMs : IDLE_HOLD_MS);
+            GestureDescription.StrokeDescription next;
+            try {
+                next = currentStroke.continueStroke(p, 0L, durMs, !finish);
+            } catch (Throwable ignored) {
+                resetLocked();
+                return;
+            }
+            strokeX = targetX;
+            strokeY = targetY;
+            currentStroke = next;
+            dispatching = true;
+            dispatchLocked(svc, next, seq, !finish);
+        }
+
+        private void dispatchLocked(
+                AccessibilityService svc,
+                GestureDescription.StrokeDescription stroke,
+                int seq,
+                boolean willContinue) {
+            GestureDescription gd = new GestureDescription.Builder().addStroke(stroke).build();
+            boolean accepted = false;
+            try {
+                accepted = svc.dispatchGesture(
+                        gd,
+                        new AccessibilityService.GestureResultCallback() {
+                            @Override
+                            public void onCompleted(GestureDescription gestureDescription) {
+                                synchronized (lock) {
+                                    if (seq != sessionSeq) return;
+                                    dispatching = false;
+                                    if (!willContinue) {
+                                        resetLocked();
+                                    } else {
+                                        stepLocked(svc, seq);
+                                    }
+                                }
+                            }
+
+                            @Override
+                            public void onCancelled(GestureDescription gestureDescription) {
+                                synchronized (lock) {
+                                    if (seq != sessionSeq) return;
+                                    resetLocked();
+                                }
+                            }
+                        },
+                        ensureHandlerLocked());
+            } catch (Throwable ignored) {
+            }
+            if (!accepted) {
+                resetLocked();
+            }
+        }
+
+        private void resetLocked() {
+            active = false;
+            dispatching = false;
+            pendingUp = false;
+            currentStroke = null;
+        }
+    }
+
+    public static boolean dispatchRealtimeTouch(String op, int x, int y) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+        Host h = host;
+        AccessibilityService svc = h == null ? null : h.getService();
+        if (svc == null) return false;
+        return REALTIME_TOUCH.handle(svc, op, x, y);
+    }
+
+    public static void cancelRealtimeTouch() {
+        REALTIME_TOUCH.cancelIfActive();
+    }
+
+    public static JSONObject performDirectHumanInputSync(JSONObject args) throws Exception {
+        Host h = host;
+        AccessibilityService svc = h == null ? null : h.getService();
+        if (h == null || svc == null) {
+            return agentErr("accessibility_disabled: 请在手机无障碍设置中启用 Astmora 辅助服务");
+        }
+        if (args == null) {
+            return agentErr("ui_action_invalid");
+        }
+        String opRaw = args.optString("operation", args.optString("action", "")).trim();
+        if (opRaw.isEmpty()) {
+            return agentErr("ui_action_invalid: 缺少 operation");
+        }
+        String op = opRaw.toLowerCase(Locale.ROOT);
+        if ("key".equals(op)) {
+            String keyName = args.optString("key", "").trim().toLowerCase(Locale.ROOT);
+            if (keyName.isEmpty()) {
+                return agentErr("ui_action_invalid: 缺少按键名 key");
+            }
+            op = keyName;
+        }
+        int displayId = Math.max(
+                Display.DEFAULT_DISPLAY,
+                args.optInt("displayId", args.optInt("display_id", Display.DEFAULT_DISPLAY)));
+
+        if (isGlobalOrKeyOp(op) || "backspace".equals(op) || "del".equals(op) || "mute".equals(op)) {
+            boolean ok = performAccessibilityGlobalKey(svc, op);
+            if (!ok) {
+                return agentErr("ui_action_failed: 无障碍无法执行按键 " + op);
+            }
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("operation", op);
+            out.put("method", "accessibility_direct_key");
+            return out;
+        }
+
+        if (("tap".equals(op) || "click".equals(op) || "long_press".equals(op) || "longtap".equals(op))
+                && args.has("x") && args.has("y")) {
+            int x = args.optInt("x", -1);
+            int y = args.optInt("y", -1);
+            if (x < 0 || y < 0) {
+                return agentErr("ui_action_invalid: 非法坐标");
+            }
+            if (displayId > Display.DEFAULT_DISPLAY) {
+                return agentErr("virtual_display_input_requires_shell");
+            }
+            boolean longPress = "long_press".equals(op) || "longtap".equals(op) || args.optBoolean("longPress", false);
+            int dur = args.optInt("durationMs", args.optInt("duration_ms", longPress ? 520 : 25));
+            h.performTap(x, y, dur);
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("operation", op);
+            out.put("method", "accessibility_direct_gesture");
+            return out;
+        }
+
+        if ("swipe".equals(op) || "scroll".equals(op)) {
+            if (displayId > Display.DEFAULT_DISPLAY) {
+                return agentErr("virtual_display_input_requires_shell");
+            }
+            if ("swipe".equals(op)) {
+                int x1 = args.optInt("x1", args.optInt("x", -1));
+                int y1 = args.optInt("y1", args.optInt("y", -1));
+                int x2 = args.optInt("x2", -1);
+                int y2 = args.optInt("y2", -1);
+                int dur = args.optInt("durationMs", args.optInt("duration_ms", 130));
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
+                    return agentErr("ui_action_invalid: swipe 缺少坐标");
+                }
+                h.performSwipe(x1, y1, x2, y2, dur);
+            } else {
+                int[] phys = queryPhysicalSize(svc);
+                int pw = Math.max(320, phys[0]);
+                int ph = Math.max(480, phys[1]);
+                String dir = args.optString("direction", "down").trim().toLowerCase(Locale.ROOT);
+                if ("up".equals(dir)) {
+                    h.performSwipe(pw / 2, (int) (ph * 0.28f), pw / 2, (int) (ph * 0.74f), 110);
+                } else if ("left".equals(dir)) {
+                    h.performSwipe((int) (pw * 0.80f), ph / 2, (int) (pw * 0.20f), ph / 2, 110);
+                } else if ("right".equals(dir)) {
+                    h.performSwipe((int) (pw * 0.20f), ph / 2, (int) (pw * 0.80f), ph / 2, 110);
+                } else {
+                    h.performSwipe(pw / 2, (int) (ph * 0.74f), pw / 2, (int) (ph * 0.28f), 110);
+                }
+            }
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("operation", op);
+            out.put("method", "accessibility_direct_gesture");
+            return out;
+        }
+
+        if ("type".equals(op) || "settext".equals(op) || "cleartext".equals(op)) {
+            String value = "cleartext".equals(op) ? "" : args.optString("text", "");
+            boolean clear = args.optBoolean("clear", "settext".equals(op) || "cleartext".equals(op));
+            boolean submit = args.optBoolean("submit", false);
+            AccessibilityNodeInfo root = resolveRootForDisplay(svc, displayId);
+            AccessibilityNodeInfo node = findEditableNode(svc, root);
+            if (node == null) {
+                return agentErr("ui_node_missing: 未找到当前聚焦的输入框，请先点击输入框");
+            }
+            boolean filled = fillEditableNode(svc, node, value, clear);
+            if (!filled) {
+                return agentErr("ui_action_failed: 无法向当前输入框写入文本");
+            }
+            if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                } catch (Throwable ignored) {
+                }
+            }
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("operation", op);
+            out.put("method", "accessibility_direct_text");
+            return out;
+        }
+
+        return performAgentActionSync(args, false, null);
+    }
+
     private static boolean performAccessibilityGlobalKey(AccessibilityService svc, String op) {
         if ("back".equals(op)) return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
-        if ("home".equals(op)) return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+        if ("home".equals(op)) {
+            if (ai.astmora.workbench.launcher.AstmoraLauncherController.launchHomeIfPreferred(svc)) {
+                return true;
+            }
+            return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+        }
         if ("recents".equals(op)) return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS);
         if ("notifications".equals(op)) return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
         if ("quick_settings".equals(op) || "quick-settings".equals(op)) {
@@ -888,6 +1444,48 @@ public final class ControlAccessibilityEngine {
         }
         if ("lock".equals(op) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN);
+        }
+        if ("power".equals(op)) {
+            return svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_POWER_DIALOG);
+        }
+        if ("volume_up".equals(op) || "volume-up".equals(op)) {
+            AudioManager am = (AudioManager) svc.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                return true;
+            }
+            return false;
+        }
+        if ("volume_down".equals(op) || "volume-down".equals(op)) {
+            AudioManager am = (AudioManager) svc.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                return true;
+            }
+            return false;
+        }
+        if ("mute".equals(op)) {
+            AudioManager am = (AudioManager) svc.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
+                return true;
+            }
+            return false;
+        }
+        if ("backspace".equals(op) || "del".equals(op)) {
+            AccessibilityNodeInfo node = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (node != null && node.isEditable()) {
+                CharSequence cur = node.isShowingHintText() ? "" : node.getText();
+                if (cur != null && cur.length() > 0) {
+                    Bundle b = new Bundle();
+                    b.putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            cur.subSequence(0, cur.length() - 1));
+                    return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+                }
+                return true;
+            }
+            return false;
         }
         if ("enter".equals(op)) {
             AccessibilityNodeInfo node = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);

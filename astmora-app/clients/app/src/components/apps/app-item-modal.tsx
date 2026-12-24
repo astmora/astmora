@@ -47,6 +47,7 @@ const WORKSPACE_ROUTES: Array<{ path: string; label: string; icon: string; color
   { path: '/projects', label: '项目管理', icon: 'folder-kanban', color: '#8b5cf6' },
   { path: '/library', label: '资料库', icon: 'book-open', color: '#10b981' },
   { path: '/plugins', label: '插件与能力', icon: 'sparkles', color: '#ec4899' },
+  { path: '/triggers', label: '触发器', icon: 'zap', color: '#f59e0b' },
   { path: '/settings?tab=devices', label: '设备管理', icon: 'monitor-smartphone', color: '#14b8a6' },
   { path: '/credentials', label: '凭证管理', icon: 'shield', color: '#64748b' },
   { path: '/settings', label: '系统设置', icon: 'wrench', color: '#64748b' },

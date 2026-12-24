@@ -124,9 +124,8 @@ impl Runtime {
                 else {
                     return ToolExecutionOutput::err("missing required parameter: task");
                 };
-                let is_consumer_app =
-                    self.runtime_mode() == crate::runtime::RuntimeMode::ConsumerApp;
-                let default_session_mode = if is_consumer_app {
+                let split_planes = self.runtime_policy().split_front_back_planes;
+                let default_session_mode = if split_planes {
                     "back_brain"
                 } else {
                     "main"
@@ -144,7 +143,7 @@ impl Runtime {
                         ));
                     }
                 };
-                let default_bg = is_consumer_app
+                let default_bg = split_planes
                     && caller_session.kind == SessionKind::Main
                     && caller_session.id == MAIN_SESSION_ID;
                 let background = args

@@ -111,10 +111,12 @@ fn read_current_slot_release_meta(slots_dir: &Path) -> Option<(i64, Option<Strin
     Some((code, name))
 }
 
+pub const DEFAULT_RELEASES_URL: &str = "https://dl.astmora.ai";
+
 impl SelfUpdateConfig {
     pub fn resolve(config: &ConfigStore) -> Self {
         let releases_url = non_empty_config_or_env(config, "ASTMORA_RELEASES_URL")
-            .unwrap_or_default()
+            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_owned())
             .trim_end_matches('/')
             .to_owned();
         let app_slug = non_empty_config_or_env(config, "ASTMORA_RELEASES_APP_SLUG")

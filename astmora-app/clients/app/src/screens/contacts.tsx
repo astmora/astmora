@@ -2,7 +2,7 @@ import { Select } from '@/components/ui/select'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, MessageSquare, Pencil, Plus, Search, Sparkles, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Globe, Laptop, Lock, MessageSquare, Pencil, Plus, RefreshCw, Search, Sparkles, X } from 'lucide-react'
 import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 
 import { PaneHeader } from '@/components/pane-header'
@@ -26,19 +26,21 @@ import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/li
 import { cleanDisplayPath } from '@/lib/utils'
 import {
   createEmpoweredAgent,
-  isGovernanceAgentId,
   listActiveProjects,
   listAgents,
   listCapabilityCatalog,
+  listMeshAgents,
   loadAgentDefinition,
   loadAgentDocument,
   loadEmpowermentCatalog,
   loadJournal,
+  makeMeshAgentParam,
   retireAgent,
   saveAgentEmpowerment,
   saveAgentTrigger,
   sendChat,
   stopChat,
+  updateSelfAgentMeshShare,
   type Agent,
   type AgentTriggerMode,
   type CapabilityBlueprint,
@@ -47,7 +49,6 @@ import {
   type RetireSummary,
 } from '../api'
 import { dedupePeerClients, isRemotePeerClient, listClients } from '../client'
-import { getTriadOverview, updateTriadConfig } from '@/components/triad-panel'
 import { Face } from '../face'
 import { hapticLight } from '../interaction'
 import {
@@ -104,6 +105,21 @@ function ContactList() {
   const [actionError, setActionError] = useState('')
   const [actionNotice, setActionNotice] = useState('')
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents })
+  const meshAgentsQuery = useQuery({
+    queryKey: ['mesh-agents'],
+    queryFn: () => listMeshAgents(false),
+    staleTime: 20_000,
+    retry: false,
+  })
+  const toggleShareMutation = useMutation({
+    mutationFn: (input: { agentId: string; meshShared: boolean }) =>
+      updateSelfAgentMeshShare(input.agentId, input.meshShared),
+    onSuccess: (res) => {
+      flashNotice(res.mesh_shared ? '已对同账号其他设备共享可见' : '已设为仅本机可见')
+      void queryClient.invalidateQueries({ queryKey: ['mesh-agents'] })
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '更新共享状态失败'),
+  })
   const clientsQuery = useQuery({ queryKey: ['clients'], queryFn: listClients, staleTime: 15_000 })
   const deviceNameById = useMemo(() => {
     const map = new Map<string, string>()
@@ -501,6 +517,33 @@ function ContactList() {
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
+                            title={
+                              (meshAgentsQuery.data?.local_sharing?.[item.id] ?? true)
+                                ? '当前对同账号其他设备可见，点击改为仅本机'
+                                : '当前仅本机可见，点击开启同账号组内共享'
+                            }
+                            onClick={() =>
+                              toggleShareMutation.mutate({
+                                agentId: item.id,
+                                meshShared: !(meshAgentsQuery.data?.local_sharing?.[item.id] ?? true),
+                              })
+                            }
+                            className="inline-flex h-6.5 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                          >
+                            {(meshAgentsQuery.data?.local_sharing?.[item.id] ?? true) ? (
+                              <>
+                                <Globe size={11} />
+                                <span>组内可见</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock size={11} />
+                                <span>仅本机</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
                             className="inline-flex h-6.5 items-center gap-0.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                             onClick={() => {
                               hapticLight()
@@ -529,6 +572,113 @@ function ContactList() {
                   )
                 })}
               </ul>
+            </section>
+          )}
+
+          {(meshAgentsQuery.data?.peers ?? []).some((p) => p.agents.length > 0) && (
+            <section className="mt-6 space-y-2.5" aria-label="同账号其他在线设备的智能体">
+              <div className="flex items-center justify-between px-1">
+                <div className="flex items-center gap-1.5">
+                  <Laptop size={13} className="text-muted-foreground" />
+                  <h3 className="text-xs font-medium text-muted-foreground">
+                    同账号其他设备的智能体 · 免切主机直聊
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void listMeshAgents(true).then((fresh) => queryClient.setQueryData(['mesh-agents'], fresh))}
+                  className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <RefreshCw size={11} className={meshAgentsQuery.isFetching ? 'animate-spin' : ''} />
+                  <span>刷新设备</span>
+                </button>
+              </div>
+              <div className="space-y-3">
+                {(meshAgentsQuery.data?.peers ?? []).map((peer) => {
+                  const needle = query.trim().toLowerCase()
+                  const peerAgents = peer.agents.filter((ra) => {
+                    if (!needle) return true
+                    return [ra.name, ra.nickname || '', ra.id, ra.description, peer.device_name]
+                      .join(' ')
+                      .toLowerCase()
+                      .includes(needle)
+                  })
+                  if (peerAgents.length === 0) return null
+                  return (
+                    <div key={peer.node_id} className="space-y-2">
+                      <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">
+                        <span
+                          className={`size-2 rounded-full ${
+                            peer.node_online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                          }`}
+                        />
+                        <span className="font-medium text-foreground">{peer.device_name}</span>
+                        <span>{peer.node_online ? '在线' : '离线（缓存快照）'}</span>
+                      </div>
+                      <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                        {peerAgents.map((ra) => {
+                          const title = ra.nickname?.trim() || ra.name || ra.id
+                          return (
+                            <li
+                              key={`${peer.node_id}:${ra.id}`}
+                              className="flex flex-col overflow-hidden rounded-xl border border-border bg-card transition-colors hover:border-border-accent"
+                            >
+                              <div className="flex min-w-0 flex-1 flex-col p-4">
+                                <div className="flex items-start gap-3">
+                                  <Face
+                                    name={title}
+                                    seed={`${peer.node_id}:${ra.id}`}
+                                    className="size-9 shrink-0 text-[13px]"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-sm font-medium text-foreground">
+                                        {title}
+                                      </span>
+                                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                                        {categoryLabel(ra.category)}
+                                      </span>
+                                    </div>
+                                    <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                                      {ra.id} · {peer.device_name}
+                                    </p>
+                                  </div>
+                                </div>
+                                <p className="mt-2.5 line-clamp-2 text-xs leading-5 text-muted-foreground">
+                                  {ra.description || '同账号远端设备智能体'}
+                                </p>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/15 px-4 py-2">
+                                <span className="text-[11px] text-muted-foreground">
+                                  {ra.busy ? '运行中' : peer.node_online ? '可直聊' : '设备离线'}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!peer.node_online}
+                                  onClick={() => {
+                                    hapticLight()
+                                    void navigate({
+                                      to: '/',
+                                      search: {
+                                        agent: makeMeshAgentParam(peer.node_id, ra.id),
+                                        window: '',
+                                      },
+                                    })
+                                  }}
+                                  className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-xs font-normal text-foreground transition-colors hover:bg-muted disabled:opacity-45"
+                                >
+                                  <MessageSquare size={11.5} strokeWidth={1.5} />
+                                  <span>直接对话</span>
+                                </button>
+                              </div>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    </div>
+                  )
+                })}
+              </div>
             </section>
           )}
 
@@ -729,7 +879,6 @@ function ContactProfile({ agentId }: { agentId: string }) {
       void queryClient.invalidateQueries({ queryKey: ['agents'] })
       void queryClient.invalidateQueries({ queryKey: ['agent-document', agentId] })
       void queryClient.invalidateQueries({ queryKey: ['agent-definition', agentId] })
-      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
     },
     onError: (err) => {
       setNicknameError(err instanceof Error ? err.message : '保存昵称失败')
@@ -1977,21 +2126,6 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
     queryFn: listClients,
     staleTime: 15_000,
   })
-  const showTriadControls = agentId !== 'intelligence-hub' && !isGovernanceAgentId(agentId)
-  const triadOverviewQuery = useQuery({
-    queryKey: ['triad', agentId],
-    queryFn: () => getTriadOverview(agentId),
-    enabled: showTriadControls,
-    staleTime: 10_000,
-  })
-  const triadToggleMutation = useMutation({
-    mutationFn: (enabled: boolean) => updateTriadConfig(agentId, { review_enabled: enabled }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['triad', agentId] })
-      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
-      void queryClient.invalidateQueries({ queryKey: ['agents'] })
-    },
-  })
   const [nickname, setNickname] = useState('')
   const [project, setProject] = useState('')
   const [newProjectId, setNewProjectId] = useState('')
@@ -2074,7 +2208,6 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
       void queryClient.invalidateQueries({ queryKey: ['active-projects'] })
       void queryClient.invalidateQueries({ queryKey: ['agent-document', agentId] })
       void queryClient.invalidateQueries({ queryKey: ['agent-definition', agentId] })
-      void queryClient.invalidateQueries({ queryKey: ['triad-global'] })
     },
     onError: (err) => {
       setNotice('')
@@ -2208,26 +2341,6 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
             selected={plugins}
             onToggle={togglePlugin}
           />
-
-          {showTriadControls && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3.5 py-2.5 text-xs">
-              <label className="flex items-center gap-2.5">
-                <input
-                  type="checkbox"
-                  checked={triadOverviewQuery.data?.enabled ?? listed?.empowerment !== null}
-                  disabled={triadToggleMutation.isPending || triadOverviewQuery.isLoading}
-                  onChange={(e) => triadToggleMutation.mutate(e.target.checked)}
-                  className="size-4 accent-foreground"
-                />
-                <span>
-                  <span className="font-medium text-foreground">中枢统一复盘</span>
-                  <span className="ml-1.5 text-[11px] text-muted-foreground">
-                    开启后由智能中枢统一汇总本角色摩擦信号并提出改进提案
-                  </span>
-                </span>
-              </label>
-            </div>
-          )}
 
           {catalogQuery.isLoading && <p className="text-xs text-muted-foreground">正在加载模板…</p>}
           {catalogQuery.isError && (

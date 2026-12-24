@@ -4537,6 +4537,48 @@ impl ToolProvider for BrowserToolProvider {
         vec![browser_control_tool_def()]
     }
 
+    fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
+        use astmora_core::runtime::HubToolScope;
+        if name == "browser_control" {
+            Some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL)
+        } else {
+            None
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        _agent: &AgentConfig,
+        _session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        if name == "browser_control" {
+            Some(astmora_core::runtime::ToolActivationPolicy::DeferredGroup {
+                group: "browser",
+                network_gated: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn requires_network(&self, name: &str) -> bool {
+        name == "browser_control"
+    }
+
+    fn referenced_credential_ids(&self, name: &str, arguments: &Value) -> Vec<String> {
+        if name != "browser_control" {
+            return Vec::new();
+        }
+        arguments
+            .get("credential_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default()
+    }
+
     fn classify_safety(&self, _name: &str, arguments: &Value) -> ToolSafetyClass {
         let action = arguments
             .get("action")

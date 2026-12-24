@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -9,8 +9,10 @@ use std::{
 use astmora_mesh::{
     mesh_forward_handler, parse_advertise_subnets, probe_forward_target,
     proto::{
-        CreateMeshGroupInviteRequest, CreatePairInviteRequest, DeviceCapabilitiesDto,
-        MeshGroupInviteView, MeshGroupView, NodeSummary, PeerRelation, RegisterDeviceRequest,
+        AuthResponse, CreateMeshGroupInviteRequest, CreatePairInviteRequest, DeviceCapabilitiesDto,
+        EmailCodeLoginRequest, MeshGroupInviteView, MeshGroupView, NodeSummary, OAuthPollRequest,
+        OAuthStartRequest, PeerRelation, RegisterAccountRequest, RegisterDeviceRequest,
+        SendEmailCodeRequest,
     },
     EndpointId, ExitBypassPolicy, ExitProxyRouter, ForwardDialFn, ForwardPurpose,
     ForwardServerPolicy, HubClient, Ipv4Cidr, LoopbackTunnel, MeshNode, MeshNodeConfig,
@@ -23,12 +25,31 @@ use crate::vpn_stack::{start_vpn_stack_with_raw_fd, VpnStackHandle};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-pub const DEFAULT_EMBEDDED_HUB_URL: &str = "http://144.225.124.184:16990";
+pub const DEFAULT_EMBEDDED_HUB_URL: &str = astmora_mesh::DEFAULT_OFFICIAL_HUB_URL;
 pub const DEFAULT_EMBEDDED_PORT: u16 = 18765;
+
+const ANONYMOUS_MODE_DISABLED_MSG: &str =
+    "已关闭免账号匿名模式，请先登录或注册 Astmora 账号后再使用";
+
+fn extract_handle_from_account_group_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    for (open, close) in [("（@", '）'), ("(@", ')')] {
+        if let Some(start) = trimmed.find(open) {
+            let rest = &trimmed[start + open.len()..];
+            if let Some(end) = rest.find(close) {
+                let candidate = rest[..end].trim();
+                if !candidate.is_empty() && !candidate.starts_with("anon_") {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
 
 fn default_true() -> bool {
     true
@@ -42,6 +63,41 @@ fn default_exit_proxy_port() -> u16 {
     DEFAULT_EXIT_PROXY_PORT
 }
 
+fn default_exit_rtt_threshold_ms() -> u32 {
+    1500
+}
+
+#[cfg(unix)]
+pub(crate) struct RawFdGuard(Option<std::os::fd::RawFd>);
+
+#[cfg(unix)]
+impl RawFdGuard {
+    pub(crate) fn new(fd: std::os::fd::RawFd) -> Self {
+        if fd >= 0 {
+            Self(Some(fd))
+        } else {
+            Self(None)
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<std::os::fd::RawFd> {
+        self.0.take()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawFdGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.0.take() {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedMeshState {
     #[serde(default)]
@@ -52,6 +108,12 @@ pub struct PersistedMeshState {
     pub account_id: String,
     #[serde(default)]
     pub account_handle: String,
+    #[serde(default)]
+    pub account_email: String,
+    #[serde(default)]
+    pub account_display_name: String,
+    #[serde(default)]
+    pub account_avatar_url: String,
     #[serde(default)]
     pub auth_mode: String,
     #[serde(default)]
@@ -69,6 +131,9 @@ impl Default for PersistedMeshState {
             device_name: "Android".to_owned(),
             account_id: String::new(),
             account_handle: String::new(),
+            account_email: String::new(),
+            account_display_name: String::new(),
+            account_avatar_url: String::new(),
             auth_mode: "none".to_owned(),
             session_token: String::new(),
             access_key: String::new(),
@@ -98,6 +163,10 @@ pub struct ExitNetworkConfig {
     #[serde(default = "default_true")]
     pub auto_select_exit: bool,
     #[serde(default = "default_true")]
+    pub exit_health_failover: bool,
+    #[serde(default = "default_exit_rtt_threshold_ms")]
+    pub exit_rtt_threshold_ms: u32,
+    #[serde(default = "default_true")]
     pub bypass_lan: bool,
     #[serde(default = "default_true")]
     pub bypass_china_ips: bool,
@@ -117,6 +186,8 @@ impl Default for ExitNetworkConfig {
             exit_proxy_port: default_exit_proxy_port(),
             exit_node_id: None,
             auto_select_exit: true,
+            exit_health_failover: true,
+            exit_rtt_threshold_ms: default_exit_rtt_threshold_ms(),
             bypass_lan: true,
             bypass_china_ips: true,
             exclude_routes: Vec::new(),
@@ -151,6 +222,10 @@ pub struct ExitNetworkPatch {
     pub exit_node_id: Option<Option<String>>,
     #[serde(default)]
     pub auto_select_exit: Option<bool>,
+    #[serde(default)]
+    pub exit_health_failover: Option<bool>,
+    #[serde(default)]
+    pub exit_rtt_threshold_ms: Option<u32>,
     #[serde(default)]
     pub bypass_lan: Option<bool>,
     #[serde(default)]
@@ -248,6 +323,7 @@ struct EngineRuntime {
     node: Option<Arc<MeshNode>>,
     #[cfg(unix)]
     tun: Option<VpnStackHandle>,
+    tun_generation: u64,
     tun_interface_name: String,
     tun_last_error: String,
     tunnels: HashMap<String, ActiveTunnel>,
@@ -262,6 +338,11 @@ struct EngineRuntime {
 pub struct AndroidMeshEngine {
     data_dir: PathBuf,
     identity: astmora_mesh::DeviceKeypair,
+    /// Strict lock acquisition order to prevent deadlocks:
+    /// `node_lifecycle_lock` -> `tun_lock` -> `reconcile_lock` -> `runtime`.
+    node_lifecycle_lock: AsyncMutex<()>,
+    tun_lock: AsyncMutex<()>,
+    reconcile_lock: AsyncMutex<()>,
     runtime: RwLock<EngineRuntime>,
     exit_router: Arc<std::sync::RwLock<ExitProxyRouter>>,
     forward_policy: Arc<std::sync::RwLock<ForwardServerPolicy>>,
@@ -272,12 +353,17 @@ pub struct AndroidMeshEngine {
 pub struct EmbeddedServerHandle {
     pub engine: Arc<AndroidMeshEngine>,
     pub bound_addr: SocketAddr,
+    pub(crate) auth_token: String,
     pub(crate) stop_tx: watch::Sender<bool>,
 }
 
 impl EmbeddedServerHandle {
     pub fn port(&self) -> u16 {
         self.bound_addr.port()
+    }
+
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     pub fn stop(&self) {
@@ -325,6 +411,9 @@ impl AndroidMeshEngine {
         Ok(Arc::new(Self {
             data_dir,
             identity,
+            node_lifecycle_lock: AsyncMutex::new(()),
+            tun_lock: AsyncMutex::new(()),
+            reconcile_lock: AsyncMutex::new(()),
             runtime: RwLock::new(EngineRuntime {
                 persisted,
                 network,
@@ -332,7 +421,9 @@ impl AndroidMeshEngine {
                 last_error: String::new(),
                 bypass_rule_errors,
                 node: None,
+                #[cfg(unix)]
                 tun: None,
+                tun_generation: 0,
                 tun_interface_name: ASTMORA_MESH_DEFAULT_TUN_NAME.to_owned(),
                 tun_last_error: String::new(),
                 tunnels: HashMap::new(),
@@ -354,13 +445,23 @@ impl AndroidMeshEngine {
         self.identity.secret_key.public().to_string()
     }
 
+    pub async fn active_hub_url(&self) -> String {
+        self.runtime.read().await.persisted.hub_url.clone()
+    }
+
     pub fn spawn_background_loops(self: &Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
-        // 1. Auto-reconnect if hub_url was persisted earlier.
+        // 1. Auto-reconnect only when a Hub account was persisted earlier (or legacy
+        // anonymous state needs a one-time self-heal / cleanup check against Hub).
         let this_boot = Arc::clone(self);
         tokio::spawn(async move {
             let should_connect = {
                 let g = this_boot.runtime.read().await;
-                !g.persisted.hub_url.trim().is_empty()
+                let has_hub = !g.persisted.hub_url.trim().is_empty();
+                let has_account = !g.persisted.session_token.trim().is_empty()
+                    || !g.persisted.account_handle.trim().is_empty()
+                    || g.persisted.auth_mode == "account";
+                let is_legacy_anon = g.persisted.auth_mode == "anonymous";
+                has_hub && (has_account || is_legacy_anon)
             };
             if should_connect {
                 if let Err(err) = this_boot.reconnect_from_persisted().await {
@@ -422,15 +523,93 @@ impl AndroidMeshEngine {
         }
     }
 
-    async fn start_node_internal(
+    async fn resolve_bound_password_handle(
+        hub_client: &HubClient,
+        dev: &astmora_mesh::proto::DeviceView,
+        existing_account_id: Option<&str>,
+        existing_account_handle: Option<&str>,
+        is_legacy_migration: bool,
+    ) -> Result<Option<String>, String> {
+        match dev.account_auth_kind.as_deref() {
+            Some("password" | "account" | "email" | "oauth") => {
+                if let Some(h) = dev
+                    .account_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Some(h.to_owned()));
+                }
+                if let Some(h) = existing_account_handle
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Some(h.to_owned()));
+                }
+            }
+            Some(_) => return Ok(None),
+            None => {
+                if !is_legacy_migration {
+                    let same_account =
+                        existing_account_id.is_none_or(|id| id == dev.account_id.as_str());
+                    if same_account {
+                        if let Some(h) = existing_account_handle
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Ok(Some(h.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        let groups = hub_client
+            .list_mesh_groups()
+            .await
+            .map_err(|e| format!("查询分组确认账号归属失败：{e}"))?
+            .groups;
+        if let Some(own_group) = groups
+            .iter()
+            .find(|g| g.is_account_default && g.owner_account_id == dev.account_id)
+        {
+            if let Some(h) = extract_handle_from_account_group_name(&own_group.name) {
+                return Ok(Some(h));
+            }
+            if let Some(h) = existing_account_handle
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(Some(h.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn clear_persisted_account_to_standalone(&self, err_msg: String) {
+        let mut g = self.runtime.write().await;
+        g.persisted.session_token.clear();
+        g.persisted.account_id.clear();
+        g.persisted.account_handle.clear();
+        g.persisted.auth_mode = "none".to_owned();
+        g.persisted.mesh_ip.clear();
+        g.status = "disabled".to_owned();
+        g.last_error = err_msg;
+        g.cached_nodes.clear();
+        g.effective_exit = None;
+        self.save_persisted(&g.persisted);
+    }
+
+    async fn start_node_locked(
         self: &Arc<Self>,
+        lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
         hub_url_str: String,
         device_name: String,
         session_token: Option<String>,
         access_key: Option<String>,
         account_id_hint: Option<String>,
         account_handle_hint: Option<String>,
-        auth_mode: String,
+        allow_device_key_reconnect: bool,
+        is_legacy_migration: bool,
     ) -> Result<Value, String> {
         let parsed_url = parse_hub_url(&hub_url_str)?;
         let clean_name = if device_name.trim().is_empty() {
@@ -440,7 +619,7 @@ impl AndroidMeshEngine {
         };
 
         // Tear down existing node & tunnels before starting fresh.
-        self.stop_node_only().await;
+        self.stop_node_only_locked(lifecycle_guard).await;
 
         {
             let mut g = self.runtime.write().await;
@@ -451,7 +630,7 @@ impl AndroidMeshEngine {
         let net_cfg = self.runtime.read().await.network.exit.clone();
         let caps = Self::build_capabilities(&net_cfg);
 
-        // 1. Register or enroll device on Hub first so Hub allocates mesh_ip & group memberships.
+        // 1. Register or refresh already-bound account device on Hub.
         let hub_client = HubClient::new(parsed_url.clone(), self.identity.secret_key.clone())
             .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
         if let Some(ref key) = access_key {
@@ -459,11 +638,11 @@ impl AndroidMeshEngine {
                 hub_client.set_access_key(Some(key.trim().to_owned()));
             }
         }
-        if let Some(ref tok) = session_token {
-            if !tok.trim().is_empty() {
-                hub_client.set_session_token(Some(tok.trim().to_owned()));
-            }
-        }
+        let clean_tok = session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         let reg_req = RegisterDeviceRequest {
             name: clean_name.clone(),
@@ -475,19 +654,82 @@ impl AndroidMeshEngine {
             capabilities: caps.clone(),
         };
 
-        let device_view = if session_token
+        let existing_id_hint = account_id_hint
             .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-        {
-            hub_client
-                .register_device(&reg_req)
-                .await
-                .map_err(|e| format!("注册设备到 Hub 失败：{e}"))?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let existing_handle_hint = account_handle_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (device_view, effective_session_token, resolved_handle) = if let Some(tok) = clean_tok {
+            hub_client.set_session_token(Some(tok.clone()));
+            match hub_client.register_device(&reg_req).await {
+                Ok(dev) => {
+                    let handle = dev
+                        .account_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| existing_handle_hint.map(ToOwned::to_owned))
+                        .unwrap_or_default();
+                    (dev, Some(tok), handle)
+                }
+                Err(err) if allow_device_key_reconnect && err.is_unauthorized() => {
+                    hub_client.set_session_token(None);
+                    let dev = hub_client
+                        .enroll_device(&reg_req)
+                        .await
+                        .map_err(|e| format!("重连已绑定设备到 Hub 失败：{e}"))?;
+                    let Some(handle) = Self::resolve_bound_password_handle(
+                        &hub_client,
+                        &dev,
+                        existing_id_hint,
+                        existing_handle_hint,
+                        false,
+                    )
+                    .await?
+                    else {
+                        self.clear_persisted_account_to_standalone(
+                            "当前设备账号已解绑，请重新登录账号以开启组网".to_owned(),
+                        )
+                        .await;
+                        return Ok(self.status_json().await);
+                    };
+                    (dev, None, handle)
+                }
+                Err(err) => {
+                    return Err(format!("注册设备到 Hub 失败：{err}"));
+                }
+            }
         } else {
-            hub_client
+            if !allow_device_key_reconnect {
+                return Err(ANONYMOUS_MODE_DISABLED_MSG.to_owned());
+            }
+            let dev = hub_client
                 .enroll_device(&reg_req)
                 .await
-                .map_err(|e| format!("设备匿名接入 Hub 失败：{e}"))?
+                .map_err(|e| format!("校验设备绑定状态失败：{e}"))?;
+            let Some(handle) = Self::resolve_bound_password_handle(
+                &hub_client,
+                &dev,
+                existing_id_hint,
+                existing_handle_hint,
+                is_legacy_migration,
+            )
+            .await?
+            else {
+                let err_msg = if is_legacy_migration {
+                    String::new()
+                } else {
+                    "当前设备账号已解绑，请重新登录账号以开启组网".to_owned()
+                };
+                self.clear_persisted_account_to_standalone(err_msg).await;
+                return Ok(self.status_json().await);
+            };
+            (dev, None, handle)
         };
 
         // 2. Start iroh-backed MeshNode.
@@ -495,11 +737,9 @@ impl AndroidMeshEngine {
         let _ = std::fs::create_dir_all(&xfer_dir);
         let mut node_cfg = MeshNodeConfig::new(parsed_url.clone(), self.identity.clone(), xfer_dir);
         node_cfg.capabilities = caps;
-        let node = MeshNode::start_with_session(node_cfg, session_token.clone())
+        let node = MeshNode::start_with_session(node_cfg, effective_session_token.clone())
             .await
-            .map_err(|e| {
-                format!("启动 Mesh P2P 节点失败：{e}")
-            })?;
+            .map_err(|e| format!("启动 Mesh P2P 节点失败：{e}"))?;
         let node = Arc::new(node);
 
         // Attach inbound forward handler (respecting forward_policy).
@@ -513,18 +753,16 @@ impl AndroidMeshEngine {
         let _ = node.publish_now().await;
 
         let mesh_ip = device_view.mesh_ip.clone().unwrap_or_default();
-        let final_account_id = account_id_hint
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| device_view.account_id.clone());
+        let final_account_id = device_view.account_id.clone();
 
         {
             let mut g = self.runtime.write().await;
             g.persisted.hub_url = parsed_url.to_string().trim_end_matches('/').to_owned();
             g.persisted.device_name = clean_name;
             g.persisted.account_id = final_account_id;
-            g.persisted.account_handle = account_handle_hint.unwrap_or_default();
-            g.persisted.auth_mode = auth_mode;
-            g.persisted.session_token = session_token.unwrap_or_default();
+            g.persisted.account_handle = resolved_handle;
+            g.persisted.auth_mode = "account".to_owned();
+            g.persisted.session_token = effective_session_token.unwrap_or_default();
             g.persisted.access_key = access_key.unwrap_or_default();
             g.persisted.mesh_ip = mesh_ip;
             g.status = "ready".to_owned();
@@ -538,6 +776,12 @@ impl AndroidMeshEngine {
     }
 
     async fn reconnect_from_persisted(self: &Arc<Self>) -> Result<Value, String> {
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
+        // If another caller (e.g. fresh user login) already brought up a node while we waited,
+        // never clobber it with stale persisted state.
+        if self.runtime.read().await.node.is_some() {
+            return Ok(self.status_json().await);
+        }
         let p = self.runtime.read().await.persisted.clone();
         if p.hub_url.trim().is_empty() {
             return Err("未配置 Hub 地址".to_owned());
@@ -552,24 +796,25 @@ impl AndroidMeshEngine {
         } else {
             Some(p.access_key.clone())
         };
-        let auth_mode = if p.auth_mode.is_empty() || p.auth_mode == "none" {
-            if tok.is_some() {
-                "account".to_owned()
-            } else {
-                "anonymous".to_owned()
-            }
-        } else {
-            p.auth_mode.clone()
-        };
+        let is_legacy_migration = p.auth_mode == "anonymous";
+        let has_account = !is_legacy_migration
+            && (tok.is_some()
+                || !p.account_handle.trim().is_empty()
+                || p.auth_mode == "account");
+        if !has_account && !is_legacy_migration {
+            return Ok(self.status_json().await);
+        }
         let res = self
-            .start_node_internal(
+            .start_node_locked(
+                &lifecycle_guard,
                 p.hub_url,
                 p.device_name,
                 tok,
                 key,
                 Some(p.account_id),
                 Some(p.account_handle),
-                auth_mode,
+                true,
+                is_legacy_migration,
             )
             .await;
         if let Err(ref err) = res {
@@ -580,16 +825,26 @@ impl AndroidMeshEngine {
         res
     }
 
-    async fn stop_node_only(&self) {
+    async fn stop_node_only_locked(&self, _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>) {
+        // Lock order: node_lifecycle_lock (held) -> tun_lock -> reconcile_lock -> runtime.
+        let _tun_guard = self.tun_lock.lock().await;
+        let _reconcile_guard = self.reconcile_lock.lock().await;
         let (old_tun, old_node, old_tunnels, old_exit, old_jumps) = {
             let mut g = self.runtime.write().await;
+            #[cfg(unix)]
             let tun = g.tun.take();
+            #[cfg(not(unix))]
+            let tun: Option<()> = None;
+            if tun.is_some() {
+                g.tun_generation = g.tun_generation.wrapping_add(1);
+            }
             let node = g.node.take();
             let tunnels: Vec<ActiveTunnel> = g.tunnels.drain().map(|(_, v)| v).collect();
             let exit = g.exit_proxy.take();
             let jumps: Vec<ActiveJumpProxy> = g.jump_proxies.drain().map(|(_, v)| v).collect();
             (tun, node, tunnels, exit, jumps)
         };
+        #[cfg(unix)]
         if let Some(tun) = old_tun {
             tun.shutdown().await;
         }
@@ -602,22 +857,70 @@ impl AndroidMeshEngine {
         drop(old_tunnels);
         if let Some(node) = old_node {
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(5), async move {
-                    if let Ok(owned) = Arc::try_unwrap(node) {
-                        owned.shutdown().await;
+                match Arc::try_unwrap(node) {
+                    Ok(owned) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), owned.shutdown()).await;
                     }
-                })
-                .await;
+                    Err(shared) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            shared.raw_endpoint().close(),
+                        )
+                        .await;
+                    }
+                }
             });
         }
     }
 
     pub async fn connect_anonymous(
         self: &Arc<Self>,
-        hub_url: Option<String>,
-        device_name: Option<String>,
-        access_key: Option<String>,
+        _hub_url: Option<String>,
+        _device_name: Option<String>,
+        _access_key: Option<String>,
     ) -> Result<Value, String> {
+        Err(ANONYMOUS_MODE_DISABLED_MSG.to_owned())
+    }
+
+    async fn finish_auth_locked(
+        self: &Arc<Self>,
+        lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+        target_hub: String,
+        device_name: Option<String>,
+        fallback_device_name: String,
+        auth: AuthResponse,
+    ) -> Result<Value, String> {
+        let name = device_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_device_name);
+        let account_email = auth.email.clone().unwrap_or_default();
+        let account_display_name = auth.display_name.clone().unwrap_or_default();
+        let account_avatar_url = auth.avatar_url.clone().unwrap_or_default();
+        let res = self
+            .start_node_locked(
+                lifecycle_guard,
+                target_hub,
+                name,
+                Some(auth.session_token),
+                None,
+                Some(auth.account_id),
+                Some(auth.handle),
+                false,
+                false,
+            )
+            .await?;
+        {
+            let mut g = self.runtime.write().await;
+            g.persisted.account_email = account_email;
+            g.persisted.account_display_name = account_display_name;
+            g.persisted.account_avatar_url = account_avatar_url;
+            self.save_persisted(&g.persisted);
+        }
+        let _ = res;
+        Ok(self.status_json().await)
+    }
+
+    async fn resolve_target_hub(&self, hub_url: Option<String>) -> Result<(String, Url), String> {
         let prev = self.runtime.read().await.persisted.clone();
         let target_hub = hub_url
             .filter(|s| !s.trim().is_empty())
@@ -629,33 +932,235 @@ impl AndroidMeshEngine {
                 }
             })
             .unwrap_or_else(|| DEFAULT_EMBEDDED_HUB_URL.to_owned());
-        let name = device_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| prev.device_name.clone());
-        let key = access_key.or_else(|| {
-            if prev.access_key.is_empty() {
-                None
-            } else {
-                Some(prev.access_key.clone())
+        let parsed_url = parse_hub_url(&target_hub)?;
+        Ok((
+            parsed_url.as_str().trim_end_matches('/').to_owned(),
+            parsed_url,
+        ))
+    }
+
+    pub async fn auth_status_json(&self) -> Value {
+        let g = self.runtime.read().await;
+        let authenticated = g.persisted.auth_mode == "account"
+            && (!g.persisted.account_id.trim().is_empty()
+                || !g.persisted.account_handle.trim().is_empty()
+                || !g.persisted.session_token.trim().is_empty());
+        let hub_url = if g.persisted.hub_url.trim().is_empty() {
+            DEFAULT_EMBEDDED_HUB_URL.to_owned()
+        } else {
+            g.persisted.hub_url.clone()
+        };
+        json!({
+            "require_auth": true,
+            "authenticated": authenticated,
+            "account_id": g.persisted.account_id,
+            "account_handle": g.persisted.account_handle,
+            "account_email": g.persisted.account_email,
+            "account_display_name": g.persisted.account_display_name,
+            "account_avatar_url": g.persisted.account_avatar_url,
+            "hub_url": hub_url,
+            "default_hub_url": DEFAULT_EMBEDDED_HUB_URL,
+            "mesh_status": g.status,
+            "node_id": self.node_id_string(),
+            "device_name": g.persisted.device_name,
+        })
+    }
+
+    pub async fn auth_providers_json(&self, hub_url: Option<String>) -> Value {
+        match self.resolve_target_hub(hub_url).await {
+            Ok((clean_hub, parsed_url)) => {
+                match HubClient::new(parsed_url, self.identity.secret_key.clone()) {
+                    Ok(client) => match client.hub_info().await {
+                        Ok(info) => json!({
+                            "hub_url": clean_hub,
+                            "reachable": true,
+                            "allow_register": info.allow_register,
+                            "auth_providers": info.auth_providers,
+                        }),
+                        Err(e) => json!({
+                            "hub_url": clean_hub,
+                            "reachable": false,
+                            "allow_register": true,
+                            "auth_providers": {
+                                "password": true,
+                                "email_code": true,
+                                "google": true,
+                                "github": true,
+                                "require_email_register": false,
+                            },
+                            "error": e.to_string(),
+                        }),
+                    },
+                    Err(e) => json!({
+                        "hub_url": clean_hub,
+                        "reachable": false,
+                        "allow_register": true,
+                        "auth_providers": {
+                            "password": true,
+                            "email_code": true,
+                            "google": true,
+                            "github": true,
+                            "require_email_register": false,
+                        },
+                        "error": e.to_string(),
+                    }),
+                }
             }
-        });
-        let res = self
-            .start_node_internal(
-                target_hub,
-                name,
-                None,
-                key,
-                None,
-                None,
-                "anonymous".to_owned(),
-            )
-            .await;
-        if let Err(ref err) = res {
-            let mut g = self.runtime.write().await;
-            g.status = "error".to_owned();
-            g.last_error = err.clone();
+            Err(e) => json!({
+                "hub_url": DEFAULT_EMBEDDED_HUB_URL,
+                "reachable": false,
+                "allow_register": true,
+                "auth_providers": {
+                    "password": true,
+                    "email_code": true,
+                    "google": true,
+                    "github": true,
+                    "require_email_register": false,
+                },
+                "error": e,
+            }),
         }
-        res
+    }
+
+    pub async fn send_email_code(
+        &self,
+        hub_url: Option<String>,
+        email: String,
+        purpose: Option<String>,
+    ) -> Result<Value, String> {
+        let (_, parsed_url) = self.resolve_target_hub(hub_url).await?;
+        let client = HubClient::new(parsed_url, self.identity.secret_key.clone())
+            .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        let resp = client
+            .send_email_code(&SendEmailCodeRequest { email, purpose })
+            .await
+            .map_err(|e| format!("{e}"))?;
+        serde_json::to_value(resp).map_err(|e| format!("序列化响应失败：{e}"))
+    }
+
+    pub async fn login_with_email_code(
+        self: &Arc<Self>,
+        hub_url: Option<String>,
+        email: String,
+        code: String,
+        handle: Option<String>,
+        password: Option<String>,
+        device_name: Option<String>,
+    ) -> Result<Value, String> {
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
+        let fallback_name = self.runtime.read().await.persisted.device_name.clone();
+        let (target_hub, parsed_url) = self.resolve_target_hub(hub_url).await?;
+        let client = HubClient::new(parsed_url, self.identity.secret_key.clone())
+            .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        let auth = client
+            .login_with_email_code(&EmailCodeLoginRequest {
+                email,
+                code,
+                handle,
+                password,
+            })
+            .await
+            .map_err(|e| format!("邮箱验证码登录失败：{e}"))?;
+        self.finish_auth_locked(&lifecycle_guard, target_hub, device_name, fallback_name, auth)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_account_ex(
+        self: &Arc<Self>,
+        hub_url: Option<String>,
+        handle: Option<String>,
+        email: Option<String>,
+        code: Option<String>,
+        password: String,
+        display_name: Option<String>,
+        device_name: Option<String>,
+    ) -> Result<Value, String> {
+        if password.len() < 6 {
+            return Err("密码至少需要 6 位".to_owned());
+        }
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
+        let fallback_name = self.runtime.read().await.persisted.device_name.clone();
+        let (target_hub, parsed_url) = self.resolve_target_hub(hub_url).await?;
+        let client = HubClient::new(parsed_url, self.identity.secret_key.clone())
+            .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        let auth = client
+            .register_account_ex(&RegisterAccountRequest {
+                handle,
+                email,
+                code,
+                password,
+                display_name,
+            })
+            .await
+            .map_err(|e| format!("注册账号失败：{e}"))?;
+        self.finish_auth_locked(&lifecycle_guard, target_hub, device_name, fallback_name, auth)
+            .await
+    }
+
+    pub async fn oauth_start(
+        &self,
+        hub_url: Option<String>,
+        provider: String,
+        client_kind: Option<String>,
+    ) -> Result<Value, String> {
+        let (clean_hub, parsed_url) = self.resolve_target_hub(hub_url).await?;
+        let client = HubClient::new(parsed_url, self.identity.secret_key.clone())
+            .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        let started = client
+            .start_oauth(&provider, &OAuthStartRequest { client_kind })
+            .await
+            .map_err(|e| format!("发起第三方登录失败：{e}"))?;
+        Ok(json!({
+            "hub_url": clean_hub,
+            "provider": started.provider,
+            "auth_url": started.auth_url,
+            "poll_id": started.poll_id,
+            "poll_secret": started.poll_secret,
+            "expires_in_secs": started.expires_in_secs,
+        }))
+    }
+
+    pub async fn oauth_poll(
+        self: &Arc<Self>,
+        hub_url: Option<String>,
+        poll_id: String,
+        poll_secret: String,
+        device_name: Option<String>,
+    ) -> Result<Value, String> {
+        let (target_hub, parsed_url) = self.resolve_target_hub(hub_url).await?;
+        let client = HubClient::new(parsed_url, self.identity.secret_key.clone())
+            .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
+        let polled = client
+            .poll_oauth(&OAuthPollRequest {
+                poll_id,
+                poll_secret,
+            })
+            .await
+            .map_err(|e| format!("查询登录状态失败：{e}"))?;
+        if polled.status == "completed" {
+            if let Some(auth) = polled.auth {
+                let lifecycle_guard = self.node_lifecycle_lock.lock().await;
+                let fallback_name = self.runtime.read().await.persisted.device_name.clone();
+                let mesh = self
+                    .finish_auth_locked(
+                        &lifecycle_guard,
+                        target_hub,
+                        device_name,
+                        fallback_name,
+                        auth,
+                    )
+                    .await?;
+                return Ok(json!({
+                    "status": "completed",
+                    "mesh": mesh,
+                }));
+            }
+        }
+        Ok(json!({
+            "status": polled.status,
+            "error": polled.error,
+        }))
     }
 
     pub async fn auth_account(
@@ -670,18 +1175,9 @@ impl AndroidMeshEngine {
         if clean_handle.is_empty() || password.is_empty() {
             return Err("账号与密码不能为空".to_owned());
         }
-        let prev = self.runtime.read().await.persisted.clone();
-        let target_hub = hub_url
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                if !prev.hub_url.trim().is_empty() {
-                    Some(prev.hub_url.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| DEFAULT_EMBEDDED_HUB_URL.to_owned());
-        let parsed_url = parse_hub_url(&target_hub)?;
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
+        let fallback_name = self.runtime.read().await.persisted.device_name.clone();
+        let (target_hub, parsed_url) = self.resolve_target_hub(hub_url).await?;
         let hub_client = HubClient::new(parsed_url, self.identity.secret_key.clone())
             .map_err(|e| format!("初始化 Hub 客户端失败：{e}"))?;
 
@@ -697,33 +1193,25 @@ impl AndroidMeshEngine {
                 .map_err(|e| format!("登录账号失败：{e}"))?
         };
 
-        let name = device_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| prev.device_name.clone());
-
-        self.start_node_internal(
-            target_hub,
-            name,
-            Some(auth.session_token),
-            None,
-            Some(auth.account_id),
-            Some(auth.handle),
-            "account".to_owned(),
-        )
-        .await
+        self.finish_auth_locked(&lifecycle_guard, target_hub, device_name, fallback_name, auth)
+            .await
     }
 
     pub async fn logout(self: &Arc<Self>) -> Result<Value, String> {
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
         let node = self.runtime.read().await.node.clone();
         if let Some(n) = node {
             let _ = n.hub_client().logout().await;
         }
-        self.stop_node_only().await;
+        self.stop_node_only_locked(&lifecycle_guard).await;
         {
             let mut g = self.runtime.write().await;
             g.persisted.session_token.clear();
             g.persisted.account_id.clear();
             g.persisted.account_handle.clear();
+            g.persisted.account_email.clear();
+            g.persisted.account_display_name.clear();
+            g.persisted.account_avatar_url.clear();
             g.persisted.auth_mode = "none".to_owned();
             g.persisted.hub_url.clear();
             g.persisted.mesh_ip.clear();
@@ -737,24 +1225,31 @@ impl AndroidMeshEngine {
     }
 
     pub async fn unbind_account(self: &Arc<Self>) -> Result<Value, String> {
+        let lifecycle_guard = self.node_lifecycle_lock.lock().await;
         let node = self.require_node().await?;
-        let dev = node
-            .hub_client()
+        node.hub_client()
             .unbind_device()
             .await
             .map_err(|e| format!("解绑账号失败：{e}"))?;
-        let hub_url = self.runtime.read().await.persisted.hub_url.clone();
-        let name = self.runtime.read().await.persisted.device_name.clone();
-        self.start_node_internal(
-            hub_url,
-            name,
-            None,
-            None,
-            Some(dev.account_id),
-            None,
-            "anonymous".to_owned(),
-        )
-        .await
+        let _ = node.hub_client().logout().await;
+        self.stop_node_only_locked(&lifecycle_guard).await;
+        {
+            let mut g = self.runtime.write().await;
+            g.persisted.session_token.clear();
+            g.persisted.account_id.clear();
+            g.persisted.account_handle.clear();
+            g.persisted.account_email.clear();
+            g.persisted.account_display_name.clear();
+            g.persisted.account_avatar_url.clear();
+            g.persisted.auth_mode = "none".to_owned();
+            g.persisted.mesh_ip.clear();
+            g.status = "disabled".to_owned();
+            g.last_error.clear();
+            g.cached_nodes.clear();
+            g.effective_exit = None;
+            self.save_persisted(&g.persisted);
+        }
+        Ok(self.status_json().await)
     }
 
     async fn require_node(&self) -> Result<Arc<MeshNode>, String> {
@@ -763,7 +1258,7 @@ impl AndroidMeshEngine {
             .await
             .node
             .clone()
-            .ok_or_else(|| "Mesh 尚未连接，请先登录账号或连接 Hub".to_owned())
+            .ok_or_else(|| "Mesh 尚未连接，请先登录或注册账号以开启组网".to_owned())
     }
 
     pub async fn list_nodes(self: &Arc<Self>) -> Result<Vec<NodeSummary>, String> {
@@ -796,11 +1291,11 @@ impl AndroidMeshEngine {
         if trimmed.is_empty() {
             return Err("请输入分组邀请码".to_owned());
         }
-        let (code, hub_opt) = parse_group_join_input(trimmed);
-        if self.runtime.read().await.node.is_none() {
-            self.connect_anonymous(hub_opt, None, None).await?;
-        }
-        let node = self.require_node().await?;
+        let (code, _hub_opt) = parse_group_join_input(trimmed);
+        let node = self
+            .require_node()
+            .await
+            .map_err(|_| "请先登录或注册账号后再加入分组".to_owned())?;
         let group = node
             .hub_client()
             .join_mesh_group(&code)
@@ -897,15 +1392,15 @@ impl AndroidMeshEngine {
 
     pub async fn redeem_pair_invite(self: &Arc<Self>, code_or_uri: &str) -> Result<Value, String> {
         let trimmed = code_or_uri.trim();
-        let (code, hub_opt) = if let Ok(uri) = MeshPairUri::parse(trimmed) {
+        let (code, _hub_opt) = if let Ok(uri) = MeshPairUri::parse(trimmed) {
             (uri.code, Some(uri.hub_url))
         } else {
             (trimmed.to_owned(), None)
         };
-        if self.runtime.read().await.node.is_none() {
-            self.connect_anonymous(hub_opt, None, None).await?;
-        }
-        let node = self.require_node().await?;
+        let node = self
+            .require_node()
+            .await
+            .map_err(|_| "请先登录或注册账号后再兑换配对码".to_owned())?;
         let grant = node
             .hub_client()
             .redeem_pair_invite(&code)
@@ -918,13 +1413,24 @@ impl AndroidMeshEngine {
 
     pub async fn open_workbench_tunnel(&self, node_id: &str) -> Result<Value, String> {
         let clean = node_id.trim().to_owned();
-        if let Some(existing) = self.runtime.read().await.tunnels.get(&clean) {
-            return Ok(json!({
-                "node_id": existing.node_id,
-                "local_url": existing.local_url,
-                "ws_url": existing.ws_url,
-                "opened_at": existing.opened_at,
-            }));
+        let stale_cached = {
+            let g = self.runtime.read().await;
+            if let Some(existing) = g.tunnels.get(&clean) {
+                if existing._handle.is_alive() {
+                    return Ok(json!({
+                        "node_id": existing.node_id,
+                        "local_url": existing.local_url,
+                        "ws_url": existing.ws_url,
+                        "opened_at": existing.opened_at,
+                    }));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if stale_cached {
+            self.runtime.write().await.tunnels.remove(&clean);
         }
         let node = self.require_node().await?;
         let peer: EndpointId = clean
@@ -964,7 +1470,14 @@ impl AndroidMeshEngine {
         interface_name: String,
         mtu: u16,
     ) -> Result<TunStatusSnapshot, String> {
-        let node = self.require_node().await?;
+        // Immediately take RAII ownership of `raw_fd` so NO early return or cancellation can leak it.
+        let mut fd_guard = RawFdGuard::new(raw_fd);
+        if raw_fd < 0 {
+            return Err(format!("无效的 TUN fd: {raw_fd}"));
+        }
+        let _tun_guard = self.tun_lock.lock().await;
+
+        let _ = self.require_node().await?;
         let mesh_ip_str = {
             let cur = self.runtime.read().await.persisted.mesh_ip.clone();
             if cur.is_empty() {
@@ -975,15 +1488,9 @@ impl AndroidMeshEngine {
                 cur
             }
         };
-        let self_ip: Ipv4Addr = mesh_ip_str.parse().map_err(|_| {
-            // Close the adopted fd so we never leak it on error.
-            if raw_fd >= 0 {
-                unsafe {
-                    libc::close(raw_fd);
-                }
-            }
-            "本机尚未分配组网虚拟 IP（10.123.45.x），请先接入组网".to_owned()
-        })?;
+        let self_ip: Ipv4Addr = mesh_ip_str
+            .parse()
+            .map_err(|_| "本机尚未分配组网虚拟 IP（10.123.45.x），请先接入组网".to_owned())?;
 
         let if_name = if interface_name.trim().is_empty() {
             "tun0".to_owned()
@@ -992,7 +1499,15 @@ impl AndroidMeshEngine {
         };
 
         // Shutdown any previous TUN handle cleanly before attaching the new fd.
-        if let Some(old) = self.runtime.write().await.tun.take() {
+        let prev_tun = {
+            let mut g = self.runtime.write().await;
+            let old = g.tun.take();
+            if old.is_some() {
+                g.tun_generation = g.tun_generation.wrapping_add(1);
+            }
+            old
+        };
+        if let Some(old) = prev_tun {
             old.shutdown().await;
         }
 
@@ -1004,13 +1519,20 @@ impl AndroidMeshEngine {
             let _ = self.refresh_peers_and_reconcile().await;
         }
 
+        // Re-verify node is still active after async refresh before handing off fd.
+        let node = self.require_node().await?;
         let peers = self.collect_tun_peers().await;
+        let handed_fd = fd_guard
+            .take()
+            .ok_or_else(|| "TUN fd 已被释放".to_owned())?;
+        // Ownership of `handed_fd` transfers to `start_vpn_stack_with_raw_fd` (`OwnedFd`), which
+        // closes it on error or when the returned `VpnStackHandle` is dropped/shut down.
         let handle = unsafe {
             start_vpn_stack_with_raw_fd(
                 node,
                 Arc::clone(&self.exit_router),
                 self_ip,
-                raw_fd,
+                handed_fd,
                 if_name.clone(),
                 mtu,
                 &peers,
@@ -1025,6 +1547,7 @@ impl AndroidMeshEngine {
         {
             let mut g = self.runtime.write().await;
             g.tun = Some(handle);
+            g.tun_generation = g.tun_generation.wrapping_add(1);
             g.tun_interface_name = if_name;
             g.tun_last_error.clear();
         }
@@ -1033,7 +1556,17 @@ impl AndroidMeshEngine {
     }
 
     pub async fn detach_tun(&self) -> TunStatusSnapshot {
-        let old = self.runtime.write().await.tun.take();
+        let _tun_guard = self.tun_lock.lock().await;
+        #[cfg(unix)]
+        let old = {
+            let mut g = self.runtime.write().await;
+            let prev = g.tun.take();
+            if prev.is_some() {
+                g.tun_generation = g.tun_generation.wrapping_add(1);
+            }
+            prev
+        };
+        #[cfg(unix)]
         if let Some(handle) = old {
             handle.shutdown().await;
         }
@@ -1190,6 +1723,7 @@ impl AndroidMeshEngine {
         let active_tunnels: Vec<Value> = g
             .tunnels
             .values()
+            .filter(|t| t._handle.is_alive())
             .map(|t| {
                 json!({
                     "node_id": t.node_id,
@@ -1200,17 +1734,23 @@ impl AndroidMeshEngine {
             })
             .collect();
 
+        let tun_active = tun.running;
         let mut obj = json!({
             "node_id": self.node_id_string(),
             "device_name": g.persisted.device_name,
             "hub_url": g.persisted.hub_url,
             "account_id": g.persisted.account_id,
             "account_handle": g.persisted.account_handle,
+            "account_email": g.persisted.account_email,
+            "account_display_name": g.persisted.account_display_name,
+            "account_avatar_url": g.persisted.account_avatar_url,
             "auth_mode": g.persisted.auth_mode,
             "status": g.status,
             "relay_url": relay_url,
             "active_tunnels": active_tunnels,
             "tun": tun,
+            "tun_active": tun_active,
+            "tun_generation": g.tun_generation,
             "embedded_android": true,
         });
         if !g.persisted.mesh_ip.is_empty() {
@@ -1235,6 +1775,7 @@ impl AndroidMeshEngine {
     }
 
     pub async fn reconcile_network(&self) {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
         let (node_opt, net_cfg, jump_rules, nodes) = {
             let g = self.runtime.read().await;
             (
@@ -1440,7 +1981,7 @@ impl AndroidMeshEngine {
                 };
                 let dial = Self::make_dial_fn(Arc::clone(node));
                 let bind = format!("{}:{}", rule.local_bind, rule.local_port);
-                let started = if rule.kind == "socks_proxy" {
+                let started = if is_proxy_jump_kind(&rule.kind) {
                     MixedSocksHttpProxy::start(dial, &bind, MixedProxyMode::DirectJump { peer })
                         .await
                         .map(JumpProxyRunner::Socks)
@@ -1648,6 +2189,12 @@ impl AndroidMeshEngine {
             if let Some(v) = patch.auto_select_exit {
                 cfg.auto_select_exit = v;
             }
+            if let Some(v) = patch.exit_health_failover {
+                cfg.exit_health_failover = v;
+            }
+            if let Some(ms) = patch.exit_rtt_threshold_ms {
+                cfg.exit_rtt_threshold_ms = ms.clamp(200, 30_000);
+            }
             if let Some(v) = patch.bypass_lan {
                 cfg.bypass_lan = v;
             }
@@ -1692,8 +2239,8 @@ impl AndroidMeshEngine {
         remote_port: Option<u16>,
         enabled: Option<bool>,
     ) -> Result<Value, String> {
-        let clean_kind = if kind.trim() == "socks_proxy" {
-            "socks_proxy".to_owned()
+        let clean_kind = if is_proxy_jump_kind(&kind) {
+            "proxy".to_owned()
         } else {
             "tcp_forward".to_owned()
         };
@@ -1719,7 +2266,7 @@ impl AndroidMeshEngine {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
-                    if clean_kind == "socks_proxy" {
+                    if clean_kind == "proxy" {
                         "跳板代理".to_owned()
                     } else {
                         format!(
@@ -1820,17 +2367,76 @@ impl AndroidMeshEngine {
     }
 }
 
+fn is_proxy_jump_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "proxy" | "socks_proxy")
+}
+
+fn is_disallowed_hub_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_unspecified()
+        || ip == Ipv4Addr::new(169, 254, 169, 254)
+        || ip == Ipv4Addr::new(169, 254, 170, 2)
+}
+
+fn is_disallowed_hub_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_hub_ipv4(v4);
+    }
+    false
+}
+
 fn parse_hub_url(raw: &str) -> Result<Url, String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Hub 地址包含非法控制字符".to_owned());
+    }
     let clean = raw.trim();
     if clean.is_empty() {
         return Err("Hub 地址不能为空".to_owned());
     }
-    let with_scheme = if clean.starts_with("http://") || clean.starts_with("https://") {
+    let with_scheme = if clean.contains("://") {
         clean.to_owned()
     } else {
         format!("http://{clean}")
     };
-    Url::parse(&with_scheme).map_err(|e| format!("无效的 Hub 地址 {raw}: {e}"))
+    let parsed = Url::parse(&with_scheme).map_err(|e| format!("无效的 Hub 地址 {raw}: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Hub 地址仅支持 http:// 或 https:// 协议：{}",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Hub 地址不允许包含账号或密码凭据".to_owned());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("Hub 地址缺少主机名".to_owned());
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_disallowed_hub_ipv4(v4) {
+                return Err(format!("不允许将 {v4} 作为 Hub 地址"));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_disallowed_hub_ipv6(v6) {
+                return Err(format!("不允许将 {v6} 作为 Hub 地址"));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower == "169.254.169.254"
+                || lower == "0.0.0.0"
+            {
+                return Err(format!("不允许将 {domain} 作为 Hub 地址"));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_group_join_input(raw: &str) -> (String, Option<String>) {
@@ -1859,6 +2465,7 @@ fn build_forward_policy(cfg: &ExitNetworkConfig) -> ForwardServerPolicy {
         advertise_exit: cfg.advertise_exit,
         allow_jump_lan: cfg.allow_jump_lan,
         advertise_routes: parse_advertise_subnets(&cfg.advertise_routes).unwrap_or_default(),
+        web_ui_ingress_port: None,
     }
 }
 
@@ -1980,5 +2587,122 @@ mod tests {
             .expect("auto_select_exit should select first candidate");
         assert_eq!(auto.0, ep_a.to_string());
         assert!(select_effective_exit(None, false, &candidates).is_none());
+    }
+
+    #[test]
+    fn parse_hub_url_rejects_metadata_zero_userinfo_and_control_chars() {
+        assert!(parse_hub_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(parse_hub_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(parse_hub_url("http://0.0.0.0:16990").is_err());
+        assert!(parse_hub_url("http://[::]:16990").is_err());
+        assert!(parse_hub_url("http://user:pass@144.225.124.184:16990").is_err());
+        assert!(parse_hub_url("http://144.225.124.184:16990\r\nX-Injected: 1").is_err());
+        assert!(parse_hub_url("file:///etc/passwd").is_err());
+
+        // Loopback, LAN, and public HTTP/HTTPS remain allowed.
+        assert!(parse_hub_url("http://127.0.0.1:16990").is_ok());
+        assert!(parse_hub_url("http://192.168.31.10:16990").is_ok());
+        assert!(parse_hub_url("https://hub.example.com").is_ok());
+        assert!(parse_hub_url("144.225.124.184:16990").is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_jump_rule_accepts_proxy_and_socks_proxy_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AndroidMeshEngine::open(dir.path().to_path_buf(), "TestPhone").unwrap();
+        let peer_id = sample_ep(7).to_string();
+
+        let status_after_proxy = engine
+            .create_jump_rule(
+                Some("定向代理A".to_owned()),
+                "proxy".to_owned(),
+                peer_id.clone(),
+                Some("node-a".to_owned()),
+                Some("127.0.0.1".to_owned()),
+                10990,
+                None,
+                None,
+                Some(true),
+            )
+            .await
+            .expect("kind=proxy jump rule should succeed without remote_host/remote_port");
+
+        let rules = status_after_proxy["jump_rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["kind"], "proxy");
+        assert_eq!(rules[0]["name"], "定向代理A");
+
+        let status_after_legacy = engine
+            .create_jump_rule(
+                None,
+                "socks_proxy".to_owned(),
+                peer_id,
+                None,
+                None,
+                10991,
+                None,
+                None,
+                Some(true),
+            )
+            .await
+            .expect("legacy kind=socks_proxy should also succeed and normalize to proxy");
+
+        let rules = status_after_legacy["jump_rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1]["kind"], "proxy");
+    }
+
+    #[tokio::test]
+    async fn patch_exit_network_persists_exit_health_failover() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AndroidMeshEngine::open(dir.path().to_path_buf(), "TestPhone").unwrap();
+
+        let initial = engine.network_status_json().await;
+        assert_eq!(initial["config"]["exit_health_failover"], true);
+        assert_eq!(initial["config"]["exit_rtt_threshold_ms"], 1500);
+
+        let updated = engine
+            .patch_exit_network(ExitNetworkPatch {
+                exit_health_failover: Some(false),
+                exit_rtt_threshold_ms: Some(2200),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated["config"]["exit_health_failover"], false);
+        assert_eq!(updated["config"]["exit_rtt_threshold_ms"], 2200);
+
+        // Reload from disk to ensure persistence across restarts.
+        let reloaded = AndroidMeshEngine::open(dir.path().to_path_buf(), "TestPhone").unwrap();
+        let reloaded_net = reloaded.network_status_json().await;
+        assert_eq!(reloaded_net["config"]["exit_health_failover"], false);
+        assert_eq!(reloaded_net["config"]["exit_rtt_threshold_ms"], 2200);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_tun_fd_closes_raw_fd_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AndroidMeshEngine::open(dir.path().to_path_buf(), "TestPhone").unwrap();
+
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        // Node is not connected yet, so attach_tun_fd fails early on require_node().
+        let err = engine
+            .attach_tun_fd(read_fd, "tun0".to_owned(), 1380)
+            .await
+            .expect_err("attach_tun_fd should fail when mesh node is not connected");
+        assert!(!err.is_empty());
+
+        // `read_fd` MUST have been closed by RawFdGuard rather than leaked.
+        let fd_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
+        assert_eq!(fd_flags, -1, "raw_fd should be closed on attach_tun_fd error");
+
+        unsafe {
+            libc::close(write_fd);
+        }
     }
 }

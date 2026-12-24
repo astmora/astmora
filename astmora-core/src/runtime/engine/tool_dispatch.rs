@@ -546,7 +546,32 @@ impl Runtime {
             "workbench_browser" => {
                 self.exec_workbench_browser(agent, &session.id, base_cwd, args, events.as_ref())
             }
-            "dag_board" => self.exec_dag_board(agent, session, args, events.as_ref()),
+            "plan_mode" => {
+                self.exec_plan_mode(agent, session, args, base_cwd, events, cancel_rx, collab_trace)
+                    .await
+            }
+            "dag_board" => {
+                if args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("dispatch_wave"))
+                {
+                    let mut mapped = args.clone();
+                    mapped["action"] = Value::String("dispatch".to_owned());
+                    self.exec_plan_mode(
+                        agent,
+                        session,
+                        &mapped,
+                        base_cwd,
+                        events,
+                        cancel_rx,
+                        collab_trace,
+                    )
+                    .await
+                } else {
+                    self.exec_dag_board(agent, session, args, events.as_ref())
+                }
+            }
             "schedule" => self.exec_schedule(agent, args, events.as_ref()),
             "mcp_call" => self.exec_mcp_call(agent, session, args, cancel_rx).await,
             "session_done" => {

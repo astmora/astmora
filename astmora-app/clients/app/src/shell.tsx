@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 
 import { CommandMenu } from '@/components/command-menu'
+import { AppErrorBoundary } from '@/components/error-boundary'
 import { GlobalCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { GlobalDecisionCenter } from '@/components/decision-modal'
 import { GlobalGroupNotifier } from '@/components/group-notifier'
@@ -18,9 +19,10 @@ import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { DesktopUpdateController } from '@/components/update-manager'
 import { syncRoutePageContext } from '@/lib/page-context'
 import { DESKTOP_STATUSBAR_HEIGHT_PX, useStatusBarVisible } from '@/lib/status-bar'
+import { isAttachSyncActive, subscribeSyncEvents, upsertSyncKey } from '@/lib/sync-v1'
 import { useWorkspaceTabsState } from '@/lib/workspace-tabs-store'
 import { registerWebBackHandler } from './interaction'
-import { fetchDesktopConnectionState } from './server-base'
+import { fetchDesktopConnectionState, SPACE_SWITCHED_EVENT } from './server-base'
 
 const SIDEBAR_OPEN_KEY = 'astmora.sidebar.open'
 
@@ -52,7 +54,55 @@ export function Shell({ children }: { children: ReactNode }) {
   const tabsState = useWorkspaceTabsState()
   const activeWorkspaceTab = tabsState.tabs.find((t) => t.id === tabsState.activeId)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen)
+  const [attachReconnecting, setAttachReconnecting] = useState(false)
+  const syncRevRef = useRef(1)
   const statusBarVisible = useStatusBarVisible()
+
+  // M2 Attach-mode State Sync v1 live channel & non-intrusive reconnect indicator
+  useEffect(() => {
+    let cleanup: (() => void) | null = null
+    const bind = () => {
+      cleanup?.()
+      cleanup = null
+      if (!isAttachSyncActive()) {
+        setAttachReconnecting(false)
+        return
+      }
+      cleanup = subscribeSyncEvents(
+        () => {
+          setAttachReconnecting(false)
+        },
+        (connected) => {
+          setAttachReconnecting(!connected)
+        },
+      )
+    }
+    bind()
+    window.addEventListener(SPACE_SWITCHED_EVENT, bind)
+    return () => {
+      cleanup?.()
+      window.removeEventListener(SPACE_SWITCHED_EVENT, bind)
+    }
+  }, [])
+
+  // Debounced mirror of workspace layout (`ui_state/workspace_tabs`) to connected Host Server
+  useEffect(() => {
+    if (!isAttachSyncActive()) return
+    const timer = window.setTimeout(() => {
+      syncRevRef.current += 1
+      const summary = {
+        activeId: tabsState.activeId,
+        tabs: tabsState.tabs.map((t) => ({
+          id: t.id,
+          pathname: t.pathname,
+          title: t.title,
+          agentId: t.agentId,
+        })),
+      }
+      void upsertSyncKey('ui_state', 'workspace_tabs', summary, syncRevRef.current).catch(() => {})
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [tabsState.activeId, tabsState.tabs])
 
   useEffect(() => {
     syncRoutePageContext(location.pathname, location.search, activeWorkspaceTab?.title)
@@ -178,7 +228,9 @@ export function Shell({ children }: { children: ReactNode }) {
         <SidebarInset className="min-h-0 overflow-hidden bg-background">
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
-            <GlobalCopilotDrawer />
+            <AppErrorBoundary scope="chrome" label="global-copilot" silent>
+              <GlobalCopilotDrawer />
+            </AppErrorBoundary>
           </div>
           <MobileTabBar />
         </SidebarInset>
@@ -189,9 +241,22 @@ export function Shell({ children }: { children: ReactNode }) {
         <GlobalGroupVoiceController />
         <GlobalVirtualScreenPip />
         <DesktopUpdateController />
-        <GlobalPluginHostController />
+        <AppErrorBoundary scope="chrome" label="plugin-host-controller" silent>
+          <GlobalPluginHostController />
+        </AppErrorBoundary>
       </SidebarProvider>
-      <DesktopStatusBar />
+      <AppErrorBoundary scope="chrome" label="desktop-statusbar" silent>
+        <DesktopStatusBar />
+      </AppErrorBoundary>
+      {attachReconnecting && (
+        <div
+          role="status"
+          className="pointer-events-none fixed top-11 right-4 z-50 inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/15 px-3 py-1 text-[11px] font-medium text-amber-700 shadow-sm backdrop-blur-sm dark:text-amber-300"
+        >
+          <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />
+          <span>接入通道重连中，当前界面与输入将自动续接…</span>
+        </div>
+      )}
     </div>
   )
 }

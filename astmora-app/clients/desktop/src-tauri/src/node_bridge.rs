@@ -2,7 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -52,6 +52,24 @@ impl Default for WebAccessConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopPetConfig {
+    #[serde(default = "default_pet_enabled")]
+    pub enabled: bool,
+}
+
+fn default_pet_enabled() -> bool {
+    true
+}
+
+impl Default for DesktopPetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_pet_enabled(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopConnectionMode {
@@ -89,6 +107,8 @@ pub struct DesktopProfile {
     pub mesh_hub_url: Option<String>,
     #[serde(default)]
     pub web_access: WebAccessConfig,
+    #[serde(default)]
+    pub pet: DesktopPetConfig,
 }
 
 fn default_local_url() -> String {
@@ -148,6 +168,7 @@ impl Default for DesktopProfile {
             mesh_node_id: None,
             mesh_hub_url: None,
             web_access: WebAccessConfig::default(),
+            pet: DesktopPetConfig::default(),
         }
     }
 }
@@ -175,6 +196,7 @@ pub struct DesktopConnectionStateView {
     pub mesh_node_id: Option<String>,
     pub mesh_hub_url: Option<String>,
     pub node_running: bool,
+    pub local_server_ready: bool,
     pub local_acp_agents: Vec<AcpAgentInfo>,
 }
 
@@ -207,13 +229,17 @@ struct BridgeInner {
     profile: DesktopProfile,
     node_stop: Option<watch::Sender<bool>>,
     heal_stop: Option<watch::Sender<bool>>,
+    local_watch_stop: Option<watch::Sender<bool>>,
     local_server_child: Option<Child>,
+    local_server_spawning: bool,
+    local_server_ready: bool,
     cached_acp_agents: Vec<AcpAgentInfo>,
     app_handle: Option<AppHandle>,
 }
 
 pub struct DesktopNodeBridge {
-    inner: Mutex<BridgeInner>,
+    inner: Arc<Mutex<BridgeInner>>,
+    local_server_ready_tx: Arc<watch::Sender<bool>>,
 }
 
 impl Default for DesktopNodeBridge {
@@ -232,28 +258,40 @@ impl DesktopNodeBridge {
             }
         }
         let _ = save_profile(&profile);
-        let probe_host = if profile.full_disk {
-            NodeHost::new_full_disk(
-                profile.workspace.as_deref().map(PathBuf::from),
-                profile.read_only,
-            )
-        } else {
-            NodeHost::new(
-                profile.workspace.as_deref().map(PathBuf::from),
-                profile.read_only,
-            )
-        };
-        let cached_acp_agents = probe_host.local_acp_agents();
+        let (local_server_ready_tx, _) = watch::channel(false);
+        // Defer PATH / ACP binary scanning to `apply_runtime_services_async()` off the GUI thread
+        // so desktop startup never stalls before creating the native window / WebView2.
         Self {
-            inner: Mutex::new(BridgeInner {
+            inner: Arc::new(Mutex::new(BridgeInner {
                 profile,
                 node_stop: None,
                 heal_stop: None,
+                local_watch_stop: None,
                 local_server_child: None,
-                cached_acp_agents,
+                local_server_spawning: false,
+                local_server_ready: false,
+                cached_acp_agents: Vec::new(),
                 app_handle: None,
-            }),
+            })),
+            local_server_ready_tx: Arc::new(local_server_ready_tx),
         }
+    }
+
+    pub fn expects_local_server(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.profile.mode == DesktopConnectionMode::Local
+            || is_loopback_endpoint("", &guard.profile.active_base_url())
+    }
+
+    pub async fn wait_local_server_ready(&self, timeout: Duration) -> bool {
+        let mut rx = self.local_server_ready_tx.subscribe();
+        if *rx.borrow() {
+            return true;
+        }
+        tokio::time::timeout(timeout, rx.wait_for(|&ready| ready))
+            .await
+            .map(|res| res.is_ok())
+            .unwrap_or(false)
     }
 
     pub fn attach_app_handle(&self, handle: AppHandle) {
@@ -267,6 +305,27 @@ impl DesktopNodeBridge {
             .unwrap_or_else(|e| e.into_inner())
             .profile
             .active_base_url()
+    }
+
+    pub fn device_name(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile
+            .device_name
+            .trim()
+            .to_owned()
+    }
+
+    pub fn is_remote_server_mode(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.profile.mode != DesktopConnectionMode::Server {
+            return false;
+        }
+        let active = guard.profile.active_base_url().to_ascii_lowercase();
+        !active.contains("127.0.0.1")
+            && !active.contains("localhost")
+            && !active.contains("[::1]")
     }
 
     pub fn web_access_config(&self) -> WebAccessConfig {
@@ -284,9 +343,23 @@ impl DesktopNodeBridge {
         save_profile(&guard.profile)
     }
 
-    pub fn state_view(&self) -> DesktopConnectionStateView {
+    pub fn pet_config(&self) -> DesktopPetConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile
+            .pet
+            .clone()
+    }
+
+    pub fn save_pet_config(&self, config: DesktopPetConfig) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cached_acp_agents = astmora_hands::astmora_acp::AcpCatalog::from_env().list();
+        guard.profile.pet = config;
+        save_profile(&guard.profile)
+    }
+
+    pub fn state_view(&self) -> DesktopConnectionStateView {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         DesktopConnectionStateView {
             mode: guard.profile.mode,
             active_base_url: guard.profile.active_base_url(),
@@ -300,8 +373,19 @@ impl DesktopNodeBridge {
             mesh_node_id: guard.profile.mesh_node_id.clone(),
             mesh_hub_url: guard.profile.mesh_hub_url.clone(),
             node_running: guard.node_stop.is_some(),
+            local_server_ready: guard.local_server_ready,
             local_acp_agents: guard.cached_acp_agents.clone(),
         }
+    }
+
+    /// Non-blocking version of `apply_runtime_services` for startup and UI commands so
+    /// spawning/polling the local server never stalls the Win32 / macOS / GTK GUI thread.
+    pub fn apply_runtime_services_async(&self) {
+        let inner = Arc::clone(&self.inner);
+        let ready_tx = Arc::clone(&self.local_server_ready_tx);
+        std::thread::spawn(move || {
+            apply_runtime_services_inner(&inner, &ready_tx);
+        });
     }
 
     /// Start whichever background helper matches the current mode:
@@ -310,186 +394,7 @@ impl DesktopNodeBridge {
     ///   automatically re-open the tunnel via the local daemon, persist the fresh URL, and notify the WebView.
     /// - `Local` (Host Mode): best-effort ensure local daemon is reachable on `local_url`.
     pub fn apply_runtime_services(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Stop any previous background node / tunnel-heal tasks first.
-        if let Some(stop_tx) = guard.node_stop.take() {
-            let _ = stop_tx.send(true);
-        }
-        if let Some(stop_tx) = guard.heal_stop.take() {
-            let _ = stop_tx.send(true);
-        }
-
-        let profile = guard.profile.clone();
-        let app_handle = guard.app_handle.clone();
-        match profile.mode {
-            DesktopConnectionMode::Server => {
-                // Tear down desktop-owned local server ONLY when switching to a direct remote URL.
-                // When joining via Astmora Mesh loopback tunnel (`mesh_node_id` set on loopback URL),
-                // keep the local server alive because its MeshManager hosts the loopback tunnel.
-                let primary_url = profile.server_url.trim_end_matches('/').to_owned();
-                let store = crate::hosts_store::load_store_at(
-                    &crate::hosts_store::resolve_astmora_home(),
-                );
-                let mesh_target_node_id = resolve_mesh_loopback_target(&profile, &store);
-                let is_mesh_loopback = mesh_target_node_id.is_some();
-                if is_mesh_loopback {
-                    if guard.local_server_child.is_none() && !is_local_port_open(&profile.local_url) {
-                        guard.local_server_child = try_spawn_local_server(
-                            &profile.local_url,
-                            profile.workspace.as_deref(),
-                        );
-                    }
-                } else if let Some(mut child) = guard.local_server_child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-
-                let tunnel_port_open =
-                    !is_mesh_loopback || (!primary_url.is_empty() && is_local_port_open(&primary_url));
-
-                if let Some(target_node_id) = mesh_target_node_id {
-                    if let Some(handle) = app_handle {
-                        let (heal_tx, mut heal_rx) = watch::channel(false);
-                        guard.heal_stop = Some(heal_tx);
-                        let local_url = profile.local_url.trim_end_matches('/').to_owned();
-                        let current_url = primary_url.clone();
-                        let needs_immediate_heal = !tunnel_port_open;
-                        tauri::async_runtime::spawn(async move {
-                            let backoffs_ms: &[u64] = &[250, 500, 1000, 1500, 2000, 3000, 5000];
-                            let mut attempt: usize = 0;
-                            loop {
-                                if *heal_rx.borrow() {
-                                    break;
-                                }
-                                match request_live_mesh_tunnel(
-                                    &local_url,
-                                    &target_node_id,
-                                    &current_url,
-                                )
-                                .await
-                                {
-                                    Ok(Some(new_url)) => {
-                                        handle
-                                            .state::<DesktopNodeBridge>()
-                                            .apply_healed_mesh_tunnel(&target_node_id, &new_url);
-                                        break;
-                                    }
-                                    Ok(None) => {
-                                        if needs_immediate_heal {
-                                            // Same port came back live; ensure hands bridge starts.
-                                            handle
-                                                .state::<DesktopNodeBridge>()
-                                                .apply_runtime_services();
-                                        }
-                                        break;
-                                    }
-                                    Err(()) => {
-                                        if !needs_immediate_heal && attempt >= 2 {
-                                            // Port was already open and local daemon isn't ready; stop polling.
-                                            break;
-                                        }
-                                        let wait_ms = backoffs_ms
-                                            [attempt.min(backoffs_ms.len() - 1)];
-                                        attempt = attempt.saturating_add(1);
-                                        tokio::select! {
-                                            _ = heal_rx.changed() => break,
-                                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
-
-                // If this is a Mesh loopback tunnel whose ephemeral port died across restart/install,
-                // wait for the heal task above to re-open the tunnel and invoke `apply_runtime_services`
-                // with the live URL instead of hammering the dead loopback port.
-                if !tunnel_port_open {
-                    return;
-                }
-
-                let ws_path = profile
-                    .workspace
-                    .as_deref()
-                    .and_then(|s| astmora_hands::resolve_workspace(Some(Path::new(s))))
-                    .or_else(|| astmora_hands::resolve_workspace(None));
-                let host = if profile.full_disk {
-                    NodeHost::new_full_disk(ws_path, profile.read_only)
-                } else {
-                    NodeHost::new(ws_path, profile.read_only)
-                };
-                guard.cached_acp_agents = host.local_acp_agents();
-                let (stop_tx, stop_rx) = watch::channel(false);
-                guard.node_stop = Some(stop_tx);
-                let mut candidate_urls = vec![primary_url.clone()];
-                let mut device_token: Option<String> = None;
-                for saved in &store.hosts {
-                    let matches_url = saved
-                        .last_working_url
-                        .as_deref()
-                        .map(|u| u.trim_end_matches('/'))
-                        == Some(primary_url.as_str())
-                        || saved
-                            .endpoints
-                            .iter()
-                            .any(|e| e.url.trim_end_matches('/') == primary_url.as_str());
-                    if matches_url {
-                        if let Some(tok) = saved
-                            .device_token
-                            .as_deref()
-                            .filter(|t| !t.trim().is_empty())
-                        {
-                            device_token = Some(tok.to_owned());
-                        }
-                        let primary_is_loopback = is_loopback_endpoint("", &primary_url);
-                        for ep in &saved.endpoints {
-                            if !primary_is_loopback && is_loopback_endpoint(&ep.kind, &ep.url) {
-                                continue;
-                            }
-                            let clean = ep.url.trim_end_matches('/').to_owned();
-                            if !clean.is_empty() && !candidate_urls.contains(&clean) {
-                                candidate_urls.push(clean);
-                            }
-                        }
-                        break;
-                    }
-                }
-                let device_id = profile.device_id.clone();
-                let device_name = profile.device_name.clone();
-                tauri::async_runtime::spawn(async move {
-                    astmora_hands::run_headless_node_with_options(
-                        candidate_urls,
-                        device_token,
-                        device_id,
-                        "desktop".into(),
-                        device_name,
-                        host,
-                        stop_rx,
-                    )
-                    .await;
-                });
-            }
-            DesktopConnectionMode::Local => {
-                let local_url = profile.local_url.clone();
-                if guard.local_server_child.is_none() && !is_local_port_open(&local_url) {
-                    guard.local_server_child =
-                        try_spawn_local_server(&local_url, profile.workspace.as_deref());
-                }
-                let probe_host = if profile.full_disk {
-                    NodeHost::new_full_disk(
-                        profile.workspace.as_deref().map(PathBuf::from),
-                        profile.read_only,
-                    )
-                } else {
-                    NodeHost::new(
-                        profile.workspace.as_deref().map(PathBuf::from),
-                        profile.read_only,
-                    )
-                };
-                guard.cached_acp_agents = probe_host.local_acp_agents();
-            }
-        }
+        apply_runtime_services_inner(&self.inner, &self.local_server_ready_tx);
     }
 
     pub fn switch_mode(
@@ -519,7 +424,12 @@ impl DesktopNodeBridge {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("本地服务地址必须以 http:// 或 https:// 开头".into());
                 }
-                guard.profile.local_url = url.trim_end_matches('/').to_owned();
+                let normalized = url.trim_end_matches('/').to_owned();
+                if guard.profile.local_url != normalized {
+                    guard.profile.local_url = normalized;
+                    guard.local_server_ready = false;
+                    let _ = self.local_server_ready_tx.send(false);
+                }
             }
             if let Some(ws) = input.workspace {
                 let trimmed = ws.trim();
@@ -551,7 +461,7 @@ impl DesktopNodeBridge {
             }
             save_profile(&guard.profile)?;
         }
-        self.apply_runtime_services();
+        self.apply_runtime_services_async();
         Ok(self.state_view())
     }
 
@@ -626,11 +536,47 @@ impl DesktopNodeBridge {
         if let Some(stop_tx) = guard.node_stop.take() {
             let _ = stop_tx.send(true);
         }
-        if let Some(mut child) = guard.local_server_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(stop_tx) = guard.local_watch_stop.take() {
+            let _ = stop_tx.send(true);
+        }
+        guard.local_server_ready = false;
+        let _ = self.local_server_ready_tx.send(false);
+        if let Some(child) = guard.local_server_child.take() {
+            terminate_child_gracefully(child);
         }
     }
+}
+
+fn terminate_child_gracefully(mut child: Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let signaled = Command::new("kill")
+            .args(["-TERM", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if signaled {
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for DesktopNodeBridge {
@@ -798,38 +744,493 @@ fn is_loopback_endpoint(kind: &str, url: &str) -> bool {
     if kind.eq_ignore_ascii_case("loopback") {
         return true;
     }
-    let stripped = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or(url.trim());
-    let host_part = stripped.split('/').next().unwrap_or("");
-    let host_only = if host_part.starts_with('[') {
-        host_part
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
     } else {
-        host_part.split(':').next().unwrap_or(host_part)
+        format!("http://{trimmed}")
     };
-    let lower = host_only.to_ascii_lowercase();
-    lower == "localhost" || lower == "::1" || lower.starts_with("127.")
+    let Ok(parsed) = reqwest::Url::parse(&with_scheme) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_local_socket_addr(url: &str) -> Option<(std::net::SocketAddr, bool)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if clean_host.eq_ignore_ascii_case("localhost") {
+        return Some((std::net::SocketAddr::from(([127, 0, 0, 1], port)), true));
+    }
+    let ip: std::net::IpAddr = clean_host.parse().ok()?;
+    Some((std::net::SocketAddr::new(ip, port), false))
+}
+
+fn mark_local_server_ready(
+    inner: &Arc<Mutex<BridgeInner>>,
+    ready_tx: &Arc<watch::Sender<bool>>,
+    app_handle: Option<&AppHandle>,
+) {
+    {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.local_server_ready = true;
+    }
+    let _ = ready_tx.send(true);
+    if let Some(handle) = app_handle {
+        let _ = handle.emit("desktop://local-server-ready", ());
+    }
+}
+
+fn spawn_local_server_readiness_watcher(
+    inner: Arc<Mutex<BridgeInner>>,
+    ready_tx: Arc<watch::Sender<bool>>,
+    local_url: String,
+    app_handle: Option<AppHandle>,
+) {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.local_watch_stop.replace(stop_tx) {
+            let _ = prev.send(true);
+        }
+    }
+    std::thread::spawn(move || {
+        // Keep watching up to 90s for cold starts after reinstall (e.g. Windows Defender scanning
+        // a newly-extracted binary) so `desktop://local-server-ready` is never silently dropped.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            if *stop_rx.borrow() {
+                return;
+            }
+            if probe_local_server(&local_url) == LocalProbe::Ready {
+                mark_local_server_ready(&inner, &ready_tx, app_handle.as_ref());
+                return;
+            }
+            // If we own the child and it already exited while the port is still closed, stop spinning.
+            let child_exited = {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(child) = guard.local_server_child.as_mut() {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        guard.local_server_child = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if child_exited && probe_local_server(&local_url) == LocalProbe::Closed {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    });
+}
+
+fn ensure_local_server_running_unlocked(
+    inner: &Arc<Mutex<BridgeInner>>,
+    ready_tx: &Arc<watch::Sender<bool>>,
+    local_url: &str,
+    workspace: Option<&str>,
+    app_handle: Option<&AppHandle>,
+) {
+    let (should_spawn, has_live_child) = {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = guard.local_server_child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                guard.local_server_child = None;
+                guard.local_server_ready = false;
+                let _ = ready_tx.send(false);
+            }
+        }
+        if guard.local_server_spawning {
+            (false, false)
+        } else if guard.local_server_child.is_some() {
+            (false, true)
+        } else {
+            guard.local_server_spawning = true;
+            (true, false)
+        }
+    };
+    if !should_spawn {
+        if has_live_child && probe_local_server(local_url) == LocalProbe::Ready {
+            mark_local_server_ready(inner, ready_tx, app_handle);
+        }
+        return;
+    }
+
+    // Single-pass TCP + HTTP /health probe avoids double-hitting a closed loopback port on Windows.
+    let initial_probe = probe_local_server(local_url);
+    let mut ready_now = initial_probe == LocalProbe::Ready;
+    let spawned = match initial_probe {
+        LocalProbe::Ready => None,
+        LocalProbe::PortOpenNotReady => {
+            for _ in 0..80 {
+                if probe_local_server(local_url) == LocalProbe::Ready {
+                    ready_now = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None
+        }
+        LocalProbe::Closed => {
+            let (child, child_ready) = try_spawn_local_server(local_url, workspace);
+            ready_now = child_ready || probe_local_server(local_url) == LocalProbe::Ready;
+            child
+        }
+    };
+
+    {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.local_server_spawning = false;
+        if let Some(child) = spawned {
+            if let Some(prev) = guard.local_server_child.replace(child) {
+                terminate_child_gracefully(prev);
+            }
+        }
+    }
+
+    if ready_now {
+        mark_local_server_ready(inner, ready_tx, app_handle);
+    } else {
+        spawn_local_server_readiness_watcher(
+            Arc::clone(inner),
+            Arc::clone(ready_tx),
+            local_url.to_owned(),
+            app_handle.cloned(),
+        );
+    }
+}
+
+fn apply_runtime_services_inner(
+    inner: &Arc<Mutex<BridgeInner>>,
+    ready_tx: &Arc<watch::Sender<bool>>,
+) {
+    let (profile, app_handle) = {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stop_tx) = guard.node_stop.take() {
+            let _ = stop_tx.send(true);
+        }
+        if let Some(stop_tx) = guard.heal_stop.take() {
+            let _ = stop_tx.send(true);
+        }
+        (guard.profile.clone(), guard.app_handle.clone())
+    };
+
+    match profile.mode {
+        DesktopConnectionMode::Server => {
+            let primary_url = profile.server_url.trim_end_matches('/').to_owned();
+            let store =
+                crate::hosts_store::load_store_at(&crate::hosts_store::resolve_astmora_home());
+            let mesh_target_node_id = resolve_mesh_loopback_target(&profile, &store);
+            let is_mesh_loopback = mesh_target_node_id.is_some();
+            let needs_local_server = is_mesh_loopback || is_loopback_endpoint("", &primary_url);
+            if needs_local_server {
+                ensure_local_server_running_unlocked(
+                    inner,
+                    ready_tx,
+                    &profile.local_url,
+                    profile.workspace.as_deref(),
+                    app_handle.as_ref(),
+                );
+            } else {
+                let old_child = {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(stop_tx) = guard.local_watch_stop.take() {
+                        let _ = stop_tx.send(true);
+                    }
+                    // Direct non-loopback remote mode does not wait on a local daemon.
+                    guard.local_server_ready = true;
+                    let _ = ready_tx.send(true);
+                    guard.local_server_child.take()
+                };
+                if let Some(child) = old_child {
+                    terminate_child_gracefully(child);
+                }
+            }
+
+            let tunnel_port_open = !is_mesh_loopback
+                || (!primary_url.is_empty() && is_local_port_open(&primary_url));
+
+            if let Some(target_node_id) = mesh_target_node_id {
+                if let Some(handle) = app_handle.clone() {
+                    let (heal_tx, mut heal_rx) = watch::channel(false);
+                    {
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.heal_stop = Some(heal_tx);
+                    }
+                    let local_url = profile.local_url.trim_end_matches('/').to_owned();
+                    let current_url = primary_url.clone();
+                    let needs_immediate_heal = !tunnel_port_open;
+                    tauri::async_runtime::spawn(async move {
+                        let backoffs_ms: &[u64] = &[250, 500, 1000, 1500, 2000, 3000, 5000];
+                        let mut attempt: usize = 0;
+                        loop {
+                            if *heal_rx.borrow() {
+                                break;
+                            }
+                            match request_live_mesh_tunnel(
+                                &local_url,
+                                &target_node_id,
+                                &current_url,
+                            )
+                            .await
+                            {
+                                Ok(Some(new_url)) => {
+                                    handle
+                                        .state::<DesktopNodeBridge>()
+                                        .apply_healed_mesh_tunnel(&target_node_id, &new_url);
+                                    break;
+                                }
+                                Ok(None) => {
+                                    if needs_immediate_heal {
+                                        handle
+                                            .state::<DesktopNodeBridge>()
+                                            .apply_runtime_services_async();
+                                    }
+                                    break;
+                                }
+                                Err(()) => {
+                                    if !needs_immediate_heal && attempt >= 2 {
+                                        break;
+                                    }
+                                    let wait_ms =
+                                        backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
+                                    attempt = attempt.saturating_add(1);
+                                    tokio::select! {
+                                        _ = heal_rx.changed() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
+            if !tunnel_port_open {
+                return;
+            }
+
+            let ws_path = profile
+                .workspace
+                .as_deref()
+                .and_then(|s| astmora_hands::resolve_workspace(Some(Path::new(s))))
+                .or_else(|| astmora_hands::resolve_workspace(None));
+            let host = if profile.full_disk {
+                NodeHost::new_full_disk(ws_path, profile.read_only)
+            } else {
+                NodeHost::new(ws_path, profile.read_only)
+            };
+            let local_acps = host.local_acp_agents();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.cached_acp_agents = local_acps;
+                guard.node_stop = Some(stop_tx);
+            }
+            let mut candidate_urls = vec![primary_url.clone()];
+            let mut device_token: Option<String> = None;
+            for saved in &store.hosts {
+                let matches_url = saved
+                    .last_working_url
+                    .as_deref()
+                    .map(|u| u.trim_end_matches('/'))
+                    == Some(primary_url.as_str())
+                    || saved
+                        .endpoints
+                        .iter()
+                        .any(|e| e.url.trim_end_matches('/') == primary_url.as_str());
+                if matches_url {
+                    if let Some(tok) = saved
+                        .device_token
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        device_token = Some(tok.to_owned());
+                    }
+                    let primary_is_loopback = is_loopback_endpoint("", &primary_url);
+                    for ep in &saved.endpoints {
+                        if !primary_is_loopback && is_loopback_endpoint(&ep.kind, &ep.url) {
+                            continue;
+                        }
+                        let clean = ep.url.trim_end_matches('/').to_owned();
+                        if !clean.is_empty() && !candidate_urls.contains(&clean) {
+                            candidate_urls.push(clean);
+                        }
+                    }
+                    break;
+                }
+            }
+            let device_id = profile.device_id.clone();
+            let device_name = profile.device_name.clone();
+            tauri::async_runtime::spawn(async move {
+                astmora_hands::run_headless_node_with_options(
+                    candidate_urls,
+                    device_token,
+                    device_id,
+                    "desktop".into(),
+                    device_name,
+                    host,
+                    stop_rx,
+                )
+                .await;
+            });
+        }
+        DesktopConnectionMode::Local => {
+            ensure_local_server_running_unlocked(
+                inner,
+                ready_tx,
+                &profile.local_url,
+                profile.workspace.as_deref(),
+                app_handle.as_ref(),
+            );
+            let probe_host = if profile.full_disk {
+                NodeHost::new_full_disk(
+                    profile.workspace.as_deref().map(PathBuf::from),
+                    profile.read_only,
+                )
+            } else {
+                NodeHost::new(
+                    profile.workspace.as_deref().map(PathBuf::from),
+                    profile.read_only,
+                )
+            };
+            let local_acps = probe_host.local_acp_agents();
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cached_acp_agents = local_acps;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalProbe {
+    Ready,
+    PortOpenNotReady,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum WindowsTaskState {
+    Running,
+    Stopped,
+    Unknown,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_schtasks_csv_state(output: &str) -> WindowsTaskState {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("running") || output.contains("正在运行") || output.contains("執行中") {
+        return WindowsTaskState::Running;
+    }
+    if lower.contains("ready")
+        || lower.contains("disabled")
+        || output.contains("就绪")
+        || output.contains("已禁用")
+        || output.contains("就緒")
+        || output.contains("已停用")
+    {
+        return WindowsTaskState::Stopped;
+    }
+    WindowsTaskState::Unknown
 }
 
 fn is_local_port_open(url: &str) -> bool {
-    let stripped = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host_port = stripped.split('/').next().unwrap_or("127.0.0.1:8000");
-    std::net::TcpStream::connect_timeout(
-        &host_port
-            .parse()
-            .unwrap_or_else(|_| "127.0.0.1:8000".parse().unwrap()),
-        Duration::from_millis(250),
-    )
-    .is_ok()
+    let Some((addr, is_localhost)) = parse_local_socket_addr(url) else {
+        return false;
+    };
+    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok() {
+        return true;
+    }
+    if is_localhost {
+        let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+        return std::net::TcpStream::connect_timeout(&v6, Duration::from_millis(60)).is_ok();
+    }
+    false
+}
+
+fn probe_health_over_tcp_detailed(addr: &std::net::SocketAddr) -> LocalProbe {
+    use std::io::{Read, Write};
+    // Loopback SYN+ACK when listening is <1ms; keep connect timeout tight (150ms) to avoid
+    // multi-second closed-port stalls while allowing up to 1s for the first cold /health reply
+    // under Windows Defender startup CPU load.
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(addr, Duration::from_millis(150))
+    else {
+        return LocalProbe::Closed;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return LocalProbe::PortOpenNotReady;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return LocalProbe::PortOpenNotReady;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        LocalProbe::Ready
+    } else {
+        LocalProbe::PortOpenNotReady
+    }
+}
+
+fn probe_local_server(url: &str) -> LocalProbe {
+    let Some((addr, is_localhost)) = parse_local_socket_addr(url) else {
+        return LocalProbe::Closed;
+    };
+    let v4 = probe_health_over_tcp_detailed(&addr);
+    if v4 == LocalProbe::Ready {
+        return LocalProbe::Ready;
+    }
+    if is_localhost {
+        let v6_addr = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+        let v6 = probe_health_over_tcp_detailed(&v6_addr);
+        if v6 == LocalProbe::Ready {
+            return LocalProbe::Ready;
+        }
+        if v4 == LocalProbe::PortOpenNotReady || v6 == LocalProbe::PortOpenNotReady {
+            return LocalProbe::PortOpenNotReady;
+        }
+        return LocalProbe::Closed;
+    }
+    v4
+}
+
+/// Returns `true` only after the local server is actively serving HTTP `/health` (200 OK),
+/// avoiding premature WebView navigation into a bound-but-unaccepted socket backlog.
+fn is_local_http_ready(url: &str) -> bool {
+    probe_local_server(url) == LocalProbe::Ready
 }
 
 fn default_user_workspace() -> Option<String> {
@@ -885,6 +1286,63 @@ fn local_server_data_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
+fn decode_windows_console_bytes(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    // `schtasks.exe` emits OEM code page bytes (e.g. CP936/GBK on Simplified Chinese Windows)
+    // rather than UTF-8. Decode via CP_OEMCP (1) then CP_ACP (0) so localized states match.
+    for cp in [1u32, 0u32] {
+        let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+        if len <= 0 {
+            return String::new();
+        }
+        let needed =
+            unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = unsafe {
+                MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+            };
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn query_windows_system_server_task_state() -> Option<WindowsTaskState> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SYSTEM_TASK_NAME: &str = "AstmoraServer-System";
+
+    let output = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", SYSTEM_TASK_NAME, "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = decode_windows_console_bytes(&output.stdout);
+    Some(parse_schtasks_csv_state(&text))
+}
+
+#[cfg(windows)]
 fn try_start_windows_system_server_task(local_url: &str, bind_addr: &str) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -900,44 +1358,50 @@ fn try_start_windows_system_server_task(local_url: &str, bind_addr: &str) -> boo
         return false;
     }
 
-    let exists = Command::new("schtasks.exe")
-        .args(["/Query", "/TN", SYSTEM_TASK_NAME])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !exists {
+    let Some(initial_state) = query_windows_system_server_task_state() else {
         return false;
+    };
+
+    // If the NSIS installer just started `AstmoraServer-System`, avoid a redundant `/Run`.
+    if initial_state != WindowsTaskState::Running {
+        let started = Command::new("schtasks.exe")
+            .args(["/Run", "/TN", SYSTEM_TASK_NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !started {
+            return false;
+        }
     }
 
-    let started = Command::new("schtasks.exe")
-        .args(["/Run", "/TN", SYSTEM_TASK_NAME])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !started {
-        return false;
-    }
-
-    // Wait for the SYSTEM Session-0 broker to spawn the Session-1 worker and bind :8000
-    // so Desktop does not race to spawn a non-SYSTEM child process that blocks UAC/LockScreen input.
-    for _ in 0..64 {
-        if is_local_port_open(local_url) {
+    // Give the SYSTEM Session-0 broker a bounded window (up to 8s) to start and answer `/health`.
+    // Re-check task state quickly (every 1.5s) and bail out immediately if it is no longer Running
+    // so Desktop falls back to spawning its own local `astmora.exe` without stalling the UI.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut next_task_check = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if is_local_http_ready(local_url) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(125));
+        if std::time::Instant::now() >= next_task_check {
+            if matches!(
+                query_windows_system_server_task_state(),
+                Some(WindowsTaskState::Stopped) | None
+            ) {
+                return is_local_http_ready(local_url);
+            }
+            next_task_check = std::time::Instant::now() + Duration::from_millis(1500);
+        }
+        std::thread::sleep(Duration::from_millis(60));
     }
     false
 }
 
-fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Child> {
+fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> (Option<Child>, bool) {
     let bind_addr = local_url
         .strip_prefix("http://")
         .or_else(|| local_url.strip_prefix("https://"))
@@ -947,7 +1411,7 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Ch
         .unwrap_or("127.0.0.1:8000");
     #[cfg(windows)]
     if try_start_windows_system_server_task(local_url, bind_addr) {
-        return None;
+        return (None, true);
     }
     let bin_name = if cfg!(windows) {
         "astmora-server.exe"
@@ -976,7 +1440,21 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Ch
     }
     candidates.push((PathBuf::from(unified_bin), vec!["serve", "--quiet"]));
     candidates.push((PathBuf::from(bin_name), vec![]));
+    let boot_log_path = data_dir.join("local-server-boot.log");
     for (bin, extra_args) in candidates {
+        if bin.is_absolute() && !bin.is_file() {
+            continue;
+        }
+        if is_local_http_ready(local_url) {
+            return (None, true);
+        }
+        let stderr_cfg = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&boot_log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
         let mut cmd = Command::new(&bin);
         cmd.args(extra_args)
             .env("ASTMORA_NEXT_BIND", bind_addr)
@@ -985,7 +1463,7 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Ch
             .current_dir(&ws_root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_cfg);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -993,24 +1471,30 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> Option<Ch
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         if let Ok(mut child) = cmd.spawn() {
-            // Wait briefly so the WebView finds 127.0.0.1:8000 listening immediately.
+            // Poll aggressively at 60ms intervals (up to ~12s) so the UI wakes immediately once
+            // `/health` responds; if Defender / cold init takes longer, the caller's background
+            // readiness watcher keeps waiting and emits `desktop://local-server-ready` on arrival.
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
             let mut exited_early = false;
-            for _ in 0..60 {
-                if is_local_port_open(local_url) {
-                    return Some(child);
+            while std::time::Instant::now() < deadline {
+                if is_local_http_ready(local_url) {
+                    return (Some(child), true);
                 }
                 if let Ok(Some(_)) = child.try_wait() {
                     exited_early = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(125));
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            if is_local_http_ready(local_url) {
+                return (if exited_early { None } else { Some(child) }, true);
             }
             if !exited_early {
-                return Some(child);
+                return (Some(child), false);
             }
         }
     }
-    None
+    (None, is_local_http_ready(local_url))
 }
 
 #[tauri::command]
@@ -1046,7 +1530,21 @@ mod tests {
             mesh_node_id: Some("node-home-server".into()),
             mesh_hub_url: None,
             web_access: WebAccessConfig::default(),
+            pet: DesktopPetConfig::default(),
         }
+    }
+
+    #[test]
+    fn desktop_profile_backfills_pet_config_for_legacy_json() {
+        let legacy = serde_json::json!({
+            "mode": "server",
+            "local_url": "http://127.0.0.1:8000",
+            "server_url": "http://192.168.31.110:8000",
+            "device_id": "dev-1",
+            "device_name": "workstation"
+        });
+        let profile: DesktopProfile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(profile.pet.enabled, cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -1101,5 +1599,86 @@ mod tests {
             resolve_mesh_loopback_target(&profile, &store).as_deref(),
             Some("node-from-store")
         );
+    }
+
+    #[test]
+    fn is_local_port_open_resolves_localhost_and_never_falls_back_to_8000() {
+        // Port 1 is closed; critically, `localhost:1` must resolve to 127.0.0.1:1 rather
+        // than failing SocketAddr::parse and falling back to 127.0.0.1:8000.
+        assert!(!is_local_port_open("http://localhost:1"));
+        assert!(!is_local_port_open("http://not a valid url"));
+        assert!(!is_local_port_open(""));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_local_port_open(&format!("http://localhost:{port}")));
+        assert!(is_local_port_open(&format!("http://127.0.0.1:{port}")));
+        drop(listener);
+    }
+
+    #[test]
+    fn parse_schtasks_csv_state_handles_english_and_chinese_windows_locales() {
+        assert_eq!(
+            parse_schtasks_csv_state(r#""\AstmoraServer-System","N/A","Running""#),
+            WindowsTaskState::Running
+        );
+        assert_eq!(
+            parse_schtasks_csv_state(r#""\AstmoraServer-System","N/A","正在运行""#),
+            WindowsTaskState::Running
+        );
+        assert_eq!(
+            parse_schtasks_csv_state(r#""\AstmoraServer-System","N/A","Ready""#),
+            WindowsTaskState::Stopped
+        );
+        assert_eq!(
+            parse_schtasks_csv_state(r#""\AstmoraServer-System","N/A","就绪""#),
+            WindowsTaskState::Stopped
+        );
+        assert_eq!(
+            parse_schtasks_csv_state(r#""\AstmoraServer-System","N/A","已禁用""#),
+            WindowsTaskState::Stopped
+        );
+        assert_eq!(parse_schtasks_csv_state(""), WindowsTaskState::Unknown);
+    }
+
+    #[test]
+    fn probe_local_server_distinguishes_closed_open_and_http_ready() {
+        use std::io::{Read, Write};
+
+        // Closed port
+        assert_eq!(probe_local_server("http://127.0.0.1:1"), LocalProbe::Closed);
+
+        // Open TCP port returning 200 OK on /health
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        assert_eq!(
+            probe_local_server(&format!("http://127.0.0.1:{port}")),
+            LocalProbe::Ready
+        );
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn wait_local_server_ready_wakes_immediately_when_signaled() {
+        let bridge = DesktopNodeBridge::new();
+        assert!(!bridge.state_view().local_server_ready);
+        let ready_tx = Arc::clone(&bridge.local_server_ready_tx);
+        let inner = Arc::clone(&bridge.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            mark_local_server_ready(&inner, &ready_tx, None);
+        });
+        let started = std::time::Instant::now();
+        assert!(bridge.wait_local_server_ready(Duration::from_secs(2)).await);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(bridge.state_view().local_server_ready);
     }
 }

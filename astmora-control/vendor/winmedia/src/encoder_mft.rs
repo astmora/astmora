@@ -426,6 +426,7 @@ unsafe fn try_open_transform(
     bitrate: u32,
     dxgi_manager: Option<&IMFDXGIDeviceManager>,
     is_hw: bool,
+    require_d3d11: bool,
 ) -> Result<MftEncoder> {
     let attrs = transform.GetAttributes().context("GetAttributes")?;
     let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
@@ -446,6 +447,9 @@ unsafe fn try_open_transform(
                 d3d11_hardware = true;
             }
         }
+    }
+    if require_d3d11 && !d3d11_hardware {
+        anyhow::bail!("硬件 MFT 不支持当前 D3D11 适配器零拷贝");
     }
 
     let (mut input_ids, mut output_ids) = ([0u32], [0u32]);
@@ -581,6 +585,13 @@ unsafe fn try_open_transform(
         bitrate / 1_000_000,
     );
 
+    let mode_tag = if d3d11_hardware {
+        "d3d11"
+    } else if is_hw {
+        "hw-cpu"
+    } else {
+        "sw"
+    };
     Ok(MftEncoder {
         transform,
         codec,
@@ -591,7 +602,7 @@ unsafe fn try_open_transform(
         provides_output_samples,
         output_alignment,
         output_buf_size,
-        backend_name: name.to_string(),
+        backend_name: format!("{name} ({mode_tag})"),
         video_codec,
         is_hw,
         d3d11_hardware,
@@ -647,31 +658,44 @@ impl MftEncoder {
         MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| anyhow!("MFStartup: {e}"))?;
 
         let hw_list = enumerate_hw_encoders(output_subtype(video_codec));
-        for act in hw_list {
-            let name = activate_friendly_name(&act);
-            match act.ActivateObject::<IMFTransform>() {
-                Ok(transform) => {
-                    match try_open_transform(
-                        transform,
-                        Some(act.clone()),
-                        &name,
-                        video_codec,
-                        w,
-                        h,
-                        fps,
-                        bitrate,
-                        dxgi_manager,
-                        true,
-                    ) {
-                        Ok(enc) => return Ok(enc),
-                        Err(e) => {
-                            eprintln!("[encode] 跳过硬件 MFT ({name}): {e:#}");
-                            let _ = act.ShutdownObject();
+        // Pass 1: strictly prefer a hardware MFT that binds the capture D3D11 device manager for
+        // zero-copy GPU NV12 encoding (avoids picking Intel QSV over NVENC in CPU-readback mode on
+        // dual-GPU laptops). Pass 2 falls back to any working HW MFT if none support D3D11 sharing.
+        let passes: &[bool] = if dxgi_manager.is_some() {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        for &require_d3d11 in passes {
+            for act in &hw_list {
+                let name = activate_friendly_name(act);
+                match act.ActivateObject::<IMFTransform>() {
+                    Ok(transform) => {
+                        match try_open_transform(
+                            transform,
+                            Some(act.clone()),
+                            &name,
+                            video_codec,
+                            w,
+                            h,
+                            fps,
+                            bitrate,
+                            dxgi_manager,
+                            true,
+                            require_d3d11,
+                        ) {
+                            Ok(enc) => return Ok(enc),
+                            Err(e) => {
+                                eprintln!(
+                                    "[encode] 跳过硬件 MFT ({name}, require_d3d11={require_d3d11}): {e:#}"
+                                );
+                                let _ = act.ShutdownObject();
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    eprintln!("[encode] 激活硬件 MFT 失败 ({name}): {e}");
+                    Err(e) => {
+                        eprintln!("[encode] 激活硬件 MFT 失败 ({name}): {e}");
+                    }
                 }
             }
         }
@@ -695,6 +719,7 @@ impl MftEncoder {
             fps,
             bitrate,
             None,
+            false,
             false,
         )
     }

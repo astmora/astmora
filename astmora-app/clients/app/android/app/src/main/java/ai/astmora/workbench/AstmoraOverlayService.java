@@ -366,6 +366,47 @@ public class AstmoraOverlayService extends Service {
         service.main.post(() -> service.openQuickAsk("✦ Astmora 轻聊", "", null, withScreen, false, false));
     }
 
+    public static void openHubOverlay(Context context, boolean startVoice) {
+        if (context == null) return;
+        AstmoraOverlayService service = instance;
+        if (service != null) {
+            service.main.post(() -> {
+                service.cancelBallIdleFade();
+                service.hideRadialArcImmediate();
+                if (service.quickAskController != null && service.quickAskController.isShowing()) {
+                    service.quickAskController.dismiss();
+                }
+            });
+        }
+        try {
+            Intent intent = new Intent(context.getApplicationContext(), ai.astmora.workbench.launcher.AstmoraHubOverlayActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            intent.putExtra("auto_voice", startVoice);
+            context.getApplicationContext().startActivity(intent);
+        } catch (Exception ignored) {}
+    }
+
+    public static void onCoreStyleChanged() {
+        AstmoraOverlayService service = instance;
+        if (service == null) return;
+        service.main.post(() -> {
+            boolean coreEnabled = OverlayPreferences.isCoreRobotEnabled(service);
+            service.ballSize = coreEnabled ? service.dp(54) : service.dp(46);
+            if (service.ball != null && service.ballParams != null) {
+                service.ball.refreshCoreStyle();
+                service.ball.setContentDescription(coreEnabled ? "Astmora 智能中枢" : "Astmora 悬浮核心");
+                service.ballParams.width = service.ballSize;
+                service.ballParams.height = service.ballSize;
+                service.ballParams.x = service.ballX - service.ballSize / 2;
+                service.ballParams.y = service.effectiveBallScreenY() - service.statusBarTop() - service.ballSize / 2;
+                try {
+                    service.windows.updateViewLayout(service.ball, service.ballParams);
+                } catch (Exception ignored) {}
+                service.dockBallAfterDrag();
+            }
+        });
+    }
+
     public static void onExternalNotificationRemoved(String sourceKey) {
         AstmoraOverlayService service = instance;
         if (service == null || TextUtils.isEmpty(sourceKey)) return;
@@ -395,7 +436,7 @@ public class AstmoraOverlayService extends Service {
         DisplayMetrics metrics = getResources().getDisplayMetrics();
         screenWidth = Math.max(1, metrics.widthPixels);
         screenHeight = Math.max(1, metrics.heightPixels);
-        ballSize = dp(46);
+        ballSize = OverlayPreferences.isCoreRobotEnabled(this) ? dp(54) : dp(46);
         pointerSize = dp(44);
         arrowTipInset = pointerSize / 2;
 
@@ -659,7 +700,7 @@ public class AstmoraOverlayService extends Service {
 
     private void createBall() {
         ball = new FloatingOrbView(this);
-        ball.setContentDescription("Astmora 悬浮球");
+        ball.setContentDescription(OverlayPreferences.isCoreRobotEnabled(this) ? "Astmora 智能中枢" : "Astmora 悬浮核心");
 
         ballParams = overlayParams(
             ballSize,
@@ -1881,6 +1922,8 @@ public class AstmoraOverlayService extends Service {
             openSidebarRegionOcr();
         } else if (OverlayPreferences.ACTION_SIDEBAR.equals(action)) {
             showRadialArcMenu(false);
+        } else if (OverlayPreferences.ACTION_LIVE_PET.equals(action)) {
+            openHubOverlay(this, false);
         }
     }
 
@@ -4077,6 +4120,10 @@ public class AstmoraOverlayService extends Service {
         private boolean edgeSnap;
         private boolean hasUnread;
         private boolean thinking;
+        private boolean coreRobotMode;
+        private AstmoraCoreMood liveMood = AstmoraCoreMood.Standby;
+        private float liveRms;
+        private long coreStartedAtMs = android.os.SystemClock.uptimeMillis();
         private float thinkingAngle;
         private float unreadPulse;
         private float notifyPulse;
@@ -4085,7 +4132,35 @@ public class AstmoraOverlayService extends Service {
         private ValueAnimator notifyPulseAnimator;
         private long thinkingStartedAt;
         private static final long THINKING_FRAME_MS = 48L;
+        private static final long CORE_FRAME_MS = 75L;
         private static final long THINKING_MAX_DURATION_MS = 5 * 60 * 1000L;
+        private final Runnable coreTickRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!shouldAnimateCore()) return;
+                invalidate();
+                postDelayed(this, CORE_FRAME_MS);
+            }
+        };
+
+        private boolean shouldAnimateCore() {
+            if (!coreRobotMode || !isAttachedToWindow() || getVisibility() != VISIBLE) return false;
+            boolean activeVisual = thinking
+                || hasUnread
+                || liveRms > 0.01f
+                || (liveMood != AstmoraCoreMood.Standby && liveMood != AstmoraCoreMood.Drive);
+            if (!activeVisual) return false;
+            android.os.PowerManager pm =
+                (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        }
+
+        private void syncCoreTick() {
+            removeCallbacks(coreTickRunnable);
+            if (shouldAnimateCore()) {
+                post(coreTickRunnable);
+            }
+        }
         private final Runnable thinkingTickRunnable = new Runnable() {
             @Override
             public void run() {
@@ -4109,6 +4184,7 @@ public class AstmoraOverlayService extends Service {
 
         FloatingOrbView(Context context) {
             super(context);
+            coreRobotMode = OverlayPreferences.isCoreRobotEnabled(context);
             haloPaint.setStyle(Paint.Style.FILL);
             shellFillPaint.setStyle(Paint.Style.FILL);
             outerHairlinePaint.setStyle(Paint.Style.STROKE);
@@ -4134,10 +4210,29 @@ public class AstmoraOverlayService extends Service {
                 if (isAttachedToWindow()) {
                     post(thinkingTickRunnable);
                 }
+                syncCoreTick();
             } else {
                 if (!thinking) return;
                 thinking = false;
                 removeCallbacks(thinkingTickRunnable);
+                syncCoreTick();
+                invalidate();
+            }
+        }
+
+        void refreshCoreStyle() {
+            boolean next = OverlayPreferences.isCoreRobotEnabled(getContext());
+            coreRobotMode = next;
+            coreStartedAtMs = android.os.SystemClock.uptimeMillis();
+            syncCoreTick();
+            invalidate();
+        }
+
+        void setLiveMood(AstmoraCoreMood mood, float rms) {
+            if (mood != null) liveMood = mood;
+            liveRms = Math.max(0f, Math.min(1f, rms));
+            if (coreRobotMode) {
+                syncCoreTick();
                 invalidate();
             }
         }
@@ -4149,17 +4244,27 @@ public class AstmoraOverlayService extends Service {
                 removeCallbacks(thinkingTickRunnable);
                 post(thinkingTickRunnable);
             }
+            coreStartedAtMs = android.os.SystemClock.uptimeMillis();
+            syncCoreTick();
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            syncCoreTick();
         }
 
         @Override
         protected void onDetachedFromWindow() {
             removeCallbacks(thinkingTickRunnable);
+            removeCallbacks(coreTickRunnable);
             super.onDetachedFromWindow();
         }
 
         void setUnreadState(boolean unread, float pulse) {
             this.hasUnread = unread;
             this.unreadPulse = pulse;
+            syncCoreTick();
             invalidate();
         }
 
@@ -4259,6 +4364,41 @@ public class AstmoraOverlayService extends Service {
             float d = getResources().getDisplayMetrics().density;
             float cx = w * 0.5f;
             float cy = h * 0.5f;
+            if (coreRobotMode) {
+                boolean animateCore = shouldAnimateCore();
+                long elapsed = animateCore
+                    ? (android.os.SystemClock.uptimeMillis() - coreStartedAtMs) % 3600L
+                    : 0L;
+                float phase = animateCore ? (elapsed / 3600f) * (float) (2.0 * Math.PI) : 0f;
+                boolean blink = animateCore && phase >= 5.88f && phase <= 6.12f;
+                AstmoraCoreMood effectiveMood = liveMood;
+                if (thinking && (effectiveMood == AstmoraCoreMood.Standby || effectiveMood == AstmoraCoreMood.Drive)) {
+                    effectiveMood = AstmoraCoreMood.Thinking;
+                }
+                AstmoraCoreCanvasDrawer.draw(
+                    canvas,
+                    w,
+                    h,
+                    d,
+                    effectiveMood,
+                    phase,
+                    blink,
+                    liveRms,
+                    orbState == STATE_PRESSED,
+                    hasUnread
+                );
+                if (orbState == STATE_MOVING) {
+                    moveCrossPaint.setStrokeWidth(1.5f * d);
+                    moveCrossPaint.setColor(Color.argb(230, 255, 255, 255));
+                    float innerTick = Math.min(w, h) * 0.36f;
+                    float outerTick = Math.min(w, h) * 0.47f;
+                    canvas.drawLine(cx, cy - outerTick, cx, cy - innerTick, moveCrossPaint);
+                    canvas.drawLine(cx, cy + innerTick, cx, cy + outerTick, moveCrossPaint);
+                    canvas.drawLine(cx - outerTick, cy, cx - innerTick, cy, moveCrossPaint);
+                    canvas.drawLine(cx + innerTick, cy, cx + outerTick, cy, moveCrossPaint);
+                }
+                return;
+            }
             float rHalo = 21.0f * d;
             float rOuter = 19.2f * d;
             float rMid = 12.0f * d;

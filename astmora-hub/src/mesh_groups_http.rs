@@ -27,7 +27,10 @@ use crate::{
     auth::{
         authenticate_device_signature, constant_time_eq_secret, extract_bearer_token, sha256_hex,
     },
-    http::{device_to_view, parse_json, path_and_query_from_req, ApiError, AppState},
+    http::{
+        client_ip_from_extensions, device_to_view_with_account, parse_json,
+        path_and_query_from_req, ApiError, AppState, ClientIp,
+    },
 };
 
 const INVITE_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(60);
@@ -105,23 +108,149 @@ impl InviteRateLimiter {
     }
 }
 
-fn require_hub_admin_key(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn verify_hub_admin_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+) -> Result<(), ApiError> {
+    state.invite_rate_limiter.check("hub_admin", client_ip)?;
+
     let Some(expected) = state.admin_key.as_deref().or(state.access_key.as_deref()) else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "hub admin api requires admin_key or access_key to be configured on server",
+            "Hub 尚未配置 ASTMORA_HUB_ADMIN_KEY 或 ASTMORA_HUB_KEY，管理接口已禁用",
         ));
     };
+    let bearer = extract_bearer_token(headers);
     let provided = headers
         .get(HEADER_HUB_KEY)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| bearer.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("");
     if provided.is_empty() || !constant_time_eq_secret(provided, expected) {
+        state
+            .invite_rate_limiter
+            .record_failure("hub_admin", client_ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "missing or invalid X-Astmora-Hub-Key",
+            "管理密钥无效（请检查 ASTMORA_HUB_ADMIN_KEY）",
         ));
+    }
+    state.invite_rate_limiter.clear("hub_admin", client_ip);
+    Ok(())
+}
+
+fn is_loopback_hub_url(public_hub_url: &str) -> bool {
+    url::Url::parse(public_hub_url)
+        .ok()
+        .and_then(|u| {
+            u.host().map(|h| match h {
+                url::Host::Domain(d) => {
+                    let low = d.trim_end_matches('.').to_ascii_lowercase();
+                    low == "localhost" || low.ends_with(".localhost")
+                }
+                url::Host::Ipv4(v4) => v4.is_loopback(),
+                url::Host::Ipv6(v6) => v6.is_loopback(),
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn validate_relay_url_for_hub(raw_url: &str, allow_loopback: bool) -> Result<(), ApiError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "relay_url must be 1..=512 characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid relay_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "relay_url must use http:// or https://",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "relay_url must not contain userinfo credentials",
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "relay_url missing host",
+        ));
+    };
+    match host {
+        url::Host::Domain(d) => {
+            let low = d.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "metadata.google.internal"
+                    | "metadata.goog"
+                    | "metadata"
+                    | "instance-data"
+                    | "0.0.0.0"
+                    | "169.254.169.254"
+            ) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url points to a restricted metadata/unspecified host",
+                ));
+            }
+            if !allow_loopback && (low == "localhost" || low.ends_with(".localhost")) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url cannot point to localhost",
+                ));
+            }
+        }
+        url::Host::Ipv4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url points to a restricted IPv4 address",
+                ));
+            }
+            if !allow_loopback && v4.is_loopback() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url cannot point to a loopback address",
+                ));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            let mapped = v6.to_ipv4_mapped();
+            let mapped_bad = mapped.is_some_and(|v4| {
+                v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || (!allow_loopback && v4.is_loopback())
+            });
+            if v6.is_unspecified() || v6.is_multicast() || is_link_local || mapped_bad {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url points to a restricted IPv6 address",
+                ));
+            }
+            if !allow_loopback && v6.is_loopback() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "relay_url cannot point to a loopback address",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -179,7 +308,9 @@ pub async fn unbind_self_device(
     peers.push(dev.node_id.clone());
     notify_mesh_group_changed(&state, "", "account_unbound", &peers);
 
-    Ok(Json(device_to_view(updated)))
+    Ok(Json(
+        device_to_view_with_account(state.store.as_ref(), updated).await,
+    ))
 }
 
 // ============================================================================
@@ -349,10 +480,38 @@ pub async fn create_mesh_group_invite(
     } else {
         parse_json(&bytes)?
     };
-    let invite = state
+    let has_custom_code = body
+        .custom_code
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_custom_code {
+        state
+            .invite_rate_limiter
+            .check("mesh_group_custom_invite", &dev.node_id)?;
+    }
+    let invite = match state
         .store
         .create_mesh_group_invite(&group_id, &dev, &body, Utc::now())
-        .await?;
+        .await
+    {
+        Ok(inv) => {
+            if has_custom_code {
+                state
+                    .invite_rate_limiter
+                    .clear("mesh_group_custom_invite", &dev.node_id);
+            }
+            inv
+        }
+        Err(err) => {
+            if has_custom_code {
+                state
+                    .invite_rate_limiter
+                    .record_failure("mesh_group_custom_invite", &dev.node_id);
+            }
+            return Err(err.into());
+        }
+    };
     if let Ok(Some(group)) = state.store.get_mesh_group(&group_id, &dev, Utc::now()).await {
         let member_ids: Vec<String> = group.members.into_iter().map(|m| m.node_id).collect();
         notify_mesh_group_changed(&state, &group_id, "invite_updated", &member_ids);
@@ -500,19 +659,21 @@ pub async fn remove_mesh_group_member(
 
 pub async fn admin_list_mesh_groups(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Json<MeshGroupListResponse>, ApiError> {
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let groups = state.store.admin_list_mesh_groups(Utc::now()).await?;
     Ok(Json(MeshGroupListResponse { groups }))
 }
 
 pub async fn admin_create_mesh_group(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(body): Json<AdminCreateMeshGroupRequest>,
 ) -> Result<Json<MeshGroupView>, ApiError> {
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let group = state
         .store
         .admin_create_mesh_group(&body, Utc::now())
@@ -523,10 +684,11 @@ pub async fn admin_create_mesh_group(
 pub async fn admin_add_mesh_group_member(
     State(state): State<AppState>,
     Path(group_id): Path<String>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(body): Json<AdminAddMeshGroupMemberRequest>,
 ) -> Result<Json<MeshGroupView>, ApiError> {
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let role = body.role.unwrap_or(MeshGroupRole::Member);
     let (group, members) = state
         .store
@@ -539,9 +701,10 @@ pub async fn admin_add_mesh_group_member(
 pub async fn admin_remove_mesh_group_member(
     State(state): State<AppState>,
     Path((group_id, target_node_id)): Path<(String, String)>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let mut affected = state
         .store
         .admin_remove_mesh_group_member(&group_id, &target_node_id, Utc::now())
@@ -554,9 +717,10 @@ pub async fn admin_remove_mesh_group_member(
 pub async fn admin_delete_mesh_group(
     State(state): State<AppState>,
     Path(group_id): Path<String>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let former_members = state
         .store
         .admin_delete_mesh_group(&group_id, Utc::now())
@@ -666,6 +830,19 @@ pub async fn update_control_invite(
         .store
         .set_control_invite_enabled(&dev.node_id, body.kind, body.enabled, Utc::now())
         .await?;
+
+    state.bell_hub.notify_node(
+        &dev.node_id,
+        HubBellEvent::ControlInviteRotated {
+            kind: res.invite.kind,
+            version: res.invite.version,
+            reason: if body.enabled {
+                "invite_enabled".into()
+            } else {
+                "invite_disabled".into()
+            },
+        },
+    );
 
     for (session_id, controller_node_id) in res.revoked_sessions {
         state.bell_hub.notify_node(
@@ -865,6 +1042,7 @@ pub async fn publish_self_relay(
     let method = req.method().as_str().to_owned();
     let pq = path_and_query_from_req(&req);
     let headers = req.headers().clone();
+    let client_ip = client_ip_from_extensions(req.extensions());
     let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
@@ -881,8 +1059,9 @@ pub async fn publish_self_relay(
     let body: PublishRelayRequest = parse_json(&bytes)?;
 
     if body.scope == RelayScope::Global {
-        require_hub_admin_key(&state, &headers)?;
+        verify_hub_admin_key(&state, &headers, &client_ip)?;
     }
+    validate_relay_url_for_hub(&body.relay_url, is_loopback_hub_url(&state.public_hub_url))?;
 
     let (view, peers) = state
         .store
@@ -965,8 +1144,9 @@ pub async fn authorize_relay_peer(
     let method = req.method().as_str().to_owned();
     let pq = path_and_query_from_req(&req);
     let headers = req.headers().clone();
+    let client_ip = client_ip_from_extensions(req.extensions());
 
-    require_hub_admin_key(&state, &headers)?;
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
     let _caller = authenticate_device_signature(
         state.store.as_ref(),
         &state.replay_cache,

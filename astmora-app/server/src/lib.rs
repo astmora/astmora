@@ -23,13 +23,15 @@ pub mod library;
 pub mod live_activity;
 pub mod local_groups;
 pub mod mesh;
+pub mod mesh_agents;
 pub mod mesh_network;
 pub mod openilink;
 pub mod plugins;
+pub mod sync;
 pub mod system_proxy;
-pub mod triad;
+pub mod triggers;
 pub mod updater;
 pub mod web_access;
 pub mod wecom;
 
-pub use launcher::{run_server, ServerOptions};
+pub use launcher::{discover_app_capabilities, run_server, ServerOptions};

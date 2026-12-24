@@ -577,14 +577,18 @@ export function PluginNativeModulePane({
       },
       ui: {
         toast(message: string, tone: 'info' | 'success' | 'warning' | 'error' = 'info') {
-          setToast({ id: Date.now(), message, tone })
+          const safeMsg = typeof message === 'string' ? message : String(message ?? '')
+          const safeTone =
+            tone === 'success' || tone === 'warning' || tone === 'error' ? tone : 'info'
+          setToast({ id: Date.now(), message: safeMsg.slice(0, 400), tone: safeTone })
         },
         navigate(to: string) {
-          if (to.startsWith('/')) {
+          if (typeof to === 'string' && to.startsWith('/')) {
             void navigate({ to })
           }
         },
         openPanel(panelId: string) {
+          if (typeof panelId !== 'string' || !panelId.trim()) return
           if (typeof window !== 'undefined' && window.location.pathname !== '/') {
             void Promise.resolve(navigate({ to: '/', search: { agent: '', window: '' } } as never)).then(() => {
               window.requestAnimationFrame(() => dispatchOpenPluginPanel(pluginId, panelId))
@@ -594,34 +598,59 @@ export function PluginNativeModulePane({
           }
         },
         setPageContext(ctx) {
-          setPluginPageCtx(ctx)
+          if (ctx === null || ctx === undefined) {
+            setPluginPageCtx(null)
+            return
+          }
+          if (typeof ctx !== 'object') return
+          const safeDetails: Record<string, string> = {}
+          if (ctx.details && typeof ctx.details === 'object' && !Array.isArray(ctx.details)) {
+            for (const [k, v] of Object.entries(ctx.details)) {
+              if (typeof k === 'string' && k.trim()) {
+                safeDetails[k] = typeof v === 'string' ? v : String(v ?? '')
+              }
+            }
+          }
+          setPluginPageCtx({
+            subtitle: typeof ctx.subtitle === 'string' ? ctx.subtitle : undefined,
+            details: Object.keys(safeDetails).length > 0 ? safeDetails : undefined,
+          })
         },
         setStatusBar(id, spec) {
           assertScope('statusBar.set')
-          const slotId = `plugin-native:${pluginId}:${id}`
+          if (typeof id !== 'string' || !id.trim() || !spec || typeof spec !== 'object') return
+          const slotId = `plugin-native:${pluginId}:${id.trim()}`
+          const safeLabel = typeof spec.label === 'string' ? spec.label.trim() : String(spec.label ?? '').trim()
+          if (!safeLabel) return
+          const safeTone: StatusBarTone =
+            spec.tone === 'brand' || spec.tone === 'ok' || spec.tone === 'warn' || spec.tone === 'danger'
+              ? spec.tone
+              : 'default'
           dynamicStatusBarIdsRef.current.add(slotId)
           registerStatusBarItem({
             id: slotId,
             side: spec.side === 'left' ? 'left' : 'right',
             priority: 70,
-            label: spec.label,
-            title: spec.title || spec.label,
-            badge: spec.badge,
-            tone: (spec.tone || 'default') as StatusBarTone,
-            onClick: spec.command
-              ? () => {
-                  const plugins = queryClient.getQueryData<PluginsListResponse>(['plugins'])?.plugins ?? []
-                  void executePluginCommandById(pluginId, spec.command!, {
-                    navigate: (opts) => navigate(opts as never),
-                    plugins,
-                  })
-                }
-              : undefined,
+            label: safeLabel.slice(0, 80),
+            title: (typeof spec.title === 'string' && spec.title.trim() ? spec.title : safeLabel).slice(0, 160),
+            badge: spec.badge !== undefined && spec.badge !== null ? String(spec.badge).slice(0, 32) : undefined,
+            tone: safeTone,
+            onClick:
+              typeof spec.command === 'string' && spec.command.trim()
+                ? () => {
+                    const plugins = queryClient.getQueryData<PluginsListResponse>(['plugins'])?.plugins ?? []
+                    void executePluginCommandById(pluginId, spec.command!, {
+                      navigate: (opts) => navigate(opts as never),
+                      plugins,
+                    })
+                  }
+                : undefined,
           })
         },
         clearStatusBar(id) {
           assertScope('statusBar.clear')
-          const slotId = `plugin-native:${pluginId}:${id}`
+          if (typeof id !== 'string' || !id.trim()) return
+          const slotId = `plugin-native:${pluginId}:${id.trim()}`
           dynamicStatusBarIdsRef.current.delete(slotId)
           unregisterStatusBarItem(slotId)
         },
@@ -653,13 +682,19 @@ export function PluginNativeModulePane({
       document.head.appendChild(styleEl)
     }
 
-    el.innerHTML = ''
+    // Mount plugin inside a dedicated imperative child host so React never reconciles
+    // plugin-owned DOM children (prevents `NotFoundError: removeChild` on reload/error toggles).
+    const mountHost = document.createElement('div')
+    mountHost.className = 'flex min-h-0 flex-1 flex-col'
+    mountHost.setAttribute('data-astmora-plugin-mount', `${pluginId}:${modData.entry}`)
+    el.replaceChildren(mountHost)
+
     void (async () => {
       try {
         const exports = await loadNativePluginExports(modData.code)
         if (disposed) return
         moduleUnmount = exports.unmount
-        const maybeCleanup = await exports.mount(el, sdk)
+        const maybeCleanup = await exports.mount(mountHost, sdk)
         if (disposed) {
           if (typeof maybeCleanup === 'function') maybeCleanup()
           return
@@ -682,11 +717,13 @@ export function PluginNativeModulePane({
         // ignore plugin cleanup error
       }
       try {
-        moduleUnmount?.(el)
+        moduleUnmount?.(mountHost)
       } catch {
         // ignore plugin unmount error
       }
-      el.innerHTML = ''
+      if (mountHost.parentNode === el) {
+        el.removeChild(mountHost)
+      }
       if (styleEl && styleEl.parentNode) {
         styleEl.parentNode.removeChild(styleEl)
       }
@@ -700,15 +737,23 @@ export function PluginNativeModulePane({
         ? '本地缓存'
         : 'P2P 已同步'
 
+  const showLoading = moduleQuery.isLoading
+  const showError = !showLoading && Boolean(moduleQuery.error || mountError)
+
   const contentEl = (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      {moduleQuery.isLoading ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+      {showLoading ? (
+        <div
+          key="native-loading"
+          className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground"
+        >
           <RotateCw size={14} className="animate-spin" />
           <span>正在同步并加载原生插件模块…</span>
         </div>
-      ) : moduleQuery.error || mountError ? (
-        <div className="flex flex-1 items-center justify-center p-6">
+      ) : null}
+
+      {showError ? (
+        <div key="native-error" className="flex flex-1 items-center justify-center p-6">
           <div className="max-w-md rounded-xl border border-destructive/30 bg-card p-5 text-center shadow-sm">
             <AlertTriangle size={20} className="mx-auto mb-2 text-destructive" />
             <div className="text-sm font-medium text-foreground">原生插件模块加载失败</div>
@@ -728,14 +773,19 @@ export function PluginNativeModulePane({
             </button>
           </div>
         </div>
-      ) : (
-        <div
-          ref={containerRef}
-          data-astmora-plugin-root={pluginId}
-          data-astmora-plugin-entry={modData?.entry ?? uiModule ?? 'ui/entry.mjs'}
-          className="flex min-h-0 flex-1 flex-col overflow-auto"
-        />
-      )}
+      ) : null}
+
+      <div
+        key="native-mount-host"
+        ref={containerRef}
+        data-astmora-plugin-root={pluginId}
+        data-astmora-plugin-entry={modData?.entry ?? uiModule ?? 'ui/entry.mjs'}
+        className={
+          showLoading || showError
+            ? 'hidden'
+            : 'flex min-h-0 flex-1 flex-col overflow-auto'
+        }
+      />
 
       {toast && (
         <div

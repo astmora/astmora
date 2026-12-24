@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -318,16 +318,6 @@ impl DaemonManager {
         }
     }
 
-    /// Stable per-device branch slug used for multi-branch Triad plugin auto-releases
-    /// (e.g. `astmora-node-0cb26e23` -> branch `device/astmora-node-0cb26e23`).
-    pub fn device_branch_slug(&self) -> String {
-        let guard = self.inner.lock().expect("daemon mutex poisoned");
-        crate::triad::plugin_release::build_device_branch_slug(
-            &guard.persisted.name,
-            &guard.persisted.daemon_id,
-        )
-    }
-
     pub fn create_pairing_ticket(
         &self,
         ttl_secs: Option<u64>,
@@ -534,6 +524,19 @@ impl DaemonManager {
         Ok(guard.persisted.clone())
     }
 
+    pub fn lan_http_origins(&self) -> Vec<String> {
+        let guard = self.inner.lock().expect("daemon mutex poisoned");
+        let bind = guard.bind_addr.trim();
+        if bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:") {
+            return Vec::new();
+        }
+        collect_endpoints(guard.port, &[])
+            .into_iter()
+            .filter(|ep| ep.kind == "lan")
+            .map(|ep| ep.url)
+            .collect()
+    }
+
     pub fn is_remote_authorized(
         &self,
         peer: Option<SocketAddr>,
@@ -611,6 +614,9 @@ fn normalize_public_urls(urls: Vec<String>) -> Vec<String> {
 
 fn is_ignored_virtual_iface(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if lower.starts_with("astmora") {
+        return false;
+    }
     lower.starts_with("docker")
         || lower.starts_with("br-")
         || lower.starts_with("veth")
@@ -618,6 +624,21 @@ fn is_ignored_virtual_iface(name: &str) -> bool {
         || lower.starts_with("cni")
         || lower.starts_with("flannel")
         || lower.starts_with("podman")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("utun")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("easytier")
+        || lower.starts_with("zerotier")
+        || lower.starts_with("zt")
+        || lower.starts_with("clash")
+        || lower.starts_with("mihomo")
+        || lower.starts_with("singbox")
+        || lower.starts_with("sing-box")
+        || lower.starts_with("xray")
+        || lower.starts_with("v2ray")
+        || lower.starts_with("warp")
 }
 
 fn kind_rank(kind: &str) -> u8 {
@@ -643,6 +664,225 @@ fn ip_priority(ip: Ipv4Addr) -> u8 {
     }
 }
 
+fn iface_kind_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("eth")
+        || lower.starts_with("enp")
+        || lower.starts_with("eno")
+        || lower.starts_with("ens")
+        || lower.starts_with("enx")
+        || lower.starts_with("em")
+        || lower.starts_with("bond")
+        || lower.starts_with("team")
+        || lower.starts_with("br")
+        || lower.contains("ethernet")
+        || lower.contains("以太网")
+    {
+        0
+    } else if lower.starts_with("wl")
+        || lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+        || lower.contains("wlan")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinuxRouteEntry {
+    iface: String,
+    dest: u32,
+    mask: u32,
+    metric: u32,
+}
+
+#[derive(Clone, Debug)]
+struct NetIfaceCandidate {
+    ip: Ipv4Addr,
+    netmask: Ipv4Addr,
+    iface_name: String,
+    is_down: bool,
+}
+
+fn parse_linux_proc_net_route(raw: &str) -> Vec<LinuxRouteEntry> {
+    let mut routes = Vec::new();
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        // RTF_UP = 0x1
+        if (flags & 0x1) == 0 {
+            continue;
+        }
+        let Ok(dest_raw) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        let Ok(mask_raw) = u32::from_str_radix(cols[7], 16) else {
+            continue;
+        };
+        let Ok(metric) = cols[6].parse::<u32>() else {
+            continue;
+        };
+        let dest = u32::from(Ipv4Addr::from(dest_raw.to_ne_bytes()));
+        let mask = u32::from(Ipv4Addr::from(mask_raw.to_ne_bytes()));
+        routes.push(LinuxRouteEntry {
+            iface: cols[0].to_owned(),
+            dest,
+            mask,
+            metric,
+        });
+    }
+    routes
+}
+
+fn read_linux_routes() -> Vec<LinuxRouteEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/net/route") {
+            return parse_linux_proc_net_route(&raw);
+        }
+    }
+    Vec::new()
+}
+
+fn is_linux_iface_down(iface_name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/sys/class/net/{iface_name}/operstate");
+        if let Ok(state) = std::fs::read_to_string(path) {
+            return matches!(
+                state.trim().to_ascii_lowercase().as_str(),
+                "down" | "dormant" | "notpresent" | "lowerlayerdown"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = iface_name;
+    false
+}
+
+fn route_metric_for_candidate(
+    iface_name: &str,
+    ip: Ipv4Addr,
+    routes: &[LinuxRouteEntry],
+) -> u32 {
+    let ip_u32 = u32::from(ip);
+    let mut best_link: Option<(u32, u32)> = None;
+    let mut best_default: Option<u32> = None;
+    for r in routes {
+        if r.iface != iface_name {
+            continue;
+        }
+        if r.dest == 0 && r.mask == 0 {
+            best_default = Some(best_default.map_or(r.metric, |cur| cur.min(r.metric)));
+            continue;
+        }
+        if (ip_u32 & r.mask) == (r.dest & r.mask) {
+            let prefix = r.mask.count_ones();
+            best_link = match best_link {
+                None => Some((prefix, r.metric)),
+                Some((cur_p, cur_m)) if prefix > cur_p || (prefix == cur_p && r.metric < cur_m) => {
+                    Some((prefix, r.metric))
+                }
+                existing => existing,
+            };
+        }
+    }
+    if let Some((_, metric)) = best_link {
+        metric
+    } else if let Some(metric) = best_default {
+        metric
+    } else {
+        u32::MAX
+    }
+}
+
+fn is_mesh_interface(ip: Ipv4Addr, iface_name: &str) -> bool {
+    let ip_str = ip.to_string();
+    iface_name.to_ascii_lowercase().starts_with("astmora")
+        || ip_str.starts_with("10.123.45.")
+        || ip_str.starts_with("100.88.")
+}
+
+fn select_net_endpoints(
+    candidates: Vec<NetIfaceCandidate>,
+    routes: &[LinuxRouteEntry],
+    port: u16,
+) -> Vec<DaemonEndpointCandidate> {
+    let mut filtered: Vec<NetIfaceCandidate> = Vec::new();
+    for c in candidates {
+        if c.is_down
+            || is_ignored_virtual_iface(&c.iface_name)
+            || c.ip.is_loopback()
+            || c.ip.is_link_local()
+            || c.ip.is_unspecified()
+        {
+            continue;
+        }
+        if !filtered.iter().any(|existing| existing.ip == c.ip) {
+            filtered.push(c);
+        }
+    }
+
+    filtered.sort_by_key(|c| {
+        let mesh = is_mesh_interface(c.ip, &c.iface_name);
+        let metric = route_metric_for_candidate(&c.iface_name, c.ip, routes);
+        (
+            if mesh { 1u8 } else { 0u8 },
+            ip_priority(c.ip),
+            metric,
+            iface_kind_rank(&c.iface_name),
+            c.ip,
+        )
+    });
+
+    // On multi-homed hosts (e.g. Ethernet enp6s0 metric 50 + Wi-Fi wlan0 metric 600 on the same
+    // 192.168.31.0/24 subnet), reply traffic always leaves via the lowest-metric interface, making
+    // the shadowed secondary IP asymmetric and prone to TCP SYN/101 stalls. Keep only the single
+    // winning interface per LAN subnet.
+    let mut kept_lan_subnets: Vec<(u32, u32)> = Vec::new();
+    let mut out = Vec::new();
+    for c in filtered {
+        let is_mesh = is_mesh_interface(c.ip, &c.iface_name);
+        if !is_mesh {
+            let ip_u32 = u32::from(c.ip);
+            let mask_u32 = {
+                let m = u32::from(c.netmask);
+                if m == 0 {
+                    u32::from(Ipv4Addr::new(255, 255, 255, 0))
+                } else {
+                    m
+                }
+            };
+            let shadowed = kept_lan_subnets
+                .iter()
+                .any(|&(kept_net, kept_mask)| (ip_u32 & kept_mask) == kept_net);
+            if shadowed {
+                continue;
+            }
+            kept_lan_subnets.push((ip_u32 & mask_u32, mask_u32));
+        }
+
+        let (kind, label) = if is_mesh {
+            ("mesh".to_owned(), "Astmora Mesh".to_owned())
+        } else {
+            ("lan".to_owned(), "局域网".to_owned())
+        };
+        let url = format!("http://{}:{port}", c.ip);
+        if !out.iter().any(|e: &DaemonEndpointCandidate| e.url == url) {
+            out.push(DaemonEndpointCandidate { url, kind, label });
+        }
+    }
+    out
+}
+
 pub fn collect_endpoints(port: u16, public_urls: &[String]) -> Vec<DaemonEndpointCandidate> {
     let mut out = vec![DaemonEndpointCandidate {
         url: format!("http://127.0.0.1:{port}"),
@@ -651,35 +891,25 @@ pub fn collect_endpoints(port: u16, public_urls: &[String]) -> Vec<DaemonEndpoin
     }];
 
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        let mut net_entries: Vec<(Ipv4Addr, String)> = Vec::new();
+        let routes = read_linux_routes();
+        let mut candidates = Vec::new();
         for iface in ifaces {
-            if iface.is_loopback() || is_ignored_virtual_iface(&iface.name) {
+            if iface.is_loopback() {
                 continue;
             }
-            if let IpAddr::V4(v4) = iface.ip() {
-                if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
-                    continue;
-                }
-                if !net_entries.iter().any(|(existing, _)| *existing == v4) {
-                    net_entries.push((v4, iface.name));
-                }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                let is_down = is_linux_iface_down(&iface.name);
+                candidates.push(NetIfaceCandidate {
+                    ip: v4.ip,
+                    netmask: v4.netmask,
+                    iface_name: iface.name,
+                    is_down,
+                });
             }
         }
-        net_entries.sort_by_key(|(ip, _)| (ip_priority(*ip), *ip));
-
-        for (ip, iface_name) in net_entries {
-            let ip_str = ip.to_string();
-            let is_mesh = iface_name.to_ascii_lowercase().starts_with("astmora")
-                || ip_str.starts_with("10.123.45.")
-                || ip_str.starts_with("100.88.");
-            let (kind, label) = if is_mesh {
-                ("mesh".to_owned(), "Astmora Mesh".to_owned())
-            } else {
-                ("lan".to_owned(), "局域网".to_owned())
-            };
-            let url = format!("http://{ip_str}:{port}");
-            if !out.iter().any(|e| e.url == url) {
-                out.push(DaemonEndpointCandidate { url, kind, label });
+        for ep in select_net_endpoints(candidates, &routes, port) {
+            if !out.iter().any(|e| e.url == ep.url) {
+                out.push(ep);
             }
         }
     }
@@ -862,5 +1092,100 @@ mod runtime_discovery_tests {
         assert!(written.exists());
         remove_daemon_runtime_info_if_pid(tmp.path(), 4242);
         assert!(!written.exists());
+    }
+
+    #[test]
+    fn select_net_endpoints_prefers_lowest_metric_wired_and_drops_asymmetric_same_subnet_wifi() {
+        let proc_route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+enp6s0\t00000000\t011FA8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0
+wlan0\t00000000\t011FA8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+enp6s0\t001FA8C0\t00000000\t0001\t0\t0\t50\t00FFFFFF\t0\t0\t0
+wlan0\t001FA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        let routes = parse_linux_proc_net_route(proc_route);
+        let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+        let candidates = vec![
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 5),
+                netmask: mask24,
+                iface_name: "wlan0".into(),
+                is_down: false,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 110),
+                netmask: mask24,
+                iface_name: "enp6s0".into(),
+                is_down: false,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(10, 0, 0, 110),
+                netmask: mask24,
+                iface_name: "tun0".into(),
+                is_down: false,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(172, 31, 254, 1),
+                netmask: Ipv4Addr::new(255, 255, 255, 252),
+                iface_name: "xray0".into(),
+                is_down: false,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(10, 123, 45, 1),
+                netmask: mask24,
+                iface_name: "astmora0".into(),
+                is_down: false,
+            },
+        ];
+
+        let eps = select_net_endpoints(candidates, &routes, 8000);
+        let lan: Vec<&str> = eps
+            .iter()
+            .filter(|e| e.kind == "lan")
+            .map(|e| e.url.as_str())
+            .collect();
+        let mesh: Vec<&str> = eps
+            .iter()
+            .filter(|e| e.kind == "mesh")
+            .map(|e| e.url.as_str())
+            .collect();
+        assert_eq!(lan, vec!["http://192.168.31.110:8000"]);
+        assert_eq!(mesh, vec!["http://10.123.45.1:8000"]);
+    }
+
+    #[test]
+    fn select_net_endpoints_keeps_distinct_subnets_and_skips_down_ethernet() {
+        let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+        let candidates = vec![
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 110),
+                netmask: mask24,
+                iface_name: "enp6s0".into(),
+                is_down: true,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 5),
+                netmask: mask24,
+                iface_name: "wlan0".into(),
+                is_down: false,
+            },
+            NetIfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 50, 10),
+                netmask: mask24,
+                iface_name: "eth1".into(),
+                is_down: false,
+            },
+        ];
+
+        let eps = select_net_endpoints(candidates, &[], 8000);
+        let lan: Vec<&str> = eps
+            .iter()
+            .filter(|e| e.kind == "lan")
+            .map(|e| e.url.as_str())
+            .collect();
+        assert_eq!(
+            lan,
+            vec!["http://192.168.50.10:8000", "http://192.168.31.5:8000"]
+        );
     }
 }

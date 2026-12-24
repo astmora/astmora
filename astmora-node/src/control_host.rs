@@ -13,6 +13,10 @@ use serde_json::json;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+const REVOKED_SESSION_RETENTION_SECS: i64 = 24 * 3600;
+const ONETIME_CLOCK_SKEW_SECS: i64 = 60;
+const MAX_TRACKED_SESSIONS: usize = 10_000;
+
 struct ActiveInbound {
     controller_node_id: String,
     invite_kind: ControlInviteKind,
@@ -24,8 +28,29 @@ struct ControlStateInner {
     hub_signing_key: Option<EndpointId>,
     permanent_min_version: i64,
     permanent_enabled: bool,
-    revoked_sessions: HashSet<String>,
-    active_inbound: HashMap<String, ActiveInbound>,
+    /// `session_id -> retain_until_unix` so revoked session tracking stays bounded over time.
+    revoked_sessions: HashMap<String, i64>,
+    /// `session_id -> retain_until_unix` of already-consumed `OneTime` tickets (anti-replay).
+    consumed_onetime: HashMap<String, i64>,
+    next_stream_id: u64,
+    /// `session_id -> Vec<(stream_id, ActiveInbound)>` so concurrent streams on the same session
+    /// never overwrite each other's cancellation handle.
+    active_inbound: HashMap<String, Vec<(u64, ActiveInbound)>>,
+}
+
+fn prune_bounded_ttl_map(map: &mut HashMap<String, i64>, now: i64) {
+    map.retain(|_, &mut retain_until| retain_until > now);
+    while map.len() >= MAX_TRACKED_SESSIONS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, &until)| until)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
 }
 
 /// Host-side standalone remote-control ticket verifier & active session tracker for `astmora-node`.
@@ -37,6 +62,7 @@ pub struct StandaloneNodeControlState {
 pub struct InboundControlGuard {
     state: Arc<StandaloneNodeControlState>,
     session_id: String,
+    stream_id: u64,
 }
 
 impl Drop for InboundControlGuard {
@@ -46,7 +72,12 @@ impl Drop for InboundControlGuard {
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        g.active_inbound.remove(&self.session_id);
+        if let Some(entries) = g.active_inbound.get_mut(&self.session_id) {
+            entries.retain(|(id, _)| *id != self.stream_id);
+            if entries.is_empty() {
+                g.active_inbound.remove(&self.session_id);
+            }
+        }
     }
 }
 
@@ -58,7 +89,9 @@ impl StandaloneNodeControlState {
                 hub_signing_key,
                 permanent_min_version: 1,
                 permanent_enabled: true,
-                revoked_sessions: HashSet::new(),
+                revoked_sessions: HashMap::new(),
+                consumed_onetime: HashMap::new(),
+                next_stream_id: 1,
                 active_inbound: HashMap::new(),
             }),
         })
@@ -67,39 +100,60 @@ impl StandaloneNodeControlState {
     /// Updates permanent invite version/enabled policy and cancels any live permanent sessions
     /// that fail the new policy, returning their `controller_node_id`s for QUIC eviction.
     pub fn sync_permanent_policy(&self, version: i64, enabled: bool) -> Vec<String> {
+        let now = Utc::now().timestamp();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        prune_bounded_ttl_map(&mut g.revoked_sessions, now);
         if version > g.permanent_min_version {
             g.permanent_min_version = version;
         }
         g.permanent_enabled = enabled;
 
         let min_ver = g.permanent_min_version;
-        let mut kicked = Vec::new();
+        let mut kicked_set = HashSet::new();
         let mut revoked_ids = Vec::new();
-        g.active_inbound.retain(|sid, entry| {
-            let stale = entry.invite_kind == ControlInviteKind::Permanent
-                && (!enabled || entry.invite_version < min_ver);
-            if stale {
-                let _ = entry.cancel_tx.send(true);
+        g.active_inbound.retain(|sid, entries| {
+            let mut any_revoked = false;
+            entries.retain(|(_, entry)| {
+                let stale = entry.invite_kind == ControlInviteKind::Permanent
+                    && (!enabled || entry.invite_version < min_ver);
+                if stale {
+                    let _ = entry.cancel_tx.send(true);
+                    kicked_set.insert(entry.controller_node_id.clone());
+                    any_revoked = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if any_revoked {
                 revoked_ids.push(sid.clone());
-                kicked.push(entry.controller_node_id.clone());
-                false
-            } else {
-                true
             }
+            !entries.is_empty()
         });
+        let retain_until = now.saturating_add(REVOKED_SESSION_RETENTION_SECS);
         for sid in revoked_ids {
-            g.revoked_sessions.insert(sid);
+            g.revoked_sessions.insert(sid, retain_until);
         }
-        kicked
+        kicked_set.into_iter().collect()
     }
 
     pub fn revoke_session(&self, session_id: &str) -> Option<String> {
+        let now = Utc::now().timestamp();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.revoked_sessions.insert(session_id.to_owned());
-        if let Some(entry) = g.active_inbound.remove(session_id) {
-            let _ = entry.cancel_tx.send(true);
-            return Some(entry.controller_node_id);
+        prune_bounded_ttl_map(&mut g.revoked_sessions, now);
+        g.revoked_sessions.insert(
+            session_id.to_owned(),
+            now.saturating_add(REVOKED_SESSION_RETENTION_SECS),
+        );
+        if let Some(entries) = g.active_inbound.remove(session_id) {
+            let mut controller_id = None;
+            for (_, entry) in entries {
+                let _ = entry.cancel_tx.send(true);
+                if controller_id.is_none() {
+                    controller_id = Some(entry.controller_node_id);
+                }
+            }
+            return controller_id;
         }
         None
     }
@@ -112,7 +166,11 @@ impl StandaloneNodeControlState {
         let ticket: SignedControlTicket = serde_json::from_slice(auth_payload)
             .map_err(|_| ("invalid_ticket", "远控票据格式无效".to_owned()))?;
 
+        let now = Utc::now().timestamp();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        prune_bounded_ttl_map(&mut g.revoked_sessions, now);
+        prune_bounded_ttl_map(&mut g.consumed_onetime, now);
+
         let Some(signing_key) = g.hub_signing_key else {
             return Err((
                 "hub_key_missing",
@@ -133,39 +191,59 @@ impl StandaloneNodeControlState {
                 "远控票据控制端身份与当前连接不匹配".to_owned(),
             ));
         }
-        if p.expires_at <= Utc::now().timestamp() {
+        if p.expires_at <= now {
             return Err(("ticket_expired", "远控票据已过期，请重新输入邀请码".to_owned()));
         }
 
-        if g.revoked_sessions.contains(&p.session_id) {
+        if g.revoked_sessions.contains_key(&p.session_id) {
             return Err(("session_revoked", "该远控会话已被主机断开".to_owned()));
         }
 
-        if p.invite_kind == ControlInviteKind::Permanent {
-            if !g.permanent_enabled {
-                return Err(("permanent_disabled", "主机已停用永久远控邀请码".to_owned()));
+        match p.invite_kind {
+            ControlInviteKind::OneTime => {
+                if g.consumed_onetime.contains_key(&p.session_id) {
+                    return Err((
+                        "onetime_ticket_reused",
+                        "一次性远控票据已被使用，请重新获取邀请码".to_owned(),
+                    ));
+                }
+                g.consumed_onetime.insert(
+                    p.session_id.clone(),
+                    p.expires_at.saturating_add(ONETIME_CLOCK_SKEW_SECS),
+                );
             }
-            if p.invite_version < g.permanent_min_version {
-                return Err((
-                    "permanent_refreshed",
-                    "主机的永久远控邀请码已手动刷新，旧票据已失效".to_owned(),
-                ));
+            ControlInviteKind::Permanent => {
+                if !g.permanent_enabled {
+                    return Err(("permanent_disabled", "主机已停用永久远控邀请码".to_owned()));
+                }
+                if p.invite_version < g.permanent_min_version {
+                    return Err((
+                        "permanent_refreshed",
+                        "主机的永久远控邀请码已手动刷新，旧票据已失效".to_owned(),
+                    ));
+                }
             }
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        g.active_inbound.insert(
-            p.session_id.clone(),
-            ActiveInbound {
-                controller_node_id: p.controller_node_id.clone(),
-                invite_kind: p.invite_kind,
-                invite_version: p.invite_version,
-                cancel_tx,
-            },
-        );
+        let stream_id = g.next_stream_id;
+        g.next_stream_id = g.next_stream_id.wrapping_add(1);
+        g.active_inbound
+            .entry(p.session_id.clone())
+            .or_default()
+            .push((
+                stream_id,
+                ActiveInbound {
+                    controller_node_id: p.controller_node_id.clone(),
+                    invite_kind: p.invite_kind,
+                    invite_version: p.invite_version,
+                    cancel_tx,
+                },
+            ));
         let guard = InboundControlGuard {
             state: Arc::clone(self),
             session_id: p.session_id.clone(),
+            stream_id,
         };
         Ok((guard, cancel_rx))
     }
@@ -347,5 +425,113 @@ pub fn log_rotated_invite(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astmora_mesh::{sign_control_ticket, ControlTicketPayload};
+
+    fn make_peer_auth(remote_node_id: &str) -> PeerAuthInfo {
+        PeerAuthInfo {
+            remote_node_id: remote_node_id.to_owned(),
+            account_id: "acct-guest".to_owned(),
+            is_same_account: false,
+            is_same_mesh_group: false,
+            is_control_ticket_pending: true,
+            is_group_voice_pending: false,
+            scopes: Vec::new(),
+        }
+    }
+
+    fn signed_ticket_bytes(
+        hub_sk: &SecretKey,
+        session_id: &str,
+        host_node_id: &str,
+        controller_node_id: &str,
+        kind: ControlInviteKind,
+        version: i64,
+    ) -> Vec<u8> {
+        let now = Utc::now().timestamp();
+        let payload = ControlTicketPayload {
+            session_id: session_id.to_owned(),
+            host_node_id: host_node_id.to_owned(),
+            controller_node_id: controller_node_id.to_owned(),
+            controller_name: "guest".to_owned(),
+            invite_id: "inv-1".to_owned(),
+            invite_kind: kind,
+            invite_version: version,
+            issued_at: now - 5,
+            expires_at: now + 3600,
+        };
+        let signed = sign_control_ticket(hub_sk, payload);
+        serde_json::to_vec(&signed).expect("serialize ticket")
+    }
+
+    #[test]
+    fn onetime_ticket_cannot_be_replayed() {
+        let hub_sk = SecretKey::from_bytes(&[7u8; 32]);
+        let host_id = "host-node-1";
+        let ctrl_id = "ctrl-node-1";
+        let state = StandaloneNodeControlState::new(host_id.to_owned(), Some(hub_sk.public()));
+        let peer = make_peer_auth(ctrl_id);
+        let bytes = signed_ticket_bytes(
+            &hub_sk,
+            "cs-ot-1",
+            host_id,
+            ctrl_id,
+            ControlInviteKind::OneTime,
+            1,
+        );
+
+        let (guard, _rx) = state
+            .verify_and_enter_inbound(&peer, &bytes)
+            .expect("first use of one-time ticket should succeed");
+        drop(guard);
+
+        let (code, _) = state
+            .verify_and_enter_inbound(&peer, &bytes)
+            .expect_err("replayed one-time ticket must be rejected");
+        assert_eq!(code, "onetime_ticket_reused");
+    }
+
+    #[test]
+    fn concurrent_streams_survive_sibling_drop_and_all_cancel_on_revoke() {
+        let hub_sk = SecretKey::from_bytes(&[9u8; 32]);
+        let host_id = "host-node-2";
+        let ctrl_id = "ctrl-node-2";
+        let state = StandaloneNodeControlState::new(host_id.to_owned(), Some(hub_sk.public()));
+        let peer = make_peer_auth(ctrl_id);
+        let bytes = signed_ticket_bytes(
+            &hub_sk,
+            "cs-perm-1",
+            host_id,
+            ctrl_id,
+            ControlInviteKind::Permanent,
+            1,
+        );
+
+        let (g1, rx1) = state
+            .verify_and_enter_inbound(&peer, &bytes)
+            .expect("stream 1");
+        let (g2, rx2) = state
+            .verify_and_enter_inbound(&peer, &bytes)
+            .expect("stream 2");
+        let (g3, rx3) = state
+            .verify_and_enter_inbound(&peer, &bytes)
+            .expect("stream 3");
+
+        // Dropping stream 2 must NOT remove stream 1 or stream 3 from active_inbound!
+        drop(g2);
+        assert!(!*rx1.borrow());
+        assert!(!*rx3.borrow());
+
+        // Revoking the session cancels BOTH remaining streams (g1 and g3)!
+        let kicked = state.revoke_session("cs-perm-1");
+        assert_eq!(kicked.as_deref(), Some(ctrl_id));
+        assert!(*rx1.borrow(), "stream 1 must be cancelled");
+        assert!(*rx3.borrow(), "stream 3 must be cancelled");
+        let _ = (g1, g3, rx2);
     }
 }

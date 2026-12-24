@@ -386,12 +386,16 @@ async fn same_machine_reinstall_replaces_offline_member_without_duplicates() {
         .await
         .unwrap();
 
-    // 1. WORKSTATION-DEV enrolls anonymously with machine_id, joins group, gets approved
+    // 1. WORKSTATION-DEV registers under a password account with machine_id, joins group, gets approved
     let shared_mid = "mid_desktop_sk8hl3a_1122334455667788".to_owned();
     let kp_old = DeviceKeypair::generate("WORKSTATION-DEV");
     let client_old = HubClient::new(hub.http_url().clone(), kp_old.secret_key).unwrap();
+    client_old
+        .register_account("workstation_dev_acct", "pass123456")
+        .await
+        .unwrap();
     let dev_old = client_old
-        .enroll_device(&RegisterDeviceRequest {
+        .register_device(&RegisterDeviceRequest {
             name: "WORKSTATION-DEV".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
@@ -424,12 +428,63 @@ async fn same_machine_reinstall_replaces_offline_member_without_duplicates() {
     let members_before = owner.list_group_members(&grp.id).await.unwrap();
     assert_eq!(members_before.members.len(), 2);
 
-    // 2. WORKSTATION-DEV is uninstalled & reinstalled (brand new keypair, SAME machine_id)
-    //    Old node has no active online endpoint (offline). New node requests join & owner approves.
+    // 1b. Security guard (HIGH-4): an anonymous / foreign-account device spoofing the same
+    //     machine_id MUST NOT replace an offline member belonging to another account!
+    let kp_spoof = DeviceKeypair::generate("SPOOF-WORKSTATION");
+    let client_spoof = HubClient::new(hub.http_url().clone(), kp_spoof.secret_key).unwrap();
+    let dev_spoof = client_spoof
+        .enroll_device(&RegisterDeviceRequest {
+            name: "SPOOF-WORKSTATION".into(),
+            legacy_device_id: None,
+            machine_id: Some(shared_mid.clone()),
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+    let jr_spoof = client_spoof
+        .request_join_group(&grp.id, "spoof machine_id")
+        .await
+        .unwrap();
+    owner
+        .review_join_request(
+            &grp.id,
+            &jr_spoof.id,
+            &ReviewJoinRequestBody {
+                approve: true,
+                role: Some(GroupMemberRole::Member),
+                speak_policy: Some(GroupSpeakPolicy::MentionOnly),
+            },
+        )
+        .await
+        .unwrap();
+    let members_after_spoof = owner.list_group_members(&grp.id).await.unwrap();
+    assert_eq!(members_after_spoof.members.len(), 3);
+    assert!(
+        members_after_spoof
+            .members
+            .iter()
+            .any(|m| m.node_id == dev_old.node_id),
+        "anonymous spoofed machine_id must NEVER kick an existing offline member"
+    );
+    owner
+        .remove_group_member(&grp.id, &dev_spoof.node_id)
+        .await
+        .unwrap();
+
+    // 2. WORKSTATION-DEV is uninstalled & reinstalled (brand new keypair, SAME password account & machine_id)
+    //    Old node has no active online endpoint (offline). Re-registering cleanly supersedes old node
+    //    and migrates its group membership without creating duplicates!
     let kp_new = DeviceKeypair::generate("WORKSTATION-DEV");
     let client_new = HubClient::new(hub.http_url().clone(), kp_new.secret_key).unwrap();
+    client_new
+        .login("workstation_dev_acct", "pass123456")
+        .await
+        .unwrap();
     let dev_new = client_new
-        .enroll_device(&RegisterDeviceRequest {
+        .register_device(&RegisterDeviceRequest {
             name: "WORKSTATION-DEV".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
@@ -441,23 +496,6 @@ async fn same_machine_reinstall_replaces_offline_member_without_duplicates() {
         .await
         .unwrap();
     assert_ne!(dev_old.node_id, dev_new.node_id);
-
-    let jr_new = client_new
-        .request_join_group(&grp.id, "reinstalled")
-        .await
-        .unwrap();
-    owner
-        .review_join_request(
-            &grp.id,
-            &jr_new.id,
-            &ReviewJoinRequestBody {
-                approve: true,
-                role: Some(GroupMemberRole::Member),
-                speak_policy: Some(GroupSpeakPolicy::MentionOnly),
-            },
-        )
-        .await
-        .unwrap();
 
     // Member count MUST remain 2 (owner + new WORKSTATION-DEV); old offline node was replaced!
     let members_after = owner.list_group_members(&grp.id).await.unwrap();
@@ -471,8 +509,8 @@ async fn same_machine_reinstall_replaces_offline_member_without_duplicates() {
         .iter()
         .any(|m| m.node_id == dev_old.node_id));
 
-    // 3. Safety guard: if the current WORKSTATION-DEV is ONLINE, another node with same machine_id
-    //    getting approved MUST NOT kick the online device!
+    // 3. Safety guard: if the current WORKSTATION-DEV is ONLINE, another node on the same account
+    //    with the same machine_id MUST NOT kick the online device!
     client_new
         .publish_addr(&UpdateEndpointAddrRequest {
             relay_url: "http://127.0.0.1:16991".into(),
@@ -484,7 +522,11 @@ async fn same_machine_reinstall_replaces_offline_member_without_duplicates() {
     let kp_third = DeviceKeypair::generate("WORKSTATION-DEV-online-test");
     let client_third = HubClient::new(hub.http_url().clone(), kp_third.secret_key).unwrap();
     client_third
-        .enroll_device(&RegisterDeviceRequest {
+        .login("workstation_dev_acct", "pass123456")
+        .await
+        .unwrap();
+    client_third
+        .register_device(&RegisterDeviceRequest {
             name: "WORKSTATION-DEV-online-test".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
@@ -834,12 +876,16 @@ async fn default_group_dedups_offline_same_machine_and_respects_admin_removal() 
 
     let shared_mid = "mid_def_reinstall_00000001".to_owned();
 
-    // 1. Node A enrolls anonymously with machine_id -> auto-enrolled into default group (2 members).
-    let kp_a = DeviceKeypair::generate("anon-a");
+    // 1. Node A registers under a real password account with machine_id -> auto-enrolled into default group (2 members).
+    let kp_a = DeviceKeypair::generate("user-a");
     let client_a = HubClient::new(hub.http_url().clone(), kp_a.secret_key).unwrap();
+    client_a
+        .register_account("def_dedup_user", "pass123456")
+        .await
+        .unwrap();
     let dev_a = client_a
-        .enroll_device(&RegisterDeviceRequest {
-            name: "anon-a".into(),
+        .register_device(&RegisterDeviceRequest {
+            name: "user-a".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
             os: "linux".into(),
@@ -853,12 +899,39 @@ async fn default_group_dedups_offline_same_machine_and_respects_admin_removal() 
     assert_eq!(members_1.len(), 2);
     assert!(members_1.iter().any(|m| m.node_id == dev_a.node_id));
 
-    // 2. While A is offline (no unexpired endpoint), Node B enrolls with SAME machine_id -> replaces A (still 2).
-    let kp_b = DeviceKeypair::generate("anon-b");
-    let client_b = HubClient::new(hub.http_url().clone(), kp_b.secret_key).unwrap();
-    let dev_b = client_b
+    // 1b. Security guard (HIGH-4): anonymous device spoofing the same machine_id MUST NOT kick offline Node A!
+    let kp_spoof = DeviceKeypair::generate("anon-spoof");
+    let client_spoof = HubClient::new(hub.http_url().clone(), kp_spoof.secret_key).unwrap();
+    let dev_spoof = client_spoof
         .enroll_device(&RegisterDeviceRequest {
-            name: "anon-b".into(),
+            name: "anon-spoof".into(),
+            legacy_device_id: None,
+            machine_id: Some(shared_mid.clone()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            app_version: "1.0.0".into(),
+            capabilities: DeviceCapabilitiesDto::default(),
+        })
+        .await
+        .unwrap();
+    let members_spoof = owner.list_group_members(&grp.id).await.unwrap().members;
+    assert_eq!(members_spoof.len(), 3);
+    assert!(members_spoof.iter().any(|m| m.node_id == dev_a.node_id));
+    owner
+        .remove_group_member(&grp.id, &dev_spoof.node_id)
+        .await
+        .unwrap();
+
+    // 2. While A is offline (no unexpired endpoint), Node B logs into the SAME account with SAME machine_id -> replaces A (still 2).
+    let kp_b = DeviceKeypair::generate("user-b");
+    let client_b = HubClient::new(hub.http_url().clone(), kp_b.secret_key).unwrap();
+    client_b
+        .login("def_dedup_user", "pass123456")
+        .await
+        .unwrap();
+    let dev_b = client_b
+        .register_device(&RegisterDeviceRequest {
+            name: "user-b".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
             os: "linux".into(),
@@ -873,7 +946,7 @@ async fn default_group_dedups_offline_same_machine_and_respects_admin_removal() 
     assert!(members_2.iter().any(|m| m.node_id == dev_b.node_id));
     assert!(!members_2.iter().any(|m| m.node_id == dev_a.node_id));
 
-    // 3. While B is ONLINE, Node C enrolls with SAME machine_id -> online guard keeps B (3 members).
+    // 3. While B is ONLINE, Node C logs into the SAME account with SAME machine_id -> online guard keeps B (3 members).
     client_b
         .publish_addr(&UpdateEndpointAddrRequest {
             relay_url: "http://127.0.0.1:16991".into(),
@@ -882,11 +955,15 @@ async fn default_group_dedups_offline_same_machine_and_respects_admin_removal() 
         })
         .await
         .unwrap();
-    let kp_c = DeviceKeypair::generate("anon-c");
+    let kp_c = DeviceKeypair::generate("user-c");
     let client_c = HubClient::new(hub.http_url().clone(), kp_c.secret_key).unwrap();
+    client_c
+        .login("def_dedup_user", "pass123456")
+        .await
+        .unwrap();
     let dev_c = client_c
-        .enroll_device(&RegisterDeviceRequest {
-            name: "anon-c".into(),
+        .register_device(&RegisterDeviceRequest {
+            name: "user-c".into(),
             legacy_device_id: None,
             machine_id: Some(shared_mid.clone()),
             os: "linux".into(),

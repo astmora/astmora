@@ -11030,81 +11030,11 @@ async fn chat_session_compaction_triggers_and_early_error_marks_task_failed() {
 #[tokio::test]
 async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_tools() {
     use super::extensions::{
-        EpisodeIngestPayload, KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider,
-        KnowledgeSearchRequest, KnowledgeSectionContent, KnowledgeSectionRequest,
-        MemoryCapabilities, MemoryProvider, MemoryRecallRequest, MemoryScopeContext,
-        MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest, RecalledMemoryItem,
+        KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
+        KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext, PreTurnRecallRequest,
     };
 
-    struct StubMindProvider {
-        ingested: Arc<Mutex<Vec<EpisodeIngestPayload>>>,
-    }
-
-    #[async_trait]
-    impl MemoryProvider for StubMindProvider {
-        fn id(&self) -> &str {
-            "stub-mind"
-        }
-        fn capabilities(&self) -> MemoryCapabilities {
-            MemoryCapabilities {
-                supports_vector: true,
-                supports_graph: true,
-                supports_temporal: true,
-                supports_deep_recall: true,
-                supports_kb_loop: true,
-                supports_manage: true,
-                supports_export: true,
-            }
-        }
-        async fn core_block(&self, _scope: &MemoryScopeContext) -> Result<String, String> {
-            Ok("- [user_explicit] 始终使用中文回复。".to_owned())
-        }
-        async fn pre_turn_recall(
-            &self,
-            req: &PreTurnRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(vec![RecalledMemoryItem {
-                id: "mem_stub_1".to_owned(),
-                kind: "semantic".to_owned(),
-                scope: "user".to_owned(),
-                origin: "tool_verified".to_owned(),
-                confidence: 0.96,
-                pinned: false,
-                l0_summary: format!("相关记忆({})", req.query),
-                content: format!("针对 `{}` 的最新实测结论：端口 8200。", req.query),
-                evidence_quote: None,
-                valid_from: None,
-                valid_to: None,
-                score: 0.9,
-            }])
-        }
-        async fn recall(
-            &self,
-            _req: &MemoryRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(Vec::new())
-        }
-        async fn deep_recall(&self, req: &MemoryRecallRequest) -> Result<String, String> {
-            Ok(format!("deep-recall: {}", req.query))
-        }
-        async fn write(&self, req: &MemoryWriteRequest) -> Result<MemoryWriteResult, String> {
-            Ok(MemoryWriteResult {
-                action: "ADD".to_owned(),
-                item_id: "mem_stub_new".to_owned(),
-                scope: req
-                    .target_scope
-                    .clone()
-                    .unwrap_or_else(|| "user".to_owned()),
-                kind: req.kind.clone(),
-                content: req.content.clone(),
-                superseded_id: None,
-            })
-        }
-        async fn ingest_episode(&self, episode: EpisodeIngestPayload) -> Result<(), String> {
-            self.ingested.lock().unwrap().push(episode);
-            Ok(())
-        }
-    }
+    struct StubMindProvider;
 
     #[async_trait]
     impl KnowledgeProvider for StubMindProvider {
@@ -11278,11 +11208,7 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
         CompactPolicy::default(),
         workspace,
     );
-    let ingested = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(StubMindProvider {
-        ingested: ingested.clone(),
-    });
-    runtime.set_memory_provider(Some(provider.clone()));
+    let provider = Arc::new(StubMindProvider);
     runtime.set_knowledge_provider(Some(provider));
 
     // Turn 1
@@ -11315,8 +11241,7 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
         .await
         .unwrap();
 
-    // Detach providers and run Turn 3
-    runtime.set_memory_provider(None);
+    // Detach provider and run Turn 3
     runtime.set_knowledge_provider(None);
     runtime
         .run_turn(
@@ -11352,7 +11277,7 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
     assert!(reqs[0].messages[0].content.contains("始终使用中文回复"));
     assert!(reqs[0].messages[0].content.contains("arch-docs"));
     assert!(!reqs[0].messages[0].content.contains("mem_stub_1"));
-    // 3. Per-turn Core archived recall & KB hints were appended to Turn 1 user tail, NOT remote MemoryProvider!
+    // 3. Per-turn Core archived recall & KB hints were appended to Turn 1 user tail.
     let turn1_user = reqs[0].messages.last().unwrap().content.as_str();
     assert!(turn1_user.contains("<memory-recall>"));
     assert!(turn1_user.contains("历史归档端口结论：8200"));
@@ -11360,8 +11285,6 @@ async fn pluggable_memory_and_knowledge_providers_preserve_kv_prefix_and_route_t
     assert!(turn1_user.contains("<kb-hints>"));
     assert!(turn1_user.contains("doc_stub_1"));
     assert!(turn1_user.contains("memory caveat"));
-    // 4. Zero episodes are ever ingested to external MemoryProvider.
-    assert!(ingested.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -11495,70 +11418,11 @@ async fn api_turn_records_kernel_metrics_including_doom_loop_and_tokens() {
 #[tokio::test]
 async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metrics() {
     use super::extensions::{
-        EpisodeIngestPayload, KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider,
-        KnowledgeSearchRequest, KnowledgeSectionContent, KnowledgeSectionRequest,
-        MemoryCapabilities, MemoryProvider, MemoryRecallRequest, MemoryScopeContext,
-        MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest, RecalledMemoryItem,
+        KnowledgeCapabilities, KnowledgeHit, KnowledgeProvider, KnowledgeSearchRequest,
+        KnowledgeSectionContent, KnowledgeSectionRequest, MemoryScopeContext, PreTurnRecallRequest,
     };
 
-    struct StubMind {
-        ingested: Arc<Mutex<Vec<EpisodeIngestPayload>>>,
-    }
-
-    #[async_trait]
-    impl MemoryProvider for StubMind {
-        fn id(&self) -> &str {
-            "stub-mind-acp"
-        }
-        fn capabilities(&self) -> MemoryCapabilities {
-            MemoryCapabilities::default()
-        }
-        async fn core_block(&self, _scope: &MemoryScopeContext) -> Result<String, String> {
-            Ok("- [user_explicit] ACP 必须接入 Mind 核心块。".to_owned())
-        }
-        async fn pre_turn_recall(
-            &self,
-            _req: &PreTurnRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(vec![RecalledMemoryItem {
-                id: "mem_acp_1".into(),
-                kind: "fact".into(),
-                scope: "user".into(),
-                origin: "tool_verified".into(),
-                confidence: 0.99,
-                pinned: false,
-                l0_summary: "ACP 端口约定".into(),
-                content: "ACP 记忆命中内容：8200".into(),
-                evidence_quote: None,
-                valid_from: None,
-                valid_to: None,
-                score: 0.95,
-            }])
-        }
-        async fn recall(
-            &self,
-            _req: &MemoryRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(vec![])
-        }
-        async fn deep_recall(&self, _req: &MemoryRecallRequest) -> Result<String, String> {
-            Ok(String::new())
-        }
-        async fn write(&self, req: &MemoryWriteRequest) -> Result<MemoryWriteResult, String> {
-            Ok(MemoryWriteResult {
-                action: "ADD".into(),
-                item_id: "m1".into(),
-                scope: "user".into(),
-                kind: req.kind.clone(),
-                content: req.content.clone(),
-                superseded_id: None,
-            })
-        }
-        async fn ingest_episode(&self, episode: EpisodeIngestPayload) -> Result<(), String> {
-            self.ingested.lock().unwrap().push(episode);
-            Ok(())
-        }
-    }
+    struct StubMind;
 
     #[async_trait]
     impl KnowledgeProvider for StubMind {
@@ -11720,11 +11584,7 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
 
     let captured_reqs = Arc::new(Mutex::new(Vec::new()));
     runtime.set_remote_acp_executor(Some(Arc::new(CaptureAcp(captured_reqs.clone()))));
-    let ingested = Arc::new(Mutex::new(Vec::new()));
-    let mind = Arc::new(StubMind {
-        ingested: ingested.clone(),
-    });
-    runtime.set_memory_provider(Some(mind.clone()));
+    let mind = Arc::new(StubMind);
     runtime.set_knowledge_provider(Some(mind));
 
     let out = runtime
@@ -11761,12 +11621,6 @@ async fn acp_turn_wires_mind_recall_core_memory_ingest_episode_and_kernel_metric
     assert!(boot.contains("<kb-hints>"));
     assert!(reqs[0].prompt.contains("<memory-recall>"));
     assert!(reqs[0].prompt.contains("<kb-hints>"));
-
-    let eps = ingested.lock().unwrap();
-    assert!(
-        eps.is_empty(),
-        "MemoryProvider episode ingestion must stay disabled"
-    );
 
     let metrics = archive.recent_kernel_metrics(5).unwrap();
     assert_eq!(metrics.len(), 1);
@@ -12106,73 +11960,6 @@ async fn lean_window_omits_board_state_credentials_schema_and_batches_contiguous
 
 #[tokio::test]
 async fn memory_write_and_compact_dual_write_with_local_core_hot_memory() {
-    use super::extensions::{
-        EpisodeIngestPayload, MemoryCapabilities, MemoryProvider, MemoryRecallRequest,
-        MemoryScopeContext, MemoryWriteRequest, MemoryWriteResult, PreTurnRecallRequest,
-        RecalledMemoryItem,
-    };
-
-    struct RecordingMind {
-        writes: Arc<Mutex<Vec<MemoryWriteRequest>>>,
-        core_block_calls: Arc<Mutex<usize>>,
-    }
-
-    #[async_trait]
-    impl MemoryProvider for RecordingMind {
-        fn id(&self) -> &str {
-            "recording-mind"
-        }
-        fn capabilities(&self) -> MemoryCapabilities {
-            MemoryCapabilities::default()
-        }
-        async fn core_block(&self, _scope: &MemoryScopeContext) -> Result<String, String> {
-            *self.core_block_calls.lock().unwrap() += 1;
-            Ok("REMOTE_CORE_SHOULD_NOT_REPLACE_LOCAL_HOT".to_owned())
-        }
-        async fn pre_turn_recall(
-            &self,
-            _req: &PreTurnRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(vec![])
-        }
-        async fn recall(
-            &self,
-            _req: &MemoryRecallRequest,
-        ) -> Result<Vec<RecalledMemoryItem>, String> {
-            Ok(vec![RecalledMemoryItem {
-                id: "mind_hit_1".into(),
-                kind: "semantic".into(),
-                scope: "user".into(),
-                origin: "user_explicit".into(),
-                confidence: 0.96,
-                pinned: false,
-                l0_summary: "Mind 召回结果".into(),
-                content: "Mind 召回命中：SQLite WAL 5000ms".into(),
-                evidence_quote: None,
-                valid_from: None,
-                valid_to: None,
-                score: 0.91,
-            }])
-        }
-        async fn deep_recall(&self, _req: &MemoryRecallRequest) -> Result<String, String> {
-            Ok(String::new())
-        }
-        async fn write(&self, req: &MemoryWriteRequest) -> Result<MemoryWriteResult, String> {
-            self.writes.lock().unwrap().push(req.clone());
-            Ok(MemoryWriteResult {
-                action: "ADD".into(),
-                item_id: format!("mind_mem_{}", self.writes.lock().unwrap().len()),
-                scope: req.target_scope.clone().unwrap_or_else(|| "user".into()),
-                kind: req.kind.clone(),
-                content: req.content.clone(),
-                superseded_id: None,
-            })
-        }
-        async fn ingest_episode(&self, _episode: EpisodeIngestPayload) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     let tmp = tempdir().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -12291,13 +12078,6 @@ async fn memory_write_and_compact_dual_write_with_local_core_hot_memory() {
         &workspace,
     );
 
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let core_block_calls = Arc::new(Mutex::new(0usize));
-    runtime.set_memory_provider(Some(Arc::new(RecordingMind {
-        writes: writes.clone(),
-        core_block_calls: core_block_calls.clone(),
-    })));
-
     // 1. Run a turn performing ADD -> SUPERSEDE -> historical RECALL natively in Core
     runtime
         .run_turn(
@@ -12312,10 +12092,6 @@ async fn memory_write_and_compact_dual_write_with_local_core_hot_memory() {
         )
         .await
         .unwrap();
-
-    // Verify Core Single Source of Truth: zero calls ever hit remote MemoryProvider!
-    assert_eq!(*core_block_calls.lock().unwrap(), 0);
-    assert!(writes.lock().unwrap().is_empty());
 
     let user_md = memory.read_hot(&MemoryScope::User).unwrap();
     assert!(
@@ -12373,7 +12149,6 @@ async fn memory_write_and_compact_dual_write_with_local_core_hot_memory() {
 
     let local_compact_hits = memory.recall("数据库必须启用", None, 5).unwrap();
     assert!(local_compact_hits.iter().any(|r| r.content.contains("WAL")));
-    assert!(writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -13193,10 +12968,6 @@ async fn memory_write_returns_similar_existing_hints_and_hybrid_pre_turn_recall_
             description: "hub".into(),
             is_hub: true,
             model: Some("mock".into()),
-            review_enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: None,
             engine: SessionEngine::Api,
             device_id: None,
@@ -13501,10 +13272,6 @@ async fn session_memory_distiller_extracts_preferences_rejects_noise_and_persist
             description: "rust coder".into(),
             is_hub: false,
             model: Some("mock".into()),
-            review_enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: None,
             engine: SessionEngine::Api,
             device_id: None,
@@ -13689,10 +13456,6 @@ async fn distill_session_memory_requests_expanded_output_budget_and_low_effort()
             description: "rust coder".into(),
             is_hub: false,
             model: Some("glm-5.3".into()),
-            review_enabled: false,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: None,
             engine: SessionEngine::Api,
             device_id: None,
@@ -13771,10 +13534,6 @@ async fn endurance_maintenance_sweeps_closed_session_maps_and_prunes_telemetry_w
             description: "hub".into(),
             is_hub: true,
             model: Some("mock".into()),
-            review_enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: None,
             engine: SessionEngine::Api,
             device_id: None,
@@ -14932,6 +14691,32 @@ async fn freehand_project_owner_dynamic_project_and_parallel_activation_preserve
             "mock-project-tools"
         }
 
+        fn tool_activation_policy(
+            &self,
+            name: &str,
+            agent: &crate::domain::AgentConfig,
+            _session: &crate::domain::HotSession,
+        ) -> Option<crate::runtime::extensions::ToolActivationPolicy> {
+            use crate::runtime::extensions::ToolActivationPolicy;
+            if agent.persona.eq_ignore_ascii_case("project_owner")
+                && matches!(
+                    name,
+                    "project_overview"
+                        | "project_board"
+                        | "project_workspace"
+                        | "project_equip"
+                        | "project_testcase"
+                )
+            {
+                Some(ToolActivationPolicy::DeferredGroup {
+                    group: "project",
+                    network_gated: false,
+                })
+            } else {
+                None
+            }
+        }
+
         fn tools_for_session(
             &self,
             agent: &crate::domain::AgentConfig,
@@ -15662,12 +15447,12 @@ else:
 }
 
 #[tokio::test]
-async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_officers() {
+async fn agent_foundry_manages_plugins_and_protects_hub() {
     let tmp = tempdir().unwrap();
     let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
     let agents = AgentStore::new(paths.clone());
     agents.ensure_hub_bootstrapped().unwrap();
-    agents.ensure_governance_agents_bootstrapped().unwrap();
+    agents.cleanup_legacy_governance_agents().unwrap();
     let sessions = SessionStore::new(paths.clone());
     sessions.load_or_create_main(HUB_AGENT_ID).await.unwrap();
     let archive = ArchiveStore::open(paths.db_path()).unwrap();
@@ -15709,10 +15494,7 @@ async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_offi
                     arguments: json!({
                         "action": "update",
                         "agent_id": "ops-specialist",
-                        "review_enabled": false,
-                        "reviewer_model": "model-a",
-                        "guardian_model": "model-b",
-                        "builder_model": "model-c"
+                        "model": "model-a"
                     }),
                 },
             ],
@@ -15760,10 +15542,7 @@ async fn agent_foundry_manages_plugins_triad_models_and_protects_governance_offi
     assert_eq!(spec.plugins, vec!["moraops".to_owned()]);
     assert_eq!(spec.device_id.as_deref(), Some("dev-184"));
     assert_eq!(spec.workspace.as_deref(), Some("/srv/ops"));
-    assert!(!spec.review_enabled);
-    assert_eq!(spec.reviewer_model.as_deref(), Some("model-a"));
-    assert_eq!(spec.guardian_model.as_deref(), Some("model-b"));
-    assert_eq!(spec.builder_model.as_deref(), Some("model-c"));
+    assert_eq!(spec.model.as_deref(), Some("model-a"));
 
     // Intelligence hub cannot be retired; legacy governance officers are not bootstrapped.
     assert!(runtime.retire_agent(HUB_AGENT_ID, None).await.is_err());
@@ -19097,5 +18876,264 @@ async fn branch_merge_silent_vs_report_and_conditional_memory_consolidation() {
             .unwrap()
             .is_some(),
         "durable facts must survive consolidation"
+    );
+}
+
+#[tokio::test]
+async fn inherited_context_snapshot_strips_inflight_parent_triggers_and_acted_turns() {
+    struct StaticDummyLlm;
+    #[async_trait]
+    impl LlmClient for StaticDummyLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                id: "dummy".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let (runtime, _ws) =
+        build_custom_runtime_for_test(&tmp, Arc::new(StaticDummyLlm), CompactPolicy::default());
+    let mut parent = HotSession::new_main(HUB_AGENT_ID);
+    parent.entries = vec![
+        SessionEntry {
+            seq: 1,
+            role: MessageRole::User,
+            content: "normal question".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 2,
+            role: MessageRole::Assistant,
+            content: "normal answer".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 3,
+            role: MessageRole::User,
+            content: "[Scheduled Wake · id=sched_1] 补提 2 条反馈单".into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+        SessionEntry {
+            seq: 4,
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            images: vec![],
+            tool_calls: vec![ToolCall {
+                id: "tc_fb".into(),
+                name: "report_feedback".into(),
+                arguments: json!({"action": "report", "title": "dup"}),
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: vec![],
+            responses_output: vec![],
+            created_at: Utc::now(),
+        },
+    ];
+
+    let (_, inherited_entries) = runtime.build_inherited_context_snapshot(&parent, None);
+    assert_eq!(inherited_entries.len(), 2);
+    assert_eq!(inherited_entries[0].content, "normal question");
+    assert_eq!(inherited_entries[1].content, "normal answer");
+
+    // Even without side-effect tool calls, a dangling `[Background Fork Completed]` trigger at
+    // tail must never leak into a newly opened child fork.
+    parent.entries.truncate(2);
+    parent.entries.push(SessionEntry {
+        seq: 5,
+        role: MessageRole::User,
+        content: "[Background Fork Completed] fork-prev done".into(),
+        thinking: None,
+        images: vec![],
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_name: None,
+        tool_path: None,
+        tool_paths: vec![],
+        responses_output: vec![],
+        created_at: Utc::now(),
+    });
+    let (_, inherited_entries2) = runtime.build_inherited_context_snapshot(&parent, None);
+    assert_eq!(inherited_entries2.len(), 2);
+    assert_eq!(inherited_entries2[1].content, "normal answer");
+}
+
+#[tokio::test]
+async fn background_fork_timeout_marks_failed_and_triggers_parent_callback() {
+    use crate::runtime::ForkRunStatus;
+
+    struct SlowForkLlm {
+        main_callbacks: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for SlowForkLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let sid = req.window_id.clone().unwrap_or_default();
+            if sid.starts_with("fork-") {
+                // Exceed the 1s test timeout.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return Ok(CompletionResponse {
+                    id: "late".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "too late".into(),
+                    ..Default::default()
+                });
+            }
+            if req
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Background Fork Completed]"))
+            {
+                *self.main_callbacks.lock().unwrap() += 1;
+            }
+            Ok(CompletionResponse {
+                id: "main-ok".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "acknowledged".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let callbacks = Arc::new(Mutex::new(0usize));
+    let tmp = tempdir().unwrap();
+    let (runtime, ws) = build_custom_runtime_for_test(
+        &tmp,
+        Arc::new(SlowForkLlm {
+            main_callbacks: callbacks.clone(),
+        }),
+        CompactPolicy::default(),
+    );
+    let agent = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    let parent = runtime
+        .sessions()
+        .load_or_create_main(HUB_AGENT_ID)
+        .await
+        .unwrap();
+    let (child, _, effective_goal) = runtime
+        .prepare_fork_session(
+            &agent,
+            &parent,
+            "slow check",
+            &SessionEngine::Api,
+            None,
+            None,
+            None,
+            &ws,
+            Some("role:action"),
+            true,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = child.id.clone();
+    runtime.forks.register_started(super::fork::ForkRunRecord {
+        session_id: sid.clone(),
+        agent_id: agent.id.clone(),
+        parent_session_id: MAIN_SESSION_ID.to_owned(),
+        engine: "api".to_owned(),
+        capability: Some("role:action".to_owned()),
+        goal: effective_goal.clone(),
+        background: true,
+        keep_open: true,
+        callback: true,
+        status: ForkRunStatus::Running,
+        summary: None,
+        error: None,
+        started_at: Utc::now(),
+        finished_at: None,
+    });
+    let (fork_turn_id, fork_cancel_rx) = runtime.register_cancel(&agent.id, &sid);
+    runtime
+        .run_background_fork(
+            agent,
+            MAIN_SESSION_ID.to_owned(),
+            child,
+            SessionEngine::Api,
+            "api".to_owned(),
+            Some("role:action".to_owned()),
+            ws,
+            effective_goal,
+            None,
+            false,
+            None,
+            true,
+            true,
+            fork_turn_id,
+            fork_cancel_rx,
+            super::engine::CollabTrace::default(),
+            None,
+            None,
+            Some(crate::domain::HubForkRole::Action),
+            crate::domain::BranchMergeMode::Report,
+            Some(1),
+        )
+        .await;
+
+    let rec = runtime.get_fork(&sid).expect("fork record must exist");
+    assert_eq!(
+        rec.status,
+        ForkRunStatus::Failed,
+        "timed-out background fork must be Failed (not Cancelled)"
+    );
+    assert!(
+        rec.error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out after 1s")),
+        "expected timeout error, got {:?}",
+        rec.error
+    );
+    assert!(runtime.wait_until_idle(Some(Duration::from_secs(5))).await);
+    assert_eq!(
+        *callbacks.lock().unwrap(),
+        1,
+        "timed-out background fork must wake parent via callback"
     );
 }

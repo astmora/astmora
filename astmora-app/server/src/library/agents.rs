@@ -6,15 +6,13 @@ use serde_json::{json, Value};
 use astmora_core::{
     llm::{ApiLlmClient, CompletionRequest, ImageAttachment, LlmClient, LlmHub, LlmMessage},
     memory::MemoryStore as CoreFallbackMemoryStore,
-    runtime::{
-        KnowledgeSearchRequest, KnowledgeSectionRequest, MemoryRecallRequest, MemoryScopeContext,
-        RecalledMemoryItem,
-    },
+    runtime::{KnowledgeSearchRequest, KnowledgeSectionRequest, MemoryScopeContext},
 };
 
 use super::{
     experiences::{ExperienceHit, ExperienceRecallQuery, ExperienceService},
     kb_ingest::extract_entities_from_text,
+    schema::{MemoryRecallRequest, RecalledMemoryItem},
     store::MindStore,
 };
 
@@ -332,7 +330,7 @@ impl MindAgentTeam {
             core_blocks_compiled,
             open_conflicts: stats.open_conflicts,
             agent_notes: vec![
-                "MemoryStudio 后台循环已退役；自优化由异步 A→B→C 单令牌三方接力环（审校 / 守门 / 实作，SessionKind::Review）接管。"
+                "MemoryStudio 后台循环已退役；自进化由 Autonomy v3 中枢达尔文进化引擎（autonomy::evolution）接管。"
                     .to_owned(),
             ],
         })

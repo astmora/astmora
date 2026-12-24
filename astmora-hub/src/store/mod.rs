@@ -1,5 +1,6 @@
 pub mod sqlite;
 mod sqlite_admin;
+mod sqlite_domain_routes;
 mod sqlite_groups;
 mod sqlite_mesh_groups;
 
@@ -11,13 +12,14 @@ pub use sqlite_mesh_groups::{RedeemControlInviteStoreResult, RefreshControlInvit
 
 use astmora_mesh::proto::{
     AddGroupAgentRequest, AdminCreateMeshGroupRequest, ControlInviteKind, ControlInvitesResponse,
-    ControlSessionView, CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
-    CreateMeshGroupRequest, DeviceCapabilitiesDto, GroupAgentView, GroupCatchupResponse,
-    GroupEventView, GroupMemberView, GroupSummaryView, GroupTaskView, GroupView, JoinRequestView,
-    MeshGroupInviteView, MeshGroupMemberView, MeshGroupRole, MeshGroupView, PairInviteMode,
-    PostGroupEventRequest, PostGroupSummaryRequest, PublishRelayRequest, RelayEndpointView,
-    ReviewGroupTaskRequest, ReviewJoinRequestBody, SubmitGroupTaskResultRequest,
-    UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupRequest,
+    ControlSessionView, CreateDomainRouteRequest, CreateGroupRequest, CreateGroupTaskRequest,
+    CreateMeshGroupInviteRequest, CreateMeshGroupRequest, DeviceCapabilitiesDto, DomainRouteView,
+    GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
+    GroupTaskView, GroupView, JoinRequestView, MeshGroupInviteView, MeshGroupMemberView,
+    MeshGroupRole, MeshGroupView, PairInviteMode, PostGroupEventRequest, PostGroupSummaryRequest,
+    PublishRelayRequest, RelayEndpointView, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    SubmitGroupTaskResultRequest, UpdateDomainRouteRequest, UpdateGroupAgentRequest,
+    UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupRequest,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -44,8 +46,39 @@ pub struct AccountRecord {
     pub handle: String,
     pub password_hash: String,
     pub auth_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     pub created_at: DateTime<Utc>,
     pub disabled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateAccountProfileInput {
+    pub id: String,
+    pub handle: Option<String>,
+    pub password_hash: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OAuthUpsertAccountInput {
+    pub provider: String,
+    pub provider_user_id: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub preferred_handle: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub allow_register: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,7 +162,56 @@ pub trait HubStore: Send + Sync {
         password_hash: &str,
     ) -> Result<AccountRecord, StoreError>;
 
+    async fn create_account_with_profile(
+        &self,
+        input: CreateAccountProfileInput,
+    ) -> Result<AccountRecord, StoreError>;
+
     async fn get_account_by_handle(&self, handle: &str) -> Result<Option<AccountRecord>, StoreError>;
+
+    async fn get_account_by_email(&self, email: &str) -> Result<Option<AccountRecord>, StoreError>;
+
+    async fn get_account_by_handle_or_email(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<AccountRecord>, StoreError>;
+
+    async fn get_account_by_id(&self, id: &str) -> Result<Option<AccountRecord>, StoreError>;
+
+    /// Creates a new email verification code. Returns `Ok(Some(retry_after_secs))` if the email
+    /// is still within cooldown, or `Ok(None)` when the code was stored successfully.
+    async fn create_email_verification_code(
+        &self,
+        email: &str,
+        purpose: &str,
+        code_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        cooldown_secs: u64,
+    ) -> Result<Option<u64>, StoreError>;
+
+    /// Verifies and consumes the latest active verification code for `email`.
+    async fn verify_and_consume_email_code(
+        &self,
+        email: &str,
+        purpose: Option<&str>,
+        code_hash: &str,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<bool, StoreError>;
+
+    async fn find_or_create_email_account(
+        &self,
+        email: &str,
+        preferred_handle: Option<String>,
+        password_hash: Option<String>,
+        allow_register: bool,
+    ) -> Result<AccountRecord, StoreError>;
+
+    async fn find_or_create_oauth_account(
+        &self,
+        input: OAuthUpsertAccountInput,
+    ) -> Result<AccountRecord, StoreError>;
 
     async fn create_session(
         &self,
@@ -156,6 +238,8 @@ pub trait HubStore: Send + Sync {
     async fn get_device(&self, node_id: &str) -> Result<Option<DeviceRecord>, StoreError>;
 
     async fn is_device_active(&self, node_id: &str) -> Result<bool, StoreError>;
+
+    async fn is_account_disabled(&self, account_id: &str) -> Result<bool, StoreError>;
 
     async fn list_account_nodes(
         &self,
@@ -749,4 +833,56 @@ pub trait HubStore: Send + Sync {
         &self,
         limit: usize,
     ) -> Result<Vec<AdminAuditLogView>, StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Wildcard Public Domain Routes (`<slug>.<public_domain_base>`)
+    // ------------------------------------------------------------------------
+
+    async fn list_domain_routes_for_owner(
+        &self,
+        owner_account_id: &str,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DomainRouteView>, StoreError>;
+
+    async fn admin_list_domain_routes(
+        &self,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DomainRouteView>, StoreError>;
+
+    async fn create_domain_route(
+        &self,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+        req: &CreateDomainRouteRequest,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DomainRouteView, StoreError>;
+
+    async fn update_domain_route(
+        &self,
+        route_id: &str,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+        req: &UpdateDomainRouteRequest,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DomainRouteView, StoreError>;
+
+    async fn delete_domain_route(
+        &self,
+        route_id: &str,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+    ) -> Result<(), StoreError>;
+
+    async fn resolve_domain_route_by_slug(
+        &self,
+        slug: &str,
+        requester_node_id: Option<&str>,
+        bypass_peer_check: bool,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DomainRouteView>, StoreError>;
 }

@@ -50,6 +50,8 @@
     "allow-revoke-all-desktop-web-sessions",
     "allow-list-local-desktop-apps",
     "allow-launch-local-app",
-    "allow-open-external-url"
+    "allow-open-external-url",
+    "allow-get-desktop-pet-state",
+    "allow-set-desktop-pet-enabled"
   ]
 }

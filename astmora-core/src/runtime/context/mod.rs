@@ -23,10 +23,10 @@ use crate::{
 
 use crate::runtime::{
     compact::CompactPolicy,
-    engine::RuntimeMode,
+    engine::{RuntimeMode, RuntimePolicy},
     extensions::{ExtensionRegistry, RemoteDeviceContext},
     prompt::{
-        compile_system_prompt_with_surface, format_center_host_split_context_lines,
+        compile_system_prompt_with_constitution, format_center_host_split_context_lines,
         format_remote_device_context_lines, render_agent_role_section,
         ACP_AGENT_ENGINE_ADAPTER_NOTE, ACP_HUB_ENGINE_ADAPTER_NOTE, HUB_DECISION_MAIN_DISCIPLINE,
         HUB_MAIN_SESSION_DISCIPLINE,
@@ -288,6 +288,9 @@ pub struct AssembleOptions<'a> {
     pub force_emergency_trim_ratio: Option<f32>,
     /// Optional explicit override for tool surface mode (`Lean` vs `Full`).
     pub tool_surface_override: Option<ToolSurfaceMode>,
+    /// When `true` (high-confidence System One `chat` fast path), omit tool definitions so pure
+    /// casual chat / simple Q&A turns incur zero tool schema token overhead.
+    pub chat_fast_path: bool,
 }
 
 /// Ready-to-send LLM context package plus itemized budget telemetry.
@@ -314,7 +317,7 @@ pub struct ContextManager {
     workspace_root: PathBuf,
     extensions: ExtensionRegistry,
     credentials: Option<CredentialStore>,
-    runtime_mode: Arc<RwLock<RuntimeMode>>,
+    runtime_policy: Arc<RwLock<RuntimePolicy>>,
     capability_plugin_enabled: Arc<AtomicBool>,
     disabled_plugins: Arc<RwLock<HashSet<String>>>,
     tool_surface: Arc<RwLock<ToolSurfaceMode>>,
@@ -337,7 +340,7 @@ impl ContextManager {
             workspace_root: workspace_root.into(),
             extensions: ExtensionRegistry::new(),
             credentials: None,
-            runtime_mode: Arc::new(RwLock::new(RuntimeMode::Standalone)),
+            runtime_policy: Arc::new(RwLock::new(RuntimePolicy::standalone())),
             capability_plugin_enabled: Arc::new(AtomicBool::new(true)),
             disabled_plugins: Arc::new(RwLock::new(HashSet::new())),
             tool_surface: Arc::new(RwLock::new(initial_surface)),
@@ -359,7 +362,7 @@ impl ContextManager {
             workspace_root: workspace_root.into(),
             extensions: ExtensionRegistry::new(),
             credentials: None,
-            runtime_mode: Arc::new(RwLock::new(RuntimeMode::Standalone)),
+            runtime_policy: Arc::new(RwLock::new(RuntimePolicy::standalone())),
             capability_plugin_enabled: Arc::new(AtomicBool::new(true)),
             disabled_plugins: Arc::new(RwLock::new(HashSet::new())),
             tool_surface: Arc::new(RwLock::new(initial_surface)),
@@ -377,8 +380,14 @@ impl ContextManager {
         self
     }
 
+    pub fn with_runtime_policy_handle(mut self, policy: Arc<RwLock<RuntimePolicy>>) -> Self {
+        self.runtime_policy = policy;
+        self
+    }
+
     pub fn with_runtime_mode_handle(mut self, mode: Arc<RwLock<RuntimeMode>>) -> Self {
-        self.runtime_mode = mode;
+        let initial = mode.read().map(|g| g.policy()).unwrap_or_default();
+        self.runtime_policy = Arc::new(RwLock::new(initial));
         self
     }
 
@@ -392,11 +401,11 @@ impl ContextManager {
         self
     }
 
-    fn current_runtime_mode(&self) -> RuntimeMode {
-        self.runtime_mode
+    fn current_runtime_policy(&self) -> RuntimePolicy {
+        self.runtime_policy
             .read()
             .map(|g| *g)
-            .unwrap_or(RuntimeMode::Standalone)
+            .unwrap_or_default()
     }
 
     pub fn tool_surface(&self) -> ToolSurfaceMode {
@@ -546,8 +555,14 @@ impl ContextManager {
         use std::hash::{Hash, Hasher};
         let remote_device = self.resolve_remote_device_context(agent, session, false);
         let include_host_paths = remote_device.is_none();
-        let session_mcp_servers =
-            super::mcp::resolve_session_mcp_servers(self.memory.paths(), agent, session);
+        let disabled_plugins = self.current_disabled_plugins();
+        let session_mcp_servers = super::mcp::resolve_session_mcp_servers_with_caps(
+            self.memory.paths(),
+            Some(&self.capabilities),
+            Some(&disabled_plugins),
+            agent,
+            session,
+        );
         let mcp_section = if session.kind != SessionKind::Compact {
             super::mcp::render_mcp_prompt_section(&session_mcp_servers)
         } else {

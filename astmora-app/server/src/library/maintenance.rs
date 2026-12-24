@@ -191,6 +191,18 @@ impl EnduranceService {
         let vault_root = resolve_vault_root(&self.data_dir);
         let _ = ensure_vault_scaffold(&vault_root);
 
+        // Materialize any SQLite-only KB docs / media sidecars onto disk off the async runtime
+        // before running the bidirectional disk -> SQLite reconciliation pass.
+        {
+            let mat_store = self.store.clone();
+            let mat_data_dir = self.data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = doc_vault::materialize_existing_docs_to_disk(&mat_store, &mat_data_dir);
+                let _ = media_vault::materialize_all_sidecars(&mat_store, &mat_data_dir);
+            })
+            .await;
+        }
+
         let docs = doc_vault::rebuild_docs_from_disk(&self.store, &self.data_dir).await;
         let experiences = self.experiences.sync_from_disk_incremental().await;
         let media =

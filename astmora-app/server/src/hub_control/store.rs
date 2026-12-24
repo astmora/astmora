@@ -170,6 +170,14 @@ impl HubGatekeeperPolicy {
     }
 }
 
+fn default_proactive_patrol_idle_mins() -> u64 {
+    30
+}
+
+fn default_proactive_patrol_daily_cap() -> u32 {
+    2
+}
+
 /// Autonomous policy governing `intelligence-hub` background loops, models, and safety rails.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubAutonomyPolicy {
@@ -183,16 +191,19 @@ pub struct HubAutonomyPolicy {
     #[serde(default = "default_true_bool")]
     pub allow_self_evolution: bool,
     #[serde(default = "default_true_bool")]
-    pub allow_auto_circuit_reset: bool,
-    #[serde(default = "default_true_bool")]
-    pub hub_only_orchestration: bool,
-    #[serde(default = "default_true_bool")]
     pub fixed_brain_windows: bool,
     /// Default-off kill switch (owner-gated): only when explicitly enabled may pump 4c wake
     /// `brain-ops` to auto-promote `long_term` coding jobs into `immediate`. Prevents
     /// unattended self-scheduling of coding work without a human decision.
     #[serde(default)]
     pub auto_promote_long_term: bool,
+    /// Proactive back-brain evolution patrol during owner idle time (`GREEN` energy + idle queue).
+    #[serde(default = "default_true_bool")]
+    pub proactive_patrol_enabled: bool,
+    #[serde(default = "default_proactive_patrol_idle_mins")]
+    pub proactive_patrol_idle_mins: u64,
+    #[serde(default = "default_proactive_patrol_daily_cap")]
+    pub proactive_patrol_daily_cap: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_model: Option<String>,
     #[serde(default, alias = "tactical_model", skip_serializing_if = "Option::is_none")]
@@ -223,10 +234,11 @@ impl HubAutonomyPolicy {
             self_heal_cooldown_secs: default_self_heal_cooldown_secs(),
             cycle_timeout_secs: default_cycle_timeout_secs(),
             allow_self_evolution: true,
-            allow_auto_circuit_reset: true,
-            hub_only_orchestration: true,
             fixed_brain_windows: true,
             auto_promote_long_term: false,
+            proactive_patrol_enabled: true,
+            proactive_patrol_idle_mins: default_proactive_patrol_idle_mins(),
+            proactive_patrol_daily_cap: default_proactive_patrol_daily_cap(),
             research_model: None,
             dispatch_model: None,
             action_model: None,
@@ -254,6 +266,16 @@ impl HubAutonomyPolicy {
             default_self_heal_cooldown_secs()
         } else {
             self.self_heal_cooldown_secs.clamp(60, 86_400)
+        };
+        self.proactive_patrol_idle_mins = if self.proactive_patrol_idle_mins == 0 {
+            default_proactive_patrol_idle_mins()
+        } else {
+            self.proactive_patrol_idle_mins.clamp(5, 1_440)
+        };
+        self.proactive_patrol_daily_cap = if self.proactive_patrol_daily_cap == 0 {
+            default_proactive_patrol_daily_cap()
+        } else {
+            self.proactive_patrol_daily_cap.clamp(1, 12)
         };
         self.cycle_timeout_secs = if self.cycle_timeout_secs == 0 {
             default_cycle_timeout_secs()

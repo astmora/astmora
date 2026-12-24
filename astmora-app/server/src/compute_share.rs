@@ -35,8 +35,11 @@ use crate::{
     config::ConfigStore,
     daemon::DaemonManager,
     http::{ApiError, AppState},
-    llm::{LlmClient, ModelRoute, Protocol, Vendor},
-    mesh::{is_authorized_compute_share_peer, is_true_local_request, MeshManager, MeshPeerContext},
+    llm::{ModelRoute, Protocol, Vendor},
+    mesh::{
+        is_authorized_compute_share_peer, is_local_or_trusted_web_request, is_true_local_request,
+        MeshManager, MeshPeerContext,
+    },
 };
 
 const PUBLICATION_KEY: &str = "__astmora.compute_share";
@@ -44,7 +47,7 @@ const PENDING_CLAIMS_KEY: &str = "__astmora.compute_share_claims";
 const SHARE_CLAIM_HEADER: &str = "x-astmora-share-claim";
 const SHARE_CLAIMED_HEADER: &str = "x-astmora-share-claimed";
 const LEGACY_RECORD_ID: &str = "cs_legacy";
-const CATALOG_TTL: Duration = Duration::from_secs(15);
+const CATALOG_TTL: Duration = Duration::from_secs(60);
 const CATALOG_LIST_NODES_TIMEOUT: Duration = Duration::from_secs(3);
 const CATALOG_TUNNEL_TIMEOUT: Duration = Duration::from_secs(4);
 const CATALOG_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -54,6 +57,7 @@ const MAX_SHARE_RECORDS: usize = 64;
 const MAX_RECORD_NAME_CHARS: usize = 80;
 const MAX_FORWARD_BODY: usize = 16 * 1024 * 1024;
 const KEY_TTL_SECS: u64 = 3600;
+const INVITE_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn default_true() -> bool {
     true
@@ -702,12 +706,12 @@ fn proxy_client() -> &'static reqwest::Client {
 }
 
 fn local_only(req: &Request) -> Result<(), ApiError> {
-    if is_true_local_request(req.extensions()) {
+    if is_local_or_trusted_web_request(req.extensions()) {
         Ok(())
     } else {
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "仅允许本机管理算力分享",
+            "仅允许本机或可信同源/已认证 Web 会话管理算力分享",
         ))
     }
 }
@@ -723,7 +727,7 @@ fn peer_or_forbid(req: &Request) -> Result<MeshPeerContext, ApiError> {
 
 async fn opened_catalog_for_peer(state: &AppState, peer: &MeshPeerContext) -> Value {
     let (allowed_providers, allowed_acps) = allowed_for_peer(&state.config, peer);
-    let models = state.llm.api().catalog_models(false).await;
+    let models = state.llm.api().catalog_models_nonblocking(false).await;
     let providers = state.llm.api().local_providers();
     let mut provider_views = Vec::new();
     for provider in providers {
@@ -837,15 +841,25 @@ async fn summarize_shared_peers(
     force_refresh: bool,
 ) -> Vec<Value> {
     let self_node_id = mesh.self_node_id_cached();
-    let catalogs = refresh_catalogs(store, mesh, force_refresh).await;
+    let has_node = mesh.has_node().await;
+    let (catalogs, raw_grants) = tokio::join!(
+        refresh_catalogs(store, mesh, force_refresh),
+        async {
+            if !has_node {
+                return Vec::new();
+            }
+            tokio::time::timeout(CATALOG_LIST_NODES_TIMEOUT, mesh.list_grants())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        }
+    );
     let catalog_map: HashMap<String, CatalogPeer> = catalogs
         .into_iter()
         .map(|peer| (peer.node_id.clone(), peer))
         .collect();
-    let grant_map: HashMap<String, String> = mesh
-        .list_grants()
-        .await
-        .unwrap_or_default()
+    let grant_map: HashMap<String, String> = raw_grants
         .into_iter()
         .filter(|g| {
             g.revoked_at.is_none()
@@ -991,7 +1005,7 @@ pub async fn get_share(
     let share_store = load_store(&state.config);
     let (union_providers, union_acps) = union_enabled_records(&share_store.records);
     let providers = state.llm.api().local_providers();
-    let models = state.llm.api().catalog_models(false).await;
+    let models = state.llm.api().catalog_models_nonblocking(false).await;
     let provider_views: Vec<Value> = providers
         .into_iter()
         .map(|provider| {
@@ -1109,14 +1123,22 @@ pub async fn create_record(
     let name = normalize_record_name(body.name.as_deref(), &store_data.records)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
-    let invite = mesh
-        .create_pair_invite(
+    let invite = tokio::time::timeout(
+        INVITE_CREATE_TIMEOUT,
+        mesh.create_pair_invite(
             vec![SCOPE_COMPUTE.to_owned()],
             Some(KEY_TTL_SECS),
             astmora_mesh::PairInviteMode::PeerGrant,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "连接 Astmora Hub 生成密钥超时，请检查 Mesh 连接状态后重试",
         )
-        .await
-        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    })?
+    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
 
     let claim_token = new_claim_token();
     let full_key = append_share_param(&invite.pair_uri, &claim_token);
@@ -1241,14 +1263,22 @@ pub async fn rotate_record_key(
         .position(|r| r.id == id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到该算力分享记录"))?;
 
-    let invite = mesh
-        .create_pair_invite(
+    let invite = tokio::time::timeout(
+        INVITE_CREATE_TIMEOUT,
+        mesh.create_pair_invite(
             vec![SCOPE_COMPUTE.to_owned()],
             Some(KEY_TTL_SECS),
             astmora_mesh::PairInviteMode::PeerGrant,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "连接 Astmora Hub 生成密钥超时，请检查 Mesh 连接状态后重试",
         )
-        .await
-        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    })?
+    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
 
     let claim_token = new_claim_token();
     store_data.records[idx].claim_token = claim_token.clone();
@@ -1303,12 +1333,23 @@ pub async fn delete_record(
         .filter(|nid| !still_bound.contains(nid))
         .collect();
 
-    let mut revoked = Vec::new();
     if let Some(Extension(mesh)) = mesh {
         let self_node_id = mesh.self_node_id_cached();
         let revoke_all_unclaimed = removed.legacy_fallback && store_data.records.is_empty();
         if (!orphan_peers.is_empty() || revoke_all_unclaimed) && !self_node_id.is_empty() {
-            if let Ok(grants) = mesh.list_grants().await {
+            // The local share record is already deleted (so peers are blocked immediately).
+            // Revoke corresponding Hub peer-grants in the background with bounded timeouts so
+            // slow/offline Mesh Hub responses never hang the UI delete button.
+            tokio::spawn(async move {
+                let grants = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    mesh.list_grants(),
+                )
+                .await
+                {
+                    Ok(Ok(list)) => list,
+                    _ => return,
+                };
                 for grant in grants {
                     if !is_outbound_compute_only_grant(
                         &grant.owner_node_id,
@@ -1319,16 +1360,18 @@ pub async fn delete_record(
                         continue;
                     }
                     if revoke_all_unclaimed || orphan_peers.contains(&grant.peer_node_id) {
-                        if mesh.revoke_grant(&grant.id).await.is_ok() {
-                            revoked.push(grant.id);
-                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            mesh.revoke_grant(&grant.id),
+                        )
+                        .await;
                     }
                 }
-            }
+            });
         }
     }
 
-    Ok(Json(json!({ "ok": true, "revoked_grants": revoked })))
+    Ok(Json(json!({ "ok": true, "revoked_grants": Vec::<String>::new() })))
 }
 
 pub async fn put_share(
@@ -1379,14 +1422,22 @@ pub async fn create_key(
             "请先勾选要开放的 API 渠道或 ACP 引擎",
         ));
     }
-    let invite = mesh
-        .create_pair_invite(
+    let invite = tokio::time::timeout(
+        INVITE_CREATE_TIMEOUT,
+        mesh.create_pair_invite(
             vec![SCOPE_COMPUTE.to_owned()],
             Some(KEY_TTL_SECS),
             astmora_mesh::PairInviteMode::PeerGrant,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "连接 Astmora Hub 生成密钥超时，请检查 Mesh 连接状态后重试",
         )
-        .await
-        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+    })?
+    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
 
     let mut store_data = load_store(&state.config);
     let claim_token = new_claim_token();
@@ -1455,22 +1506,30 @@ pub async fn delete_share(
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("关闭算力分享失败：{e}"))
     })?;
     let self_node_id = mesh.self_node_id_cached();
-    let mut revoked = Vec::new();
-    if let Ok(grants) = mesh.list_grants().await {
-        for grant in grants {
-            if is_outbound_compute_only_grant(
-                &grant.owner_node_id,
-                &self_node_id,
-                &grant.scopes,
-                grant.revoked_at.as_deref(),
-            ) {
-                if mesh.revoke_grant(&grant.id).await.is_ok() {
-                    revoked.push(grant.id);
+    if !self_node_id.is_empty() {
+        tokio::spawn(async move {
+            let grants = match tokio::time::timeout(Duration::from_secs(5), mesh.list_grants()).await
+            {
+                Ok(Ok(list)) => list,
+                _ => return,
+            };
+            for grant in grants {
+                if is_outbound_compute_only_grant(
+                    &grant.owner_node_id,
+                    &self_node_id,
+                    &grant.scopes,
+                    grant.revoked_at.as_deref(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        mesh.revoke_grant(&grant.id),
+                    )
+                    .await;
                 }
             }
-        }
+        });
     }
-    Ok(Json(json!({ "ok": true, "revoked_grants": revoked })))
+    Ok(Json(json!({ "ok": true, "revoked_grants": Vec::<String>::new() })))
 }
 
 fn publication_from_body(body: &UpdateShareBody) -> Result<ComputePublication, ApiError> {
@@ -1650,38 +1709,82 @@ async fn forward_provider(
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
     let url = upstream_url(&provider.base_url, path);
-    let mut outbound = proxy_client()
-        .post(url)
-        .header(CONTENT_TYPE, "application/json")
-        .header("accept", "text/event-stream, application/json")
-        .body(bytes.to_vec());
-    let key = provider.api_key.trim();
-    if !key.is_empty() {
-        if provider.default_protocol == Protocol::AnthropicMessages {
-            outbound = outbound.header("x-api-key", key);
-        } else {
-            outbound = outbound.bearer_auth(key);
+
+    let mut effective_key = provider.api_key.trim().to_owned();
+    let mut used_oauth = false;
+    if effective_key.is_empty() {
+        if let Ok(Some(token)) = state
+            .llm
+            .api()
+            .resolve_provider_oauth_token(&provider.id, &provider.base_url, false)
+            .await
+        {
+            effective_key = token;
+            used_oauth = true;
         }
     }
-    if provider.default_protocol == Protocol::AnthropicMessages {
-        outbound = outbound.header("anthropic-version", "2023-06-01");
-    }
-    if let Some(headers) = provider.extra_headers.as_object() {
-        for (name, value) in headers {
-            let Some(text) = value.as_str() else { continue };
-            if text.is_empty() || is_hop_header(name) {
-                continue;
+
+    let forward_body: Vec<u8> = if used_oauth && path == "/v1/responses" {
+        if let Ok(mut json_val) = serde_json::from_slice::<Value>(&bytes) {
+            astmora_core::llm::sanitize_openai_oauth_responses_payload(&mut json_val);
+            serde_json::to_vec(&json_val).unwrap_or_else(|_| bytes.to_vec())
+        } else {
+            bytes.to_vec()
+        }
+    } else {
+        bytes.to_vec()
+    };
+
+    let build_outbound = |auth_key: &str| {
+        let mut outbound = state
+            .llm
+            .api()
+            .http_client()
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header("accept", "text/event-stream, application/json")
+            .body(forward_body.clone());
+        if !auth_key.is_empty() {
+            if provider.default_protocol == Protocol::AnthropicMessages {
+                outbound = outbound.header("x-api-key", auth_key);
+            } else {
+                outbound = outbound.bearer_auth(auth_key);
             }
-            if let Ok(header_name) = http_header_name(name) {
-                if let Ok(header_value) = HeaderValue::from_str(text) {
-                    outbound = outbound.header(header_name, header_value);
+        }
+        if provider.default_protocol == Protocol::AnthropicMessages {
+            outbound = outbound.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(headers) = provider.extra_headers.as_object() {
+            for (name, value) in headers {
+                let Some(text) = value.as_str() else { continue };
+                if text.is_empty() || is_hop_header(name) {
+                    continue;
+                }
+                if let Ok(header_name) = http_header_name(name) {
+                    if let Ok(header_value) = HeaderValue::from_str(text) {
+                        outbound = outbound.header(header_name, header_value);
+                    }
                 }
             }
         }
-    }
-    let upstream = outbound.send().await.map_err(|e| {
+        outbound
+    };
+
+    let mut upstream = build_outbound(&effective_key).send().await.map_err(|e| {
         ApiError::new(StatusCode::BAD_GATEWAY, format!("上游渠道调用失败：{e}"))
     })?;
+    if upstream.status() == StatusCode::UNAUTHORIZED && used_oauth {
+        if let Ok(Some(fresh)) = state
+            .llm
+            .api()
+            .resolve_provider_oauth_token(&provider.id, &provider.base_url, true)
+            .await
+        {
+            upstream = build_outbound(&fresh).send().await.map_err(|e| {
+                ApiError::new(StatusCode::BAD_GATEWAY, format!("上游渠道调用失败：{e}"))
+            })?;
+        }
+    }
     Ok(stream_response(upstream))
 }
 
@@ -1725,7 +1828,12 @@ pub async fn proxy_forward(
     Path((node_id, provider_id, rest)): Path<(String, String, String)>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    local_only(&req)?;
+    if !is_true_local_request(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机内部引擎调用共享渠道代理",
+        ));
+    }
     let node_id = node_id.trim();
     let provider_id = provider_id.trim();
     if node_id.is_empty() || provider_id.is_empty() || allowed_forward_path(&rest).is_none() {

@@ -788,6 +788,7 @@ impl ExternalPluginManager {
             has_native_ui: false,
             has_bundled_ui: false,
             has_managed_runtime: false,
+            runtime_location: Default::default(),
             has_rpc,
             declared_mcp_count,
             contributes,

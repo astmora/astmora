@@ -40,7 +40,6 @@ import {
   listAgents,
   listLlmProviders,
   loadModelCatalog,
-  listSchedules,
   listServiceNotices,
   SERVICE_NOTICES_ID,
 } from '@/api'
@@ -57,6 +56,7 @@ import {
 } from '@/components/home/home-visuals'
 import { api as libraryApi } from '@/components/library/api'
 import { fetchPlugins } from '@/components/plugins/api'
+import { fetchTriggersOverview } from '@/components/triggers/api'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
 import { deviceId } from '@/device'
@@ -239,9 +239,9 @@ export function Home() {
     staleTime: 8_000,
     refetchInterval: 15_000,
   })
-  const schedulesQuery = useQuery({
-    queryKey: ['schedules'],
-    queryFn: listSchedules,
+  const triggersQuery = useQuery({
+    queryKey: ['triggers'],
+    queryFn: () => fetchTriggersOverview(false),
     staleTime: 15_000,
     refetchInterval: 30_000,
   })
@@ -306,8 +306,20 @@ export function Home() {
   const boardSnap = boardQuery.data
   const busyWindows = boardSnap?.counts.busy_windows ?? 0
   const runningNodes = boardSnap?.counts.running_nodes ?? 0
-  const upcomingSchedules = schedulesQuery.data?.items ?? []
-  const nextSchedule = upcomingSchedules[0] ?? null
+  const upcomingFireTimes = useMemo(() => {
+    const times: string[] = []
+    for (const t of triggersQuery.data?.triggers ?? []) {
+      if (t.enabled && t.next_fire_at) times.push(t.next_fire_at)
+    }
+    for (const s of triggersQuery.data?.agent_schedules ?? []) {
+      if (s.next_fire_at) times.push(s.next_fire_at)
+    }
+    return times.sort((a, b) => a.localeCompare(b))
+  }, [triggersQuery.data])
+  const activeTriggerCount =
+    (triggersQuery.data?.summary.enabled ?? 0) +
+    (triggersQuery.data?.summary.agent_schedule_count ?? 0)
+  const nextTriggerFireAt = upcomingFireTimes[0] ?? ''
   const unreadNotices = noticesQuery.data?.unreadCount ?? 0
 
   const pluginsSummary = pluginsQuery.data?.summary
@@ -445,6 +457,7 @@ export function Home() {
       const stamp = new Date(Date.now() + 30 * 60 * 1000).toISOString()
       persistTodos(todos.map((t) => (t.id === item.id ? { ...t, scheduledAt: stamp } : t)))
       void queryClient.invalidateQueries({ queryKey: ['schedules'] })
+    void queryClient.invalidateQueries({ queryKey: ['triggers'] })
       void queryClient.invalidateQueries({ queryKey: ['board', ''] })
       showTransientTodoFeedback('已设定 30 分钟后提醒')
     } catch (err) {
@@ -568,6 +581,7 @@ export function Home() {
     void queryClient.invalidateQueries({ queryKey: ['clients'] })
     void queryClient.invalidateQueries({ queryKey: ['board', ''] })
     void queryClient.invalidateQueries({ queryKey: ['schedules'] })
+    void queryClient.invalidateQueries({ queryKey: ['triggers'] })
     void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
     void queryClient.invalidateQueries({ queryKey: ['plugins'] })
     void queryClient.invalidateQueries({ queryKey: ['home-library-health'] })
@@ -815,13 +829,13 @@ export function Home() {
 
               <button
                 type="button"
-                onClick={() => void navigate({ to: '/apps', search: {} })}
+                onClick={() => void navigate({ to: '/triggers' })}
                 className="home-sub-card flex flex-col justify-between p-3.5 text-left"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground/90">今日节律与定时</span>
+                  <span className="text-xs font-medium text-foreground/90">今日节律与触发器</span>
                   <span className="text-[10.5px] text-amber-600 dark:text-amber-300">
-                    {upcomingSchedules.length > 0 ? `${upcomingSchedules.length} 项` : greeting.phase}
+                    {activeTriggerCount > 0 ? `${activeTriggerCount} 项` : greeting.phase}
                   </span>
                 </div>
                 <div className="my-1">
@@ -829,9 +843,9 @@ export function Home() {
                 </div>
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="text-muted-foreground">
-                    下次唤醒{' '}
+                    下次触发{' '}
                     <strong className="font-medium text-foreground tabular-nums">
-                      {nextSchedule ? formatScheduleTime(nextSchedule.nextFireAt) || '已排期' : '暂无'}
+                      {nextTriggerFireAt ? formatScheduleTime(nextTriggerFireAt) || '已排期' : '暂无'}
                     </strong>
                   </span>
                   <span className="text-muted-foreground/80">24:00</span>

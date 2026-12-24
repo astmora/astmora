@@ -120,15 +120,54 @@ export type ModelCatalog = {
   apiModels: ApiModelMeta[]
   apiProviders: ApiProviderGroup[]
   acpAgents: AcpAgentOption[]
+  scanning?: boolean
 }
+
+export type LlmProviderOAuthSummary = {
+  connected: boolean
+  vendor: string
+  accountEmail?: string
+  accountName?: string
+  hasDirectUsage: boolean
+  expiresAt?: string
+  needsReauth: boolean
+}
+
+export type LlmProviderAuthMode = 'api_key' | 'oauth' | 'none'
 
 export type LlmProviderView = {
   id: string
   vendor: string
   baseUrl: string
   hasApiKey: boolean
+  authMode: LlmProviderAuthMode
+  oauth?: LlmProviderOAuthSummary
   defaultProtocol: LlmProtocol
   enabled: boolean
+}
+
+export type StartOpenAiOAuthResult = {
+  flowId: string
+  providerId: string
+  authorizeUrl: string
+  redirectUri: string
+  expiresInSecs: number
+}
+
+export type OpenAiOAuthFlowStatus =
+  | 'pending'
+  | 'succeeded'
+  | 'failed'
+  | 'expired'
+  | 'cancelled'
+
+export type OpenAiOAuthStatusReport = {
+  flowId: string
+  providerId: string
+  status: OpenAiOAuthFlowStatus
+  error: string
+  oauth?: LlmProviderOAuthSummary
+  provider?: LlmProviderView
 }
 
 export type LlmProviderInput = {
@@ -340,7 +379,40 @@ const jsonHeaders = { accept: 'application/json' }
 
 async function readError(response: Response, fallback: string) {
   const text = (await response.text()).trim()
-  return text || fallback
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as { message?: unknown; error?: unknown }
+      const msg =
+        (typeof parsed.message === 'string' && parsed.message.trim()) ||
+        (typeof parsed.error === 'string' && parsed.error.trim()) ||
+        ''
+      if (msg) return msg
+    } catch {
+      // plain-text error body
+    }
+    return text
+  }
+  return fallback
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 15_000,
+  timeoutMessage = '请求超时，请检查本地服务或 Mesh 连接状态后重试',
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(timeoutMessage)
+    }
+    throw err
+  } finally {
+    globalThis.clearTimeout(timer)
+  }
 }
 
 function asWorkStatus(value: unknown): WorkStatus {
@@ -1090,39 +1162,60 @@ export async function loadModelCatalog(options?: {
   const models = Array.isArray(body.models)
     ? body.models.filter((item): item is string => typeof item === 'string' && item.length > 0)
     : []
-  const apiModels: ApiModelMeta[] = Array.isArray(body.api_models)
-    ? body.api_models.flatMap((item) => {
-        if (!item || typeof item !== 'object') return []
-        const row = item as Row
-        const id = typeof row.id === 'string' ? row.id : ''
-        if (!id) return []
-        return [
-          {
-            id,
-            providerId: typeof row.provider_id === 'string' ? row.provider_id : '',
-            upstreamModel: typeof row.upstream_model === 'string' ? row.upstream_model : id,
-            protocol: parseLlmProtocol(row.protocol),
-            contextTokens: typeof row.context_tokens === 'number' ? row.context_tokens : 0,
-            vendor: typeof row.vendor === 'string' ? row.vendor : '',
-          },
-        ]
-      })
-    : []
+  const apiModelsMap = new Map<string, ApiModelMeta>()
+  if (Array.isArray(body.api_models)) {
+    for (const item of body.api_models) {
+      if (!item || typeof item !== 'object') continue
+      const row = item as Row
+      const id = typeof row.id === 'string' ? row.id : ''
+      if (!id) continue
+      const next: ApiModelMeta = {
+        id,
+        providerId: typeof row.provider_id === 'string' ? row.provider_id : '',
+        upstreamModel: typeof row.upstream_model === 'string' ? row.upstream_model : id,
+        protocol: parseLlmProtocol(row.protocol),
+        contextTokens: typeof row.context_tokens === 'number' ? row.context_tokens : 0,
+        vendor: typeof row.vendor === 'string' ? row.vendor : '',
+      }
+      const prev = apiModelsMap.get(id)
+      // Prefer richer metadata (non-empty vendor / contextTokens) if duplicate IDs arrive from older servers.
+      if (!prev || (!prev.vendor && next.vendor) || (prev.contextTokens === 0 && next.contextTokens > 0)) {
+        apiModelsMap.set(id, next)
+      }
+    }
+  }
+  const apiModels: ApiModelMeta[] = Array.from(apiModelsMap.values())
   let apiProviders: ApiProviderGroup[] = []
   if (Array.isArray(body.api_providers)) {
-    apiProviders = body.api_providers.flatMap((item) => {
-      if (!item || typeof item !== 'object') return []
+    const providerMap = new Map<string, ApiProviderGroup>()
+    for (const item of body.api_providers) {
+      if (!item || typeof item !== 'object') continue
       const row = item as Row
       const id = typeof row.id === 'string' ? row.id.trim() : ''
-      if (!id) return []
-      const name = typeof row.name === 'string' && row.name.trim() ? row.name.trim() : id
+      if (!id) continue
+      const rawName = typeof row.name === 'string' && row.name.trim() ? row.name.trim() : id
+      const name = id === 'env-default' && rawName === 'env-default' ? '默认渠道' : rawName
       const vendor = typeof row.vendor === 'string' ? row.vendor : ''
       const groupModels = Array.isArray(row.models)
         ? row.models.filter((m): m is string => typeof m === 'string' && m.length > 0)
         : []
-      if (groupModels.length === 0) return []
-      return [{ id, name, vendor, models: groupModels }]
-    })
+      if (groupModels.length === 0) continue
+      const prev = providerMap.get(id)
+      if (!prev) {
+        providerMap.set(id, { id, name, vendor, models: Array.from(new Set(groupModels)) })
+      } else {
+        const mergedModels = Array.from(new Set([...prev.models, ...groupModels]))
+        const prevIsRaw = prev.name === prev.id || prev.name.startsWith('share.')
+        const nextIsFriendly = name !== id && !name.startsWith('share.')
+        providerMap.set(id, {
+          id,
+          name: prevIsRaw && nextIsFriendly ? name : prev.name,
+          vendor: prev.vendor || vendor,
+          models: mergedModels,
+        })
+      }
+    }
+    apiProviders = Array.from(providerMap.values())
   }
   if (apiProviders.length === 0 && models.length > 0) {
     apiProviders = [{ id: 'default', name: '默认', models }]
@@ -1132,7 +1225,8 @@ export async function loadModelCatalog(options?: {
         .map(asAcpAgentOption)
         .filter((item): item is AcpAgentOption => item !== null)
     : []
-  return { defaultModel, models, apiModels, apiProviders, acpAgents }
+  const scanning = body.scanning === true
+  return { defaultModel, models, apiModels, apiProviders, acpAgents, scanning }
 }
 
 export async function probeAcpAgent(
@@ -1420,16 +1514,21 @@ export async function createComputeShareRecord(input: {
   acpIds: string[]
   enabled?: boolean
 }): Promise<ComputeShareRecord> {
-  const response = await fetch(apiUrl('/api/compute-share/records'), {
-    method: 'POST',
-    headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      name: input.name?.trim() || undefined,
-      provider_ids: input.providerIds,
-      acp_ids: input.acpIds,
-      enabled: input.enabled ?? true,
-    }),
-  })
+  const response = await fetchWithTimeout(
+    apiUrl('/api/compute-share/records'),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: input.name?.trim() || undefined,
+        provider_ids: input.providerIds,
+        acp_ids: input.acpIds,
+        enabled: input.enabled ?? true,
+      }),
+    },
+    15_000,
+    '生成算力分享密钥超时，请检查 Mesh 连接状态后重试',
+  )
   if (!response.ok) throw new Error(await readError(response, '新增算力分享失败'))
   const body = (await response.json()) as Row
   const parsed = parseComputeShareRecord(body.record)
@@ -1446,16 +1545,21 @@ export async function updateComputeShareRecord(
     acpIds?: string[]
   },
 ): Promise<ComputeShareRecord> {
-  const response = await fetch(apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`), {
-    method: 'PATCH',
-    headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      ...(patch.name !== undefined ? { name: patch.name } : {}),
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(patch.providerIds !== undefined ? { provider_ids: patch.providerIds } : {}),
-      ...(patch.acpIds !== undefined ? { acp_ids: patch.acpIds } : {}),
-    }),
-  })
+  const response = await fetchWithTimeout(
+    apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`),
+    {
+      method: 'PATCH',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.providerIds !== undefined ? { provider_ids: patch.providerIds } : {}),
+        ...(patch.acpIds !== undefined ? { acp_ids: patch.acpIds } : {}),
+      }),
+    },
+    10_000,
+    '保存算力分享超时，请稍后重试',
+  )
   if (!response.ok) throw new Error(await readError(response, '更新算力分享失败'))
   const body = (await response.json()) as Row
   const parsed = parseComputeShareRecord(body.record)
@@ -1464,12 +1568,14 @@ export async function updateComputeShareRecord(
 }
 
 export async function rotateComputeShareRecordKey(id: string): Promise<ComputeShareRecord> {
-  const response = await fetch(
+  const response = await fetchWithTimeout(
     apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}/rotate-key`),
     {
       method: 'POST',
       headers: jsonHeaders,
     },
+    15_000,
+    '刷新分享密钥超时，请检查 Mesh 连接状态后重试',
   )
   if (!response.ok) throw new Error(await readError(response, '刷新分享密钥失败'))
   const body = (await response.json()) as Row
@@ -1479,10 +1585,15 @@ export async function rotateComputeShareRecordKey(id: string): Promise<ComputeSh
 }
 
 export async function deleteComputeShareRecord(id: string): Promise<void> {
-  const response = await fetch(apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`), {
-    method: 'DELETE',
-    headers: jsonHeaders,
-  })
+  const response = await fetchWithTimeout(
+    apiUrl(`/api/compute-share/records/${encodeURIComponent(id)}`),
+    {
+      method: 'DELETE',
+      headers: jsonHeaders,
+    },
+    10_000,
+    '删除算力分享超时，请稍后重试',
+  )
   if (!response.ok) throw new Error(await readError(response, '删除算力分享失败'))
 }
 
@@ -1498,6 +1609,47 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
 }
 
+function parseProviderOAuthSummary(raw: unknown): LlmProviderOAuthSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const row = raw as Row
+  if (typeof row.connected !== 'boolean') return undefined
+  return {
+    connected: row.connected,
+    vendor: typeof row.vendor === 'string' ? row.vendor : 'openai',
+    accountEmail: typeof row.account_email === 'string' && row.account_email ? row.account_email : undefined,
+    accountName: typeof row.account_name === 'string' && row.account_name ? row.account_name : undefined,
+    hasDirectUsage: row.has_direct_usage === true,
+    expiresAt: typeof row.expires_at === 'string' && row.expires_at ? row.expires_at : undefined,
+    needsReauth: row.needs_reauth === true,
+  }
+}
+
+function parseLlmProviderView(row: Row, fallback?: Partial<LlmProviderInput>): LlmProviderView | null {
+  const id = typeof row.id === 'string' && row.id ? row.id : fallback?.id ?? ''
+  if (!id) return null
+  const hasApiKey = row.has_api_key === true
+  const oauth = parseProviderOAuthSummary(row.oauth)
+  const rawMode = typeof row.auth_mode === 'string' ? row.auth_mode : ''
+  const authMode: LlmProviderAuthMode =
+    rawMode === 'api_key' || rawMode === 'oauth' || rawMode === 'none'
+      ? rawMode
+      : hasApiKey
+        ? 'api_key'
+        : oauth?.connected
+          ? 'oauth'
+          : 'none'
+  return {
+    id,
+    vendor: typeof row.vendor === 'string' ? row.vendor : fallback?.vendor ?? '',
+    baseUrl: typeof row.base_url === 'string' ? row.base_url : fallback?.base_url ?? '',
+    hasApiKey,
+    authMode,
+    oauth,
+    defaultProtocol: parseLlmProtocol(row.default_protocol ?? fallback?.default_protocol),
+    enabled: row.enabled !== false,
+  }
+}
+
 export async function listLlmProviders(): Promise<LlmProviderView[]> {
   const response = await fetch(apiUrl('/api/llm/providers'), {
     headers: jsonHeaders,
@@ -1508,19 +1660,8 @@ export async function listLlmProviders(): Promise<LlmProviderView[]> {
   const list = Array.isArray(body.providers) ? body.providers : []
   return list.flatMap((item) => {
     if (!item || typeof item !== 'object') return []
-    const row = item as Row
-    const id = typeof row.id === 'string' ? row.id : ''
-    if (!id) return []
-    return [
-      {
-        id,
-        vendor: typeof row.vendor === 'string' ? row.vendor : '',
-        baseUrl: typeof row.base_url === 'string' ? row.base_url : '',
-        hasApiKey: row.has_api_key === true,
-        defaultProtocol: parseLlmProtocol(row.default_protocol),
-        enabled: row.enabled !== false,
-      },
-    ]
+    const parsed = parseLlmProviderView(item as Row)
+    return parsed ? [parsed] : []
   })
 }
 
@@ -1533,13 +1674,114 @@ export async function upsertLlmProvider(input: LlmProviderInput): Promise<LlmPro
   if (!response.ok) throw new Error(await readError(response, '保存渠道失败'))
   const body = (await response.json()) as Row
   const row = (body.provider ?? body) as Row
+  return (
+    parseLlmProviderView(row, input) ?? {
+      id: input.id,
+      vendor: input.vendor,
+      baseUrl: input.base_url,
+      hasApiKey: Boolean(input.api_key),
+      authMode: input.api_key ? 'api_key' : 'none',
+      defaultProtocol: input.default_protocol,
+      enabled: input.enabled,
+    }
+  )
+}
+
+export async function startOpenAiOAuth(input?: {
+  provider_id?: string
+  base_url?: string
+  default_protocol?: LlmProtocol
+  enabled?: boolean
+}): Promise<StartOpenAiOAuthResult> {
+  const response = await fetch(apiUrl('/api/llm/providers/oauth/openai/start'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(input ?? {}),
+  })
+  if (!response.ok) throw new Error(await readError(response, '发起 OpenAI 登录失败'))
+  const body = (await response.json()) as Row
   return {
-    id: typeof row.id === 'string' ? row.id : input.id,
-    vendor: typeof row.vendor === 'string' ? row.vendor : input.vendor,
-    baseUrl: typeof row.base_url === 'string' ? row.base_url : input.base_url,
-    hasApiKey: row.has_api_key === true,
-    defaultProtocol: parseLlmProtocol(row.default_protocol),
-    enabled: row.enabled !== false,
+    flowId: typeof body.flow_id === 'string' ? body.flow_id : '',
+    providerId: typeof body.provider_id === 'string' ? body.provider_id : 'openai',
+    authorizeUrl: typeof body.authorize_url === 'string' ? body.authorize_url : '',
+    redirectUri: typeof body.redirect_uri === 'string' ? body.redirect_uri : '',
+    expiresInSecs: typeof body.expires_in_secs === 'number' ? body.expires_in_secs : 300,
+  }
+}
+
+function parseOpenAiOAuthStatus(body: Row): OpenAiOAuthStatusReport {
+  const rawStatus = typeof body.status === 'string' ? body.status : 'failed'
+  const status: OpenAiOAuthFlowStatus =
+    rawStatus === 'pending' ||
+    rawStatus === 'succeeded' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'cancelled'
+      ? rawStatus
+      : 'failed'
+  return {
+    flowId: typeof body.flow_id === 'string' ? body.flow_id : '',
+    providerId: typeof body.provider_id === 'string' ? body.provider_id : 'openai',
+    status,
+    error: typeof body.error === 'string' ? body.error : '',
+    oauth: parseProviderOAuthSummary(body.oauth),
+    provider:
+      body.provider && typeof body.provider === 'object'
+        ? parseLlmProviderView(body.provider as Row) ?? undefined
+        : undefined,
+  }
+}
+
+export async function getOpenAiOAuthStatus(flowId: string): Promise<OpenAiOAuthStatusReport> {
+  const response = await fetch(
+    apiUrl(`/api/llm/providers/oauth/openai/status/${encodeURIComponent(flowId)}`),
+    {
+      headers: jsonHeaders,
+      cache: 'no-store',
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '查询 OpenAI 登录状态失败'))
+  return parseOpenAiOAuthStatus((await response.json()) as Row)
+}
+
+export async function completeOpenAiOAuth(
+  flowId: string,
+  callbackUrl: string,
+): Promise<OpenAiOAuthStatusReport> {
+  const response = await fetch(apiUrl('/api/llm/providers/oauth/openai/complete'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ flow_id: flowId, callback_url: callbackUrl }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '提交 OpenAI 回调链接失败'))
+  return parseOpenAiOAuthStatus((await response.json()) as Row)
+}
+
+export async function cancelOpenAiOAuth(flowId: string): Promise<void> {
+  await fetch(apiUrl(`/api/llm/providers/oauth/openai/cancel/${encodeURIComponent(flowId)}`), {
+    method: 'POST',
+    headers: jsonHeaders,
+  }).catch(() => {})
+}
+
+export async function logoutProviderOAuth(
+  providerId: string,
+): Promise<{ loggedOut: boolean; provider?: LlmProviderView }> {
+  const response = await fetch(
+    apiUrl(`/api/llm/providers/${encodeURIComponent(providerId)}/oauth/logout`),
+    {
+      method: 'POST',
+      headers: jsonHeaders,
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '退出 OpenAI 登录失败'))
+  const body = (await response.json()) as Row
+  return {
+    loggedOut: body.logged_out === true,
+    provider:
+      body.provider && typeof body.provider === 'object'
+        ? parseLlmProviderView(body.provider as Row) ?? undefined
+        : undefined,
   }
 }
 
@@ -2476,14 +2718,15 @@ export async function listHubDecisions(params?: {
 export type HubAutonomyPolicy = {
   enabled: boolean
   fixed_brain_windows?: boolean
-  hub_only_orchestration?: boolean
   sensor_interval_secs: number
   self_heal_cooldown_secs?: number
   cycle_timeout_secs: number
   max_dirty_files_before_freeze?: number
   allow_self_evolution?: boolean
-  allow_auto_circuit_reset?: boolean
   auto_promote_long_term?: boolean
+  proactive_patrol_enabled?: boolean
+  proactive_patrol_idle_mins?: number
+  proactive_patrol_daily_cap?: number
   research_model?: string | null
   dispatch_model?: string | null
   action_model?: string | null
@@ -2609,12 +2852,6 @@ export type HubAutonomyStatusResponse = {
   sensor: {
     llm_all_degraded: boolean
     llm_healthy_models: string[]
-    open_triad_circuits: Array<{
-      agent_id: string
-      agent_name: string
-      reason: string
-      consecutive_failures: number
-    }>
     recent_incident_timeouts: number
     recent_friction_count: number
     health_alerts: string[]
@@ -2629,6 +2866,222 @@ export type HubAutonomyStatusResponse = {
     updated_at: string
     canonical: boolean
   }>
+}
+
+export type AutonomyGeneRecord = {
+  gene_id: string
+  kind: string
+  target_scope: string
+  target_ref: string
+  title: string
+  summary: string
+  content_markdown: string
+  tags: string[]
+  status: string
+  inject_count: number
+  positive_hits: number
+  negative_hits: number
+  created_at: string
+  updated_at: string
+}
+
+export type AutonomyEvolutionRunRecord = {
+  id: string
+  trigger_reason: string
+  proposal_kind: string
+  proposal_title: string
+  guardian_verdict: string
+  guardian_note: string
+  gene_id?: string | null
+  staging_job_id?: string | null
+  status: string
+  duration_ms: number
+  created_at: string
+  updated_at: string
+}
+
+export type AutonomyDailyFitness = {
+  day: string
+  jobs_total: number
+  jobs_done: number
+  jobs_first_pass: number
+  jobs_self_healed: number
+  jobs_failed: number
+  jobs_suspended: number
+  first_pass_rate: number
+  self_heal_rate: number
+  friction_events: number
+  tool_calls: number
+  friction_rate: number
+  genes_promoted: number
+  genes_active: number
+  genes_demoted: number
+  learning_roi: number
+  updated_at: string
+}
+
+export type EvolutionProposalRecord = {
+  id: string
+  category: string
+  title: string
+  summary: string
+  evidence_markdown: string
+  action_plan: string
+  target_agent_id: string
+  work_dir: string
+  expected_benefit: string
+  risk_level: 'low' | 'medium' | 'high' | string
+  source_brain: string
+  dedup_key: string
+  status:
+    | 'pending'
+    | 'approved'
+    | 'executed'
+    | 'verified'
+    | 'verification_failed'
+    | 'failed'
+    | 'dismissed'
+    | 'deferred'
+    | string
+  linked_job_id?: string | null
+  decision_note: string
+  supersedes_gene_id?: string | null
+  outcome_summary?: string
+  completed_at?: string | null
+  verified_at?: string | null
+  verification_note?: string
+  created_at: string
+  updated_at: string
+}
+
+export type AutonomyPatrolStats = {
+  enabled: boolean
+  idle_mins: number
+  daily_cap: number
+  today_count: number
+  last_patrol_at?: string | null
+}
+
+export type AutonomyOverviewResponse = {
+  sensor: {
+    energy: 'green' | 'yellow' | 'red' | 'draining' | string
+    energy_reason: string
+    recent_friction_6h: number
+    active_genes: number
+    queues?: {
+      immediate_queued?: number
+      scheduled_queued?: number
+      long_term_queued?: number
+      running?: number
+      suspended?: number
+      golden_unharvested?: number
+    }
+  }
+  today_fitness: AutonomyDailyFitness | null
+  recent_evolution_runs: AutonomyEvolutionRunRecord[]
+  active_genes: AutonomyGeneRecord[]
+  pending_proposals?: EvolutionProposalRecord[]
+  recently_executed_proposals?: EvolutionProposalRecord[]
+  patrol?: AutonomyPatrolStats
+}
+
+export async function getAutonomyOverview(): Promise<AutonomyOverviewResponse> {
+  const response = await fetch(apiUrl('/api/autonomy/overview'), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '自治总览没有读到'))
+  return (await response.json()) as AutonomyOverviewResponse
+}
+
+export async function triggerAutonomyEvolution(
+  reason = 'manual_ui_trigger',
+): Promise<{ run: AutonomyEvolutionRunRecord }> {
+  const response = await fetch(apiUrl('/api/autonomy/evolution/run'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '自治总览没有读到'))
+  return (await response.json()) as { run: AutonomyEvolutionRunRecord }
+}
+
+export async function triggerBackbrainPatrol(
+  reason = 'manual_ui_patrol',
+  force = true,
+): Promise<{ ok: boolean; dispatched: boolean; reason?: string; directive_id?: string }> {
+  const response = await fetch(apiUrl('/api/autonomy/evolution/patrol'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason, force }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '触发后脑动态巡检失败'))
+  return (await response.json()) as {
+    ok: boolean
+    dispatched: boolean
+    reason?: string
+    directive_id?: string
+  }
+}
+
+export async function approveEvolutionProposal(
+  proposalId: string,
+  note?: string,
+): Promise<{ ok: boolean; proposal: EvolutionProposalRecord }> {
+  const response = await fetch(
+    apiUrl(`/api/autonomy/proposals/${encodeURIComponent(proposalId)}/approve`),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '批准建设建议失败'))
+  return (await response.json()) as { ok: boolean; proposal: EvolutionProposalRecord }
+}
+
+export async function dismissEvolutionProposal(
+  proposalId: string,
+  options?: { defer?: boolean; note?: string },
+): Promise<{ ok: boolean; proposal: EvolutionProposalRecord }> {
+  const response = await fetch(
+    apiUrl(`/api/autonomy/proposals/${encodeURIComponent(proposalId)}/dismiss`),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defer: options?.defer ?? false, note: options?.note }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '忽略建设建议失败'))
+  return (await response.json()) as { ok: boolean; proposal: EvolutionProposalRecord }
+}
+
+export async function verifyEvolutionProposal(
+  proposalId: string,
+  options?: { verified?: boolean; note?: string },
+): Promise<{ ok: boolean; proposal: EvolutionProposalRecord }> {
+  const response = await fetch(
+    apiUrl(`/api/autonomy/proposals/${encodeURIComponent(proposalId)}/verify`),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verified: options?.verified ?? true, note: options?.note }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '验收建设建议失败'))
+  return (await response.json()) as { ok: boolean; proposal: EvolutionProposalRecord }
+}
+
+export async function rollbackAutonomyGene(geneId: string): Promise<{ gene: AutonomyGeneRecord }> {
+  const response = await fetch(
+    apiUrl(`/api/autonomy/genes/${encodeURIComponent(geneId)}/rollback`),
+    {
+      method: 'POST',
+      headers: jsonHeaders,
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '自治总览没有读到'))
+  return (await response.json()) as { gene: AutonomyGeneRecord }
 }
 
 export async function getHubAutonomy(): Promise<HubAutonomyStatusResponse> {
@@ -3845,7 +4298,7 @@ export type RuntimeProjectSummary = {
 
 export type RuntimeLiveRun = {
   id: string
-  kind: 'session' | 'plan' | 'group' | 'triad' | string
+  kind: 'session' | 'plan' | 'group' | 'evolution_run' | string
   project_slug: string
   project_name: string
   agent_id: string
@@ -3859,7 +4312,6 @@ export type RuntimeLiveRun = {
   last_tool_status: string | null
   last_trace_at: string | null
   updated_at: string
-  triad_phase?: string | null
 }
 
 export type RuntimeAgentOverview = {
@@ -3878,9 +4330,6 @@ export type RuntimeAgentOverview = {
     last_tool_status?: string | null
     last_trace_at?: string | null
   }[]
-  triad_active: boolean
-  triad_phase?: string | null
-  triad_role?: string | null
 }
 
 export type RuntimeModelHealth = {
@@ -3898,24 +4347,24 @@ export type RuntimeModelHealth = {
   last_ok_at: string | null
 }
 
-export type RuntimeTriadRunItem = {
+export type RuntimeEvolutionRunItem = {
   id: string
-  agent_id: string
-  source_session_id: string
-  phase: string
-  status: string
+  trigger_reason: string
   proposal_kind: string
   proposal_title: string
-  outcome_reason: string
-  promoted_target_kind: string | null
-  promoted_target_id: string | null
+  guardian_verdict: string
+  guardian_note: string
+  gene_id: string | null
+  staging_job_id: string | null
+  status: string
+  duration_ms: number
   created_at: string
   updated_at: string
 }
 
 export type RuntimeActivityFeedItem = {
   id: string
-  kind: 'issue_event' | 'triad_run' | string
+  kind: 'issue_event' | 'evolution_run' | string
   issue_id?: number
   project_slug?: string | null
   actor: string
@@ -3943,15 +4392,17 @@ export type RuntimeOverview = {
   llm_health: {
     models: RuntimeModelHealth[]
   }
-  triad: {
+  evolution?: {
     last_24h: {
-      promoted: number
-      dropped: number
+      committed: number
+      staging_queued: number
+      rejected: number
       noop: number
       running: number
-      aborted: number
+      failed: number
     }
-    recent_runs: RuntimeTriadRunItem[]
+    active_genes: number
+    recent_runs: RuntimeEvolutionRunItem[]
   }
   background: {
     compacts: {
@@ -6520,4 +6971,285 @@ export async function getGroupFilePreview(
   )
   if (!response.ok) throw new Error(await readError(response, '读取文件预览失败'))
   return (await response.json()) as GroupFilePreviewResponse
+}
+
+// ---------------------------------------------------------------------------
+// Same-Account Mesh Agent Discovery & Zero-Space-Switch Direct Chat (M1)
+// ---------------------------------------------------------------------------
+
+export const MESH_AGENT_PREFIX = 'mesh:'
+
+export function makeMeshAgentParam(nodeId: string, agentId: string): string {
+  return `${MESH_AGENT_PREFIX}${nodeId.trim()}:${agentId.trim()}`
+}
+
+export function parseMeshAgentParam(
+  agentParam?: string | null,
+): { nodeId: string; agentId: string } | null {
+  if (!agentParam || !agentParam.startsWith(MESH_AGENT_PREFIX)) return null
+  const rest = agentParam.slice(MESH_AGENT_PREFIX.length)
+  const idx = rest.indexOf(':')
+  if (idx <= 0 || idx >= rest.length - 1) return null
+  const nodeId = rest.slice(0, idx).trim()
+  const agentId = rest.slice(idx + 1).trim()
+  if (!nodeId || !agentId) return null
+  return { nodeId, agentId }
+}
+
+export type MeshRemoteAgentCard = {
+  id: string
+  name: string
+  nickname?: string | null
+  description: string
+  category: string
+  is_hub?: boolean
+  avatar_url?: string | null
+  workspace?: string | null
+  bound_device_id?: string | null
+  engine?: string
+  busy?: boolean
+  status?: string
+  updated_at?: string
+}
+
+export type MeshPeerAgentsGroup = {
+  node_id: string
+  device_name: string
+  os: string
+  arch: string
+  node_online: boolean
+  stale?: boolean
+  error?: string | null
+  fetched_at: string
+  agents: MeshRemoteAgentCard[]
+}
+
+export type MeshAgentsDiscoveryResponse = {
+  ok: boolean
+  self_node_id: string
+  self_device_name: string
+  local_sharing: Record<string, boolean>
+  peers: MeshPeerAgentsGroup[]
+}
+
+export type RemoteAgentSessionItem = {
+  id: string
+  title?: string
+  status?: string
+  updated_at?: string
+}
+
+export type RemoteAgentHistoryMessage = {
+  seq?: number
+  role: 'user' | 'assistant' | 'system' | string
+  text: string
+  createdAt?: string
+}
+
+export async function listMeshAgents(refresh = false): Promise<MeshAgentsDiscoveryResponse> {
+  const qs = refresh ? '?refresh=true' : ''
+  const response = await fetch(apiUrl(`/api/mesh/agents${qs}`), {
+    headers: jsonHeaders,
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(await readError(response, '拉取同账号组内智能体失败'))
+  return (await response.json()) as MeshAgentsDiscoveryResponse
+}
+
+export async function updateSelfAgentMeshShare(
+  agentId: string,
+  meshShared: boolean,
+): Promise<{ ok: boolean; agent_id: string; mesh_shared: boolean }> {
+  const response = await fetch(
+    apiUrl(`/api/mesh/agents/self/${encodeURIComponent(agentId)}`),
+    {
+      method: 'PATCH',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ mesh_shared: meshShared }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '更新智能体组内共享设置失败'))
+  return (await response.json()) as { ok: boolean; agent_id: string; mesh_shared: boolean }
+}
+
+export async function listRemoteAgentSessions(
+  nodeId: string,
+  agentId: string,
+): Promise<RemoteAgentSessionItem[]> {
+  const response = await fetch(
+    apiUrl(
+      `/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/sessions`,
+    ),
+    { headers: jsonHeaders, cache: 'no-store' },
+  )
+  if (!response.ok) throw new Error(await readError(response, '读取远端智能体会话列表失败'))
+  const body = (await response.json()) as { sessions?: unknown[] } | unknown[]
+  const rows = Array.isArray(body) ? body : Array.isArray(body?.sessions) ? body.sessions : []
+  const items: RemoteAgentSessionItem[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+    const r = row as Record<string, unknown>
+    const id = String(r.id ?? r.session_id ?? '').trim()
+    if (!id) continue
+    items.push({
+      id,
+      title: typeof r.title === 'string' ? r.title : undefined,
+      status: typeof r.status === 'string' ? r.status : undefined,
+      updated_at: typeof r.updated_at === 'string' ? r.updated_at : undefined,
+    })
+  }
+  return items
+}
+
+export async function createRemoteAgentSession(
+  nodeId: string,
+  agentId: string,
+  title?: string,
+): Promise<RemoteAgentSessionItem> {
+  const response = await fetch(
+    apiUrl(
+      `/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/sessions`,
+    ),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify(title ? { title } : {}),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '新建远端会话窗口失败'))
+  const body = (await response.json()) as Record<string, unknown>
+  const sess = (body.session && typeof body.session === 'object' ? body.session : body) as Record<
+    string,
+    unknown
+  >
+  return {
+    id: String(sess.id ?? sess.session_id ?? 'main'),
+    title: typeof sess.title === 'string' ? sess.title : title,
+    status: typeof sess.status === 'string' ? sess.status : 'idle',
+  }
+}
+
+export async function loadRemoteAgentHistory(
+  nodeId: string,
+  agentId: string,
+  sessionId = 'main',
+  limit = 60,
+): Promise<RemoteAgentHistoryMessage[]> {
+  const params = new URLSearchParams({ session_id: sessionId, limit: String(limit) })
+  const response = await fetch(
+    apiUrl(
+      `/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/history?${params.toString()}`,
+    ),
+    { headers: jsonHeaders, cache: 'no-store' },
+  )
+  if (!response.ok) throw new Error(await readError(response, '读取远端对话记录失败'))
+  const body = (await response.json()) as Record<string, unknown>
+  const raw = Array.isArray(body.entries)
+    ? body.entries
+    : Array.isArray(body.messages)
+      ? body.messages
+      : Array.isArray(body.items)
+        ? body.items
+        : []
+  const out: RemoteAgentHistoryMessage[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    const role = String(r.role ?? r.kind ?? '').toLowerCase()
+    if (role !== 'user' && role !== 'assistant') continue
+    const text =
+      typeof r.content === 'string'
+        ? r.content
+        : typeof r.text === 'string'
+          ? r.text
+          : ''
+    if (!text.trim()) continue
+    out.push({
+      seq: typeof r.seq === 'number' ? r.seq : undefined,
+      role,
+      text,
+      createdAt:
+        typeof r.created_at === 'string'
+          ? r.created_at
+          : typeof r.timestamp === 'string'
+            ? r.timestamp
+            : undefined,
+    })
+  }
+  return out
+}
+
+export async function streamRemoteAgentChat(
+  nodeId: string,
+  agentId: string,
+  opts: {
+    message: string
+    sessionId?: string
+    steer?: boolean
+    interrupt?: boolean
+    signal?: AbortSignal
+    onEvent: (ev: Record<string, unknown>) => void
+  },
+): Promise<void> {
+  const response = await fetch(
+    apiUrl(`/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/chat`),
+    {
+      method: 'POST',
+      headers: {
+        ...jsonHeaders,
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        message: opts.message,
+        session_id: opts.sessionId || 'main',
+        steer: Boolean(opts.steer),
+        interrupt: Boolean(opts.interrupt),
+      }),
+      signal: opts.signal,
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '发送远端消息失败'))
+  const reader = response.body?.getReader()
+  if (!reader) return
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let nlIdx = buffer.indexOf('\n')
+    while (nlIdx !== -1) {
+      const line = buffer.slice(0, nlIdx).trim()
+      buffer = buffer.slice(nlIdx + 1)
+      if (line.startsWith('data:')) {
+        const raw = line.slice(5).trim()
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>
+            opts.onEvent(parsed)
+          } catch {
+            // ignore non-json SSE keepalive frames
+          }
+        }
+      }
+      nlIdx = buffer.indexOf('\n')
+    }
+  }
+}
+
+export async function stopRemoteAgent(
+  nodeId: string,
+  agentId: string,
+  sessionId = 'main',
+): Promise<void> {
+  const response = await fetch(
+    apiUrl(`/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/stop`),
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '停止远端智能体失败'))
 }

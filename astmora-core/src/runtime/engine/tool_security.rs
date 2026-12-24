@@ -4,6 +4,7 @@ fn effective_security_policy_for_turn(
     mut policy: SecurityPolicy,
     agent: &AgentConfig,
     session: &HotSession,
+    plan_read_only_locked: bool,
 ) -> SecurityPolicy {
     // Enforce optional per-agent / blueprint permission ceiling (strictly downward-only:
     // an agent may restrict itself to `read_only` or `workspace_write`, NEVER escalate above host policy!).
@@ -44,7 +45,7 @@ fn effective_security_policy_for_turn(
     let hub_readonly_bg = agent.is_hub
         && (crate::domain::is_hub_mind_session_id(&session.id)
             || session.kind == SessionKind::Background);
-    if session_read_only || fork_read_only || hub_readonly_bg {
+    if session_read_only || fork_read_only || hub_readonly_bg || plan_read_only_locked {
         policy.mode = PermissionMode::ReadOnly;
         policy.protect_runtime_data = true;
         policy.protect_sensitive_paths = true;
@@ -65,28 +66,134 @@ impl Runtime {
         events: &Option<mpsc::UnboundedSender<RuntimeEvent>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<SandboxConfig>, String> {
-        let policy = effective_security_policy_for_turn(self.security_policy(), agent, session);
+        let plan_read_only_locked = session.kind == SessionKind::Main
+            && self
+                .board
+                .get_plan_state(&agent.id, &session.id)
+                .map(|s| s.phase.is_read_only_locked())
+                .unwrap_or(false);
+        // During Plan Mode Drafting/AwaitingApproval, allow parallel read-only scouting forks
+        // (`session_open(read_only=true)`), but block writable forks until `plan_mode(action="submit")`.
+        if plan_read_only_locked && tool_name == "session_open" {
+            let is_ro_fork = args
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !is_ro_fork {
+                return Err(
+                    "Plan Mode (Drafting) is read-only locked: pass `read_only: true` for parallel scouting forks, or call `plan_mode(action=\"submit\", ...)` to launch writable Wave windows."
+                        .to_owned(),
+                );
+            }
+        }
+        let policy = effective_security_policy_for_turn(
+            self.security_policy(),
+            agent,
+            session,
+            plan_read_only_locked,
+        );
         // If this session runs inside an isolated Fork Git worktree, lock security & OS sandbox
         // write boundaries strictly to that worktree root so parallel forks cannot touch main checkout!
         let effective_ws = self
             .worktrees
             .worktree_root_for_session(&session.id)
             .unwrap_or_else(|| self.workspace_root.clone());
-        let mut verdict = evaluate_tool_security(
-            &policy,
-            tool_name,
-            args,
-            base_cwd,
-            &effective_ws,
-            self.agents.paths().data_dir(),
-        );
+        let mut verdict = if policy.disable_network && self.extensions.tool_requires_network(tool_name)
+        {
+            GuardVerdict::Deny {
+                risk: RiskLevel::High,
+                reason: format!("tool `{tool_name}` is blocked because network access is disabled"),
+                summary: tool_name.to_owned(),
+            }
+        } else {
+            evaluate_tool_security(
+                &policy,
+                tool_name,
+                args,
+                base_cwd,
+                &effective_ws,
+                self.agents.paths().data_dir(),
+            )
+        };
 
-        // Enforce per-credential `require_approval` flags across `credential`, `bash`, `pty`, and `browser_control`.
+        // Kernel-enforced `write_scope` fence for parallel `worktree_write` Plan Wave forks:
+        // prevents a sibling worker from mutating files outside its declared `write_scope`
+        // (e.g., creating colliding test/config files outside its module).
+        if matches!(verdict, GuardVerdict::Allow { .. })
+            && session.kind == SessionKind::Fork
+            && matches!(tool_name, "write" | "edit" | "apply_patch")
+        {
+            if let Ok(Some(node)) = self
+                .board
+                .find_running_dag_node_by_window(&agent.id, &session.id)
+            {
+                if node.exec_mode == crate::domain::DagNodeExecMode::WorktreeWrite
+                    && !node.write_scope.is_empty()
+                {
+                    let targets = extract_mutated_paths_for_scope_check(tool_name, args);
+                    for raw_path in targets {
+                        if let Some(rel_violator) = wave_write_scope_violation(
+                            base_cwd,
+                            &effective_ws,
+                            &raw_path,
+                            &node.write_scope,
+                        ) {
+                            verdict = GuardVerdict::Deny {
+                                risk: RiskLevel::Medium,
+                                reason: format!(
+                                    "Plan Wave node `{}` is fenced to write_scope {:?}; `{rel_violator}` is outside your declared scope (do not create/edit files outside your assigned module; shared tests belong in the QA wave)",
+                                    node.id, node.write_scope
+                                ),
+                                summary: format!("out-of-scope `{tool_name}` on `{rel_violator}`"),
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pre-flight System One high-risk escalation: tighten Zero-Trust approval on mutating calls.
+        if let GuardVerdict::Allow { ref sandbox } = verdict {
+            if policy.mode != PermissionMode::ReadOnly
+                && self.is_high_risk_turn(&agent.id, &session.id)
+            {
+                let is_mutating_tool = matches!(
+                    tool_name,
+                    "write" | "edit" | "apply_patch" | "pty"
+                ) || (tool_name == "bash"
+                    && !args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::runtime::security::is_strictly_readonly_shell_command));
+                if is_mutating_tool {
+                    verdict = GuardVerdict::AskApproval {
+                        risk: RiskLevel::High,
+                        reason: format!(
+                            "pre-flight decision router flagged this turn as high-risk; confirm mutating `{tool_name}` before execution"
+                        ),
+                        summary: format!("high-risk `{tool_name}`"),
+                        approval_key: format!("high_risk_turn:{}:{tool_name}", session.id),
+                        sandbox_if_approved: sandbox.clone(),
+                    };
+                }
+            }
+        }
+
+        // Enforce per-credential `require_approval` flags across built-in and `ToolProvider` tools.
         if let GuardVerdict::Allow { ref sandbox } = verdict {
             if policy.mode != PermissionMode::DangerFullAccess {
-                let ref_ids = crate::runtime::credential_ops::extract_referenced_credential_ids(
+                let mut ref_ids = crate::runtime::credential_ops::extract_referenced_credential_ids(
                     tool_name, args,
                 );
+                for ext_id in self
+                    .extensions
+                    .collect_referenced_credential_ids(tool_name, args)
+                {
+                    if !ref_ids.iter().any(|x| x == &ext_id) {
+                        ref_ids.push(ext_id);
+                    }
+                }
                 for cred_id in ref_ids {
                     if let Ok(Some(view)) = self.credentials.get_view(&cred_id) {
                         if view.require_approval {
@@ -1086,6 +1193,98 @@ pub(in crate::runtime) struct ReviewOutcome {
     pub effective_args: Value,
 }
 
+fn extract_mutated_paths_for_scope_check(tool_name: &str, args: &Value) -> Vec<String> {
+    match tool_name {
+        "write" | "edit" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| vec![p.trim().to_owned()])
+            .unwrap_or_default(),
+        "apply_patch" => {
+            let mut out = Vec::new();
+            if let Some(patch) = args.get("patch").or_else(|| args.get("input")).and_then(Value::as_str) {
+                for line in patch.lines() {
+                    let trimmed = line.trim();
+                    for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
+                        if let Some(rest) = trimmed.strip_prefix(prefix) {
+                            let p = rest.trim();
+                            if !p.is_empty() {
+                                out.push(p.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Return `Some(violating_rel_path)` if `raw_path` falls outside all declared `write_scope` entries
+/// for a `worktree_write` Wave node; `None` when allowed.
+fn wave_write_scope_violation(
+    base_cwd: &Path,
+    effective_ws: &Path,
+    raw_path: &str,
+    write_scope: &[String],
+) -> Option<String> {
+    if write_scope.is_empty() || raw_path.trim().is_empty() {
+        return None;
+    }
+    if write_scope
+        .iter()
+        .any(|s| crate::runtime::wave_scheduler::normalize_scope_path(s) == "*")
+    {
+        return None;
+    }
+    let ws_canon = std::fs::canonicalize(effective_ws)
+        .unwrap_or_else(|_| lexical_normalize_path(effective_ws));
+    let cwd_canon =
+        std::fs::canonicalize(base_cwd).unwrap_or_else(|_| lexical_normalize_path(base_cwd));
+    let candidate = Path::new(raw_path.trim());
+    let abs = if candidate.is_absolute() {
+        lexical_normalize_path(candidate)
+    } else {
+        lexical_normalize_path(&cwd_canon.join(candidate))
+    };
+    let rel = match abs.strip_prefix(&ws_canon) {
+        Ok(r) => r.to_string_lossy().to_string(),
+        Err(_) => raw_path.trim().to_owned(),
+    };
+    let rel_norm = crate::runtime::wave_scheduler::normalize_scope_path(&rel);
+    if rel_norm.is_empty() {
+        return None;
+    }
+    let allowed = write_scope.iter().any(|scope| {
+        let s_norm = crate::runtime::wave_scheduler::normalize_scope_path(scope);
+        if s_norm == "*" {
+            return true;
+        }
+        rel_norm == s_norm || rel_norm.starts_with(&format!("{s_norm}/"))
+    });
+    if allowed {
+        None
+    } else {
+        Some(rel_norm)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,7 +1308,7 @@ mod tests {
             SecurityPolicy::workspace_write(),
             SecurityPolicy::danger_full_access(),
         ] {
-            let eff = effective_security_policy_for_turn(host, &agent, &ro_session);
+            let eff = effective_security_policy_for_turn(host, &agent, &ro_session, false);
             assert_eq!(eff.mode, PermissionMode::ReadOnly);
             assert!(eff.read_only_git_guard);
             match evaluate_tool_security(
@@ -1148,6 +1347,7 @@ mod tests {
             SecurityPolicy::workspace_write(),
             &agent,
             &normal_session,
+            false,
         );
         assert_eq!(eff_normal.mode, PermissionMode::WorkspaceWrite);
         assert!(!eff_normal.read_only_git_guard);
@@ -1187,6 +1387,7 @@ mod tests {
                 SecurityPolicy::workspace_write(),
                 &hub,
                 sess,
+                false,
             );
             assert_eq!(eff.mode, PermissionMode::ReadOnly);
             assert!(eff.read_only_git_guard);
@@ -1226,5 +1427,45 @@ mod tests {
                 GuardVerdict::Deny { .. }
             ));
         }
+    }
+
+    #[test]
+    fn plan_mode_drafting_enforces_read_only_lock_downward() {
+        let agent = AgentConfig::default_hub();
+        let main_session = HotSession::new_main(&agent.id);
+        let eff = effective_security_policy_for_turn(
+            SecurityPolicy::workspace_write(),
+            &agent,
+            &main_session,
+            true,
+        );
+        assert_eq!(eff.mode, PermissionMode::ReadOnly);
+        assert!(eff.read_only_git_guard);
+    }
+
+    #[test]
+    fn wave_write_scope_fence_allows_assigned_files_and_blocks_drift() {
+        let tmp = tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        let scope = vec!["src/cli.py".to_owned()];
+
+        assert_eq!(wave_write_scope_violation(&wt, &wt, "src/cli.py", &scope), None);
+        assert_eq!(
+            wave_write_scope_violation(&wt, &wt, "./src/cli.py", &scope),
+            None
+        );
+        assert_eq!(
+            wave_write_scope_violation(&wt, &wt, "tests/test_cli.py", &scope).as_deref(),
+            Some("tests/test_cli.py")
+        );
+        assert_eq!(
+            wave_write_scope_violation(&wt, &wt, "src/../tests/conftest.py", &scope).as_deref(),
+            Some("tests/conftest.py")
+        );
+        assert_eq!(
+            wave_write_scope_violation(&wt, &wt, "src/storage.py", &["src".to_owned()]),
+            None
+        );
     }
 }

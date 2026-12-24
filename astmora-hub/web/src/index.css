@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-bg: var(--bg);
+  --color-elevated: var(--bg-elevated);
+  --color-subtle: var(--bg-subtle);
+  --color-canvas: var(--bg-canvas);
+  --color-fg: var(--fg);
+  --color-fg-secondary: var(--fg-secondary);
+  --color-fg-muted: var(--fg-muted);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-brand: var(--accent);
+  --color-brand-text: var(--accent-text);
+  --color-cta: var(--cta-bg);
+  --color-cta-fg: var(--cta-fg);
+}
+
+/* Astmora Editorial Obsidian Design System */
+:root {
+  color-scheme: light;
+  --bg: #F8F7F4;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F1EFEA;
+  --bg-canvas: #EFEDE7;
+  --bg-glass: rgba(248, 247, 244, 0.86);
+
+  --fg: #131211;
+  --fg-secondary: #57554F;
+  --fg-muted: #7C7971;
+
+  --border: rgba(19, 18, 17, 0.09);
+  --border-strong: rgba(19, 18, 17, 0.16);
+
+  --cta-bg: #131211;
+  --cta-fg: #FFFFFF;
+  --cta-hover: #2A2926;
+
+  --accent: #059669;
+  --accent-text: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.10);
+  --accent-border: rgba(5, 150, 105, 0.25);
+
+  --shadow-card: 0 1px 2px rgba(19, 18, 17, 0.04), 0 8px 24px -12px rgba(19, 18, 17, 0.08);
+  --shadow-modal: 0 24px 64px -16px rgba(19, 18, 17, 0.22), 0 0 0 1px rgba(19, 18, 17, 0.08);
+}
+
+.dark {
+  color-scheme: dark;
+  --bg: #131211;
+  --bg-elevated: #1A1918;
+  --bg-subtle: #21201E;
+  --bg-canvas: #0E0D0C;
+  --bg-glass: rgba(19, 18, 17, 0.82);
+
+  --fg: #FAF9F6;
+  --fg-secondary: #A1A09A;
+  --fg-muted: #72706B;
+
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  --cta-bg: #FAF9F6;
+  --cta-fg: #131211;
+  --cta-hover: #E6E5E0;
+
+  --accent: #34D399;
+  --accent-text: #6EE7B7;
+  --accent-soft: rgba(52, 211, 153, 0.11);
+  --accent-border: rgba(52, 211, 153, 0.25);
+
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 14px 36px -18px rgba(0, 0, 0, 0.55);
+  --shadow-modal: 0 28px 80px -16px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+@layer base {
+  html {
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--fg);
+  }
+}
+
+.ambient-halo {
+  background: radial-gradient(
+    ellipse 62% 40% at 50% -4%,
+    rgba(52, 211, 153, 0.09) 0%,
+    rgba(255, 255, 255, 0.015) 45%,
+    transparent 74%
+  );
+}
+
+:root:not(.dark) .ambient-halo {
+  background: radial-gradient(
+    ellipse 62% 38% at 50% -4%,
+    rgba(5, 150, 105, 0.075) 0%,
+    transparent 72%
+  );
+}
+
+.ambient-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(ellipse 80% 50% at 50% 0%, black 15%, transparent 78%);
+}
+
+:root:not(.dark) .ambient-grid {
+  background-image:
+    linear-gradient(to right, rgba(19, 18, 17, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(19, 18, 17, 0.035) 1px, transparent 1px);
+}

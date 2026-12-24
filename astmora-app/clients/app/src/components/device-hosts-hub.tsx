@@ -1,12 +1,10 @@
 import { Laptop, Loader2, RefreshCw, Shield, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { MeshGroupsPanel } from '@/components/mesh-groups-panel'
 import {
   activeSpaceSummary,
   ApiHttpError,
-  connectMeshAnonymous,
-  DEFAULT_MESH_HUB_URL,
   fetchMeshStatus,
   HOSTS_UPDATED_EVENT,
   isDeviceControlAllowedInContext,
@@ -29,56 +27,35 @@ export function DeviceHostsHub() {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
-  const autoMeshTriedRef = useRef(false)
+  const refreshAll = useCallback(async () => {
+    setLoading(true)
+    try {
+      setSpace(activeSpaceSummary())
+      let sawControlForbidden = false
+      const activeMesh = await fetchMeshStatus().catch(() => null)
 
-  const refreshAll = useCallback(
-    async (allowAutoConnect = false) => {
-      setLoading(true)
-      try {
-        setSpace(activeSpaceSummary())
-        let sawControlForbidden = false
-        let activeMesh = await fetchMeshStatus().catch(() => null)
-
-        const configuredHubUrl = (activeMesh?.hub_url || DEFAULT_MESH_HUB_URL).trim()
-        if (
-          allowAutoConnect &&
-          !autoMeshTriedRef.current &&
-          activeMesh &&
-          activeMesh.status !== 'ready' &&
-          configuredHubUrl
-        ) {
-          autoMeshTriedRef.current = true
-          try {
-            activeMesh = await connectMeshAnonymous({ hub_url: configuredHubUrl })
-          } catch {
-            // Keep current status; user can retry with refresh.
-          }
+      if (activeMesh) {
+        setMeshStatus(activeMesh)
+        if (controlAllowedInContext && activeMesh.status === 'ready') {
+          await listMeshGroups().catch((err: unknown) => {
+            if (err instanceof ApiHttpError && err.status === 403) {
+              sawControlForbidden = true
+            }
+          })
         }
-
-        if (activeMesh) {
-          setMeshStatus(activeMesh)
-          if (controlAllowedInContext && activeMesh.status === 'ready') {
-            await listMeshGroups().catch((err: unknown) => {
-              if (err instanceof ApiHttpError && err.status === 403) {
-                sawControlForbidden = true
-              }
-            })
-          }
-        }
-        setControlForbiddenByServer(sawControlForbidden)
-        setRefreshTick((n) => n + 1)
-      } finally {
-        setLoading(false)
       }
-    },
-    [controlAllowedInContext],
-  )
+      setControlForbiddenByServer(sawControlForbidden)
+      setRefreshTick((n) => n + 1)
+    } finally {
+      setLoading(false)
+    }
+  }, [controlAllowedInContext])
 
   useEffect(() => {
-    void refreshAll(true)
+    void refreshAll()
     const onSync = () => {
       setSpace(activeSpaceSummary())
-      void refreshAll(false)
+      void refreshAll()
     }
     window.addEventListener(SPACE_SWITCHED_EVENT, onSync)
     window.addEventListener(HOSTS_UPDATED_EVENT, onSync)
@@ -105,6 +82,7 @@ export function DeviceHostsHub() {
 
   const localActive = !space.isRemote
   const meshReady = meshStatus?.status === 'ready'
+  const meshConnecting = meshStatus?.status === 'connecting'
 
   return (
     <section className="space-y-3.5" aria-label="设备组网与主机接入">
@@ -139,11 +117,15 @@ export function DeviceHostsHub() {
                   meshReady ? 'bg-emerald-500' : 'bg-muted-foreground/60'
                 }`}
               />
-              {meshReady ? '内置组网在线' : '组网未连接'}
+              {meshReady
+                ? '内置组网在线'
+                : meshConnecting
+                  ? '组网连接中'
+                  : '单机模式（未登录组网）'}
             </span>
           </div>
           <p className="text-xs text-muted-foreground">
-            每个注册账号即一个专属组网分组；同账号设备自动入组，其他设备/服务器支持固定邀请码或扫码加入。
+            单机自用无需登录；登录后自动开启多设备组网与专属账号分组，其他设备/服务器支持固定邀请码或扫码加入。
           </p>
         </div>
 
@@ -166,7 +148,7 @@ export function DeviceHostsHub() {
           <button
             type="button"
             disabled={loading}
-            onClick={() => void refreshAll(true)}
+            onClick={() => void refreshAll()}
             title="刷新组网与设备状态"
             className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
           >
@@ -209,7 +191,7 @@ export function DeviceHostsHub() {
         localActive={localActive}
         refreshSignal={refreshTick}
         onSwitchLocal={handleSwitchToLocal}
-        onAfterChange={() => refreshAll(false)}
+        onAfterChange={() => refreshAll()}
       />
     </section>
   )

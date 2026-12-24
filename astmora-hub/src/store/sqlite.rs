@@ -23,9 +23,9 @@ use uuid::Uuid;
 
 use super::{
     AccountRecord, AdminAccountView, AdminAuditLogView, AdminControlSessionView, AdminDeviceView,
-    AdminRelayView, DeviceEndpointRecord, DeviceRecord, EnrollDeviceInput, HubStore, NodeWithStatus,
-    PeerGrantRecord, RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError,
-    UpsertDeviceInput,
+    AdminRelayView, CreateAccountProfileInput, DeviceEndpointRecord, DeviceRecord,
+    EnrollDeviceInput, HubStore, NodeWithStatus, OAuthUpsertAccountInput, PeerGrantRecord,
+    RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError, UpsertDeviceInput,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -34,13 +34,45 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS accounts (
-    id            TEXT PRIMARY KEY,
-    handle        TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    auth_kind     TEXT NOT NULL DEFAULT 'password',
-    created_at    TEXT NOT NULL,
-    disabled_at   TEXT
+    id                TEXT PRIMARY KEY,
+    handle            TEXT NOT NULL UNIQUE,
+    password_hash     TEXT NOT NULL,
+    auth_kind         TEXT NOT NULL DEFAULT 'password',
+    email             TEXT,
+    email_verified_at TEXT,
+    display_name      TEXT,
+    avatar_url        TEXT,
+    created_at        TEXT NOT NULL,
+    disabled_at       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS email_verification_codes (
+    id          TEXT PRIMARY KEY,
+    email       TEXT NOT NULL,
+    purpose     TEXT NOT NULL,
+    code_hash   TEXT NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    expires_at  TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_codes_email_created
+    ON email_verification_codes(email, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS account_identities (
+    id               TEXT PRIMARY KEY,
+    account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    provider         TEXT NOT NULL,
+    provider_user_id TEXT NOT NULL,
+    email            TEXT,
+    display_name     TEXT,
+    avatar_url       TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(provider, provider_user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_identities_account
+    ON account_identities(account_id);
 
 CREATE TABLE IF NOT EXISTS account_sessions (
     token_hash    TEXT PRIMARY KEY,
@@ -111,8 +143,35 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
 
 #[derive(Clone)]
 pub struct SqliteHubStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(super) conn: Arc<Mutex<Connection>>,
     hub_signing_key: Arc<RwLock<Option<SecretKey>>>,
+}
+
+fn run_in_immediate_tx<F>(conn: &Connection, disable_fk: bool, f: F) -> Result<(), StoreError>
+where
+    F: FnOnce(&Connection) -> Result<(), StoreError>,
+{
+    if disable_fk {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(map_sqlite_err)?;
+    }
+    if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_sqlite_err) {
+        if disable_fk {
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+        return Err(err);
+    }
+    let result = match f(conn) {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(map_sqlite_err),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    };
+    if disable_fk {
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+    result
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -165,56 +224,61 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
     )
     .map_err(map_sqlite_err)?;
     // Migrate legacy `100.88.x.y` or missing Mesh IPs cleanly into `10.123.45.1..=254`
-    // while preserving relative ordering.
-    let migrate_nodes: Vec<String> = {
-        let mut m_stmt = conn
-            .prepare(
-                "SELECT node_id, mesh_ip, created_at FROM devices
-                 WHERE revoked_at IS NULL",
-            )
-            .map_err(map_sqlite_err)?;
-        let mut raw_rows: Vec<(String, Option<String>, String)> = m_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(map_sqlite_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_sqlite_err)?;
-        raw_rows.retain(|(_, ip, _)| {
-            ip.as_deref()
-                .and_then(parse_mesh_ipv4_host)
-                .is_none()
-        });
-        raw_rows.sort_by(|a, b| {
-            let legacy_key = |opt: &Option<String>| -> (u8, u8) {
-                opt.as_deref()
-                    .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
-                    .map(|ip| {
-                        let [_, _, c, d] = ip.octets();
-                        (c, d)
-                    })
-                    .unwrap_or((u8::MAX, u8::MAX))
-            };
-            legacy_key(&a.1)
-                .cmp(&legacy_key(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        raw_rows.into_iter().map(|(nid, _, _)| nid).collect()
-    };
-    for node_id in &migrate_nodes {
-        conn.execute(
-            "UPDATE devices SET mesh_ip = NULL WHERE node_id = ?1",
-            params![node_id],
-        )
-        .map_err(map_sqlite_err)?;
-    }
-    for node_id in migrate_nodes {
-        let ip = allocate_next_mesh_ip_sync(conn)?;
-        conn.execute(
-            "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
-            params![node_id, ip],
-        )
-        .map_err(map_sqlite_err)?;
-    }
+    // atomically inside a single transaction while preserving relative ordering.
+    run_in_immediate_tx(conn, false, |tx_conn| {
+        let migrate_nodes: Vec<String> = {
+            let mut m_stmt = tx_conn
+                .prepare(
+                    "SELECT node_id, mesh_ip, created_at FROM devices
+                     WHERE revoked_at IS NULL",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut raw_rows: Vec<(String, Option<String>, String)> = m_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?;
+            raw_rows.retain(|(_, ip, _)| {
+                ip.as_deref()
+                    .and_then(parse_mesh_ipv4_host)
+                    .is_none()
+            });
+            raw_rows.sort_by(|a, b| {
+                let legacy_key = |opt: &Option<String>| -> (u8, u8) {
+                    opt.as_deref()
+                        .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+                        .map(|ip| {
+                            let [_, _, c, d] = ip.octets();
+                            (c, d)
+                        })
+                        .unwrap_or((u8::MAX, u8::MAX))
+                };
+                legacy_key(&a.1)
+                    .cmp(&legacy_key(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            raw_rows.into_iter().map(|(nid, _, _)| nid).collect()
+        };
+        for node_id in &migrate_nodes {
+            tx_conn
+                .execute(
+                    "UPDATE devices SET mesh_ip = NULL WHERE node_id = ?1",
+                    params![node_id],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+        for node_id in migrate_nodes {
+            let ip = allocate_next_mesh_ip_sync(tx_conn)?;
+            tx_conn
+                .execute(
+                    "UPDATE devices SET mesh_ip = ?2 WHERE node_id = ?1",
+                    params![node_id, ip],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+        Ok(())
+    })?;
 
     let mut gstmt = conn
         .prepare("PRAGMA table_info(groups)")
@@ -268,25 +332,26 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         .map_err(map_sqlite_err)?;
     let pk_count = mpks.iter().filter(|&&pk| pk > 0).count();
     if !mpks.is_empty() && pk_count < 4 {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE group_event_mentions_new (
-                 group_id          TEXT NOT NULL,
-                 seq               INTEGER NOT NULL,
-                 mentioned_node_id TEXT NOT NULL,
-                 mentioned_agent   TEXT NOT NULL DEFAULT '',
-                 PRIMARY KEY (group_id, seq, mentioned_node_id, mentioned_agent),
-                 FOREIGN KEY (group_id, seq) REFERENCES group_events(group_id, seq) ON DELETE CASCADE
-             );
-             INSERT OR IGNORE INTO group_event_mentions_new (group_id, seq, mentioned_node_id, mentioned_agent)
-             SELECT group_id, seq, mentioned_node_id, COALESCE(mentioned_agent, '') FROM group_event_mentions;
-             DROP TABLE group_event_mentions;
-             ALTER TABLE group_event_mentions_new RENAME TO group_event_mentions;
-             CREATE INDEX IF NOT EXISTS idx_group_event_mentions_node
-                 ON group_event_mentions(mentioned_node_id, group_id, seq);
-             COMMIT;",
-        )
-        .map_err(map_sqlite_err)?;
+        run_in_immediate_tx(conn, false, |tx_conn| {
+            tx_conn
+                .execute_batch(
+                    "CREATE TABLE group_event_mentions_new (
+                         group_id          TEXT NOT NULL,
+                         seq               INTEGER NOT NULL,
+                         mentioned_node_id TEXT NOT NULL,
+                         mentioned_agent   TEXT NOT NULL DEFAULT '',
+                         PRIMARY KEY (group_id, seq, mentioned_node_id, mentioned_agent),
+                         FOREIGN KEY (group_id, seq) REFERENCES group_events(group_id, seq) ON DELETE CASCADE
+                     );
+                     INSERT OR IGNORE INTO group_event_mentions_new (group_id, seq, mentioned_node_id, mentioned_agent)
+                     SELECT group_id, seq, mentioned_node_id, COALESCE(mentioned_agent, '') FROM group_event_mentions;
+                     DROP TABLE group_event_mentions;
+                     ALTER TABLE group_event_mentions_new RENAME TO group_event_mentions;
+                     CREATE INDEX IF NOT EXISTS idx_group_event_mentions_node
+                         ON group_event_mentions(mentioned_node_id, group_id, seq);",
+                )
+                .map_err(map_sqlite_err)
+        })?;
     }
 
     // Allow Hub-managed / bootstrap mesh groups without a device/account owner.
@@ -299,34 +364,33 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         .optional()
         .map_err(map_sqlite_err)?;
     if mg_owner_notnull == Some(1) {
-        conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             BEGIN IMMEDIATE;
-             CREATE TABLE mesh_groups_new (
-                 id                 TEXT PRIMARY KEY,
-                 name               TEXT NOT NULL,
-                 description        TEXT NOT NULL DEFAULT '',
-                 is_account_default INTEGER NOT NULL DEFAULT 0,
-                 owner_node_id      TEXT REFERENCES devices(node_id),
-                 owner_account_id   TEXT REFERENCES accounts(id),
-                 created_at         TEXT NOT NULL,
-                 updated_at         TEXT NOT NULL,
-                 dissolved_at       TEXT
-             );
-             INSERT INTO mesh_groups_new
-                 (id, name, description, is_account_default, owner_node_id, owner_account_id,
-                  created_at, updated_at, dissolved_at)
-             SELECT id, name, description, is_account_default, owner_node_id, owner_account_id,
-                    created_at, updated_at, dissolved_at
-             FROM mesh_groups;
-             DROP TABLE mesh_groups;
-             ALTER TABLE mesh_groups_new RENAME TO mesh_groups;
-             CREATE INDEX IF NOT EXISTS idx_mesh_groups_owner_account
-                 ON mesh_groups(owner_account_id, is_account_default);
-             COMMIT;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(map_sqlite_err)?;
+        run_in_immediate_tx(conn, true, |tx_conn| {
+            tx_conn
+                .execute_batch(
+                    "CREATE TABLE mesh_groups_new (
+                         id                 TEXT PRIMARY KEY,
+                         name               TEXT NOT NULL,
+                         description        TEXT NOT NULL DEFAULT '',
+                         is_account_default INTEGER NOT NULL DEFAULT 0,
+                         owner_node_id      TEXT REFERENCES devices(node_id),
+                         owner_account_id   TEXT REFERENCES accounts(id),
+                         created_at         TEXT NOT NULL,
+                         updated_at         TEXT NOT NULL,
+                         dissolved_at       TEXT
+                     );
+                     INSERT INTO mesh_groups_new
+                         (id, name, description, is_account_default, owner_node_id, owner_account_id,
+                          created_at, updated_at, dissolved_at)
+                     SELECT id, name, description, is_account_default, owner_node_id, owner_account_id,
+                            created_at, updated_at, dissolved_at
+                     FROM mesh_groups;
+                     DROP TABLE mesh_groups;
+                     ALTER TABLE mesh_groups_new RENAME TO mesh_groups;
+                     CREATE INDEX IF NOT EXISTS idx_mesh_groups_owner_account
+                         ON mesh_groups(owner_account_id, is_account_default);",
+                )
+                .map_err(map_sqlite_err)
+        })?;
     }
 
     let mgi_creator_notnull: Option<i64> = conn
@@ -338,35 +402,34 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         .optional()
         .map_err(map_sqlite_err)?;
     if mgi_creator_notnull == Some(1) {
-        conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             BEGIN IMMEDIATE;
-             CREATE TABLE mesh_group_invites_new (
-                 id                 TEXT PRIMARY KEY,
-                 group_id           TEXT NOT NULL REFERENCES mesh_groups(id) ON DELETE CASCADE,
-                 code_hash          TEXT NOT NULL UNIQUE,
-                 code_sealed        TEXT,
-                 created_by_node_id TEXT REFERENCES devices(node_id) ON DELETE CASCADE,
-                 max_uses           INTEGER,
-                 used_count         INTEGER NOT NULL DEFAULT 0,
-                 expires_at         TEXT,
-                 revoked_at         TEXT,
-                 created_at         TEXT NOT NULL
-             );
-             INSERT INTO mesh_group_invites_new
-                 (id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
-                  expires_at, revoked_at, created_at)
-             SELECT id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
-                    expires_at, revoked_at, created_at
-             FROM mesh_group_invites;
-             DROP TABLE mesh_group_invites;
-             ALTER TABLE mesh_group_invites_new RENAME TO mesh_group_invites;
-             CREATE INDEX IF NOT EXISTS idx_mesh_group_invites_group
-                 ON mesh_group_invites(group_id, created_at DESC);
-             COMMIT;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(map_sqlite_err)?;
+        run_in_immediate_tx(conn, true, |tx_conn| {
+            tx_conn
+                .execute_batch(
+                    "CREATE TABLE mesh_group_invites_new (
+                         id                 TEXT PRIMARY KEY,
+                         group_id           TEXT NOT NULL REFERENCES mesh_groups(id) ON DELETE CASCADE,
+                         code_hash          TEXT NOT NULL UNIQUE,
+                         code_sealed        TEXT,
+                         created_by_node_id TEXT REFERENCES devices(node_id) ON DELETE CASCADE,
+                         max_uses           INTEGER,
+                         used_count         INTEGER NOT NULL DEFAULT 0,
+                         expires_at         TEXT,
+                         revoked_at         TEXT,
+                         created_at         TEXT NOT NULL
+                     );
+                     INSERT INTO mesh_group_invites_new
+                         (id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
+                          expires_at, revoked_at, created_at)
+                     SELECT id, group_id, code_hash, code_sealed, created_by_node_id, max_uses, used_count,
+                            expires_at, revoked_at, created_at
+                     FROM mesh_group_invites;
+                     DROP TABLE mesh_group_invites;
+                     ALTER TABLE mesh_group_invites_new RENAME TO mesh_group_invites;
+                     CREATE INDEX IF NOT EXISTS idx_mesh_group_invites_group
+                         ON mesh_group_invites(group_id, created_at DESC);",
+                )
+                .map_err(map_sqlite_err)
+        })?;
     }
 
     let mut mgistmt = conn
@@ -384,6 +447,68 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         )
         .map_err(map_sqlite_err)?;
     }
+
+    // Migrate accounts table to support verified email, display_name, avatar_url, and OAuth identities.
+    let mut astmt = conn
+        .prepare("PRAGMA table_info(accounts)")
+        .map_err(map_sqlite_err)?;
+    let acols: Vec<String> = astmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
+    drop(astmt);
+    if !acols.iter().any(|c| c == "email") {
+        conn.execute("ALTER TABLE accounts ADD COLUMN email TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    if !acols.iter().any(|c| c == "email_verified_at") {
+        conn.execute("ALTER TABLE accounts ADD COLUMN email_verified_at TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    if !acols.iter().any(|c| c == "display_name") {
+        conn.execute("ALTER TABLE accounts ADD COLUMN display_name TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    if !acols.iter().any(|c| c == "avatar_url") {
+        conn.execute("ALTER TABLE accounts ADD COLUMN avatar_url TEXT", [])
+            .map_err(map_sqlite_err)?;
+    }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email
+         ON accounts(email) WHERE email IS NOT NULL",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS email_verification_codes (
+             id          TEXT PRIMARY KEY,
+             email       TEXT NOT NULL,
+             purpose     TEXT NOT NULL,
+             code_hash   TEXT NOT NULL,
+             attempts    INTEGER NOT NULL DEFAULT 0,
+             expires_at  TEXT NOT NULL,
+             consumed_at TEXT,
+             created_at  TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_email_codes_email_created
+             ON email_verification_codes(email, created_at DESC);
+         CREATE TABLE IF NOT EXISTS account_identities (
+             id               TEXT PRIMARY KEY,
+             account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             provider         TEXT NOT NULL,
+             provider_user_id TEXT NOT NULL,
+             email            TEXT,
+             display_name     TEXT,
+             avatar_url       TEXT,
+             created_at       TEXT NOT NULL,
+             updated_at       TEXT NOT NULL,
+             UNIQUE(provider, provider_user_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_account_identities_account
+             ON account_identities(account_id);",
+    )
+    .map_err(map_sqlite_err)?;
     Ok(())
 }
 
@@ -402,6 +527,8 @@ impl SqliteHubStore {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_mesh_groups::MESH_GROUPS_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_domain_routes::DOMAIN_ROUTES_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -416,6 +543,8 @@ impl SqliteHubStore {
         conn.execute_batch(super::sqlite_groups::GROUPS_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_mesh_groups::MESH_GROUPS_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_domain_routes::DOMAIN_ROUTES_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
         Ok(Self {
@@ -515,7 +644,7 @@ pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
 
 pub(super) fn allocate_next_mesh_ip_sync(conn: &Connection) -> Result<String, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT mesh_ip FROM devices WHERE revoked_at IS NULL AND mesh_ip IS NOT NULL")
+        .prepare("SELECT mesh_ip FROM devices WHERE mesh_ip IS NOT NULL")
         .map_err(map_sqlite_err)?;
     let mut used = std::collections::HashSet::<u8>::new();
     let rows = stmt
@@ -741,7 +870,24 @@ fn supersede_offline_same_machine_devices_tx(
 
     for old_node_id in stale_ids {
         conn.execute(
-            "UPDATE devices SET revoked_at = ?2 WHERE node_id = ?1 AND revoked_at IS NULL",
+            "UPDATE devices SET revoked_at = ?2, mesh_ip = NULL WHERE node_id = ?1 AND revoked_at IS NULL",
+            params![old_node_id, now],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute(
+            "DELETE FROM device_endpoints WHERE node_id = ?1",
+            params![old_node_id],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute(
+            "DELETE FROM relay_nodes WHERE node_id = ?1",
+            params![old_node_id],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute(
+            "UPDATE control_sessions
+             SET status = 'revoked', closed_at = COALESCE(closed_at, ?2)
+             WHERE (host_node_id = ?1 OR controller_node_id = ?1) AND status = 'active'",
             params![old_node_id, now],
         )
         .map_err(map_sqlite_err)?;
@@ -815,6 +961,83 @@ fn fetch_device_sync(conn: &Connection, node_id: &str) -> Result<Option<DeviceRe
     .map_err(map_sqlite_err)
 }
 
+fn read_account_row(row: &rusqlite::Row<'_>) -> Result<AccountRecord, StoreError> {
+    let id: String = row.get(0).map_err(map_sqlite_err)?;
+    let handle: String = row.get(1).map_err(map_sqlite_err)?;
+    let password_hash: String = row.get(2).map_err(map_sqlite_err)?;
+    let auth_kind: String = row.get(3).map_err(map_sqlite_err)?;
+    let email: Option<String> = row.get(4).map_err(map_sqlite_err)?;
+    let email_verified_raw: Option<String> = row.get(5).map_err(map_sqlite_err)?;
+    let display_name: Option<String> = row.get(6).map_err(map_sqlite_err)?;
+    let avatar_url: Option<String> = row.get(7).map_err(map_sqlite_err)?;
+    let created_raw: String = row.get(8).map_err(map_sqlite_err)?;
+    let disabled_raw: Option<String> = row.get(9).map_err(map_sqlite_err)?;
+    Ok(AccountRecord {
+        id,
+        handle,
+        password_hash,
+        auth_kind,
+        email,
+        email_verified_at: parse_opt_dt(email_verified_raw)?,
+        display_name,
+        avatar_url,
+        created_at: parse_dt(&created_raw)?,
+        disabled_at: parse_opt_dt(disabled_raw)?,
+    })
+}
+
+fn sanitize_handle_candidate(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(40));
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            if out.len() >= 40 {
+                break;
+            }
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    if trimmed.is_empty() {
+        "user".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn allocate_unique_handle_sync(
+    conn: &Connection,
+    preferred: Option<&str>,
+    email: Option<&str>,
+) -> Result<String, StoreError> {
+    let seed = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| email.and_then(|e| e.split('@').next()))
+        .unwrap_or("user");
+    let base = sanitize_handle_candidate(seed);
+    let exists = |candidate: &str| -> Result<bool, StoreError> {
+        conn.query_row(
+            "SELECT 1 FROM accounts WHERE handle = ?1",
+            params![candidate],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)
+        .map(|opt| opt.is_some())
+    };
+    if !exists(&base)? {
+        return Ok(base);
+    }
+    for _ in 0..32 {
+        let suffix = &Uuid::new_v4().simple().to_string()[..6];
+        let candidate = format!("{base}_{suffix}");
+        if !exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("user_{}", &Uuid::new_v4().simple().to_string()[..12]))
+}
+
 #[async_trait]
 impl HubStore for SqliteHubStore {
     async fn create_account(
@@ -823,45 +1046,99 @@ impl HubStore for SqliteHubStore {
         handle: &str,
         password_hash: &str,
     ) -> Result<AccountRecord, StoreError> {
-        let id = id.to_owned();
-        let handle = handle.to_owned();
-        let password_hash = password_hash.to_owned();
+        self.create_account_with_profile(CreateAccountProfileInput {
+            id: id.to_owned(),
+            handle: Some(handle.to_owned()),
+            password_hash: password_hash.to_owned(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            avatar_url: None,
+        })
+        .await
+    }
+
+    async fn create_account_with_profile(
+        &self,
+        input: CreateAccountProfileInput,
+    ) -> Result<AccountRecord, StoreError> {
         let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let handle = match input
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => explicit.to_owned(),
+                None => allocate_unique_handle_sync(&tx, None, input.email.as_deref())?,
+            };
+            let clean_email = input
+                .email
+                .as_deref()
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty());
+            let email_verified_at = if clean_email.is_some() && input.email_verified {
+                Some(now_str.clone())
+            } else {
+                None
+            };
             let inserted = tx.execute(
-                "INSERT INTO accounts (id, handle, password_hash, auth_kind, created_at, disabled_at)
-                 VALUES (?1, ?2, ?3, 'password', ?4, NULL)",
-                params![id, handle, password_hash, now_str],
+                "INSERT INTO accounts (
+                    id, handle, password_hash, auth_kind, email, email_verified_at,
+                    display_name, avatar_url, created_at, disabled_at
+                 ) VALUES (?1, ?2, ?3, 'password', ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![
+                    input.id,
+                    handle,
+                    input.password_hash,
+                    clean_email,
+                    email_verified_at,
+                    input.display_name,
+                    input.avatar_url,
+                    now_str
+                ],
             );
             match inserted {
                 Ok(_) => {
-                    // Every registered password account owns exactly one dedicated Mesh group
+                    // Every registered account owns exactly one dedicated Mesh group
                     // with a fixed reusable MG-... invite code right from registration.
                     super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
                         &tx,
-                        &id,
+                        &input.id,
                         None,
                         &now_str,
                         hub_sk.as_ref(),
                     )?;
                     tx.commit().map_err(map_sqlite_err)?;
                     Ok(AccountRecord {
-                        id,
+                        id: input.id,
                         handle,
-                        password_hash,
+                        password_hash: input.password_hash,
                         auth_kind: "password".into(),
+                        email: clean_email,
+                        email_verified_at: email_verified_at.map(|_| now),
+                        display_name: input.display_name,
+                        avatar_url: input.avatar_url,
                         created_at: now,
                         disabled_at: None,
                     })
                 }
-                Err(rusqlite::Error::SqliteFailure(err, _))
+                Err(rusqlite::Error::SqliteFailure(err, ref msg))
                     if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                         || err.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    Err(StoreError::Conflict(format!("account handle '{handle}' already exists")))
+                    let detail = msg.as_deref().unwrap_or("");
+                    if detail.contains("email") {
+                        Err(StoreError::Conflict("该邮箱已注册，请直接登录".into()))
+                    } else {
+                        Err(StoreError::Conflict(format!(
+                            "account handle '{handle}' already exists"
+                        )))
+                    }
                 }
                 Err(e) => Err(map_sqlite_err(e)),
             }
@@ -872,37 +1149,551 @@ impl HubStore for SqliteHubStore {
     async fn get_account_by_handle(&self, handle: &str) -> Result<Option<AccountRecord>, StoreError> {
         let handle = handle.to_owned();
         self.run(move |conn| {
-            let row = conn
-                .query_row(
-                    "SELECT id, handle, password_hash, auth_kind, created_at, disabled_at
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                            display_name, avatar_url, created_at, disabled_at
                      FROM accounts WHERE handle = ?1",
-                    params![handle],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
-                        ))
-                    },
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query(params![handle]).map_err(map_sqlite_err)?;
+            match rows.next().map_err(map_sqlite_err)? {
+                Some(row) => Ok(Some(read_account_row(row)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn get_account_by_email(&self, email: &str) -> Result<Option<AccountRecord>, StoreError> {
+        let email = email.trim().to_ascii_lowercase();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                            display_name, avatar_url, created_at, disabled_at
+                     FROM accounts WHERE email = ?1",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query(params![email]).map_err(map_sqlite_err)?;
+            match rows.next().map_err(map_sqlite_err)? {
+                Some(row) => Ok(Some(read_account_row(row)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn get_account_by_handle_or_email(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<AccountRecord>, StoreError> {
+        let ident = identifier.trim().to_ascii_lowercase();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                            display_name, avatar_url, created_at, disabled_at
+                     FROM accounts WHERE handle = ?1 OR email = ?1
+                     LIMIT 1",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query(params![ident]).map_err(map_sqlite_err)?;
+            match rows.next().map_err(map_sqlite_err)? {
+                Some(row) => Ok(Some(read_account_row(row)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn get_account_by_id(&self, id: &str) -> Result<Option<AccountRecord>, StoreError> {
+        let id = id.to_owned();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                            display_name, avatar_url, created_at, disabled_at
+                     FROM accounts WHERE id = ?1",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query(params![id]).map_err(map_sqlite_err)?;
+            match rows.next().map_err(map_sqlite_err)? {
+                Some(row) => Ok(Some(read_account_row(row)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn create_email_verification_code(
+        &self,
+        email: &str,
+        purpose: &str,
+        code_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        cooldown_secs: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let email = email.trim().to_ascii_lowercase();
+        let purpose = purpose.trim().to_ascii_lowercase();
+        let code_hash = code_hash.to_owned();
+        self.run(move |conn| {
+            let now_str = now.to_rfc3339();
+            let exp_str = expires_at.to_rfc3339();
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let last_created: Option<String> = tx
+                .query_row(
+                    "SELECT created_at FROM email_verification_codes
+                     WHERE email = ?1
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![email],
+                    |r| r.get(0),
                 )
                 .optional()
                 .map_err(map_sqlite_err)?;
-            match row {
-                Some((id, handle, password_hash, auth_kind, created_raw, disabled_raw)) => {
-                    Ok(Some(AccountRecord {
-                        id,
-                        handle,
-                        password_hash,
-                        auth_kind,
-                        created_at: parse_dt(&created_raw)?,
-                        disabled_at: parse_opt_dt(disabled_raw)?,
-                    }))
+            if let Some(last_raw) = last_created {
+                if let Ok(last_dt) = parse_dt(&last_raw) {
+                    let elapsed = (now - last_dt).num_seconds();
+                    if elapsed >= 0 && (elapsed as u64) < cooldown_secs {
+                        let remaining = cooldown_secs - (elapsed as u64);
+                        return Ok(Some(remaining.max(1)));
+                    }
                 }
-                None => Ok(None),
             }
+            // Invalidate previous unconsumed codes for this email so only the newest code works.
+            tx.execute(
+                "UPDATE email_verification_codes
+                 SET consumed_at = ?2
+                 WHERE email = ?1 AND consumed_at IS NULL",
+                params![email, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            let id = format!("evc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            tx.execute(
+                "INSERT INTO email_verification_codes
+                 (id, email, purpose, code_hash, attempts, expires_at, consumed_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, NULL, ?6)",
+                params![id, email, purpose, code_hash, exp_str, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(None)
+        })
+        .await
+    }
+
+    async fn verify_and_consume_email_code(
+        &self,
+        email: &str,
+        purpose: Option<&str>,
+        code_hash: &str,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<bool, StoreError> {
+        let email = email.trim().to_ascii_lowercase();
+        let purpose = purpose.map(|p| p.trim().to_ascii_lowercase());
+        let code_hash = code_hash.to_owned();
+        self.run(move |conn| {
+            let now_str = now.to_rfc3339();
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let row: Option<(String, String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT id, code_hash, attempts, expires_at, purpose
+                     FROM email_verification_codes
+                     WHERE email = ?1 AND consumed_at IS NULL
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![email],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some((id, expected_hash, attempts, exp_raw, stored_purpose)) = row else {
+                return Ok(false);
+            };
+            if let Some(ref want_purpose) = purpose {
+                // Allow a "login" code to be used for "login" and a "register" code for "register",
+                // while also allowing a "register" code in unified email login if needed.
+                if want_purpose != &stored_purpose
+                    && !(want_purpose == "login" && stored_purpose == "register")
+                {
+                    return Ok(false);
+                }
+            }
+            let exp = parse_dt(&exp_raw)?;
+            if exp <= now || attempts as u32 >= max_attempts {
+                tx.execute(
+                    "UPDATE email_verification_codes SET consumed_at = ?2 WHERE id = ?1",
+                    params![id, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(false);
+            }
+            if crate::auth::constant_time_eq_secret(&code_hash, &expected_hash) {
+                tx.execute(
+                    "UPDATE email_verification_codes SET consumed_at = ?2 WHERE id = ?1",
+                    params![id, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.commit().map_err(map_sqlite_err)?;
+                Ok(true)
+            } else {
+                let next_attempts = attempts + 1;
+                if next_attempts as u32 >= max_attempts {
+                    tx.execute(
+                        "UPDATE email_verification_codes
+                         SET attempts = ?2, consumed_at = ?3
+                         WHERE id = ?1",
+                        params![id, next_attempts, now_str],
+                    )
+                    .map_err(map_sqlite_err)?;
+                } else {
+                    tx.execute(
+                        "UPDATE email_verification_codes SET attempts = ?2 WHERE id = ?1",
+                        params![id, next_attempts],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                tx.commit().map_err(map_sqlite_err)?;
+                Ok(false)
+            }
+        })
+        .await
+    }
+
+    async fn find_or_create_email_account(
+        &self,
+        email: &str,
+        preferred_handle: Option<String>,
+        password_hash: Option<String>,
+        allow_register: bool,
+    ) -> Result<AccountRecord, StoreError> {
+        let email = email.trim().to_ascii_lowercase();
+        let hub_sk = self.hub_signing_key();
+        self.run(move |conn| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let existing: Option<AccountRecord> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                                display_name, avatar_url, created_at, disabled_at
+                         FROM accounts WHERE email = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query(params![email]).map_err(map_sqlite_err)?;
+                match rows.next().map_err(map_sqlite_err)? {
+                    Some(row) => Some(read_account_row(row)?),
+                    None => None,
+                }
+            };
+            if let Some(mut acc) = existing {
+                if acc.disabled_at.is_some() {
+                    return Err(StoreError::Forbidden("该账号已被管理员禁用".into()));
+                }
+                if acc.email_verified_at.is_none() {
+                    tx.execute(
+                        "UPDATE accounts SET email_verified_at = ?2 WHERE id = ?1",
+                        params![acc.id, now_str],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    acc.email_verified_at = Some(now);
+                }
+                super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                    &tx,
+                    &acc.id,
+                    None,
+                    &now_str,
+                    hub_sk.as_ref(),
+                )?;
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(acc);
+            }
+
+            if !allow_register {
+                return Err(StoreError::Forbidden(
+                    "该邮箱尚未注册，且当前 Hub 已关闭自动注册".into(),
+                ));
+            }
+            let handle =
+                allocate_unique_handle_sync(&tx, preferred_handle.as_deref(), Some(&email))?;
+            let id = format!("acc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            let pw_hash = password_hash.unwrap_or_default();
+            tx.execute(
+                "INSERT INTO accounts (
+                    id, handle, password_hash, auth_kind, email, email_verified_at,
+                    display_name, avatar_url, created_at, disabled_at
+                 ) VALUES (?1, ?2, ?3, 'password', ?4, ?5, NULL, NULL, ?6, NULL)",
+                params![id, handle, pw_hash, email, now_str, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                &tx,
+                &id,
+                None,
+                &now_str,
+                hub_sk.as_ref(),
+            )?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(AccountRecord {
+                id,
+                handle,
+                password_hash: pw_hash,
+                auth_kind: "password".into(),
+                email: Some(email),
+                email_verified_at: Some(now),
+                display_name: None,
+                avatar_url: None,
+                created_at: now,
+                disabled_at: None,
+            })
+        })
+        .await
+    }
+
+    async fn find_or_create_oauth_account(
+        &self,
+        input: OAuthUpsertAccountInput,
+    ) -> Result<AccountRecord, StoreError> {
+        let hub_sk = self.hub_signing_key();
+        self.run(move |conn| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let provider = input.provider.trim().to_ascii_lowercase();
+            let provider_user_id = input.provider_user_id.trim().to_owned();
+            let clean_email = input
+                .email
+                .as_deref()
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty());
+
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+
+            // 1. Existing identity match by (provider, provider_user_id)
+            let linked_account_id: Option<String> = tx
+                .query_row(
+                    "SELECT account_id FROM account_identities
+                     WHERE provider = ?1 AND provider_user_id = ?2",
+                    params![provider, provider_user_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+
+            if let Some(acc_id) = linked_account_id {
+                let mut acc = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                                    display_name, avatar_url, created_at, disabled_at
+                             FROM accounts WHERE id = ?1",
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let mut rows = stmt.query(params![acc_id]).map_err(map_sqlite_err)?;
+                    rows.next()
+                        .map_err(map_sqlite_err)?
+                        .map(read_account_row)
+                        .transpose()?
+                        .ok_or_else(|| StoreError::NotFound("linked account missing".into()))?
+                };
+                if acc.disabled_at.is_some() {
+                    return Err(StoreError::Forbidden("该账号已被管理员禁用".into()));
+                }
+                tx.execute(
+                    "UPDATE account_identities
+                     SET email = COALESCE(?3, email),
+                         display_name = COALESCE(?4, display_name),
+                         avatar_url = COALESCE(?5, avatar_url),
+                         updated_at = ?6
+                     WHERE provider = ?1 AND provider_user_id = ?2",
+                    params![
+                        provider,
+                        provider_user_id,
+                        clean_email,
+                        input.display_name,
+                        input.avatar_url,
+                        now_str
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                if acc.display_name.is_none() && input.display_name.is_some() {
+                    tx.execute(
+                        "UPDATE accounts SET display_name = ?2 WHERE id = ?1",
+                        params![acc.id, input.display_name],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    acc.display_name = input.display_name;
+                }
+                if acc.avatar_url.is_none() && input.avatar_url.is_some() {
+                    tx.execute(
+                        "UPDATE accounts SET avatar_url = ?2 WHERE id = ?1",
+                        params![acc.id, input.avatar_url],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    acc.avatar_url = input.avatar_url;
+                }
+                super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                    &tx,
+                    &acc.id,
+                    None,
+                    &now_str,
+                    hub_sk.as_ref(),
+                )?;
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(acc);
+            }
+
+            // 2. Match existing account by verified email (safe automatic account linking)
+            if input.email_verified {
+                if let Some(ref em) = clean_email {
+                    let existing_by_email: Option<AccountRecord> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT id, handle, password_hash, auth_kind, email, email_verified_at,
+                                        display_name, avatar_url, created_at, disabled_at
+                                 FROM accounts WHERE email = ?1",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let mut rows = stmt.query(params![em]).map_err(map_sqlite_err)?;
+                        match rows.next().map_err(map_sqlite_err)? {
+                            Some(row) => Some(read_account_row(row)?),
+                            None => None,
+                        }
+                    };
+                    if let Some(mut acc) = existing_by_email {
+                        if acc.disabled_at.is_some() {
+                            return Err(StoreError::Forbidden("该账号已被管理员禁用".into()));
+                        }
+                        let ident_id =
+                            format!("oid_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                        tx.execute(
+                            "INSERT INTO account_identities (
+                                id, account_id, provider, provider_user_id, email,
+                                display_name, avatar_url, created_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                            params![
+                                ident_id,
+                                acc.id,
+                                provider,
+                                provider_user_id,
+                                em,
+                                input.display_name,
+                                input.avatar_url,
+                                now_str
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        if acc.email_verified_at.is_none() {
+                            tx.execute(
+                                "UPDATE accounts SET email_verified_at = ?2 WHERE id = ?1",
+                                params![acc.id, now_str],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            acc.email_verified_at = Some(now);
+                        }
+                        if acc.display_name.is_none() && input.display_name.is_some() {
+                            tx.execute(
+                                "UPDATE accounts SET display_name = ?2 WHERE id = ?1",
+                                params![acc.id, input.display_name],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            acc.display_name = input.display_name;
+                        }
+                        if acc.avatar_url.is_none() && input.avatar_url.is_some() {
+                            tx.execute(
+                                "UPDATE accounts SET avatar_url = ?2 WHERE id = ?1",
+                                params![acc.id, input.avatar_url],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            acc.avatar_url = input.avatar_url;
+                        }
+                        super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                            &tx,
+                            &acc.id,
+                            None,
+                            &now_str,
+                            hub_sk.as_ref(),
+                        )?;
+                        tx.commit().map_err(map_sqlite_err)?;
+                        return Ok(acc);
+                    }
+                }
+            }
+
+            // 3. Create brand new account & bind OAuth identity
+            if !input.allow_register {
+                return Err(StoreError::Forbidden(
+                    "该第三方账号尚未绑定且当前 Hub 已关闭自动注册".into(),
+                ));
+            }
+            let handle = allocate_unique_handle_sync(
+                &tx,
+                input.preferred_handle.as_deref(),
+                clean_email.as_deref(),
+            )?;
+            let acc_id = format!("acc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            let verified_email = if input.email_verified {
+                clean_email.clone()
+            } else {
+                None
+            };
+            let email_verified_at_str = verified_email.as_ref().map(|_| now_str.clone());
+            tx.execute(
+                "INSERT INTO accounts (
+                    id, handle, password_hash, auth_kind, email, email_verified_at,
+                    display_name, avatar_url, created_at, disabled_at
+                 ) VALUES (?1, ?2, '', 'password', ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![
+                    acc_id,
+                    handle,
+                    verified_email,
+                    email_verified_at_str,
+                    input.display_name,
+                    input.avatar_url,
+                    now_str
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            let ident_id = format!("oid_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            tx.execute(
+                "INSERT INTO account_identities (
+                    id, account_id, provider, provider_user_id, email,
+                    display_name, avatar_url, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![
+                    ident_id,
+                    acc_id,
+                    provider,
+                    provider_user_id,
+                    clean_email,
+                    input.display_name,
+                    input.avatar_url,
+                    now_str
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                &tx,
+                &acc_id,
+                None,
+                &now_str,
+                hub_sk.as_ref(),
+            )?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(AccountRecord {
+                id: acc_id,
+                handle,
+                password_hash: String::new(),
+                auth_kind: "password".into(),
+                email: verified_email,
+                email_verified_at: email_verified_at_str.map(|_| now),
+                display_name: input.display_name,
+                avatar_url: input.avatar_url,
+                created_at: now,
+                disabled_at: None,
+            })
         })
         .await
     }
@@ -936,44 +1727,27 @@ impl HubStore for SqliteHubStore {
     ) -> Result<Option<AccountRecord>, StoreError> {
         let token_hash = token_hash.to_owned();
         self.run(move |conn| {
-            let row = conn
-                .query_row(
-                    "SELECT a.id, a.handle, a.password_hash, a.auth_kind, a.created_at, a.disabled_at, s.expires_at
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, a.handle, a.password_hash, a.auth_kind, a.email,
+                            a.email_verified_at, a.display_name, a.avatar_url, a.created_at,
+                            a.disabled_at, s.expires_at
                      FROM account_sessions s
                      JOIN accounts a ON a.id = s.account_id
                      WHERE s.token_hash = ?1",
-                    params![token_hash],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
-                            r.get::<_, String>(6)?,
-                        ))
-                    },
                 )
-                .optional()
                 .map_err(map_sqlite_err)?;
-            match row {
-                Some((id, handle, password_hash, auth_kind, created_raw, disabled_raw, exp_raw)) => {
-                    let exp = parse_dt(&exp_raw)?;
-                    if exp <= now || disabled_raw.is_some() {
-                        return Ok(None);
-                    }
-                    Ok(Some(AccountRecord {
-                        id,
-                        handle,
-                        password_hash,
-                        auth_kind,
-                        created_at: parse_dt(&created_raw)?,
-                        disabled_at: None,
-                    }))
-                }
-                None => Ok(None),
+            let mut rows = stmt.query(params![token_hash]).map_err(map_sqlite_err)?;
+            let Some(row) = rows.next().map_err(map_sqlite_err)? else {
+                return Ok(None);
+            };
+            let exp_raw: String = row.get(10).map_err(map_sqlite_err)?;
+            let exp = parse_dt(&exp_raw)?;
+            let acc = read_account_row(row)?;
+            if exp <= now || acc.disabled_at.is_some() {
+                return Ok(None);
             }
+            Ok(Some(acc))
         })
         .await
     }
@@ -1216,13 +1990,37 @@ impl HubStore for SqliteHubStore {
         self.run(move |conn| {
             let exists: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM devices WHERE node_id = ?1 AND revoked_at IS NULL",
+                    "SELECT 1
+                     FROM devices d
+                     JOIN accounts a ON a.id = d.account_id
+                     WHERE d.node_id = ?1
+                       AND d.revoked_at IS NULL
+                       AND a.disabled_at IS NULL",
                     params![node_id],
                     |r| r.get(0),
                 )
                 .optional()
                 .map_err(map_sqlite_err)?;
             Ok(exists.is_some())
+        })
+        .await
+    }
+
+    async fn is_account_disabled(&self, account_id: &str) -> Result<bool, StoreError> {
+        let account_id = account_id.to_owned();
+        self.run(move |conn| {
+            let row: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT disabled_at FROM accounts WHERE id = ?1",
+                    params![account_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            Ok(match row {
+                Some(disabled_at) => disabled_at.is_some(),
+                None => true,
+            })
         })
         .await
     }
@@ -1285,7 +2083,7 @@ impl HubStore for SqliteHubStore {
                 return Err(StoreError::Forbidden("device is revoked".into()));
             }
             let next_name = name
-                .map(|s| s.trim().to_owned())
+                .map(|s| s.trim().chars().take(64).collect::<String>())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(existing.name);
             let next_caps = capabilities.unwrap_or(existing.capabilities);
@@ -1325,6 +2123,18 @@ impl HubStore for SqliteHubStore {
             tx.execute(
                 "DELETE FROM device_endpoints WHERE node_id = ?1",
                 params![node_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM relay_nodes WHERE node_id = ?1",
+                params![node_id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE control_sessions
+                 SET status = 'revoked', closed_at = COALESCE(closed_at, ?2)
+                 WHERE (host_node_id = ?1 OR controller_node_id = ?1) AND status = 'active'",
+                params![node_id, now_str],
             )
             .map_err(map_sqlite_err)?;
             tx.execute(
@@ -1405,19 +2215,19 @@ impl HubStore for SqliteHubStore {
 
             let mut swapped_node_id: Option<String> = None;
             if let Some(occ) = occupant {
+                if let Some(ref owner) = owner_filter {
+                    if &occ.account_id != owner {
+                        return Err(StoreError::Conflict(format!(
+                            "IP {} 已被占用，请更换其他号码",
+                            target_ip
+                        )));
+                    }
+                }
                 if !swap {
                     return Err(StoreError::Conflict(format!(
                         "IP {} 已被设备「{}」占用，请开启互换或更换其他号码",
                         target_ip, occ.name
                     )));
-                }
-                if let Some(ref owner) = owner_filter {
-                    if &occ.account_id != owner {
-                        return Err(StoreError::Conflict(format!(
-                            "IP {} 已被其他账号占用，请更换其他号码",
-                            target_ip
-                        )));
-                    }
                 }
                 let old_ip = target.mesh_ip.clone();
                 // Clear both first to satisfy UNIQUE index cleanly during swap.
@@ -1734,6 +2544,7 @@ impl HubStore for SqliteHubStore {
     ) -> Result<PeerGrantRecord, StoreError> {
         let code_hash = code_hash.to_owned();
         let redeemer_node_id = redeemer_node_id.to_owned();
+        let hub_sk = self.hub_signing_key();
         self.run(move |conn| {
             let tx = conn.transaction().map_err(map_sqlite_err)?;
             let row = tx
@@ -1778,6 +2589,24 @@ impl HubStore for SqliteHubStore {
             }
 
             let now_str = now.to_rfc3339();
+            if pair_mode_from_str(&mode_str) == PairInviteMode::SameOwner
+                && redeemer.account_id != issuer.account_id
+            {
+                let redeemer_auth_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT auth_kind FROM accounts WHERE id = ?1",
+                        params![redeemer.account_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if redeemer_auth_kind.as_deref() != Some("device_key") {
+                    return Err(StoreError::Forbidden(
+                        "已绑定账号的设备不能通过 SameOwner 邀请码迁移，请先解绑账号".into(),
+                    ));
+                }
+            }
+
             let marked = tx
                 .execute(
                     "UPDATE pair_invites
@@ -1800,6 +2629,12 @@ impl HubStore for SqliteHubStore {
                     )
                     .map_err(map_sqlite_err)?;
                     tx.execute(
+                        "UPDATE mesh_groups SET owner_account_id = ?1, updated_at = ?3
+                         WHERE owner_account_id = ?2 AND is_account_default = 0",
+                        params![target_account_id, old_account_id, now_str],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
                         "UPDATE groups SET owner_account_id = ?1 WHERE owner_account_id = ?2",
                         params![target_account_id, old_account_id],
                     )
@@ -1816,6 +2651,13 @@ impl HubStore for SqliteHubStore {
                     &redeemer_node_id,
                     redeemer.machine_id.as_deref(),
                     &now_str,
+                )?;
+                super::sqlite_mesh_groups::ensure_account_default_mesh_group_sync(
+                    &tx,
+                    &target_account_id,
+                    Some(&redeemer_node_id),
+                    &now_str,
+                    hub_sk.as_ref(),
                 )?;
 
                 let ring_id = format!("ring_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -2731,5 +3573,76 @@ impl HubStore for SqliteHubStore {
         limit: usize,
     ) -> Result<Vec<AdminAuditLogView>, StoreError> {
         self.admin_list_audit_logs_impl(limit).await
+    }
+
+    async fn list_domain_routes_for_owner(
+        &self,
+        owner_account_id: &str,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<astmora_mesh::proto::DomainRouteView>, StoreError> {
+        self.list_domain_routes_for_owner_impl(owner_account_id, base_domain, now)
+            .await
+    }
+
+    async fn admin_list_domain_routes(
+        &self,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<astmora_mesh::proto::DomainRouteView>, StoreError> {
+        self.admin_list_domain_routes_impl(base_domain, now).await
+    }
+
+    async fn create_domain_route(
+        &self,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+        req: &astmora_mesh::proto::CreateDomainRouteRequest,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::DomainRouteView, StoreError> {
+        self.create_domain_route_impl(actor_account_id, is_admin, req, base_domain, now)
+            .await
+    }
+
+    async fn update_domain_route(
+        &self,
+        route_id: &str,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+        req: &astmora_mesh::proto::UpdateDomainRouteRequest,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::DomainRouteView, StoreError> {
+        self.update_domain_route_impl(route_id, actor_account_id, is_admin, req, base_domain, now)
+            .await
+    }
+
+    async fn delete_domain_route(
+        &self,
+        route_id: &str,
+        actor_account_id: Option<&str>,
+        is_admin: bool,
+    ) -> Result<(), StoreError> {
+        self.delete_domain_route_impl(route_id, actor_account_id, is_admin)
+            .await
+    }
+
+    async fn resolve_domain_route_by_slug(
+        &self,
+        slug: &str,
+        requester_node_id: Option<&str>,
+        bypass_peer_check: bool,
+        base_domain: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<astmora_mesh::proto::DomainRouteView>, StoreError> {
+        self.resolve_domain_route_by_slug_impl(
+            slug,
+            requester_node_id,
+            bypass_peer_check,
+            base_domain,
+            now,
+        )
+        .await
     }
 }

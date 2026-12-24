@@ -140,12 +140,6 @@ impl Runtime {
                     permission_mode,
                     is_hub: false,
                     model: str_arg(args, "model").map(ToOwned::to_owned),
-                    review_enabled: true,
-                    reviewer_model: str_arg(args, "reviewer_model")
-                        .or_else(|| str_arg(args, "coach_model"))
-                        .map(ToOwned::to_owned),
-                    guardian_model: str_arg(args, "guardian_model").map(ToOwned::to_owned),
-                    builder_model: str_arg(args, "builder_model").map(ToOwned::to_owned),
                     reasoning_effort: str_arg(args, "reasoning_effort").map(ToOwned::to_owned),
                     engine,
                     device_id: crate::domain::agent::normalize_device_id(str_arg(args, "device_id")),
@@ -241,12 +235,6 @@ impl Runtime {
                     model: str_arg(args, "model")
                         .map(ToOwned::to_owned)
                         .or_else(|| bp.model.clone()),
-                    review_enabled: true,
-                    reviewer_model: str_arg(args, "reviewer_model")
-                        .or_else(|| str_arg(args, "coach_model"))
-                        .map(ToOwned::to_owned),
-                    guardian_model: str_arg(args, "guardian_model").map(ToOwned::to_owned),
-                    builder_model: str_arg(args, "builder_model").map(ToOwned::to_owned),
                     reasoning_effort: str_arg(args, "reasoning_effort")
                         .map(ToOwned::to_owned)
                         .or_else(|| bp.reasoning_effort.clone()),
@@ -414,30 +402,6 @@ impl Runtime {
                 }
                 if let Some(val) = args.get("model") {
                     target.model = val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                }
-                if let Some(enabled) = args.get("review_enabled").and_then(Value::as_bool) {
-                    target.review_enabled = enabled;
-                }
-                if let Some(val) = args.get("reviewer_model") {
-                    target.reviewer_model = val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                }
-                if let Some(val) = args.get("guardian_model") {
-                    target.guardian_model = val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                }
-                if let Some(val) = args.get("builder_model") {
-                    target.builder_model = val
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())

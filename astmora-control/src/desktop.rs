@@ -11,8 +11,12 @@
 
 #[cfg(feature = "desktop-host")]
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 #[cfg(feature = "desktop-host")]
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::sync::{Condvar, Mutex as StdMutex};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -32,10 +36,18 @@ pub fn init_platform_desktop() {
     #[cfg(all(feature = "desktop-host", windows))]
     {
         winmedia::ensure_dpi_awareness();
-        winmedia::recover_stale_display_watchdogs();
+        // Run %TEMP% watchdog flag scan off the startup thread so large temp directories
+        // on Windows never delay HTTP listener bind.
+        let _ = std::thread::Builder::new()
+            .name("astmora-display-watchdog-recover".into())
+            .spawn(winmedia::recover_stale_display_watchdogs);
     }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
-    capture::recover_stale_display_watchdogs();
+    {
+        let _ = std::thread::Builder::new()
+            .name("astmora-display-watchdog-recover".into())
+            .spawn(capture::recover_stale_display_watchdogs);
+    }
 }
 
 /// If launched in Windows Session 0 as `NT AUTHORITY\SYSTEM` (e.g. boot service / SYSTEM scheduled
@@ -108,6 +120,8 @@ mod host_virtual_display {
         session: Option<PlatformSession>,
         assigned_displays: Vec<String>,
         created_virtual_displays: Vec<String>,
+        #[cfg(windows)]
+        cached_driver: Option<(std::time::Instant, winmedia::VirtualDisplayDriverStatus)>,
     }
 
     impl Default for State {
@@ -118,6 +132,8 @@ mod host_virtual_display {
                 session: None,
                 assigned_displays: Vec::new(),
                 created_virtual_displays: Vec::new(),
+                #[cfg(windows)]
+                cached_driver: None,
             }
         }
     }
@@ -148,10 +164,30 @@ mod host_virtual_display {
         }
     }
 
-    fn build_snapshot(state: &State) -> Value {
+    fn build_snapshot(state: &mut State, force_refresh_driver: bool) -> Value {
         #[cfg(windows)]
         let (driver_name, driver_installed, driver_ready, needs_acl_repair, bundled, detail) = {
-            let st = winmedia::virtual_display_driver_status();
+            let now = std::time::Instant::now();
+            let cached = if force_refresh_driver {
+                None
+            } else {
+                state.cached_driver.as_ref().and_then(|(at, st)| {
+                    let ttl = if st.ready {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    (now.duration_since(*at) < ttl).then(|| st.clone())
+                })
+            };
+            let st = match cached {
+                Some(st) => st,
+                None => {
+                    let fresh = winmedia::virtual_display_driver_status();
+                    state.cached_driver = Some((now, fresh.clone()));
+                    fresh
+                }
+            };
             (
                 st.driver_name,
                 st.installed,
@@ -162,6 +198,8 @@ mod host_virtual_display {
             )
         };
         #[cfg(target_os = "linux")]
+        let _ = force_refresh_driver;
+        #[cfg(target_os = "linux")]
         let (driver_name, driver_installed, driver_ready, needs_acl_repair, bundled, detail) = (
             "Wayland/Niri".to_owned(),
             true,
@@ -169,6 +207,45 @@ mod host_virtual_display {
             false,
             true,
             "支持 Wayland/Niri 虚拟显示输出".to_owned(),
+        );
+
+        #[cfg(target_os = "linux")]
+        let (eff_mode, eff_count, eff_active, eff_virtuals) = {
+            let mut virtuals = if state.session.is_some() && state.mode != VirtualDisplayMode::Off {
+                state.created_virtual_displays.clone()
+            } else {
+                Vec::new()
+            };
+            if virtuals.is_empty() {
+                virtuals = super::active_headless_virtual_displays();
+            }
+            if virtuals.is_empty() {
+                virtuals = capture::capture_displays()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| capture::is_virtual_head(&d.name, &d.description))
+                    .map(|d| d.name)
+                    .collect();
+            }
+            let active = !virtuals.is_empty();
+            let count = if state.count > 0 {
+                state.count
+            } else {
+                virtuals.len() as u8
+            };
+            let mode = if state.mode == VirtualDisplayMode::Off && active {
+                "extend"
+            } else {
+                mode_to_str(state.mode)
+            };
+            (mode, count, active, virtuals)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (eff_mode, eff_count, eff_active, eff_virtuals) = (
+            mode_to_str(state.mode),
+            state.count,
+            state.session.is_some() && state.mode != VirtualDisplayMode::Off,
+            state.created_virtual_displays.clone(),
         );
 
         json!({
@@ -179,17 +256,22 @@ mod host_virtual_display {
             "needsAclRepair": needs_acl_repair,
             "bundled": bundled,
             "detail": detail,
-            "mode": mode_to_str(state.mode),
-            "count": state.count,
-            "active": state.session.is_some() && state.mode != VirtualDisplayMode::Off,
+            "mode": eff_mode,
+            "count": eff_count,
+            "active": eff_active,
             "assignedDisplays": state.assigned_displays,
-            "virtualDisplays": state.created_virtual_displays,
+            "virtualDisplays": eff_virtuals,
         })
     }
 
     pub fn status_sync() -> Value {
-        let state = lock_state();
-        build_snapshot(&state)
+        let mut state = lock_state();
+        build_snapshot(&mut state, false)
+    }
+
+    pub fn status_sync_fresh() -> Value {
+        let mut state = lock_state();
+        build_snapshot(&mut state, true)
     }
 
     fn all_virtuals_still_active(names: &[String]) -> bool {
@@ -286,16 +368,47 @@ mod host_virtual_display {
         let mut state = lock_state();
 
         if mode == VirtualDisplayMode::Off {
+            let mut removed_names = state.created_virtual_displays.clone();
             let had_session = state.session.take().is_some();
             state.mode = VirtualDisplayMode::Off;
             state.count = 0;
             state.assigned_displays.clear();
             state.created_virtual_displays.clear();
-            SharedDesktopHub::global().set_virtual_displays(Vec::new());
-            if had_session {
+            #[cfg(target_os = "linux")]
+            let (released_headless, cleaned_orphans) = {
+                for name in super::active_headless_virtual_displays() {
+                    if !removed_names.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                        removed_names.push(name);
+                    }
+                }
+                for d in capture::capture_displays().unwrap_or_default() {
+                    if capture::is_virtual_head(&d.name, &d.description)
+                        && !removed_names.iter().any(|x| x.eq_ignore_ascii_case(&d.name))
+                    {
+                        removed_names.push(d.name);
+                    }
+                }
+                let released = super::force_release_linux_headless_virtual_display();
+                let cleaned = capture::cleanup_orphan_drm_virtual_displays();
+                (released, cleaned)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (released_headless, cleaned_orphans) = (false, 0usize);
+
+            let hub = SharedDesktopHub::global();
+            hub.set_virtual_displays(Vec::new());
+            if let Some(agent_disp) = hub.agent_display() {
+                if removed_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&agent_disp))
+                {
+                    hub.set_agent_display(None);
+                }
+            }
+            if had_session || released_headless || cleaned_orphans > 0 {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            return Ok(build_snapshot(&state));
+            return Ok(build_snapshot(&mut state, true));
         }
 
         #[cfg(windows)]
@@ -320,7 +433,7 @@ mod host_virtual_display {
                 height,
                 scale_percent,
             );
-            return Ok(build_snapshot(&state));
+            return Ok(build_snapshot(&mut state, true));
         }
 
         // Tear down any previous virtual-display session first so the new session captures
@@ -343,41 +456,244 @@ mod host_virtual_display {
 
         let assigned = sess.assigned_displays.clone();
         let created = sess.created_virtual_displays.clone();
-        let res_targets = if created.is_empty() {
-            &assigned
-        } else {
-            &created
-        };
-        apply_resolution_to_virtuals(res_targets, width, height, scale_percent);
+        if !created.is_empty() {
+            apply_resolution_to_virtuals(&created, width, height, scale_percent);
+        }
 
         state.mode = mode;
         state.count = count;
         state.assigned_displays = assigned;
-        state.created_virtual_displays = if created.is_empty() {
-            state.assigned_displays.clone()
-        } else {
-            created
-        };
+        state.created_virtual_displays = created;
         state.session = Some(sess);
         SharedDesktopHub::global().set_virtual_displays(state.created_virtual_displays.clone());
-        Ok(build_snapshot(&state))
+        Ok(build_snapshot(&mut state, true))
+    }
+
+    pub fn managed_virtual_displays_sync() -> Vec<String> {
+        let state = lock_state();
+        if state.session.is_some() && state.mode != VirtualDisplayMode::Off {
+            state.created_virtual_displays.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn ensure_extend_sync(
+        width: Option<u16>,
+        height: Option<u16>,
+        scale_percent: Option<u16>,
+    ) -> Result<Value, String> {
+        let cur = status_sync();
+        if cur.get("active").and_then(Value::as_bool) == Some(true)
+            && cur
+                .get("virtualDisplays")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Ok(cur);
+        }
+        apply_sync(&json!({
+            "mode": "extend",
+            "count": 1,
+            "width": width.unwrap_or(1920),
+            "height": height.unwrap_or(1080),
+            "scale_percent": scale_percent.unwrap_or(100),
+        }))
+    }
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+pub(crate) fn ensure_extend_virtual_display_sync(
+    width: Option<u16>,
+    height: Option<u16>,
+    scale_percent: Option<u16>,
+) -> Result<Value, String> {
+    host_virtual_display::ensure_extend_sync(width, height, scale_percent)
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+pub(crate) fn display_rect_for_name(name: &str) -> Option<(String, i32, i32, u32, u32)> {
+    let target = name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let caps = winmedia::capture_displays().ok()?;
+        let found = caps
+            .into_iter()
+            .find(|c| c.device_name.eq_ignore_ascii_case(target))?;
+        return Some((
+            found.device_name,
+            found.left,
+            found.top,
+            found.width,
+            found.height,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let caps = capture::capture_displays().ok()?;
+        let found = caps
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(target))?;
+        return Some((found.name, found.x, found.y, found.width, found.height));
+    }
+}
+
+#[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+#[allow(dead_code)]
+pub(crate) fn display_rect_for_name(_name: &str) -> Option<(String, i32, i32, u32, u32)> {
+    None
+}
+
+/// Returns `(display_name, left, top, width, height)` for the first currently active virtual
+/// display managed by `astmora-control`, if any.
+pub fn active_virtual_display_rect() -> Option<(String, i32, i32, u32, u32)> {
+    #[cfg(target_os = "linux")]
+    if crate::isolated_x11::is_active() {
+        let (w, h) = crate::isolated_x11::dimensions();
+        return Some((crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned(), 0, 0, w, h));
+    }
+    #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+    {
+        let virtuals = SharedDesktopHub::global().virtual_displays();
+        let target = virtuals.first()?;
+        return display_rect_for_name(target);
+    }
+    #[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+    {
+        None
+    }
+}
+
+pub fn targets_isolated_display(params: &Value) -> bool {
+    let raw = params.get("display").and_then(Value::as_str);
+    if crate::isolated_x11::is_main_screen_alias(raw) {
+        return false;
+    }
+    if crate::isolated_x11::is_isolated_display_alias(raw) {
+        return true;
+    }
+    if let Some(s) = raw.map(str::trim) {
+        if (s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual"))
+            && crate::isolated_x11::is_active()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_effective_desktop_display(requested: Option<&str>) -> Option<String> {
+    let explicit = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if crate::isolated_x11::is_main_screen_alias(explicit) {
+        return None;
+    }
+    if crate::isolated_x11::is_isolated_display_alias(explicit) {
+        return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+    }
+    if explicit.is_some_and(|s| s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual"))
+        && crate::isolated_x11::is_active()
+    {
+        return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+    }
+    #[cfg(feature = "desktop-host")]
+    {
+        if let Some(resolved) = SharedDesktopHub::global().resolve_target_display(explicit) {
+            return Some(resolved);
+        }
+    }
+    explicit
+        .filter(|s| !s.eq_ignore_ascii_case("@virtual") && !s.eq_ignore_ascii_case("virtual"))
+        .map(str::to_owned)
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+fn linux_headless_vd_slot(
+) -> &'static std::sync::Mutex<Option<std::sync::Weak<capture::VirtualDisplaySession>>> {
+    use std::sync::{Mutex, OnceLock, Weak};
+    static ACTIVE_VD: OnceLock<Mutex<Option<Weak<capture::VirtualDisplaySession>>>> =
+        OnceLock::new();
+    ACTIVE_VD.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+pub(crate) fn active_headless_virtual_displays() -> Vec<String> {
+    let guard = linux_headless_vd_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref().and_then(std::sync::Weak::upgrade) {
+        if existing.is_active() {
+            return existing.created_virtual_displays.clone();
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+pub(crate) fn force_release_linux_headless_virtual_display() -> bool {
+    let sess = {
+        let mut guard = linux_headless_vd_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take().and_then(|w| w.upgrade())
+    };
+    match sess {
+        Some(arc) => arc.force_restore(),
+        None => false,
     }
 }
 
 #[cfg(all(feature = "desktop-host", target_os = "linux"))]
-pub(crate) fn acquire_linux_virtual_display() -> anyhow::Result<Arc<capture::VirtualDisplaySession>> {
-    use std::sync::{Mutex, OnceLock, Weak};
-    static ACTIVE_VD: OnceLock<Mutex<Option<Weak<capture::VirtualDisplaySession>>>> =
-        OnceLock::new();
-    let lock = ACTIVE_VD.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.as_ref().and_then(Weak::upgrade) {
-        return Ok(existing);
+pub(crate) fn sync_linux_virtual_displays_hub() {
+    let mut names = host_virtual_display::managed_virtual_displays_sync();
+    for name in active_headless_virtual_displays() {
+        if !names.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
     }
-    let session =
-        capture::setup_virtual_display_session(session::control::VirtualDisplayMode::Exclusive, 1)?;
-    let arc = Arc::new(session);
-    *guard = Some(Arc::downgrade(&arc));
+    for d in capture::capture_displays().unwrap_or_default() {
+        if capture::is_virtual_head(&d.name, &d.description)
+            && !names.iter().any(|x| x.eq_ignore_ascii_case(&d.name))
+        {
+            names.push(d.name);
+        }
+    }
+    SharedDesktopHub::global().set_virtual_displays(names);
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+pub(crate) fn acquire_linux_virtual_display() -> anyhow::Result<Arc<capture::VirtualDisplaySession>> {
+    let arc = {
+        let mut guard = linux_headless_vd_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref().and_then(std::sync::Weak::upgrade) {
+            if existing.is_active() {
+                existing
+            } else {
+                let session = capture::setup_virtual_display_session(
+                    session::control::VirtualDisplayMode::Extend,
+                    1,
+                )?;
+                let fresh = Arc::new(session);
+                *guard = Some(Arc::downgrade(&fresh));
+                fresh
+            }
+        } else {
+            let session = capture::setup_virtual_display_session(
+                session::control::VirtualDisplayMode::Extend,
+                1,
+            )?;
+            let fresh = Arc::new(session);
+            *guard = Some(Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    sync_linux_virtual_displays_hub();
     Ok(arc)
 }
 
@@ -579,21 +895,19 @@ mod linux_native_input {
     }
 
     pub fn dispatch_sync(params: &Value) -> Result<Value, String> {
-        let explicit_disp = params
-            .get("display")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-        if let Some(disp) = explicit_disp {
+        let resolved_disp = super::resolve_effective_desktop_display(
+            params.get("display").and_then(Value::as_str),
+        );
+        if let Some(ref disp) = resolved_disp {
             if let Ok(mut g) = display_slot().lock() {
-                *g = Some(disp.to_owned());
+                *g = Some(disp.clone());
             }
         }
         let kind = params
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("mouse");
-        let (w, h) = current_dims_for(explicit_disp);
+        let (w, h) = current_dims_for(resolved_disp.as_deref());
 
         match kind {
             "reset" => {
@@ -822,6 +1136,45 @@ pub fn host_platform() -> &'static str {
     }
 }
 
+pub type LocalActionFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type LocalActionExtension = Arc<dyn Fn(Value, bool) -> LocalActionFuture + Send + Sync>;
+
+fn local_action_extensions() -> &'static RwLock<HashMap<String, LocalActionExtension>> {
+    static EXTENSIONS: OnceLock<RwLock<HashMap<String, LocalActionExtension>>> = OnceLock::new();
+    EXTENSIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Registers an asynchronous extension action handler executed by [`execute_local_action`].
+pub fn register_local_action_extension(
+    action: impl Into<String>,
+    handler: LocalActionExtension,
+) {
+    let key = action.into().trim().to_owned();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = local_action_extensions().write() {
+        map.insert(key, handler);
+    }
+}
+
+fn lookup_local_action_extension(action: &str) -> Option<LocalActionExtension> {
+    local_action_extensions()
+        .read()
+        .ok()
+        .and_then(|map| map.get(action).cloned())
+}
+
+fn list_local_action_extensions() -> Vec<String> {
+    let mut keys: Vec<String> = local_action_extensions()
+        .read()
+        .ok()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 pub fn is_mobile_platform(platform: &str) -> bool {
     matches!(platform, "android" | "harmonyos")
 }
@@ -833,6 +1186,7 @@ pub fn supported_actions_for(platform: &str) -> Vec<String> {
         "input.action".to_owned(),
         "clipboard.get".to_owned(),
         "clipboard.set".to_owned(),
+        "virtual.ensure".to_owned(),
     ];
     if is_mobile_platform(platform) {
         actions.extend([
@@ -848,11 +1202,16 @@ pub fn supported_actions_for(platform: &str) -> Vec<String> {
             "desktop.status".to_owned(),
             "desktop.control".to_owned(),
             "desktop.open_url".to_owned(),
+            "desktop.open_app".to_owned(),
             "display.virtual.status".to_owned(),
             "display.virtual.apply".to_owned(),
+            "desktop.ui".to_owned(),
+            "desktop.ui_action".to_owned(),
         ]);
-        if platform == "windows" {
-            actions.extend(["desktop.ui".to_owned(), "desktop.ui_action".to_owned()]);
+        for ext in list_local_action_extensions() {
+            if !actions.iter().any(|existing| existing == &ext) {
+                actions.push(ext);
+            }
         }
     }
     actions
@@ -907,34 +1266,62 @@ pub async fn execute_local_action(
         "desktop.status" => Ok(desktop_status_snapshot().await),
         "desktop.control" => desktop_control(&effective_params).await,
         "desktop.open_url" => desktop_open_url(platform, &effective_params).await,
+        "desktop.open_app" => desktop_open_app(platform, &effective_params).await,
         "display.virtual.status" => virtual_display_status().await,
         "display.virtual.apply" => virtual_display_apply(&effective_params).await,
         "screen.capture" => capture_screen(platform, &effective_params).await,
         "input.action" => dispatch_input(platform, &effective_params).await,
         "desktop.ui" => desktop_ui_snapshot(platform, &effective_params).await,
         "desktop.ui_action" => desktop_ui_action(platform, &effective_params).await,
-        "clipboard.get" => clipboard_get(platform).await,
+        "virtual.ensure" => virtual_display_ensure(platform, &effective_params).await,
+        "clipboard.get" => {
+            if platform == "linux" && targets_isolated_display(&effective_params) {
+                crate::isolated_x11::clipboard_get().await
+            } else {
+                clipboard_get(platform).await
+            }
+        }
         "clipboard.set" => {
             let text = clipboard_text(&effective_params)?;
-            clipboard_set(platform, &text).await
+            if platform == "linux" && targets_isolated_display(&effective_params) {
+                crate::isolated_x11::clipboard_set(&text).await
+            } else {
+                clipboard_set(platform, &text).await
+            }
         }
         other if is_mobile_platform(platform) => {
             mobile_bridge::dispatch_mobile_action(other, &effective_params, Duration::from_secs(15))
                 .await
         }
-        other => Err(format!("unsupported control action '{other}' on {platform}")),
+        other => {
+            if let Some(ext) = lookup_local_action_extension(other) {
+                return ext(effective_params, ai).await;
+            }
+            Err(format!("unsupported control action '{other}' on {platform}"))
+        }
     }
 }
 
 pub async fn virtual_display_status_value() -> Value {
+    virtual_display_status_value_inner(false).await
+}
+
+async fn virtual_display_status_value_inner(force_refresh: bool) -> Value {
     #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
     {
         if !is_mobile_platform(host_platform()) {
-            return tokio::task::spawn_blocking(host_virtual_display::status_sync)
-                .await
-                .unwrap_or_else(|_| json!({ "supported": false, "mode": "off", "count": 0, "active": false }));
+            return tokio::task::spawn_blocking(move || {
+                if force_refresh {
+                    host_virtual_display::status_sync_fresh()
+                } else {
+                    host_virtual_display::status_sync()
+                }
+            })
+            .await
+            .unwrap_or_else(|_| json!({ "supported": false, "mode": "off", "count": 0, "active": false }));
         }
     }
+    let _ = force_refresh;
     json!({
         "supported": false,
         "driverReady": false,
@@ -948,7 +1335,7 @@ pub async fn virtual_display_status_value() -> Value {
 }
 
 async fn virtual_display_status() -> Result<Value, String> {
-    let vd = virtual_display_status_value().await;
+    let vd = virtual_display_status_value_inner(true).await;
     let displays = list_local_displays().await;
     Ok(json!({
         "ok": true,
@@ -977,62 +1364,590 @@ fn validate_desktop_open_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn find_chromium_binary() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in [
+            "/opt/google/chrome/chrome",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ] {
+            if std::path::Path::new(candidate).exists() {
+                return Some(std::path::PathBuf::from(candidate));
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let base = std::path::PathBuf::from(root);
+                for rel in [
+                    r"Google\Chrome\Application\chrome.exe",
+                    r"Microsoft\Edge\Application\msedge.exe",
+                ] {
+                    let p = base.join(rel);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
 async fn desktop_open_url(platform: &str, params: &Value) -> Result<Value, String> {
     let raw = params
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| "desktop.open_url 缺少 url 参数".to_owned())?;
     let url = validate_desktop_open_url(raw)?;
-    let url_clone = url.clone();
-    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
-    let plat_owned = platform.to_owned();
+    let requested_disp = params.get("display").and_then(Value::as_str);
+    let resolved_disp = resolve_effective_desktop_display(requested_disp);
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", &url_clone])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Windows 打开浏览器失败: {e}"))?;
-            return Ok(());
+    #[cfg(target_os = "linux")]
+    if targets_isolated_display(params)
+        || resolved_disp
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(crate::isolated_x11::ISOLATED_DISPLAY_NAME))
+    {
+        if let Some(browser_bin) = find_chromium_binary() {
+            let argv = vec![browser_bin.to_string_lossy().into_owned(), url.clone()];
+            crate::isolated_x11::spawn_app_in_isolated(&argv).await?;
+            return Ok(json!({
+                "ok": true,
+                "opened": true,
+                "isolated": true,
+                "url": url,
+                "display": crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                "platform": platform,
+            }));
         }
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .arg(&url_clone)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("macOS 打开浏览器失败: {e}"))?;
-            return Ok(());
+    }
+
+    if let Some((vname, left, top, w, h)) = active_virtual_display_rect() {
+        let targets_virtual = resolved_disp
+            .as_deref()
+            .is_none_or(|d| d.eq_ignore_ascii_case(&vname));
+        if targets_virtual {
+            if let Some(browser_bin) = find_chromium_binary() {
+                let before_ids = snapshot_window_ids();
+                let pos_arg = format!("--window-position={left},{top}");
+                let size_arg = format!("--window-size={w},{h}");
+                let mut cmd = tokio::process::Command::new(&browser_bin);
+                #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+                apply_linux_session_env(&mut cmd);
+                cmd.args(["--new-window", &pos_arg, &size_arg, &url])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(false);
+                #[cfg(unix)]
+                cmd.process_group(0);
+                if cmd.spawn().is_ok() {
+                    spawn_move_new_windows_to_display(before_ids, vname.clone());
+                    return Ok(json!({
+                        "ok": true,
+                        "opened": true,
+                        "url": url,
+                        "display": vname,
+                        "platform": platform,
+                    }));
+                }
+            }
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            std::process::Command::new("xdg-open")
-                .arg(&url_clone)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Linux xdg-open 打开浏览器失败: {e}"))?;
-            return Ok(());
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
-        Err(format!("unsupported platform {plat_owned} for desktop.open_url"))
-    })
-    .await
-    .map_err(|e| format!("desktop.open_url task error: {e}"))??;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tokio::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(false)
+            .spawn()
+            .map_err(|e| format!("Windows 打开浏览器失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        tokio::process::Command::new("open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(false)
+            .spawn()
+            .map_err(|e| format!("macOS 打开浏览器失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = tokio::process::Command::new("xdg-open");
+        apply_linux_session_env(&mut cmd);
+        cmd.arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .kill_on_drop(false);
+        cmd.spawn()
+            .map_err(|e| format!("Linux xdg-open 打开浏览器失败: {e}"))?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        return Err(format!("unsupported platform {platform} for desktop.open_url"));
+    }
 
     Ok(json!({
         "ok": true,
         "opened": true,
         "url": url,
+        "display": resolved_disp,
         "platform": platform,
     }))
+}
+
+fn validate_desktop_open_app(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("desktop.open_app 缺少 app 参数".to_owned());
+    }
+    if trimmed.chars().count() > 128 {
+        return Err("应用名称长度超过 128 字符上限".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("应用名称包含非法控制字符".to_owned());
+    }
+    if trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | ';' | '|' | '&' | '`' | '$' | '<' | '>' | '(' | ')' | '{' | '}'
+            )
+        })
+    {
+        return Err("应用名称包含非法路径或命令注入字符".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn desktop_app_aliases(name: &str) -> Vec<String> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut out = vec![trimmed.to_owned()];
+    let extras: &[&str] = match lower.as_str() {
+        "微信" | "wechat" | "weixin" => &["wechat", "weixin", "com.tencent.WeChat", "electronic-wechat", "微信"],
+        "企业微信" | "wecom" | "wxwork" => &["wecom", "wxwork", "企业微信"],
+        "qq" => &["qq", "linuxqq", "QQ"],
+        "飞书" | "feishu" | "lark" => &["feishu", "bytedance-feishu", "lark", "飞书"],
+        "钉钉" | "dingtalk" => &["dingtalk", "com.alibabainc.dingtalk", "钉钉"],
+        "浏览器" | "chrome" | "谷歌浏览器" | "google chrome" => {
+            &["google-chrome", "google-chrome-stable", "chromium", "chrome", "Google Chrome"]
+        }
+        "edge" | "微软浏览器" => &["microsoft-edge", "msedge", "Microsoft Edge"],
+        "火狐" | "firefox" => &["firefox", "Firefox"],
+        "终端" | "terminal" | "wt" => &["ghostty", "alacritty", "kitty", "wezterm", "gnome-terminal", "konsole", "xfce4-terminal", "xterm", "wt", "Terminal"],
+        "vscode" | "vs code" | "code" => &["code", "Visual Studio Code"],
+        "设置" | "settings" => &["gnome-control-center", "systemsettings", "ms-settings:", "System Settings", "Settings"],
+        "记事本" | "notepad" => &["notepad", "gedit", "gnome-text-editor", "kate", "mousepad", "TextEdit"],
+        "计算器" | "calculator" | "calc" => &["calc", "gnome-calculator", "kcalc", "Calculator"],
+        "表格" | "excel" | "libreoffice calc" | "wps表格" => {
+            &["libreoffice-calc", "localc", "et", "excel", "LibreOffice Calc"]
+        }
+        "文档" | "word" | "libreoffice writer" | "wps文字" => {
+            &["libreoffice-writer", "lowriter", "wps", "winword", "LibreOffice Writer"]
+        }
+        "幻灯片" | "ppt" | "powerpoint" | "libreoffice impress" => {
+            &["libreoffice-impress", "loimpress", "wpp", "powerpnt", "LibreOffice Impress"]
+        }
+        "office" | "libreoffice" | "wps" => {
+            &["libreoffice-startcenter", "libreoffice", "wps", "LibreOffice"]
+        }
+        "文件" | "文件管理器" | "explorer" | "finder" => &["explorer", "nautilus", "dolphin", "thunar", "Finder"],
+        "网易云音乐" | "云音乐" | "netease" => &["netease-cloud-music", "yesplaymusic", "网易云音乐"],
+        _ => &[],
+    };
+    for &e in extras {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+            out.push(e.to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn parse_desktop_exec_argv(exec_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in exec_line.trim().chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    tokens
+        .into_iter()
+        .filter(|tok| {
+            !matches!(
+                tok.as_str(),
+                "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"
+            )
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_linux_desktop_exec(aliases: &[String]) -> Option<(String, Vec<String>)> {
+    use std::path::PathBuf;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if !home.is_empty() {
+        dirs.push(PathBuf::from(&home).join(".local/share/applications"));
+        dirs.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/applications"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+
+    let mut best: Option<(u8, String, Vec<String>)> = None;
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+
+            let mut in_main_entry = false;
+            let mut app_type_ok = true;
+            let mut hidden = false;
+            let mut no_display = false;
+            let mut exec_line: Option<String> = None;
+            let mut display_name = stem.clone();
+            let mut names = vec![stem];
+
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    if line == "[Desktop Entry]" {
+                        in_main_entry = true;
+                    } else if in_main_entry {
+                        break;
+                    }
+                    continue;
+                }
+                if !in_main_entry {
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "Type" => app_type_ok = val == "Application",
+                    "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+                    "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+                    "Exec" => exec_line = Some(val.to_owned()),
+                    "Name" | "Name[zh_CN]" | "Name[en_US]" | "GenericName" | "StartupWMClass" => {
+                        if matches!(key, "Name[zh_CN]" | "Name") && !val.is_empty() {
+                            display_name = val.to_owned();
+                        }
+                        if !val.is_empty() {
+                            names.push(val.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !app_type_ok || hidden {
+                continue;
+            }
+            let Some(exec_raw) = exec_line else {
+                continue;
+            };
+            let argv = parse_desktop_exec_argv(&exec_raw);
+            if argv.is_empty() {
+                continue;
+            }
+
+            let mut score = 0u8;
+            for alias in aliases {
+                let a_low = alias.to_ascii_lowercase();
+                if a_low.is_empty() {
+                    continue;
+                }
+                for n in &names {
+                    let n_low = n.to_ascii_lowercase();
+                    if n_low == a_low {
+                        score = score.max(if no_display { 2 } else { 3 });
+                    } else if !no_display && (n_low.contains(&a_low) || a_low.contains(&n_low)) {
+                        score = score.max(1);
+                    }
+                }
+            }
+            if score > best.as_ref().map(|b| b.0).unwrap_or(0) {
+                best = Some((score, display_name, argv));
+                if score == 3 {
+                    return best.map(|(_, n, a)| (n, a));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, n, a)| (n, a))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_linux_path_binary(aliases: &[String]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for alias in aliases {
+        if alias.is_empty()
+            || !alias
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            continue;
+        }
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(alias);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn desktop_open_app(platform: &str, params: &Value) -> Result<Value, String> {
+    let raw = params
+        .get("app")
+        .or_else(|| params.get("name"))
+        .or_else(|| params.get("target"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "desktop.open_app 缺少 app 参数".to_owned())?;
+    let app = validate_desktop_open_app(raw)?;
+    let aliases = desktop_app_aliases(&app);
+    let resolved_disp = resolve_effective_desktop_display(params.get("display").and_then(Value::as_str));
+    let virt_target_name: Option<String>;
+    let virt_browser_args: Vec<String> = if let Some((vname, left, top, w, h)) = active_virtual_display_rect() {
+        if resolved_disp.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&vname)) {
+            virt_target_name = Some(vname);
+            vec![
+                "--new-window".to_owned(),
+                format!("--window-position={left},{top}"),
+                format!("--window-size={w},{h}"),
+            ]
+        } else {
+            virt_target_name = None;
+            Vec::new()
+        }
+    } else {
+        virt_target_name = None;
+        Vec::new()
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let aliases_clone = aliases.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_linux_desktop_exec(&aliases_clone).or_else(|| {
+                resolve_linux_path_binary(&aliases_clone).map(|bin| (bin.clone(), vec![bin]))
+            })
+        })
+        .await
+        .map_err(|e| format!("desktop.open_app 查找失败: {e}"))?;
+
+        let Some((resolved_name, argv)) = resolved else {
+            return Err(format!("未在本机 Linux 桌面找到应用「{app}」"));
+        };
+        #[cfg(target_os = "linux")]
+        if targets_isolated_display(params)
+            || resolved_disp
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(crate::isolated_x11::ISOLATED_DISPLAY_NAME))
+        {
+            crate::isolated_x11::spawn_app_in_isolated(&argv).await?;
+            return Ok(json!({
+                "ok": true,
+                "opened": true,
+                "isolated": true,
+                "app": app,
+                "resolved": resolved_name,
+                "exec": argv.join(" "),
+                "display": crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                "platform": platform,
+            }));
+        }
+        let is_chromium = argv[0].contains("chrome") || argv[0].contains("chromium") || argv[0].contains("edge");
+        let before_ids = if virt_target_name.is_some() {
+            Some(snapshot_window_ids())
+        } else {
+            None
+        };
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        apply_linux_session_env(&mut cmd);
+        cmd.args(&argv[1..]);
+        if is_chromium && !virt_browser_args.is_empty() {
+            cmd.args(&virt_browser_args);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .kill_on_drop(false);
+        cmd.spawn()
+            .map_err(|e| format!("启动应用「{resolved_name}」({}): {e}", argv[0]))?;
+        if let (Some(ids), Some(disp)) = (before_ids, virt_target_name.clone()) {
+            spawn_move_new_windows_to_display(ids, disp);
+        }
+
+        return Ok(json!({
+            "ok": true,
+            "opened": true,
+            "app": app,
+            "resolved": resolved_name,
+            "exec": argv.join(" "),
+            "display": resolved_disp,
+            "platform": platform,
+        }));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = virt_target_name;
+        for candidate in &aliases {
+            let status = tokio::process::Command::new("open")
+                .args(["-a", candidate])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            if status.is_ok_and(|s| s.success()) {
+                return Ok(json!({
+                    "ok": true,
+                    "opened": true,
+                    "app": app,
+                    "resolved": candidate,
+                    "exec": format!("open -a {candidate}"),
+                    "platform": platform,
+                }));
+            }
+        }
+        return Err(format!("macOS 未能找到或启动应用「{app}」"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let joined = aliases.join("\n");
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$raw = $env:ASTMORA_OPEN_APP_CANDIDATES
+$cands = $raw -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
+$apps = Get-StartApps
+foreach ($c in $cands) {
+  $m = $apps | Where-Object { $_.Name -ieq $c } | Select-Object -First 1
+  if (-not $m) {
+    $m = $apps | Where-Object { $_.Name -like "*$c*" } | Select-Object -First 1
+  }
+  if ($m) {
+    Start-Process "shell:AppsFolder\$($m.AppID)"
+    Write-Output "$($m.Name)"
+    exit 0
+  }
+}
+foreach ($c in $cands) {
+  if ($c -match '^[A-Za-z0-9._:-]+$') {
+    try {
+      Start-Process $c
+      Write-Output $c
+      exit 0
+    } catch {}
+  }
+}
+exit 2
+"#;
+        let out = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ASTMORA_OPEN_APP_CANDIDATES", joined)
+            .output()
+            .await
+            .map_err(|e| format!("Windows 启动应用失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("未在 Windows 找到或启动应用「{app}」"));
+        }
+        let _ = &virt_browser_args;
+        let _ = virt_target_name;
+        let resolved_name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        return Ok(json!({
+            "ok": true,
+            "opened": true,
+            "app": app,
+            "resolved": if resolved_name.is_empty() { app.clone() } else { resolved_name },
+            "display": resolved_disp,
+            "platform": platform,
+        }));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = (aliases, resolved_disp, virt_browser_args);
+        Err(format!("unsupported platform {platform} for desktop.open_app"))
+    }
 }
 
 async fn virtual_display_apply(params: &Value) -> Result<Value, String> {
@@ -1053,6 +1968,213 @@ async fn virtual_display_apply(params: &Value) -> Result<Value, String> {
     }
     let _ = params;
     Err(format!("当前平台 ({}) 不支持桌面虚拟屏", host_platform()))
+}
+
+async fn virtual_display_ensure(platform: &str, params: &Value) -> Result<Value, String> {
+    if is_mobile_platform(platform) {
+        let list_res =
+            mobile_bridge::dispatch_mobile_action("virtual.list", &json!({}), Duration::from_secs(6))
+                .await;
+        if let Ok(ref v) = list_res {
+            let sessions = v
+                .get("sessions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(first_did) = sessions
+                .iter()
+                .filter_map(|s| {
+                    s.get("displayId")
+                        .or_else(|| s.get("display_id"))
+                        .and_then(Value::as_i64)
+                })
+                .find(|&id| id > 0)
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "active": true,
+                    "isolated": true,
+                    "isolation_kind": "android_virtual_display",
+                    "display": "@virtual",
+                    "display_id": first_did,
+                    "sessions": sessions,
+                }));
+            }
+        }
+        if let Some(app) = params
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(opened) = mobile_bridge::dispatch_mobile_action(
+                "virtual.open",
+                &json!({ "app": app, "pip": true }),
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                let did = opened
+                    .get("displayId")
+                    .or_else(|| opened.get("display_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if did > 0 {
+                    return Ok(json!({
+                        "ok": true,
+                        "active": true,
+                        "isolated": true,
+                        "isolation_kind": "android_virtual_display",
+                        "display": "@virtual",
+                        "display_id": did,
+                        "sessions": opened.get("sessions").cloned().unwrap_or_else(|| json!([])),
+                    }));
+                }
+            }
+        }
+        return Ok(json!({
+            "ok": true,
+            "active": false,
+            "isolated": false,
+            "isolation_kind": "android_main_fallback",
+            "display": "auto",
+            "display_id": 0,
+            "sessions": [],
+        }));
+    }
+
+    #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+    {
+        let width = params
+            .get("width")
+            .or_else(|| params.get("target_width"))
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(640, 7680) as u16);
+        let height = params
+            .get("height")
+            .or_else(|| params.get("target_height"))
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(480, 4320) as u16);
+        let scale_percent = params
+            .get("scale_percent")
+            .or_else(|| params.get("scalePercent"))
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(100, 300) as u16);
+
+        // Prefer zero-mouse-hijack isolated X11 virtual desktop (`ISO-X11` / Xvfb + openbox) on Linux
+        // unless caller explicitly asked for DRM backend (`backend: "drm"`).
+        #[cfg(target_os = "linux")]
+        {
+            let want_drm = params
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.eq_ignore_ascii_case("drm"));
+            let want_iso = !want_drm
+                && (crate::isolated_x11::is_background_isolated_preferred()
+                    || crate::isolated_x11::is_isolated_display_alias(
+                        params.get("display").and_then(Value::as_str),
+                    ));
+            if want_iso {
+                let iso_w = width.or(Some(1280));
+                let iso_h = height.or(Some(720));
+                if let Ok(Ok((disp, w, h))) = tokio::task::spawn_blocking(move || {
+                    crate::isolated_x11::ensure_started(iso_w, iso_h)
+                })
+                .await
+                {
+                    SharedDesktopHub::global().set_agent_display(Some(disp.clone()));
+                    let displays = list_local_displays().await;
+                    return Ok(json!({
+                        "ok": true,
+                        "active": true,
+                        "isolated": true,
+                        "isolation_kind": "isolated_x11",
+                        "display": disp,
+                        "display_id": 0,
+                        "bounds": { "name": disp, "left": 0, "top": 0, "width": w, "height": h },
+                        "displays": displays,
+                    }));
+                }
+            }
+        }
+
+        let res = tokio::task::spawn_blocking(move || {
+            ensure_extend_virtual_display_sync(width, height, scale_percent)
+        })
+        .await
+        .map_err(|e| format!("virtual display ensure task failed: {e}"))?;
+
+        let displays = list_local_displays().await;
+        match res {
+            Ok(vd) => {
+                let first_virt = vd
+                    .get("virtualDisplays")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if vd.get("active").and_then(Value::as_bool) == Some(true) {
+                    if let Some(disp) = first_virt {
+                        SharedDesktopHub::global().set_agent_display(Some(disp.clone()));
+                        let bounds = display_rect_for_name(&disp).map(|(n, x, y, w, h)| {
+                            json!({ "name": n, "left": x, "top": y, "width": w, "height": h })
+                        });
+                        return Ok(json!({
+                            "ok": true,
+                            "active": true,
+                            "isolated": true,
+                            "isolation_kind": "virtual_display",
+                            "display": disp,
+                            "display_id": 0,
+                            "bounds": bounds,
+                            "virtualDisplay": vd,
+                            "displays": displays,
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "active": false,
+                    "isolated": false,
+                    "isolation_kind": "physical_fallback",
+                    "fallback_reason": "虚拟屏激活后未报告可用显示输出",
+                    "display": "auto",
+                    "display_id": 0,
+                    "virtualDisplay": vd,
+                    "displays": displays,
+                }))
+            }
+            Err(err) => {
+                let vd_status = virtual_display_status_value_inner(false).await;
+                Ok(json!({
+                    "ok": true,
+                    "active": false,
+                    "isolated": false,
+                    "isolation_kind": "physical_fallback",
+                    "fallback_reason": err,
+                    "display": "auto",
+                    "display_id": 0,
+                    "virtualDisplay": vd_status,
+                    "displays": displays,
+                }))
+            }
+        }
+    }
+    #[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+    {
+        let _ = params;
+        let displays = list_local_displays().await;
+        Ok(json!({
+            "ok": true,
+            "active": false,
+            "isolated": false,
+            "isolation_kind": "physical_fallback",
+            "fallback_reason": format!("当前平台 ({platform}) 暂不支持内核级虚拟屏，已回退为后台无打扰模式"),
+            "display": "auto",
+            "display_id": 0,
+            "displays": displays,
+        }))
+    }
 }
 
 pub async fn desktop_status_snapshot() -> Value {
@@ -1096,14 +2218,15 @@ pub async fn list_local_displays() -> Value {
             .unwrap_or_default();
         let active_disp = SharedDesktopHub::global().agent_display();
         let virtuals = SharedDesktopHub::global().virtual_displays();
-        let mapped: Vec<Value> = list
+        let mut mapped: Vec<Value> = list
             .into_iter()
             .map(|d| {
                 let is_active = active_disp
                     .as_deref()
                     .map(|sel| sel.eq_ignore_ascii_case(&d.name))
                     .unwrap_or(d.primary);
-                let is_virtual = virtuals.iter().any(|v| v.eq_ignore_ascii_case(&d.name));
+                let is_virtual = capture::is_virtual_head(&d.name, &d.description)
+                    || virtuals.iter().any(|v| v.eq_ignore_ascii_case(&d.name));
                 json!({
                     "name": d.name,
                     "description": d.description,
@@ -1118,6 +2241,24 @@ pub async fn list_local_displays() -> Value {
                 })
             })
             .collect();
+        if crate::isolated_x11::is_active() {
+            let (iw, ih) = crate::isolated_x11::dimensions();
+            let iso_active = active_disp
+                .as_deref()
+                .is_some_and(|sel| sel.eq_ignore_ascii_case(crate::isolated_x11::ISOLATED_DISPLAY_NAME));
+            mapped.push(json!({
+                "name": crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                "description": "隔离虚拟桌面 (零抢占)",
+                "left": 0,
+                "top": 0,
+                "width": iw,
+                "height": ih,
+                "hz": 60,
+                "primary": false,
+                "active": iso_active,
+                "is_virtual": true,
+            }));
+        }
         return Value::Array(mapped);
     }
     #[cfg(not(all(feature = "desktop-host", any(windows, target_os = "linux"))))]
@@ -1176,7 +2317,13 @@ async fn desktop_control(params: &Value) -> Result<Value, String> {
                     .await
                     .map_err(|e| format!("release_inputs join failed: {e}"))?
                     .map_err(|e| format!("{e:#}"))?;
-                #[cfg(not(windows))]
+                #[cfg(all(not(windows), target_os = "linux"))]
+                let released = tokio::task::spawn_blocking(|| {
+                    linux_native_input::dispatch_sync(&json!({ "kind": "reset" })).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                #[cfg(all(not(windows), not(target_os = "linux")))]
                 let released = true;
                 Ok(json!({
                     "ok": released,
@@ -1329,6 +2476,644 @@ async fn dispatch_input(platform: &str, params: &Value) -> Result<Value, String>
     }
 }
 
+pub fn sanitize_ui_filter(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub fn is_password_ui_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password text"
+            | "password_text"
+            | "role_password_text"
+            | "axsecuretextfield"
+            | "password"
+    ) || lower.contains("password")
+        || lower.contains("securetext")
+}
+
+async fn run_ui_helper_script(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<Value, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    apply_linux_session_env(&mut cmd);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(4), cmd.output())
+        .await
+        .map_err(|_| format!("{program} UI 树访问超时（>4s）"))?
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                format!("{program} 未安装")
+            } else {
+                format!("{program} 启动失败: {err}")
+            }
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if let Ok(val) = serde_json::from_str::<Value>(&stdout) {
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return Err(err.to_owned());
+            }
+        }
+        return Err(if stderr.is_empty() {
+            format!("{program} 执行失败: {stdout}")
+        } else {
+            stderr
+        });
+    }
+    let parsed: Value = serde_json::from_str(&stdout)
+        .map_err(|e| format!("解析 {program} UI 输出失败: {e} ({stdout})"))?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("UI 操作失败");
+        return Err(err.to_owned());
+    }
+    Ok(parsed)
+}
+
+const LINUX_ATSPI_SNAPSHOT_PY: &str = r#"
+import glob, json, os, shutil, subprocess, sys
+
+app_filter = (os.environ.get("ASTMORA_UI_APP") or "").strip().lower()
+limit = max(10, min(120, int(os.environ.get("ASTMORA_UI_LIMIT") or "60")))
+
+def query_compositor_windows():
+    focused = None
+    windows = []
+    # 1. Niri (Wayland)
+    if shutil.which("niri"):
+        env = os.environ.copy()
+        if not env.get("NIRI_SOCKET"):
+            rdir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+            socks = sorted(glob.glob(os.path.join(rdir, "niri.wayland-*.sock")))
+            if socks:
+                env["NIRI_SOCKET"] = socks[0]
+        try:
+            raw_f = subprocess.check_output(["niri", "msg", "-j", "focused-window"], env=env, stderr=subprocess.DEVNULL, timeout=1.5).decode("utf-8", "replace").strip()
+            if raw_f and raw_f != "null":
+                fw = json.loads(raw_f)
+                if isinstance(fw, dict):
+                    layout = fw.get("layout") or {}
+                    focused = {
+                        "id": fw.get("id"),
+                        "app_id": (fw.get("app_id") or "").strip(),
+                        "title": (fw.get("title") or "").strip(),
+                        "is_floating": bool(fw.get("is_floating")),
+                        "workspace_id": fw.get("workspace_id"),
+                        "size": layout.get("window_size"),
+                    }
+        except Exception:
+            pass
+        try:
+            raw_w = subprocess.check_output(["niri", "msg", "-j", "windows"], env=env, stderr=subprocess.DEVNULL, timeout=1.5).decode("utf-8", "replace").strip()
+            if raw_w:
+                arr = json.loads(raw_w)
+                if isinstance(arr, list):
+                    for w in arr[:12]:
+                        if not isinstance(w, dict):
+                            continue
+                        windows.append({
+                            "id": w.get("id"),
+                            "app_id": (w.get("app_id") or "").strip(),
+                            "title": (w.get("title") or "").strip()[:120],
+                            "is_focused": bool(w.get("is_focused")),
+                            "is_floating": bool(w.get("is_floating")),
+                            "workspace_id": w.get("workspace_id"),
+                        })
+        except Exception:
+            pass
+    # 2. Hyprland fallback
+    if focused is None and shutil.which("hyprctl"):
+        try:
+            raw_h = subprocess.check_output(["hyprctl", "activewindow", "-j"], stderr=subprocess.DEVNULL, timeout=1.5).decode("utf-8", "replace").strip()
+            if raw_h:
+                hw = json.loads(raw_h)
+                if isinstance(hw, dict) and (hw.get("class") or hw.get("title")):
+                    focused = {
+                        "app_id": (hw.get("class") or "").strip(),
+                        "title": (hw.get("title") or "").strip(),
+                        "is_floating": bool(hw.get("floating")),
+                        "size": hw.get("size"),
+                    }
+        except Exception:
+            pass
+    # 3. X11 xdotool fallback
+    if focused is None and shutil.which("xdotool"):
+        try:
+            title = subprocess.check_output(["xdotool", "getactivewindow", "getwindowname"], stderr=subprocess.DEVNULL, timeout=1.5).decode("utf-8", "replace").strip()
+            if title:
+                focused = {"app_id": "", "title": title, "is_floating": False}
+        except Exception:
+            pass
+    return focused, windows
+
+focused_win, desktop_windows = query_compositor_windows()
+controls = []
+win_name = ""
+app_id = ""
+win_bounds = None
+
+if focused_win:
+    app_id = focused_win.get("app_id") or ""
+    ftitle = focused_win.get("title") or ""
+    win_name = f"{app_id} — {ftitle}".strip(" —") if app_id and ftitle else (ftitle or app_id)
+
+atspi_available = True
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception:
+    atspi_available = False
+
+def is_pwd(role_str):
+    r = (role_str or "").lower()
+    return "password" in r
+
+def get_rect(acc):
+    try:
+        comp = acc.get_component_iface()
+        if comp is None:
+            return None
+        ext = comp.get_extents(Atspi.CoordType.SCREEN)
+        if ext.width <= 0 or ext.height <= 0:
+            return None
+        return (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
+    except Exception:
+        return None
+
+def has_state(acc, st):
+    try:
+        ss = acc.get_state_set()
+        return bool(ss and ss.contains(st))
+    except Exception:
+        return False
+
+if atspi_available:
+    desktop = Atspi.get_desktop(0)
+    candidates = []
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is None:
+            continue
+        aname = (app.get_name() or "").strip()
+        if app_filter and app_filter not in aname.lower():
+            continue
+        for j in range(app.get_child_count()):
+            win = app.get_child_at_index(j)
+            if win is None:
+                continue
+            active = has_state(win, Atspi.StateType.ACTIVE)
+            visible = has_state(win, Atspi.StateType.VISIBLE) or has_state(win, Atspi.StateType.SHOWING)
+            if not visible and not active:
+                continue
+            candidates.append((0 if active else 1, aname, win, i, j))
+
+    candidates.sort(key=lambda item: item[0])
+
+    def walk(node, path, depth):
+        if len(controls) >= limit or depth > 10 or node is None:
+            return
+        try:
+            role_str = node.get_role_name() or ""
+        except Exception:
+            role_str = ""
+        pwd = is_pwd(role_str)
+        name = "" if pwd else ((node.get_name() or "").strip())
+        rect = get_rect(node)
+        clickable = False
+        try:
+            act = node.get_action_iface()
+            clickable = act is not None and act.get_n_actions() > 0
+        except Exception:
+            pass
+        if rect is not None and (name or clickable) and depth > 0:
+            x, y, w, h = rect
+            controls.append({
+                "id": path,
+                "name": name,
+                "control_type": role_str,
+                "role": role_str,
+                "clickable": clickable,
+                "redacted": pwd,
+                "bounds": {"left": x, "top": y, "right": x + w, "bottom": y + h},
+            })
+        if len(controls) >= limit:
+            return
+        try:
+            n_children = min(node.get_child_count(), 60)
+        except Exception:
+            n_children = 0
+        for k in range(n_children):
+            if len(controls) >= limit:
+                break
+            child = node.get_child_at_index(k)
+            walk(child, f"{path}.{k}", depth + 1)
+
+    if candidates:
+        _, aname, win, ai, wi = candidates[0]
+        if not win_name:
+            win_name = aname or (win.get_name() or "").strip()
+        if not app_id:
+            app_id = aname
+        rect = get_rect(win)
+        if rect is not None:
+            win_bounds = {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]}
+        walk(win, f"{ai}.{wi}", 0)
+
+print(json.dumps({
+    "ok": True,
+    "backend": "linux_atspi",
+    "window": win_name,
+    "app_id": app_id,
+    "focused_window": focused_win,
+    "windows": desktop_windows,
+    "window_bounds": win_bounds,
+    "controls": controls,
+}))
+"#;
+
+const LINUX_ATSPI_ACTION_PY: &str = r#"
+import json, os, sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception as e:
+    print(json.dumps({"ok": False, "error": f"AT-SPI2 不可用: {e}"}))
+    sys.exit(0)
+
+op = (os.environ.get("ASTMORA_UI_OP") or "click").strip().lower()
+node_id = (os.environ.get("ASTMORA_UI_ID") or "").strip()
+target = (os.environ.get("ASTMORA_UI_TARGET") or "").strip().lower()
+text_val = os.environ.get("ASTMORA_UI_TEXT") or ""
+app_filter = (os.environ.get("ASTMORA_UI_APP") or "").strip().lower()
+
+desktop = Atspi.get_desktop(0)
+
+def resolve_by_path(path_str):
+    parts = [int(p) for p in path_str.split(".") if p.isdigit()]
+    if not parts:
+        return None
+    cur = desktop
+    for idx in parts:
+        if cur is None or idx >= cur.get_child_count():
+            return None
+        cur = cur.get_child_at_index(idx)
+    return cur
+
+def find_by_target(node, depth=0):
+    if node is None or depth > 10:
+        return None
+    name = (node.get_name() or "").strip().lower()
+    if target and target in name:
+        return node
+    try:
+        cnt = min(node.get_child_count(), 60)
+    except Exception:
+        cnt = 0
+    for k in range(cnt):
+        hit = find_by_target(node.get_child_at_index(k), depth + 1)
+        if hit is not None:
+            return hit
+    return None
+
+found = resolve_by_path(node_id) if node_id else None
+if found is None and target:
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is None:
+            continue
+        aname = (app.get_name() or "").strip().lower()
+        if app_filter and app_filter not in aname:
+            continue
+        found = find_by_target(app, 0)
+        if found is not None:
+            break
+
+if found is None:
+    print(json.dumps({"ok": False, "error": "未找到匹配的 AT-SPI2 控件"}))
+    sys.exit(0)
+
+role_str = (found.get_role_name() or "").lower()
+if "password" in role_str:
+    print(json.dumps({"ok": False, "error": "安全策略禁止自动化操作密码输入框"}))
+    sys.exit(0)
+
+if op in ("click", "press", "tap"):
+    act = found.get_action_iface()
+    if act is None or act.get_n_actions() == 0:
+        print(json.dumps({"ok": False, "error": "该控件不支持无障碍点击动作"}))
+        sys.exit(0)
+    ok = bool(act.do_action(0))
+    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": op}))
+elif op == "focus":
+    comp = found.get_component_iface()
+    ok = bool(comp and comp.grab_focus())
+    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": "focus"}))
+elif op in ("type", "set_text"):
+    ed = found.get_editable_text_iface()
+    if ed is None:
+        print(json.dumps({"ok": False, "error": "该控件不支持无障碍文本写入"}))
+        sys.exit(0)
+    ok = bool(ed.set_text_contents(text_val))
+    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": "set_text"}))
+else:
+    print(json.dumps({"ok": False, "error": f"不支持的无障碍操作: {op}"}))
+"#;
+
+const MACOS_AX_SNAPSHOT_JXA: &str = r#"
+ObjC.import('stdlib');
+function env(k) { try { return $.getenv(k) || ''; } catch (e) { return ''; } }
+var appFilter = env('ASTMORA_UI_APP').trim().toLowerCase();
+var limit = Math.max(10, Math.min(120, parseInt(env('ASTMORA_UI_LIMIT') || '60', 10) || 60));
+var se = Application('System Events');
+var procs = se.applicationProcesses.whose({ backgroundOnly: false })();
+var targetProc = null;
+for (var i = 0; i < procs.length; i++) {
+  var p = procs[i];
+  var pname = '';
+  try { pname = String(p.name() || ''); } catch (e) {}
+  if (appFilter) {
+    if (pname.toLowerCase().indexOf(appFilter) !== -1) { targetProc = p; break; }
+  } else {
+    try { if (p.frontmost()) { targetProc = p; break; } } catch (e) {}
+  }
+}
+var controls = [];
+var winName = targetProc ? String(targetProc.name() || '') : '';
+var winBounds = null;
+function walk(el, path, depth) {
+  if (controls.length >= limit || depth > 6) return;
+  var role = '';
+  try { role = String(el.role() || ''); } catch (e) {}
+  var pwd = role.toLowerCase().indexOf('secure') !== -1;
+  var title = '';
+  if (!pwd) {
+    try { title = String(el.title() || el.description() || el.name() || ''); } catch (e) {}
+  }
+  try {
+    var pos = el.position();
+    var sz = el.size();
+    if (pos && sz && sz[0] > 0 && sz[1] > 0 && (title || role.indexOf('Button') !== -1 || role.indexOf('TextField') !== -1)) {
+      controls.push({
+        id: path,
+        name: title.trim(),
+        control_type: role,
+        role: role,
+        clickable: role === 'AXButton' || role === 'AXMenuItem' || role === 'AXLink' || role === 'AXCheckBox',
+        redacted: pwd,
+        bounds: { left: pos[0], top: pos[1], right: pos[0] + sz[0], bottom: pos[1] + sz[1] }
+      });
+    }
+  } catch (e) {}
+  if (controls.length >= limit) return;
+  var kids = [];
+  try { kids = el.uiElements(); } catch (e) { kids = []; }
+  var cap = Math.min(kids.length, 40);
+  for (var k = 0; k < cap; k++) {
+    if (controls.length >= limit) break;
+    walk(kids[k], path + '.' + k, depth + 1);
+  }
+}
+if (targetProc) {
+  try {
+    var wins = targetProc.windows();
+    if (wins.length > 0) {
+      var w0 = wins[0];
+      try {
+        var wp = w0.position();
+        var ws = w0.size();
+        winBounds = { x: wp[0], y: wp[1], width: ws[0], height: ws[1] };
+      } catch (e) {}
+      walk(w0, '0', 0);
+    }
+  } catch (e) {}
+}
+JSON.stringify({ ok: true, backend: 'macos_ax', window: winName, window_bounds: winBounds, controls: controls });
+"#;
+
+const MACOS_AX_ACTION_JXA: &str = r#"
+ObjC.import('stdlib');
+function env(k) { try { return $.getenv(k) || ''; } catch (e) { return ''; } }
+var op = env('ASTMORA_UI_OP').trim().toLowerCase() || 'click';
+var target = env('ASTMORA_UI_TARGET').trim().toLowerCase();
+var nodeId = env('ASTMORA_UI_ID').trim();
+var textVal = env('ASTMORA_UI_TEXT');
+var appFilter = env('ASTMORA_UI_APP').trim().toLowerCase();
+var se = Application('System Events');
+var procs = se.applicationProcesses.whose({ backgroundOnly: false })();
+var targetProc = null;
+for (var i = 0; i < procs.length; i++) {
+  var p = procs[i];
+  var pname = '';
+  try { pname = String(p.name() || ''); } catch (e) {}
+  if (appFilter) {
+    if (pname.toLowerCase().indexOf(appFilter) !== -1) { targetProc = p; break; }
+  } else {
+    try { if (p.frontmost()) { targetProc = p; break; } } catch (e) {}
+  }
+}
+var found = null;
+function findTarget(el, path, depth) {
+  if (found || depth > 6) return;
+  if (nodeId && path === nodeId) { found = el; return; }
+  var title = '';
+  try { title = String(el.title() || el.description() || el.name() || '').toLowerCase(); } catch (e) {}
+  if (target && title.indexOf(target) !== -1) { found = el; return; }
+  var kids = [];
+  try { kids = el.uiElements(); } catch (e) { kids = []; }
+  var cap = Math.min(kids.length, 40);
+  for (var k = 0; k < cap; k++) {
+    findTarget(kids[k], path + '.' + k, depth + 1);
+    if (found) return;
+  }
+}
+if (targetProc) {
+  var wins = targetProc.windows();
+  if (wins.length > 0) findTarget(wins[0], '0', 0);
+}
+if (!found) {
+  JSON.stringify({ ok: false, error: '未找到匹配的 macOS AX 控件' });
+} else {
+  var role = '';
+  try { role = String(found.role() || '').toLowerCase(); } catch (e) {}
+  if (role.indexOf('secure') !== -1) {
+    JSON.stringify({ ok: false, error: '安全策略禁止自动化操作密码输入框' });
+  } else if (op === 'click' || op === 'press' || op === 'tap') {
+    found.actions['AXPress'].perform();
+    JSON.stringify({ ok: true, backend: 'macos_ax', op: op });
+  } else if (op === 'focus') {
+    found.focused = true;
+    JSON.stringify({ ok: true, backend: 'macos_ax', op: 'focus' });
+  } else if (op === 'type' || op === 'set_text') {
+    found.focused = true;
+    found.value = textVal;
+    JSON.stringify({ ok: true, backend: 'macos_ax', op: 'set_text' });
+  } else {
+    JSON.stringify({ ok: false, error: '不支持的无障碍操作: ' + op });
+  }
+}
+"#;
+
+async fn linux_atspi_ui_snapshot(params: &Value) -> Result<Value, String> {
+    let limit = params
+        .get("limit")
+        .or_else(|| params.get("max_nodes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(10, 120)
+        .to_string();
+    let app_filter = sanitize_ui_filter(
+        params
+            .get("window")
+            .or_else(|| params.get("app"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    run_ui_helper_script(
+        "python3",
+        &["-c", LINUX_ATSPI_SNAPSHOT_PY],
+        &[
+            ("ASTMORA_UI_LIMIT", &limit),
+            ("ASTMORA_UI_APP", &app_filter),
+        ],
+    )
+    .await
+}
+
+async fn linux_atspi_ui_action(params: &Value) -> Result<Value, String> {
+    let op = params
+        .get("operation")
+        .or_else(|| params.get("op"))
+        .and_then(Value::as_str)
+        .unwrap_or("click")
+        .trim()
+        .to_owned();
+    let node_id = sanitize_ui_filter(params.get("id").and_then(Value::as_str)).unwrap_or_default();
+    let target = sanitize_ui_filter(
+        params
+            .get("target")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    let text = params
+        .get("text")
+        .or_else(|| params.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let app_filter = sanitize_ui_filter(
+        params
+            .get("window")
+            .or_else(|| params.get("app"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    run_ui_helper_script(
+        "python3",
+        &["-c", LINUX_ATSPI_ACTION_PY],
+        &[
+            ("ASTMORA_UI_OP", &op),
+            ("ASTMORA_UI_ID", &node_id),
+            ("ASTMORA_UI_TARGET", &target),
+            ("ASTMORA_UI_TEXT", &text),
+            ("ASTMORA_UI_APP", &app_filter),
+        ],
+    )
+    .await
+}
+
+async fn macos_ax_ui_snapshot(params: &Value) -> Result<Value, String> {
+    let limit = params
+        .get("limit")
+        .or_else(|| params.get("max_nodes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(10, 120)
+        .to_string();
+    let app_filter = sanitize_ui_filter(
+        params
+            .get("window")
+            .or_else(|| params.get("app"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    run_ui_helper_script(
+        "osascript",
+        &["-l", "JavaScript", "-e", MACOS_AX_SNAPSHOT_JXA],
+        &[
+            ("ASTMORA_UI_LIMIT", &limit),
+            ("ASTMORA_UI_APP", &app_filter),
+        ],
+    )
+    .await
+}
+
+async fn macos_ax_ui_action(params: &Value) -> Result<Value, String> {
+    let op = params
+        .get("operation")
+        .or_else(|| params.get("op"))
+        .and_then(Value::as_str)
+        .unwrap_or("click")
+        .trim()
+        .to_owned();
+    let node_id = sanitize_ui_filter(params.get("id").and_then(Value::as_str)).unwrap_or_default();
+    let target = sanitize_ui_filter(
+        params
+            .get("target")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    let text = params
+        .get("text")
+        .or_else(|| params.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let app_filter = sanitize_ui_filter(
+        params
+            .get("window")
+            .or_else(|| params.get("app"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default();
+    run_ui_helper_script(
+        "osascript",
+        &["-l", "JavaScript", "-e", MACOS_AX_ACTION_JXA],
+        &[
+            ("ASTMORA_UI_OP", &op),
+            ("ASTMORA_UI_ID", &node_id),
+            ("ASTMORA_UI_TARGET", &target),
+            ("ASTMORA_UI_TEXT", &text),
+            ("ASTMORA_UI_APP", &app_filter),
+        ],
+    )
+    .await
+}
+
 async fn desktop_ui_snapshot(platform: &str, params: &Value) -> Result<Value, String> {
     #[cfg(all(feature = "desktop-host", windows))]
     if platform == "windows" {
@@ -1341,8 +3126,24 @@ async fn desktop_ui_snapshot(platform: &str, params: &Value) -> Result<Value, St
         .map_err(|err| format!("windows uia snapshot task failed: {err}"))?
         .map_err(|err| format!("{err:#}"));
     }
-    let _ = params;
-    Err(format!("desktop.ui is not supported on {platform}"))
+    match platform {
+        "linux" => {
+            if targets_isolated_display(params) {
+                let win_snap = crate::isolated_x11::snapshot_windows().await;
+                return Ok(json!({
+                    "ok": true,
+                    "backend": "isolated_x11",
+                    "display": crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                    "focused_window": win_snap.get("focused").cloned().unwrap_or(Value::Null),
+                    "windows": win_snap.get("windows").cloned().unwrap_or_else(|| json!([])),
+                    "controls": [],
+                }));
+            }
+            linux_atspi_ui_snapshot(params).await
+        }
+        "macos" => macos_ax_ui_snapshot(params).await,
+        _ => Err(format!("desktop.ui is not supported on {platform}")),
+    }
 }
 
 async fn desktop_ui_action(platform: &str, params: &Value) -> Result<Value, String> {
@@ -1357,8 +3158,11 @@ async fn desktop_ui_action(platform: &str, params: &Value) -> Result<Value, Stri
         .map_err(|err| format!("windows uia action task failed: {err}"))?
         .map_err(|err| format!("{err:#}"));
     }
-    let _ = params;
-    Err(format!("desktop.ui_action is not supported on {platform}"))
+    match platform {
+        "linux" => linux_atspi_ui_action(params).await,
+        "macos" => macos_ax_ui_action(params).await,
+        _ => Err(format!("desktop.ui_action is not supported on {platform}")),
+    }
 }
 
 async fn clipboard_get(platform: &str) -> Result<Value, String> {
@@ -1523,30 +3327,284 @@ async fn tool_exists(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(feature = "desktop-host", target_os = "linux"))]
-fn apply_linux_session_env(cmd: &mut tokio::process::Command) {
-    let runtime_dir = capture::display::runtime_dir();
+#[cfg(target_os = "linux")]
+fn linux_session_gui_env_pairs() -> Vec<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(feature = "desktop-host")]
+            {
+                capture::display::runtime_dir()
+            }
+            #[cfg(not(feature = "desktop-host"))]
+            {
+                let uid = std::fs::metadata("/proc/self")
+                    .map(|m| m.uid())
+                    .unwrap_or(1000);
+                std::path::PathBuf::from(format!("/run/user/{uid}"))
+            }
+        });
+    let mut pairs = Vec::new();
     if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
-        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        pairs.push((
+            "XDG_RUNTIME_DIR".to_owned(),
+            runtime_dir.to_string_lossy().into_owned(),
+        ));
+    }
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        let bus = runtime_dir.join("bus");
+        if bus.exists() {
+            pairs.push((
+                "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                format!("unix:path={}", bus.display()),
+            ));
+        }
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
         for i in 0..8 {
             let candidate = format!("wayland-{i}");
             let sock = runtime_dir.join(&candidate);
             if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-                cmd.env("WAYLAND_DISPLAY", candidate);
+                pairs.push(("WAYLAND_DISPLAY".to_owned(), candidate));
                 break;
             }
         }
     }
-    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
-        for num in [0, 1, 6] {
-            let xsock = format!("/tmp/.X11-unix/X{num}");
-            if std::path::Path::new(&xsock).exists() {
-                cmd.env("DISPLAY", format!(":{num}"));
-                break;
+    if std::env::var_os("NIRI_SOCKET").is_none_or(|v| v.is_empty()) {
+        if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("niri.") && name_str.ends_with(".sock") {
+                    let sock_path = ent.path();
+                    if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+                        pairs.push((
+                            "NIRI_SOCKET".to_owned(),
+                            sock_path.to_string_lossy().into_owned(),
+                        ));
+                        break;
+                    }
+                }
             }
         }
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+        let target_uid = std::fs::metadata(&runtime_dir).map(|m| m.uid()).ok();
+        let mut owned_display: Option<String> = None;
+        let mut fallback_display: Option<String> = None;
+        for num in [0, 1, 2, 6] {
+            let xsock = format!("/tmp/.X11-unix/X{num}");
+            let path = std::path::Path::new(&xsock);
+            if path.exists() {
+                let disp = format!(":{num}");
+                if target_uid
+                    .is_some_and(|uid| std::fs::metadata(path).is_ok_and(|m| m.uid() == uid))
+                {
+                    owned_display = Some(disp);
+                    break;
+                }
+                if fallback_display.is_none() {
+                    fallback_display = Some(disp);
+                }
+            }
+        }
+        if let Some(disp) = owned_display.or(fallback_display) {
+            pairs.push(("DISPLAY".to_owned(), disp));
+        }
+    }
+    pairs
+}
+
+/// Populates Linux desktop GUI session environment variables (`XDG_RUNTIME_DIR`,
+/// `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `DISPLAY`) on a [`std::process::Command`]
+/// when running from a background daemon such as `systemd --user`.
+#[cfg(target_os = "linux")]
+pub fn apply_desktop_gui_env(cmd: &mut std::process::Command) {
+    for (k, v) in linux_session_gui_env_pairs() {
+        cmd.env(k, v);
+    }
+}
+
+/// Populates desktop GUI session environment variables on a [`std::process::Command`].
+#[cfg(not(target_os = "linux"))]
+pub fn apply_desktop_gui_env(_cmd: &mut std::process::Command) {}
+
+fn parse_niri_workspaces_json(raw: &str) -> HashMap<u64, String> {
+    let mut map = HashMap::new();
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return map;
+    };
+    for ws in items {
+        let Some(id) = ws.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if let Some(out) = ws
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(id, out.to_owned());
+        }
+    }
+    map
+}
+
+fn parse_niri_windows_json(raw: &str) -> Vec<(u64, u32, Option<u64>)> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|w| {
+            let id = w.get("id").and_then(Value::as_u64)?;
+            let pid = w.get("pid").and_then(Value::as_u64)? as u32;
+            let ws_id = w.get("workspace_id").and_then(Value::as_u64);
+            Some((id, pid, ws_id))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn niri_cmd_sync(args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("niri");
+    apply_desktop_gui_env(&mut cmd);
+    let out = cmd.args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn niri_workspace_output_map() -> HashMap<u64, String> {
+    niri_cmd_sync(&["msg", "-j", "workspaces"])
+        .map(|s| parse_niri_workspaces_json(&s))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn niri_windows_snapshot() -> Vec<(u64, u32, Option<u64>)> {
+    niri_cmd_sync(&["msg", "-j", "windows"])
+        .map(|s| parse_niri_windows_json(&s))
+        .unwrap_or_default()
+}
+
+/// Captures current Wayland/Niri top-level window IDs for post-spawn diffing.
+pub fn snapshot_window_ids() -> HashSet<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        niri_windows_snapshot()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HashSet::new()
+    }
+}
+
+/// Moves every existing Niri window owned by `pid` onto `target_output` without stealing focus.
+pub fn move_pid_windows_to_display(pid: u32, target_output: &str) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let target = target_output.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let ws_map = niri_workspace_output_map();
+        let mut moved = 0usize;
+        for (win_id, w_pid, ws_id) in niri_windows_snapshot() {
+            if w_pid != pid {
+                continue;
+            }
+            let already_on_target = ws_id
+                .and_then(|wid| ws_map.get(&wid))
+                .is_some_and(|out| out.eq_ignore_ascii_case(target));
+            if already_on_target {
+                continue;
+            }
+            let id_str = win_id.to_string();
+            if niri_cmd_sync(&[
+                "msg",
+                "action",
+                "move-window-to-monitor",
+                "--id",
+                &id_str,
+                target,
+            ])
+            .is_some()
+            {
+                moved += 1;
+            }
+        }
+        moved
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, target_output);
+        0
+    }
+}
+
+/// Polls briefly in the background after launching a GUI command and moves newly created windows
+/// onto `target_output` without focusing that monitor.
+pub fn spawn_move_new_windows_to_display(before_ids: HashSet<u64>, target_output: String) {
+    #[cfg(target_os = "linux")]
+    {
+        let target = target_output.trim().to_owned();
+        if target.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(180));
+                let ws_map = niri_workspace_output_map();
+                let mut moved = 0usize;
+                for (win_id, _pid, ws_id) in niri_windows_snapshot() {
+                    if before_ids.contains(&win_id) {
+                        continue;
+                    }
+                    let already_on_target = ws_id
+                        .and_then(|wid| ws_map.get(&wid))
+                        .is_some_and(|out| out.eq_ignore_ascii_case(&target));
+                    if already_on_target {
+                        moved += 1;
+                        continue;
+                    }
+                    let id_str = win_id.to_string();
+                    if niri_cmd_sync(&[
+                        "msg",
+                        "action",
+                        "move-window-to-monitor",
+                        "--id",
+                        &id_str,
+                        &target,
+                    ])
+                    .is_some()
+                    {
+                        moved += 1;
+                    }
+                }
+                if moved > 0 {
+                    break;
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (before_ids, target_output);
+    }
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+fn apply_linux_session_env(cmd: &mut tokio::process::Command) {
+    for (k, v) in linux_session_gui_env_pairs() {
+        cmd.env(k, v);
     }
 }
 
@@ -1575,6 +3633,24 @@ async fn command_bytes(program: &str, args: &[&str]) -> Result<Vec<u8>, String> 
 }
 
 async fn linux_capture(params: &Value) -> Result<Value, String> {
+    let quality = params
+        .get("quality")
+        .and_then(Value::as_u64)
+        .unwrap_or(78)
+        .clamp(30, 95);
+    #[cfg(target_os = "linux")]
+    if targets_isolated_display(params) {
+        let (bytes, w, h) = crate::isolated_x11::capture_jpeg(quality as u8).await?;
+        let mut val = image_value(&bytes)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("display".to_owned(), json!(crate::isolated_x11::ISOLATED_DISPLAY_NAME));
+            obj.insert("isolated".to_owned(), json!(true));
+            obj.insert("screenWidth".to_owned(), json!(w));
+            obj.insert("screenHeight".to_owned(), json!(h));
+        }
+        return Ok(val);
+    }
+
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     let _virtual_display_guard = {
         let displays = tokio::task::spawn_blocking(|| capture::capture_displays().unwrap_or_default())
@@ -1594,21 +3670,12 @@ async fn linux_capture(params: &Value) -> Result<Value, String> {
         }
     };
 
-    let display = params
-        .get("display")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-    let quality = params
-        .get("quality")
-        .and_then(Value::as_u64)
-        .unwrap_or(78)
-        .clamp(30, 95);
+    let display = resolve_effective_desktop_display(params.get("display").and_then(Value::as_str));
     let q_str = quality.to_string();
 
     let mut missing = Vec::new();
     // Wayland `grim` supports `-o <output>` and `-q <quality>` directly.
-    let grim_args: Vec<String> = match display {
+    let grim_args: Vec<String> = match display.as_deref() {
         Some(out) => vec![
             "-o".into(),
             out.into(),
@@ -1671,6 +3738,10 @@ async fn linux_capture(params: &Value) -> Result<Value, String> {
 
 async fn linux_input(params: &Value) -> Result<Value, String> {
     authorize_desktop_input(params)?;
+    #[cfg(target_os = "linux")]
+    if targets_isolated_display(params) {
+        return crate::isolated_x11::dispatch_input(params).await;
+    }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     {
         let p = params.clone();
@@ -2253,5 +4324,83 @@ mod tests {
         assert!(supported_actions_for("windows").iter().any(|a| a == "desktop.open_url"));
         assert!(supported_actions_for("macos").iter().any(|a| a == "desktop.open_url"));
         assert!(!supported_actions_for("android").iter().any(|a| a == "desktop.open_url"));
+
+        assert!(supported_actions_for("linux").iter().any(|a| a == "desktop.open_app"));
+        assert!(supported_actions_for("windows").iter().any(|a| a == "desktop.open_app"));
+        assert!(supported_actions_for("macos").iter().any(|a| a == "desktop.open_app"));
+        assert!(!supported_actions_for("android").iter().any(|a| a == "desktop.open_app"));
+
+        assert_eq!(validate_desktop_open_app("  微信 ").unwrap(), "微信");
+        assert_eq!(validate_desktop_open_app("Google Chrome").unwrap(), "Google Chrome");
+        assert!(validate_desktop_open_app("").is_err());
+        assert!(validate_desktop_open_app("../wechat").is_err());
+        assert!(validate_desktop_open_app("wechat; rm -rf /").is_err());
+        assert!(validate_desktop_open_app("wechat\nfoo").is_err());
+        assert!(desktop_app_aliases("微信").iter().any(|a| a == "wechat"));
+        assert_eq!(
+            parse_desktop_exec_argv("/usr/bin/wechat %U"),
+            vec!["/usr/bin/wechat".to_owned()]
+        );
+
+        for os in ["linux", "windows", "macos"] {
+            let acts = supported_actions_for(os);
+            assert!(acts.iter().any(|a| a == "desktop.ui"), "missing desktop.ui on {os}");
+            assert!(acts.iter().any(|a| a == "desktop.ui_action"), "missing desktop.ui_action on {os}");
+        }
+        assert!(!supported_actions_for("android").iter().any(|a| a == "desktop.ui"));
+
+        assert!(supported_actions_for("linux").iter().any(|a| a == "virtual.ensure"));
+        assert!(supported_actions_for("windows").iter().any(|a| a == "virtual.ensure"));
+        assert!(supported_actions_for("android").iter().any(|a| a == "virtual.ensure"));
+
+        assert_eq!(resolve_effective_desktop_display(None), None);
+        assert_eq!(resolve_effective_desktop_display(Some("auto")), None);
+        assert_eq!(
+            resolve_effective_desktop_display(Some("DP-2")).as_deref(),
+            Some("DP-2")
+        );
+
+        assert!(is_password_ui_role("password text"));
+        assert!(is_password_ui_role("AXSecureTextField"));
+        assert!(!is_password_ui_role("push button"));
+        assert_eq!(sanitize_ui_filter(Some("  Firefox\n\x00 ")).as_deref(), Some("Firefox"));
+        assert_eq!(sanitize_ui_filter(Some("   ")), None);
+    }
+
+    #[tokio::test]
+    async fn registers_and_executes_local_action_extension() {
+        register_local_action_extension(
+            "test.custom_echo",
+            Arc::new(|params, ai| {
+                Box::pin(async move {
+                    Ok(json!({
+                        "echo": params.get("msg").cloned().unwrap_or(Value::Null),
+                        "ai": ai,
+                    }))
+                })
+            }),
+        );
+        if !is_mobile_platform(host_platform()) {
+            assert!(supported_actions_for(host_platform())
+                .iter()
+                .any(|a| a == "test.custom_echo"));
+            let res = execute_local_action("test.custom_echo", &json!({ "msg": "hi" }), true)
+                .await
+                .expect("extension executes");
+            assert_eq!(res["echo"], "hi");
+            assert_eq!(res["ai"], true);
+        }
+    }
+
+    #[test]
+    fn parses_niri_workspaces_and_windows_json() {
+        let ws = r#"[{"id":1,"output":"DP-1"},{"id":5,"output":"DP-8"}]"#;
+        let map = parse_niri_workspaces_json(ws);
+        assert_eq!(map.get(&1).map(String::as_str), Some("DP-1"));
+        assert_eq!(map.get(&5).map(String::as_str), Some("DP-8"));
+
+        let wins = r#"[{"id":58,"pid":225591,"workspace_id":1},{"id":99,"pid":1234,"workspace_id":null}]"#;
+        let list = parse_niri_windows_json(wins);
+        assert_eq!(list, vec![(58, 225591, Some(1)), (99, 1234, None)]);
     }
 }

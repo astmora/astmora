@@ -117,8 +117,23 @@ pub fn crop_screenshot(
     Ok(path)
 }
 
-#[cfg(target_os = "windows")]
 pub fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        use wl_clipboard_rs::copy::{MimeType, Options, Source};
+
+        let bytes = std::fs::read(path).map_err(|error| format!("读取截图失败：{error}"))?;
+        if Options::new()
+            .copy(
+                Source::Bytes(bytes.into_boxed_slice()),
+                MimeType::Specific("image/png".to_owned()),
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
     use std::borrow::Cow;
 
     let image = image::open(path)

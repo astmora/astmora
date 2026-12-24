@@ -44,7 +44,7 @@ use crate::runtime::{
     events::{BroadcastEvent, RuntimeEvent},
     extensions::{
         ExtensionRegistry, KnowledgeProvider, KnowledgeSearchRequest, KnowledgeSectionRequest,
-        MemoryProvider, MemoryScopeContext, PreTurnRecallRequest, RemoteAcpExecutor,
+        MemoryScopeContext, PreTurnRecallRequest, RemoteAcpExecutor,
         RemoteWorkspaceExecutor, RuntimeHook, ToolApprovalPrompt, ToolContext, ToolHookDecision,
         ToolProvider, TurnOriginDevice,
     },
@@ -99,17 +99,81 @@ pub(in crate::runtime) use helpers::{
     BackgroundJobGuard, CollabTrace, MAX_COLLAB_HOPS,
 };
 
-/// Deployment role of a `Runtime` instance separating production consumer apps from the
-/// standalone training & expert-incubation platform while keeping `Standalone` default-compatible.
+/// Explicit orthogonal kernel execution policy governing front/back plane separation,
+/// fork defaults, and local capability forging without coupling `astmora-core` to any
+/// upper-layer product name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimePolicy {
+    /// Separate fast non-mutating front-brain (`main`) sessions from async back-brain
+    /// (`brain-ops`) execution planes, default main-session forks to background, and route
+    /// delegations to `back_brain`.
+    pub split_front_back_planes: bool,
+    /// Permit local mutation of capability assets (`save_blueprint`, `write_skill`,
+    /// `write_script`, `write_ui`).
+    pub allow_local_forge: bool,
+    /// Permit registering local `stdio` MCP commands via `capability_forge(connect_mcp)`
+    /// (when `false`, only `https://` MCP endpoints are allowed).
+    pub allow_stdio_mcp_forge: bool,
+}
+
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        Self::standalone()
+    }
+}
+
+impl RuntimePolicy {
+    /// All-in-one local kernel preset (CLI / tests / full local forging).
+    pub const fn standalone() -> Self {
+        Self {
+            split_front_back_planes: false,
+            allow_local_forge: true,
+            allow_stdio_mcp_forge: true,
+        }
+    }
+
+    /// Managed multi-plane workbench preset (split front/back brain planes, read-only local
+    /// registry, HTTPS-only MCP connect).
+    pub const fn managed_workbench() -> Self {
+        Self {
+            split_front_back_planes: true,
+            allow_local_forge: false,
+            allow_stdio_mcp_forge: false,
+        }
+    }
+
+    pub const fn from_mode(mode: RuntimeMode) -> Self {
+        match mode {
+            RuntimeMode::Standalone => Self::standalone(),
+            RuntimeMode::ConsumerApp => Self::managed_workbench(),
+        }
+    }
+
+    pub const fn as_mode(self) -> RuntimeMode {
+        if self.split_front_back_planes {
+            RuntimeMode::ConsumerApp
+        } else {
+            RuntimeMode::Standalone
+        }
+    }
+}
+
+/// Legacy preset selector mapping to [`RuntimePolicy::standalone`] or
+/// [`RuntimePolicy::managed_workbench`]. Prefer [`RuntimePolicy`] for new code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
     /// All-in-one local kernel (CLI / tests / backwards compatibility).
     #[default]
     Standalone,
-    /// Production `astmora-app` workbench: consumes verified packs & blueprints from Tap
-    /// repositories without local pack forging or training mutation.
+    /// Managed multi-plane workbench preset (`RuntimePolicy::managed_workbench()`).
     ConsumerApp,
+}
+
+impl RuntimeMode {
+    pub const fn policy(self) -> RuntimePolicy {
+        RuntimePolicy::from_mode(self)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -199,7 +263,7 @@ pub struct Runtime {
     session_origin_devices: Arc<Mutex<HashMap<SessionKey, TurnOriginDevice>>>,
     steering_queues: Arc<Mutex<HashMap<SessionKey, VecDeque<SteeringMessage>>>>,
     board_context_mode_override: Arc<RwLock<Option<crate::runtime::board_ops::BoardContextMode>>>,
-    runtime_mode: Arc<RwLock<RuntimeMode>>,
+    runtime_policy: Arc<RwLock<RuntimePolicy>>,
     capability_plugin_enabled: Arc<AtomicBool>,
     disabled_plugins: Arc<RwLock<HashSet<String>>>,
     strict_attention_gate: Arc<AtomicBool>,
@@ -210,6 +274,10 @@ pub struct Runtime {
     pub(in crate::runtime) distill_state: DistillState,
     last_maintenance_report: Arc<Mutex<Option<EnduranceMaintenanceReport>>>,
     pub(in crate::runtime) lifecycle: RuntimeLifecycle,
+    decision_router: Arc<RwLock<crate::runtime::decision_router::DecisionRouter>>,
+    pub(in crate::runtime) wave_dispatch_locks:
+        Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(in crate::runtime) high_risk_turns: Arc<Mutex<HashSet<SessionKey>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +322,7 @@ impl Runtime {
                 .unwrap_or_else(|_| {
                     CredentialStore::open_in_memory().expect("in-memory credentials")
                 });
-        let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
+        let runtime_policy = Arc::new(RwLock::new(RuntimePolicy::standalone()));
         let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
         let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
         let context = ContextManager::new(
@@ -265,7 +333,7 @@ impl Runtime {
         )
         .with_extensions(extensions.clone())
         .with_credentials(credentials.clone())
-        .with_runtime_mode_handle(runtime_mode.clone())
+        .with_runtime_policy_handle(runtime_policy.clone())
         .with_capability_plugin_handle(capability_plugin_enabled.clone())
         .with_disabled_plugins_handle(disabled_plugins.clone());
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
@@ -345,7 +413,7 @@ impl Runtime {
             session_origin_devices: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
-            runtime_mode,
+            runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
             strict_attention_gate: Arc::new(AtomicBool::new(strict_attention_default)),
@@ -357,6 +425,11 @@ impl Runtime {
             distill_state: DistillState::default(),
             last_maintenance_report: Arc::new(Mutex::new(None)),
             lifecycle: RuntimeLifecycle::from_env(),
+            decision_router: Arc::new(RwLock::new(
+                crate::runtime::decision_router::DecisionRouter::from_env(),
+            )),
+            wave_dispatch_locks: Arc::new(Mutex::new(HashMap::new())),
+            high_risk_turns: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -389,7 +462,7 @@ impl Runtime {
                 .unwrap_or_else(|_| {
                     CredentialStore::open_in_memory().expect("in-memory credentials")
                 });
-        let runtime_mode = Arc::new(RwLock::new(RuntimeMode::Standalone));
+        let runtime_policy = Arc::new(RwLock::new(RuntimePolicy::standalone()));
         let capability_plugin_enabled = Arc::new(AtomicBool::new(true));
         let disabled_plugins = Arc::new(RwLock::new(HashSet::new()));
         let context = ContextManager::new(
@@ -400,7 +473,7 @@ impl Runtime {
         )
         .with_extensions(extensions.clone())
         .with_credentials(credentials.clone())
-        .with_runtime_mode_handle(runtime_mode.clone())
+        .with_runtime_policy_handle(runtime_policy.clone())
         .with_capability_plugin_handle(capability_plugin_enabled.clone())
         .with_disabled_plugins_handle(disabled_plugins.clone());
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
@@ -460,7 +533,7 @@ impl Runtime {
             session_origin_devices: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             board_context_mode_override: Arc::new(RwLock::new(None)),
-            runtime_mode,
+            runtime_policy,
             capability_plugin_enabled,
             disabled_plugins,
             strict_attention_gate: Arc::new(AtomicBool::new(false)),
@@ -472,14 +545,36 @@ impl Runtime {
             distill_state: DistillState::default(),
             last_maintenance_report: Arc::new(Mutex::new(None)),
             lifecycle: RuntimeLifecycle::for_test(),
+            decision_router: Arc::new(RwLock::new(
+                crate::runtime::decision_router::DecisionRouter::new(
+                    crate::runtime::decision_router::DecisionRouterConfig::disabled(),
+                ),
+            )),
+            wave_dispatch_locks: Arc::new(Mutex::new(HashMap::new())),
+            high_risk_turns: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    pub fn runtime_mode(&self) -> RuntimeMode {
-        self.runtime_mode
+    pub fn runtime_policy(&self) -> RuntimePolicy {
+        self.runtime_policy
             .read()
             .map(|g| *g)
-            .unwrap_or(RuntimeMode::Standalone)
+            .unwrap_or_else(|_| RuntimePolicy::standalone())
+    }
+
+    pub fn set_runtime_policy(&self, policy: RuntimePolicy) {
+        if let Ok(mut guard) = self.runtime_policy.write() {
+            *guard = policy;
+        }
+    }
+
+    pub fn with_runtime_policy(self, policy: RuntimePolicy) -> Self {
+        self.set_runtime_policy(policy);
+        self
+    }
+
+    pub fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime_policy().as_mode()
     }
 
     /// Record (or clear) the originating client device for an interactive session so tools
@@ -526,9 +621,7 @@ impl Runtime {
     }
 
     pub fn set_runtime_mode(&self, mode: RuntimeMode) {
-        if let Ok(mut guard) = self.runtime_mode.write() {
-            *guard = mode;
-        }
+        self.set_runtime_policy(mode.policy());
     }
 
     pub fn with_runtime_mode(self, mode: RuntimeMode) -> Self {
@@ -597,6 +690,43 @@ impl Runtime {
 
     pub fn set_tool_surface(&self, mode: crate::runtime::tool_defs::ToolSurfaceMode) {
         self.context.set_tool_surface(mode);
+    }
+
+    pub fn decision_router(&self) -> crate::runtime::decision_router::DecisionRouter {
+        self.decision_router
+            .read()
+            .expect("decision_router rwlock poisoned")
+            .clone()
+    }
+
+    pub fn decision_router_config(&self) -> crate::runtime::decision_router::DecisionRouterConfig {
+        self.decision_router().config().clone()
+    }
+
+    pub fn set_decision_router_config(
+        &self,
+        config: crate::runtime::decision_router::DecisionRouterConfig,
+    ) {
+        *self
+            .decision_router
+            .write()
+            .expect("decision_router rwlock poisoned") =
+            crate::runtime::decision_router::DecisionRouter::new(config);
+    }
+
+    pub fn with_decision_router_config(
+        self,
+        config: crate::runtime::decision_router::DecisionRouterConfig,
+    ) -> Self {
+        self.set_decision_router_config(config);
+        self
+    }
+
+    pub(in crate::runtime) fn is_high_risk_turn(&self, agent_id: &str, session_id: &str) -> bool {
+        self.high_risk_turns
+            .lock()
+            .expect("high_risk_turns mutex poisoned")
+            .contains(&(agent_id.to_owned(), session_id.to_owned()))
     }
 
     pub fn worktrees(&self) -> &crate::runtime::worktree::WorktreeManager {
@@ -717,13 +847,13 @@ impl Runtime {
     ) -> bool {
         // Every agent's dynamic back brain (`brain-ops`) is driven asynchronously by the
         // directive bus / direct work dispatch and must never be blocked by manual focus gates.
-        // In `ConsumerApp` mode, every agent's front brain (`main`) is also a lightweight
-        // conversation/triage surface exempt from manual focus gating.
+        // When `split_front_back_planes` is enabled, every agent's front brain (`main`) is also
+        // a lightweight conversation/triage surface exempt from manual focus gating.
         crate::domain::is_hub_mind_session_id(&session.id)
             || (agent.is_hub && session.kind == SessionKind::Fork)
             || (session.kind == SessionKind::Main
                 && session.id == crate::domain::MAIN_SESSION_ID
-                && self.runtime_mode() == RuntimeMode::ConsumerApp)
+                && self.runtime_policy().split_front_back_planes)
     }
 
     pub fn set_strict_attention_gate(&self, enabled: bool) {
@@ -1229,7 +1359,7 @@ impl Runtime {
         keys
     }
 
-    pub(in crate::runtime) fn active_turn_count(&self) -> usize {
+    pub fn active_turn_count(&self) -> usize {
         let state = self.cancel_state.lock().expect("cancel state poisoned");
         state.active.len() + state.waiting_user_turns.values().sum::<usize>()
     }

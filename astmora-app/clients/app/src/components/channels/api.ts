@@ -63,6 +63,9 @@ export type QrLoginStatusView = {
 }
 
 export type WeComAiBotStatus = {
+  id: string
+  name: string
+  is_default: boolean
   enabled: boolean
   configured: boolean
   credential_saved: boolean
@@ -78,8 +81,11 @@ export type WeComAiBotStatus = {
   last_message_at?: string
   messages_received: number
   messages_replied: number
+  files_received: number
+  files_sent: number
   bindings_count: number
   reconnect_attempts: number
+  bots?: WeComAiBotStatus[]
 }
 
 export type UpsertChannelPayload = {
@@ -306,7 +312,86 @@ export async function fetchWeComAiBotStatus(): Promise<WeComAiBotStatus> {
   )
 }
 
+export async function fetchWeComAiBots(): Promise<WeComAiBotStatus[]> {
+  const data = await requestJson<{ bots: WeComAiBotStatus[] }>(
+    '/api/wecom/bots',
+    { headers: buildHeaders() },
+    '读取企业微信机器人列表失败',
+  )
+  return Array.isArray(data.bots) ? data.bots : []
+}
+
+export async function createWeComAiBot(body: {
+  id?: string
+  name: string
+  enabled?: boolean
+  bot_id: string
+  secret: string
+  ws_url?: string
+  default_agent_id?: string
+  welcome_text?: string
+}): Promise<WeComAiBotStatus> {
+  const data = await requestJson<{ bot: WeComAiBotStatus }>(
+    '/api/wecom/bots',
+    {
+      method: 'POST',
+      headers: buildHeaders(true),
+      body: JSON.stringify(body),
+    },
+    '新增企业微信智能机器人失败',
+  )
+  return data.bot
+}
+
+export async function updateWeComAiBot(
+  id: string,
+  body: {
+    name?: string
+    enabled?: boolean
+    bot_id?: string
+    secret?: string
+    ws_url?: string
+    default_agent_id?: string
+    welcome_text?: string
+  },
+): Promise<WeComAiBotStatus> {
+  const data = await requestJson<{ bot: WeComAiBotStatus }>(
+    `/api/wecom/bots/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: buildHeaders(true),
+      body: JSON.stringify(body),
+    },
+    '保存企业微信智能机器人配置失败',
+  )
+  return data.bot
+}
+
+export async function deleteWeComAiBot(id: string): Promise<void> {
+  await requestJson(
+    `/api/wecom/bots/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+      headers: buildHeaders(),
+    },
+    '删除企业微信智能机器人失败',
+  )
+}
+
+export async function reconnectWeComAiBotById(id: string): Promise<WeComAiBotStatus> {
+  const data = await requestJson<{ bot: WeComAiBotStatus }>(
+    `/api/wecom/bots/${encodeURIComponent(id)}/reconnect`,
+    {
+      method: 'POST',
+      headers: buildHeaders(),
+    },
+    '重连企业微信智能机器人失败',
+  )
+  return data.bot
+}
+
 export async function updateWeComAiBotConfig(body: {
+  name?: string
   enabled?: boolean
   bot_id?: string
   secret?: string

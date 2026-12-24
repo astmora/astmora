@@ -78,6 +78,15 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
         assert!(!grants.is_empty(), "command `{cmd}` must have grants");
         let mut saw_local = false;
         let mut saw_loopback_remote = false;
+        let mut matches_live_root = false;
+        let mut matches_live_query = false;
+        let mut matches_settings_tab = false;
+        let mut matches_localhost_settings = false;
+        let live_root = "http://127.0.0.1:3000/".parse().unwrap();
+        let live_query = "http://127.0.0.1:3000/?desktop=1".parse().unwrap();
+        let settings_tab = "http://127.0.0.1:3000/settings?tab=general".parse().unwrap();
+        let localhost_settings = "http://localhost:3000/settings?tab=general".parse().unwrap();
+        let untrusted_lan = "http://192.168.1.5:3000/settings?tab=general".parse().unwrap();
         for grant in grants {
             match &grant.context {
                 ExecutionContext::Local => saw_local = true,
@@ -87,6 +96,14 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
                         s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"),
                         "command `{cmd}` must only grant loopback remote origins, got {s}"
                     );
+                    assert!(
+                        !url.test(&untrusted_lan),
+                        "command `{cmd}` must NOT match LAN URL {untrusted_lan} (pattern {s})"
+                    );
+                    matches_live_root |= url.test(&live_root);
+                    matches_live_query |= url.test(&live_query);
+                    matches_settings_tab |= url.test(&settings_tab);
+                    matches_localhost_settings |= url.test(&localhost_settings);
                     saw_loopback_remote = true;
                 }
             }
@@ -108,6 +125,22 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
             saw_loopback_remote,
             "command `{cmd}` must work when main webview loads live loopback server frontend"
         );
+        assert!(
+            matches_live_root,
+            "command `{cmd}` remote pattern must match {live_root}"
+        );
+        assert!(
+            matches_live_query,
+            "command `{cmd}` remote pattern must match {live_query}"
+        );
+        assert!(
+            matches_settings_tab,
+            "command `{cmd}` remote pattern must match {settings_tab}"
+        );
+        assert!(
+            matches_localhost_settings,
+            "command `{cmd}` remote pattern must match {localhost_settings}"
+        );
     };
 
     for cmd in [
@@ -116,6 +149,8 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
         "list_desktop_web_sessions",
         "revoke_desktop_web_session",
         "revoke_all_desktop_web_sessions",
+        "get_desktop_pet_state",
+        "set_desktop_pet_enabled",
         "list_shared_hosts",
         "upsert_shared_host",
         "remove_shared_host",
@@ -129,8 +164,8 @@ fn hosted_pages_get_only_pet_and_panel_commands_not_legacy_or_core_commands() {
     }
     assert_safe_contexts(
         "desktop_pet_control",
-        &["main", "pet", "pet-chat"],
-        &["panel-t1", "other"],
+        &["main", "pet"],
+        &["pet-chat", "panel-t1", "other"],
     );
     assert_safe_contexts(
         "desktop_panel_browser",

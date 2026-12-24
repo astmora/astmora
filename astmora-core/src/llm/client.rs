@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -14,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     error::{is_network_connect_text, is_quota_billing_text, is_router_error_text, transport_message, LlmError},
+    oauth::{OpenAiOAuthEndpoints, OpenAiOAuthManager},
     protocol::{build_upstream_payload_with_format, SseDecoder},
     store::LlmStore,
     transport::{
@@ -33,7 +37,7 @@ use super::{
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
 const UPSTREAM_MODEL_SCAN_TTL: Duration = Duration::from_secs(60);
-const UPSTREAM_MODEL_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_MODEL_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const PROVIDER_PROBE_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TRANSIENT_HTTP_BODY_RETRIES: usize = 3;
@@ -243,6 +247,78 @@ pub fn is_failover_eligible_error(err: &LlmError) -> bool {
     }
 }
 
+fn is_openai_family_leaf(leaf: &str) -> bool {
+    leaf.starts_with("gpt-")
+        || leaf == "o1"
+        || leaf.starts_with("o1-")
+        || leaf == "o3"
+        || leaf.starts_with("o3-")
+        || leaf == "o4"
+        || leaf.starts_with("o4-")
+        || leaf.starts_with("codex")
+        || leaf.starts_with("chatgpt")
+}
+
+/// Billing/quota family key for a route: models sharing the same upstream provider channel
+/// AND the same vendor plan (e.g. `MiniMax-M4` and `MiniMax-M3.1-Flash` behind `env-default`
+/// both consume the same MiniMax Token Plan) share one quota bucket. When any member hits a
+/// quota/billing cap (e.g. MiniMax `2056` or HTTP `402`), sibling models in the same billing
+/// family are skipped during failover instead of burning a redundant failing request.
+fn route_quota_billing_family(route: &ModelRoute) -> String {
+    let leaf = route
+        .upstream_model
+        .trim()
+        .rsplit(['/', '~', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let vendor_family = match route.vendor {
+        Vendor::MiniMax => "minimax",
+        Vendor::Glm => "glm",
+        Vendor::Kimi => "kimi",
+        Vendor::DeepSeek => "deepseek",
+        Vendor::VolcArk => "volcark",
+        Vendor::Anthropic => "anthropic",
+        Vendor::OpenAi => {
+            if leaf.contains("minimax") {
+                "minimax"
+            } else if leaf.starts_with("glm-") || leaf.starts_with("chatglm") {
+                "glm"
+            } else if leaf.starts_with("kimi") || leaf == "k3" || leaf.starts_with("moonshot") {
+                "kimi"
+            } else if leaf.starts_with("deepseek") {
+                "deepseek"
+            } else if leaf.starts_with("doubao") || leaf.starts_with("seed") {
+                "volcark"
+            } else if leaf.contains("claude") {
+                "anthropic"
+            } else if leaf.contains("gemini") {
+                "google"
+            } else if leaf.starts_with("qwen") || leaf.starts_with("qwq") {
+                "qwen"
+            } else if is_openai_family_leaf(&leaf) {
+                "openai"
+            } else {
+                // Unknown custom model behind a generic proxy: isolate by model_id so we
+                // never falsely skip an unrelated model on a shared multi-model gateway.
+                return format!("{}::model:{}", route.provider_id, route.model_id);
+            }
+        }
+    };
+    format!("{}::{vendor_family}", route.provider_id)
+}
+
+fn next_viable_candidate<'a>(
+    rest: &'a [ModelRoute],
+    quota_exhausted: &HashSet<String>,
+    quota_exhausted_families: &HashSet<String>,
+) -> Option<&'a ModelRoute> {
+    rest.iter().find(|c| {
+        !quota_exhausted.contains(&c.model_id)
+            && !quota_exhausted_families.contains(&route_quota_billing_family(c))
+    })
+}
+
 /// Task #81: per-call failover observability context threaded through
 /// `complete_inner` into every `llm_call_logs` row: which model was requested,
 /// which one actually served, its capability group, and why a switch happened.
@@ -282,11 +358,21 @@ pub struct ApiLlmClient {
     discovered_routes: ArcSwap<HashMap<String, ModelRoute>>,
     discovered_at: std::sync::Mutex<Option<Instant>>,
     scan_lock: tokio::sync::Mutex<()>,
+    scan_in_flight: Arc<AtomicBool>,
     default_model: ArcSwap<String>,
     http: reqwest::Client,
+    oauth: OpenAiOAuthManager,
     health: ArcSwap<HashMap<String, ProviderHealth>>,
     log_tx: Option<mpsc::Sender<CallLogEntry>>,
     stall_timeout: Duration,
+}
+
+struct ScanInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for ScanInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl ApiLlmClient {
@@ -315,8 +401,10 @@ impl ApiLlmClient {
             discovered_routes: ArcSwap::from_pointee(HashMap::new()),
             discovered_at: std::sync::Mutex::new(None),
             scan_lock: tokio::sync::Mutex::new(()),
+            scan_in_flight: Arc::new(AtomicBool::new(false)),
             default_model: ArcSwap::from_pointee(default_model.into()),
             http,
+            oauth: OpenAiOAuthManager::default(),
             health: ArcSwap::from_pointee(HashMap::new()),
             log_tx,
             stall_timeout: stream_stall_timeout(),
@@ -326,6 +414,44 @@ impl ApiLlmClient {
     pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
         self.stall_timeout = timeout.max(Duration::from_millis(50));
         self
+    }
+
+    pub fn with_oauth_endpoints(mut self, endpoints: OpenAiOAuthEndpoints) -> Self {
+        self.oauth = OpenAiOAuthManager::new(endpoints);
+        self
+    }
+
+    pub fn oauth(&self) -> &OpenAiOAuthManager {
+        &self.oauth
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub fn clear_provider_discovered_models(&self, provider_id: &str) {
+        self.discovered_routes.rcu(|current| {
+            let mut next = HashMap::clone(current);
+            next.retain(|_, route| route.provider_id != provider_id);
+            next
+        });
+    }
+
+    pub async fn resolve_provider_oauth_token(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        force_refresh: bool,
+    ) -> Result<Option<String>, LlmError> {
+        if provider_id.trim().is_empty() || !self.oauth.is_allowed_base_url(base_url) {
+            return Ok(None);
+        }
+        let Some(ref store) = self.store else {
+            return Ok(None);
+        };
+        self.oauth
+            .resolve_access_token(&self.http, store, provider_id, force_refresh)
+            .await
     }
 
     /// Build from environment variables (`ASTMORA_NEXT_LLM_*` or `ASTMORA_LLM_*`) and optional
@@ -514,6 +640,128 @@ impl ApiLlmClient {
         self.register_route_sync(route);
     }
 
+    pub fn is_upstream_scan_fresh(&self) -> bool {
+        self.discovered_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < UPSTREAM_MODEL_SCAN_TTL)
+    }
+
+    pub fn is_upstream_scan_in_flight(&self) -> bool {
+        self.scan_in_flight.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate_upstream_scan(&self) {
+        *self.discovered_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn has_scannable_upstream_endpoints(&self) -> bool {
+        if let Some(ref store) = self.store {
+            if store
+                .list_enabled_providers()
+                .ok()
+                .is_some_and(|list| list.iter().any(|ep| upstream_models_url(&ep.base_url).is_some()))
+            {
+                return true;
+            }
+        }
+        self.memory_routes
+            .load()
+            .values()
+            .any(|route| upstream_models_url(&route.base_url).is_some())
+    }
+
+    /// Trigger at most one non-blocking background `/models` refresh when the cache is cold or
+    /// stale. Returns `true` when a new background scan task was spawned.
+    pub fn spawn_background_upstream_scan(self: &Arc<Self>) -> bool {
+        if self.is_upstream_scan_fresh() {
+            return false;
+        }
+        if !self.has_scannable_upstream_endpoints() {
+            *self.discovered_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            return false;
+        }
+        if self
+            .scan_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.scan_in_flight.store(false, Ordering::Release);
+            return false;
+        };
+        let client = Arc::clone(self);
+        let guard = ScanInFlightGuard(Arc::clone(&self.scan_in_flight));
+        handle.spawn(async move {
+            let _guard = guard;
+            let _ = client.scan_upstream_models(false).await;
+        });
+        true
+    }
+
+    /// Return the merged local + discovered model catalog without blocking caller HTTP responses
+    /// on slow upstream `/models` probes unless `force_refresh` is explicitly requested.
+    /// When the discovered cache is cold or expired, kicks off a deduplicated background refresh.
+    pub async fn catalog_models_nonblocking(
+        self: &Arc<Self>,
+        force_refresh: bool,
+    ) -> Vec<ModelConfig> {
+        if force_refresh {
+            return self.catalog_models(true).await;
+        }
+        if !self.is_upstream_scan_fresh() {
+            let _ = self.spawn_background_upstream_scan();
+        }
+        self.assemble_catalog_models(&self.discovered_routes.load())
+    }
+
+    fn assemble_catalog_models(
+        &self,
+        discovered: &HashMap<String, ModelRoute>,
+    ) -> Vec<ModelConfig> {
+        let mut by_id: BTreeMap<String, ModelConfig> = BTreeMap::new();
+
+        if let Some(ref store) = self.store {
+            if let Ok(db_models) = store.list_models() {
+                for model in db_models.into_iter().filter(|m| m.enabled) {
+                    by_id.entry(model.id.clone()).or_insert(model);
+                }
+            }
+        }
+
+        for route in self.memory_routes.load().values() {
+            by_id
+                .entry(route.model_id.clone())
+                .or_insert_with(|| ModelConfig {
+                    id: route.model_id.clone(),
+                    provider_id: route.provider_id.clone(),
+                    upstream_model: route.upstream_model.clone(),
+                    protocol: route.protocol,
+                    endpoint_path: route.endpoint_path.clone(),
+                    context_tokens: route.context_tokens,
+                    enabled: true,
+                });
+        }
+
+        for route in discovered.values() {
+            by_id
+                .entry(route.model_id.clone())
+                .or_insert_with(|| ModelConfig {
+                    id: route.model_id.clone(),
+                    provider_id: route.provider_id.clone(),
+                    upstream_model: route.upstream_model.clone(),
+                    protocol: route.protocol,
+                    endpoint_path: route.endpoint_path.clone(),
+                    context_tokens: route.context_tokens,
+                    enabled: true,
+                });
+        }
+
+        by_id.into_values().collect()
+    }
+
     /// Scan `/models` across all enabled providers (persisted + in-memory) and cache results for 60s.
     pub async fn scan_upstream_models(&self, force: bool) -> HashMap<String, ModelRoute> {
         if !force {
@@ -576,7 +824,39 @@ impl ApiLlmClient {
         let tasks = unique_endpoints.into_iter().map(|(ep, url)| {
             let client = http.clone();
             async move {
-                let ids = fetch_upstream_model_ids(&client, &url, &ep).await;
+                let mut ep_for_http = ep.clone();
+                let mut used_oauth = false;
+                if ep_for_http.api_key.trim().is_empty() {
+                    if let Ok(Some(token)) = self
+                        .resolve_provider_oauth_token(&ep.id, &ep.base_url, false)
+                        .await
+                    {
+                        ep_for_http.api_key = token;
+                        used_oauth = true;
+                    }
+                }
+                let mut res = fetch_upstream_model_ids(&client, &url, &ep_for_http).await;
+                if matches!(res, Err(401)) && used_oauth {
+                    if let Ok(Some(fresh)) = self
+                        .resolve_provider_oauth_token(&ep.id, &ep.base_url, true)
+                        .await
+                    {
+                        ep_for_http.api_key = fresh;
+                        res = fetch_upstream_model_ids(&client, &url, &ep_for_http).await;
+                    }
+                }
+                let ids = match res {
+                    Ok(ids) => ids,
+                    Err(code) => {
+                        tracing::warn!(
+                            provider_id = %ep.id,
+                            url = %url,
+                            status = code,
+                            "upstream /models scan returned non-success status"
+                        );
+                        Vec::new()
+                    }
+                };
                 (ep, ids)
             }
         });
@@ -663,15 +943,42 @@ impl ApiLlmClient {
         };
 
         let started = Instant::now();
-        let req = apply_provider_auth_and_headers(
+        let mut effective_provider = provider.clone();
+        let mut used_oauth = false;
+        if effective_provider.api_key.trim().is_empty() {
+            match self
+                .resolve_provider_oauth_token(&provider.id, &provider.base_url, false)
+                .await
+            {
+                Ok(Some(token)) => {
+                    effective_provider.api_key = token;
+                    used_oauth = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return ProviderScanReport {
+                        ok: false,
+                        url: models_url,
+                        status_code: None,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        discovered_count: 0,
+                        model_ids: Vec::new(),
+                        error: Some(err.to_string()),
+                    };
+                }
+            }
+        }
+
+        let mut resp = match apply_provider_auth_and_headers(
             self.http
                 .get(&models_url)
                 .header("Accept", "application/json")
                 .timeout(PROVIDER_PROBE_SCAN_TIMEOUT),
-            provider,
-        );
-
-        let resp = match req.send().await {
+            &effective_provider,
+        )
+        .send()
+        .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 return ProviderScanReport {
@@ -685,6 +992,27 @@ impl ApiLlmClient {
                 };
             }
         };
+
+        if resp.status().as_u16() == 401 && used_oauth {
+            if let Ok(Some(fresh_token)) = self
+                .resolve_provider_oauth_token(&provider.id, &provider.base_url, true)
+                .await
+            {
+                effective_provider.api_key = fresh_token;
+                if let Ok(retry_resp) = apply_provider_auth_and_headers(
+                    self.http
+                        .get(&models_url)
+                        .header("Accept", "application/json")
+                        .timeout(PROVIDER_PROBE_SCAN_TIMEOUT),
+                    &effective_provider,
+                )
+                .send()
+                .await
+                {
+                    resp = retry_resp;
+                }
+            }
+        }
 
         let code = resp.status().as_u16();
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -857,7 +1185,7 @@ impl ApiLlmClient {
 
         let (base_url, endpoint_path) = split_endpoint_url(trimmed_base);
         let vendor = Vendor::resolve(&provider.vendor, &provider.id, &base_url, &target_model);
-        let route = ModelRoute {
+        let mut route = ModelRoute {
             model_id: target_model.clone(),
             provider_id: if provider.id.trim().is_empty() {
                 "probe".to_owned()
@@ -875,6 +1203,33 @@ impl ApiLlmClient {
             strict_protocol: true,
         };
 
+        let mut used_oauth = false;
+        if route.api_key.trim().is_empty() {
+            match self
+                .resolve_provider_oauth_token(&provider.id, &provider.base_url, false)
+                .await
+            {
+                Ok(Some(token)) => {
+                    route.api_key = token;
+                    used_oauth = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return ProviderTestReport {
+                        ok: false,
+                        protocol: provider.default_protocol,
+                        endpoint_url: trimmed_base.to_owned(),
+                        model: Some(target_model),
+                        status_code: None,
+                        latency_ms: 0,
+                        reply_preview: None,
+                        discovered_models,
+                        error: Some(err.to_string()),
+                    };
+                }
+            }
+        }
+
         let req = CompletionRequest {
             model: target_model.clone(),
             messages: vec![LlmMessage::user("Reply with OK")],
@@ -886,11 +1241,14 @@ impl ApiLlmClient {
             agent_id: Some("provider-test".to_owned()),
             window_id: None,
         };
-        let (protocol, payload) = build_upstream_payload_with_format(&route, &req, None);
+        let (protocol, mut payload) = build_upstream_payload_with_format(&route, &req, None);
+        if used_oauth && protocol == Protocol::OpenAiResponses {
+            sanitize_openai_oauth_responses_payload(&mut payload);
+        }
         let url = route.url(protocol);
         let started = Instant::now();
 
-        let http_req = apply_route_auth_and_headers(
+        let mut response = match apply_route_auth_and_headers(
             self.http
                 .post(&url)
                 .header("Accept", "text/event-stream, application/json")
@@ -899,9 +1257,10 @@ impl ApiLlmClient {
                 .json(&payload),
             &route,
             protocol,
-        );
-
-        let response = match http_req.send().await {
+        )
+        .send()
+        .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 return ProviderTestReport {
@@ -917,6 +1276,30 @@ impl ApiLlmClient {
                 };
             }
         };
+
+        if response.status().as_u16() == 401 && used_oauth {
+            if let Ok(Some(fresh_token)) = self
+                .resolve_provider_oauth_token(&provider.id, &provider.base_url, true)
+                .await
+            {
+                route.api_key = fresh_token;
+                if let Ok(retry_resp) = apply_route_auth_and_headers(
+                    self.http
+                        .post(&url)
+                        .header("Accept", "text/event-stream, application/json")
+                        .header("Content-Type", "application/json")
+                        .timeout(PROVIDER_TEST_TIMEOUT)
+                        .json(&payload),
+                    &route,
+                    protocol,
+                )
+                .send()
+                .await
+                {
+                    response = retry_resp;
+                }
+            }
+        }
 
         let code = response.status().as_u16();
         if !response.status().is_success() {
@@ -1153,6 +1536,21 @@ impl ApiLlmClient {
             }
         }
 
+        // Include the configured system `default_model` (e.g. `glm-5.3`) as a cross-vendor
+        // fallback when an agent overrides its model (e.g. `MiniMax-M4`) whose Token Plan
+        // quota can exhaust independently of the default vendor on the same local router.
+        let default_model = self.default_model();
+        let default_trimmed = default_model.trim();
+        if !default_trimmed.is_empty() && !seen_models.iter().any(|m| m == default_trimmed) {
+            if let Ok(route) = self.resolve(default_trimmed).await {
+                let primary_family = route_quota_billing_family(&candidates[0]);
+                if route_quota_billing_family(&route) != primary_family {
+                    seen_models.push(route.model_id.clone());
+                    candidates.push(route);
+                }
+            }
+        }
+
         let auto_failover = first_env(&[
             "ASTMORA_NEXT_LLM_AUTO_FAILOVER",
             "ASTMORA_LLM_AUTO_FAILOVER",
@@ -1182,7 +1580,7 @@ impl ApiLlmClient {
                 .collect();
 
             let mut added = 0usize;
-            for route in pool {
+            for route in &pool {
                 if added >= 2 {
                     break;
                 }
@@ -1196,8 +1594,31 @@ impl ApiLlmClient {
                 seen_models.push(route.model_id.clone());
                 used_providers.push(route.provider_id.clone());
                 used_bases.push(base_norm);
-                candidates.push(route);
+                candidates.push(route.clone());
                 added += 1;
+            }
+
+            // Second pass: if no distinct-host provider was found, still allow cross-vendor
+            // models behind the same local aggregator/router (different quota billing family)
+            // so a single vendor's Token Plan exhaustion does not paralyze the session.
+            if added == 0 {
+                let mut used_families: Vec<String> =
+                    candidates.iter().map(route_quota_billing_family).collect();
+                for route in pool {
+                    if added >= 2 {
+                        break;
+                    }
+                    let family = route_quota_billing_family(&route);
+                    if seen_models.iter().any(|m| m == &route.model_id)
+                        || used_families.iter().any(|f| f == &family)
+                    {
+                        continue;
+                    }
+                    seen_models.push(route.model_id.clone());
+                    used_families.push(family);
+                    candidates.push(route);
+                    added += 1;
+                }
             }
         }
 
@@ -1438,15 +1859,37 @@ impl ApiLlmClient {
         window_id: Option<&str>,
         cancel: &mut Option<&mut watch::Receiver<bool>>,
     ) -> Result<Result<reqwest::Response, (u16, String)>, LlmError> {
+        let mut effective_route = route.clone();
+        let mut used_oauth = false;
+        let mut oauth_refreshed_on_401 = false;
+        if effective_route.api_key.trim().is_empty() {
+            if let Some(token) = self
+                .resolve_provider_oauth_token(&route.provider_id, &route.base_url, false)
+                .await?
+            {
+                effective_route.api_key = token;
+                used_oauth = true;
+            }
+        }
+        let mut effective_payload = if used_oauth && protocol == Protocol::OpenAiResponses {
+            let mut cloned = payload.clone();
+            sanitize_openai_oauth_responses_payload(&mut cloned);
+            cloned
+        } else {
+            payload.clone()
+        };
+        let mut responses_replay_stripped = false;
+
         let max_body_retries = llm_max_retries().min(MAX_TRANSIENT_HTTP_BODY_RETRIES);
-        for body_attempt in 0..=max_body_retries {
+        let mut body_attempt = 0usize;
+        loop {
             let http_req = apply_route_auth_and_headers(
                 self.http
                     .post(url)
                     .header("Accept", "text/event-stream")
                     .header("Content-Type", "application/json")
-                    .json(payload),
-                route,
+                    .json(&effective_payload),
+                &effective_route,
                 protocol,
             );
             let response = send_for_stream_with_timeouts(
@@ -1462,9 +1905,33 @@ impl ApiLlmClient {
                 return Ok(Ok(response));
             }
             let code = response.status().as_u16();
+            if code == 401 && used_oauth && !oauth_refreshed_on_401 {
+                oauth_refreshed_on_401 = true;
+                if let Some(fresh_token) = self
+                    .resolve_provider_oauth_token(&route.provider_id, &route.base_url, true)
+                    .await?
+                {
+                    effective_route.api_key = fresh_token;
+                    continue;
+                }
+            }
             let retry_after = parse_retry_after_secs(response.headers());
             let body_text = response.text().await.unwrap_or_default();
             let snippet: String = body_text.chars().take(2048).collect();
+            if code == 400
+                && protocol == Protocol::OpenAiResponses
+                && !responses_replay_stripped
+                && is_responses_replay_artifact_400(&snippet)
+                && strip_responses_replay_artifacts(&mut effective_payload)
+            {
+                responses_replay_stripped = true;
+                tracing::warn!(
+                    model_id = %route.model_id,
+                    error = %snippet,
+                    "Responses upstream rejected replayed item ID or encrypted reasoning; retrying once with sanitized stateless input"
+                );
+                continue;
+            }
             // Only body-retry HTTP 400/500 here; 408/429/502/503/504/529 already completed
             // their full transport retry budget inside `send_for_stream_with_timeouts`.
             let body_retry_eligible =
@@ -1485,12 +1952,12 @@ impl ApiLlmClient {
                     error = %snippet,
                     "LLM upstream returned transient quota/overload HTTP error; backing off before retry"
                 );
+                body_attempt += 1;
                 sleep_with_cancel(delay, cancel.as_deref_mut()).await?;
                 continue;
             }
             return Ok(Err((code, snippet)));
         }
-        unreachable!("loop returns on final attempt")
     }
 }
 
@@ -1501,46 +1968,8 @@ impl LlmClient for ApiLlmClient {
     }
 
     async fn catalog_models(&self, force_refresh: bool) -> Vec<ModelConfig> {
-        let mut by_id: BTreeMap<String, ModelConfig> = BTreeMap::new();
-
-        if let Some(ref store) = self.store {
-            if let Ok(db_models) = store.list_models() {
-                for model in db_models.into_iter().filter(|m| m.enabled) {
-                    by_id.entry(model.id.clone()).or_insert(model);
-                }
-            }
-        }
-
-        for route in self.memory_routes.load().values() {
-            by_id
-                .entry(route.model_id.clone())
-                .or_insert_with(|| ModelConfig {
-                    id: route.model_id.clone(),
-                    provider_id: route.provider_id.clone(),
-                    upstream_model: route.upstream_model.clone(),
-                    protocol: route.protocol,
-                    endpoint_path: route.endpoint_path.clone(),
-                    context_tokens: route.context_tokens,
-                    enabled: true,
-                });
-        }
-
         let scanned = self.scan_upstream_models(force_refresh).await;
-        for route in scanned.into_values() {
-            by_id
-                .entry(route.model_id.clone())
-                .or_insert_with(|| ModelConfig {
-                    id: route.model_id,
-                    provider_id: route.provider_id,
-                    upstream_model: route.upstream_model,
-                    protocol: route.protocol,
-                    endpoint_path: route.endpoint_path,
-                    context_tokens: route.context_tokens,
-                    enabled: true,
-                });
-        }
-
-        by_id.into_values().collect()
+        self.assemble_catalog_models(&scanned)
     }
 
     async fn resolve_context_tokens(&self, model: &str) -> Option<usize> {
@@ -1601,33 +2030,59 @@ impl ApiLlmClient {
         let mut circuit_retried = false;
         // Task #81: llm_health quota_exhausted_1h pre-check — models whose
         // trailing hour is exclusively quota/billing errors can never recover
-        // by retrying; skip them as failover candidates (but still attempt the
-        // *requested* model itself so a fresh quota top-up is honored).
+        // by retrying; skip them (and siblings in the same provider+vendor
+        // billing family, e.g. MiniMax-M4 -> MiniMax-M3.1-Flash sharing one
+        // MiniMax Token Plan) as failover candidates, while still attempting
+        // the *requested* model itself (`idx == 0`) so a fresh quota top-up is
+        // honored.
         let quota_exhausted = self.quota_exhausted_models_1h();
+        let mut quota_exhausted_families: HashSet<String> = candidates
+            .iter()
+            .filter(|c| quota_exhausted.contains(&c.model_id))
+            .map(route_quota_billing_family)
+            .collect();
 
         for (idx, route) in candidates.iter().enumerate() {
-            let has_backup = idx + 1 < candidates.len();
+            let route_family = route_quota_billing_family(route);
             if idx > 0
-                && !quota_exhausted.is_empty()
-                && quota_exhausted.contains(&route.model_id)
+                && (quota_exhausted.contains(&route.model_id)
+                    || quota_exhausted_families.contains(&route_family))
             {
+                let next_viable = next_viable_candidate(
+                    &candidates[idx + 1..],
+                    &quota_exhausted,
+                    &quota_exhausted_families,
+                );
+                let same_family_skip = !quota_exhausted.contains(&route.model_id);
                 tracing::warn!(
                     skip_model = %route.model_id,
-                    next_model = candidates.get(idx + 1).map(|c| c.model_id.as_str()).unwrap_or_default(),
-                    "LLM candidate skipped: llm_health quota_exhausted_1h (same-group failover)"
+                    billing_family = %route_family,
+                    same_family_skip,
+                    next_model = next_viable.map(|c| c.model_id.as_str()).unwrap_or_default(),
+                    "LLM candidate skipped: quota/billing family exhausted (same-group failover)"
                 );
                 if failover_ctx.primary_group_id.is_some() {
-                    failover_ctx.failover_reason =
-                        Some("same_group_failover:skipped_quota_exhausted_1h".to_owned());
+                    failover_ctx.failover_reason = Some(if same_family_skip {
+                        "same_group_failover:skipped_quota_exhausted_family".to_owned()
+                    } else {
+                        "same_group_failover:skipped_quota_exhausted_1h".to_owned()
+                    });
                 }
-                last_error = Some(LlmError::CircuitOpen(format!(
-                    "{}: llm_health quota_exhausted_1h; switching to a same-group backup model or topping up the plan",
-                    route.model_id
-                )));
+                if last_error.is_none() {
+                    last_error = Some(LlmError::CircuitOpen(format!(
+                        "{}: llm_health quota_exhausted_1h; switching to a same-group backup model or topping up the plan",
+                        route.model_id
+                    )));
+                }
                 continue;
             }
+            let next_viable_before_call = next_viable_candidate(
+                &candidates[idx + 1..],
+                &quota_exhausted,
+                &quota_exhausted_families,
+            );
             if let Err(err) = self.check_circuit(&route.provider_id) {
-                if has_backup {
+                if let Some(next) = next_viable_before_call {
                     if failover_ctx.primary_group_id.is_some() {
                         failover_ctx.failover_reason =
                             Some("same_group_failover:provider_circuit_open".to_owned());
@@ -1635,7 +2090,7 @@ impl ApiLlmClient {
                     tracing::warn!(
                         from_model = %route.model_id,
                         from_provider = %route.provider_id,
-                        next_model = %candidates[idx + 1].model_id,
+                        next_model = %next.model_id,
                         "LLM provider circuit open; failing over to backup route"
                     );
                     last_error = Some(err);
@@ -1696,7 +2151,7 @@ impl ApiLlmClient {
                 tracing::warn!(
                     from_model = %route.model_id,
                     from_provider = %route.provider_id,
-                    next_model = candidates.get(idx + 1).map(|c| c.model_id.as_str()).unwrap_or_default(),
+                    next_model = next_viable_before_call.map(|c| c.model_id.as_str()).unwrap_or_default(),
                     error = %probe_msg,
                     "LLM gateway unreachable (TCP pre-probe); failing over without retry ladder"
                 );
@@ -1751,7 +2206,9 @@ impl ApiLlmClient {
                         response_body: Some(json!({ "raw": snippet })),
                         ..Default::default()
                     }, &failover_ctx, &route.model_id);
-                    let classified = LlmError::UpstreamHttp(code, snippet.clone());
+                    if classified.is_quota_billing_class() {
+                        quota_exhausted_families.insert(route_family.clone());
+                    }
                     // Task #81: quota/billing (2056/402), 429 and 5xx are
                     // transferable conditions — when the route sits in a
                     // capability group, the next in-group healthy member is
@@ -1760,7 +2217,12 @@ impl ApiLlmClient {
                         || is_retryable_http_body(code, &snippet)
                         || (500..=599).contains(&code)
                         || (idx > 0 && matches!(code, 401..=404));
-                    if has_backup && failover_eligible {
+                    let next_viable = next_viable_candidate(
+                        &candidates[idx + 1..],
+                        &quota_exhausted,
+                        &quota_exhausted_families,
+                    );
+                    if let Some(next) = next_viable.filter(|_| failover_eligible) {
                         if failover_ctx.primary_group_id.is_some() {
                             failover_ctx.failover_reason = Some(format!(
                                 "same_group_failover:http_{code}"
@@ -1768,7 +2230,7 @@ impl ApiLlmClient {
                         }
                         tracing::warn!(
                             from_model = %route.model_id,
-                            next_model = %candidates[idx + 1].model_id,
+                            next_model = %next.model_id,
                             http_status = code,
                             "LLM route returned retryable HTTP error; failing over"
                         );
@@ -1780,6 +2242,9 @@ impl ApiLlmClient {
                 Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
                 Err(error) => {
                     self.mark_failure_excluding_network(&route.provider_id, &error);
+                    if error.is_quota_billing_class() {
+                        quota_exhausted_families.insert(route_family.clone());
+                    }
                     let msg = error.to_string();
                     self.log_call_ctx(CallLogEntry {
                         agent_id: req.agent_id.clone(),
@@ -1792,14 +2257,19 @@ impl ApiLlmClient {
                         request_body: Some(logged_req.clone()),
                         ..Default::default()
                     }, &failover_ctx, &route.model_id);
-                    if has_backup {
+                    let next_viable = next_viable_candidate(
+                        &candidates[idx + 1..],
+                        &quota_exhausted,
+                        &quota_exhausted_families,
+                    );
+                    if let Some(next) = next_viable {
                         if failover_ctx.primary_group_id.is_some() {
                             failover_ctx.failover_reason =
                                 Some("same_group_failover:pre_stream_error".to_owned());
                         }
                         tracing::warn!(
                             from_model = %route.model_id,
-                            next_model = %candidates[idx + 1].model_id,
+                            next_model = %next.model_id,
                             error = %msg,
                             "LLM primary route failed before stream; failing over"
                         );
@@ -2277,6 +2747,197 @@ fn apply_provider_auth_and_headers(
     req
 }
 
+/// Extract plain text from a Responses API message item's `content` (either string or array of
+/// `{type: "input_text" | "text", text: "..."}` parts).
+fn extract_responses_item_text(item: &Value) -> String {
+    match item.get("content") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// OpenAI "Sign in with ChatGPT" (`chatgpt.tokens.use.direct`) enforces a narrower
+/// `/v1/responses` contract than API-key billing:
+/// - `store: false` and `stream: true` are mandatory
+/// - top-level `instructions` is required (system messages inside `input[]` are hoisted out)
+/// - fields such as `max_output_tokens`, `temperature`, `prompt_cache_key`, etc. are rejected
+///   with HTTP 400 Unsupported parameter.
+pub fn sanitize_openai_oauth_responses_payload(payload: &mut Value) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    map.insert("stream".into(), json!(true));
+    map.insert("store".into(), json!(false));
+
+    let mut instruction_parts: Vec<String> = Vec::new();
+    if let Some(existing) = map
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        instruction_parts.push(existing.to_owned());
+    }
+
+    if let Some(Value::Array(items)) = map.get_mut("input") {
+        let mut kept = Vec::with_capacity(items.len());
+        for mut item in items.drain(..) {
+            let is_system = item
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case("system"));
+            if is_system {
+                let text = extract_responses_item_text(&item);
+                if !text.is_empty() {
+                    instruction_parts.push(text);
+                }
+                continue;
+            }
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "reasoning" {
+                let has_encrypted = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let valid_openai_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("rs"));
+                if !has_encrypted || !valid_openai_id {
+                    continue;
+                }
+            } else if item_type == "message" {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("id");
+                }
+            } else if item_type == "function_call" {
+                if let Some(obj) = item.as_object_mut() {
+                    let missing_call_id = obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if missing_call_id {
+                        if let Some(id_val) = obj.get("id").cloned() {
+                            obj.insert("call_id".into(), id_val);
+                        }
+                    }
+                    obj.remove("id");
+                }
+            }
+            kept.push(item);
+        }
+        if kept.is_empty() {
+            kept.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "." }],
+            }));
+        }
+        *items = kept;
+    }
+
+    let instructions = if instruction_parts.is_empty() {
+        "You are a helpful assistant.".to_owned()
+    } else {
+        instruction_parts.join("\n\n")
+    };
+    map.insert("instructions".into(), json!(instructions));
+
+    for unsupported in [
+        "max_output_tokens",
+        "temperature",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "user",
+        "background",
+        "conversation",
+        "max_tool_calls",
+        "metadata",
+        "moderation",
+        "multi_agent",
+        "prompt",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+        "previous_response_id",
+        "service_tier",
+        "stream_options",
+    ] {
+        map.remove(unsupported);
+    }
+}
+
+/// Detects OpenAI Responses API HTTP 400 errors caused by replayed item IDs or cross-provider /
+/// cross-organization `encrypted_content` in `input[]` (e.g. `Invalid 'input[0].id': '..._rs'.
+/// Expected an ID that begins with 'rs'.` or unverifiable `encrypted_content`).
+fn is_responses_replay_artifact_400(snippet: &str) -> bool {
+    let lower = snippet.to_ascii_lowercase();
+    if lower.contains("encrypted_content") {
+        return true;
+    }
+    lower.contains("input[")
+        && (lower.contains(".id")
+            || lower.contains("expected an id")
+            || lower.contains("not found")
+            || lower.contains("invalid"))
+}
+
+/// Strips replayed `reasoning` items and item-level `id` fields (preserving `call_id` on
+/// `function_call` items) from a Responses API `input[]` array so a rejected stateful replay can
+/// cleanly fall back to stateless input. Returns `true` if the payload was modified.
+fn strip_responses_replay_artifacts(payload: &mut Value) -> bool {
+    let Some(items) = payload
+        .as_object_mut()
+        .and_then(|m| m.get_mut("input"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        let is_reasoning = item.get("type").and_then(Value::as_str) == Some("reasoning");
+        if is_reasoning {
+            changed = true;
+            continue;
+        }
+        let is_function_call = item.get("type").and_then(Value::as_str) == Some("function_call");
+        if let Some(obj) = item.as_object_mut() {
+            if is_function_call {
+                let missing_call_id = obj
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty());
+                if missing_call_id {
+                    if let Some(id_val) = obj.get("id").cloned() {
+                        obj.insert("call_id".into(), id_val);
+                    }
+                }
+            }
+            if obj.remove("id").is_some() {
+                changed = true;
+            }
+        }
+        kept.push(item);
+    }
+    if kept.is_empty() {
+        return false;
+    }
+    *items = kept;
+    changed
+}
+
 fn extract_upstream_model_ids(body: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -2286,9 +2947,15 @@ fn extract_upstream_model_ids(body: &Value) -> Vec<String> {
         .or_else(|| body.get("models").and_then(Value::as_array));
     if let Some(items) = list {
         for item in items {
+            if let Some(visibility) = item.get("visibility").and_then(Value::as_str) {
+                if !visibility.eq_ignore_ascii_case("list") {
+                    continue;
+                }
+            }
             let id = item
                 .as_str()
                 .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("slug").and_then(Value::as_str))
                 .or_else(|| item.get("name").and_then(Value::as_str))
                 .map(str::trim)
                 .unwrap_or("");
@@ -2349,6 +3016,19 @@ fn extract_json_error_message(val: &Value) -> Option<String> {
             return Some(msg.to_owned());
         }
         if let Some(msg) = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg.to_owned());
+        }
+    }
+    if let Some(detail) = val.get("detail") {
+        if let Some(msg) = detail.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(msg.to_owned());
+        }
+        if let Some(msg) = detail
             .get("message")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -2430,7 +3110,7 @@ async fn fetch_upstream_model_ids(
     http: &reqwest::Client,
     url: &str,
     ep: &ProviderConfig,
-) -> Vec<String> {
+) -> Result<Vec<String>, u16> {
     let req = apply_provider_auth_and_headers(
         http.get(url)
             .header("Accept", "application/json")
@@ -2438,15 +3118,15 @@ async fn fetch_upstream_model_ids(
         ep,
     );
     let Ok(resp) = req.send().await else {
-        return Vec::new();
+        return Err(0);
     };
     if !resp.status().is_success() {
-        return Vec::new();
+        return Err(resp.status().as_u16());
     }
     let Ok(body) = resp.json::<Value>().await else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    extract_upstream_model_ids(&body)
+    Ok(extract_upstream_model_ids(&body))
 }
 
 #[cfg(test)]
@@ -4023,5 +4703,645 @@ mod tests {
         assert_eq!(providers[0].id, "env-default");
         assert_eq!(providers[0].base_url, "http://192.168.31.104:8317");
         assert!(providers[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn oauth_provider_hydrates_bearer_filters_visibility_and_refreshes_on_401() {
+        use axum::{
+            extract::Form,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let refresh_count_srv = refresh_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/oauth/token",
+                post(move |Form(form): Form<HashMap<String, String>>| {
+                    let hits = refresh_count_srv.clone();
+                    async move {
+                        assert_eq!(form.get("grant_type").map(String::as_str), Some("refresh_token"));
+                        assert_eq!(form.get("refresh_token").map(String::as_str), Some("rt-old"));
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "access_token": "tok-fresh",
+                            "refresh_token": "rt-new",
+                            "expires_in": 3600,
+                            "scope": crate::llm::oauth::OPENAI_OAUTH_SCOPE,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer tok-stale" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "message": "expired token" } })),
+                        );
+                    }
+                    assert_eq!(auth, "Bearer tok-fresh");
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "models": [
+                                { "slug": "gpt-5.4", "display_name": "GPT-5.4", "visibility": "list" },
+                                { "slug": "gpt-5.4-hidden", "display_name": "Hidden", "visibility": "hide" }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer tok-fresh");
+                    assert_eq!(body.get("store").and_then(Value::as_bool), Some(false));
+                    assert_eq!(body.get("stream").and_then(Value::as_bool), Some(true));
+                    assert!(
+                        body.get("max_output_tokens").is_none(),
+                        "Sign in with ChatGPT /v1/responses rejects max_output_tokens"
+                    );
+                    assert!(
+                        body.get("temperature").is_none(),
+                        "Sign in with ChatGPT /v1/responses rejects temperature"
+                    );
+                    assert!(
+                        body.get("prompt_cache_key").is_none(),
+                        "Sign in with ChatGPT /v1/responses rejects prompt_cache_key"
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "resp_1",
+                            "output_text": "OK",
+                            "status": "completed"
+                        })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "openai".into(),
+                vendor: "openai".into(),
+                base_url: base_url.clone(),
+                api_key: String::new(),
+                default_protocol: Protocol::OpenAiResponses,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_provider_oauth(&crate::llm::ProviderOAuthRecord {
+                provider_id: "openai".into(),
+                vendor: "openai".into(),
+                client_id: "oaiapp_test".into(),
+                access_token: "tok-stale".into(),
+                refresh_token: "rt-old".into(),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                scope: crate::llm::oauth::OPENAI_OAUTH_SCOPE.into(),
+                account_email: Some("dev@example.com".into()),
+                account_name: Some("Dev".into()),
+                account_sub: Some("sub-1".into()),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+
+        let client = ApiLlmClient::new(Some(store.clone()), "gpt-5.4")
+            .unwrap()
+            .with_oauth_endpoints(OpenAiOAuthEndpoints {
+                authorize_url: format!("http://{addr}/oauth/authorize"),
+                token_url: format!("http://{addr}/oauth/token"),
+                revoke_url: format!("http://{addr}/oauth/revoke"),
+                resource: base_url.clone(),
+                agent_name_hint: "Astmora".into(),
+                preferred_port: None,
+            });
+
+        let provider = store.list_providers().unwrap().pop().unwrap();
+        let scan = client.scan_provider_models(&provider).await;
+        assert!(scan.ok, "scan failed: {:?}", scan.error);
+        assert_eq!(scan.model_ids, vec!["gpt-5.4"]);
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+        let test_rep = client.test_provider(&provider, Some("gpt-5.4")).await;
+        assert!(test_rep.ok, "test failed: {:?}", test_rep.error);
+        assert_eq!(test_rep.reply_preview.as_deref(), Some("OK"));
+        // Second call reused the freshly rotated token without extra refresh.
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+        // Global scan_upstream_models also discovers `slug` models via OAuth.
+        let scanned = client.scan_upstream_models(true).await;
+        assert!(scanned.contains_key("gpt-5.4"));
+        assert!(!scanned.contains_key("gpt-5.4-hidden"));
+
+        // Sanitizer hoists system messages into required top-level `instructions`,
+        // forces `store: false` / `stream: true`, and strips unsupported params.
+        let mut raw = json!({
+            "model": "gpt-5.4",
+            "store": true,
+            "stream": false,
+            "max_output_tokens": 4096,
+            "temperature": 0.2,
+            "prompt_cache_key": "astmora:hub:main",
+            "input": [
+                { "type": "message", "role": "system", "content": [{ "type": "input_text", "text": "Be concise." }] },
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Hi" }] }
+            ]
+        });
+        sanitize_openai_oauth_responses_payload(&mut raw);
+        assert_eq!(raw["store"], json!(false));
+        assert_eq!(raw["stream"], json!(true));
+        assert_eq!(raw["instructions"], json!("Be concise."));
+        assert!(raw.get("max_output_tokens").is_none());
+        assert!(raw.get("temperature").is_none());
+        assert!(raw.get("prompt_cache_key").is_none());
+        let input = raw["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["role"], json!("user"));
+
+        let mut no_sys = json!({
+            "model": "gpt-5.4",
+            "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Ping" }] }]
+        });
+        sanitize_openai_oauth_responses_payload(&mut no_sys);
+        assert!(
+            no_sys["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "OAuth responses payload must always provide non-empty top-level instructions"
+        );
+
+        // Foreign Responses item IDs (e.g. `<32hex>_rs`, `_msg`, `_fc`) are dropped/stripped
+        // while genuine OpenAI `rs_...` encrypted reasoning and `function_call.call_id` stay intact.
+        let mut cross_provider = json!({
+            "model": "gpt-5.6-luna",
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "076375cef9d29f45b99a31efc6fb3ea7_rs",
+                    "encrypted_content": "foreign_blob",
+                    "summary": []
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_openai_valid",
+                    "encrypted_content": "openai_blob",
+                    "summary": []
+                },
+                {
+                    "type": "message",
+                    "id": "076375cef9d29f45b99a31efc6fb3ea7_msg",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "hi" }]
+                },
+                {
+                    "type": "function_call",
+                    "id": "076375cef9d29f45b99a31efc6fb3ea7_fc",
+                    "call_id": "call_abc",
+                    "name": "read",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "next" }]
+                }
+            ]
+        });
+        sanitize_openai_oauth_responses_payload(&mut cross_provider);
+        let cleaned = cross_provider["input"].as_array().unwrap();
+        assert_eq!(cleaned.len(), 4);
+        assert_eq!(cleaned[0]["type"], json!("reasoning"));
+        assert_eq!(cleaned[0]["id"], json!("rs_openai_valid"));
+        assert_eq!(cleaned[1]["type"], json!("message"));
+        assert!(cleaned[1].get("id").is_none());
+        assert_eq!(cleaned[2]["type"], json!("function_call"));
+        assert!(cleaned[2].get("id").is_none());
+        assert_eq!(cleaned[2]["call_id"], json!("call_abc"));
+        assert_eq!(cleaned[3]["role"], json!("user"));
+
+        // Fallback stripper detects OpenAI 400 replay errors and strips all reasoning/ids.
+        assert!(is_responses_replay_artifact_400(
+            "Invalid 'input[0].id': '076375cef9d29f45b99a31efc6fb3ea7_rs'. Expected an ID that begins with 'rs'."
+        ));
+        assert!(is_responses_replay_artifact_400(
+            "Could not verify encrypted_content for reasoning item."
+        ));
+        assert!(strip_responses_replay_artifacts(&mut cross_provider));
+        let stripped = cross_provider["input"].as_array().unwrap();
+        assert_eq!(stripped.len(), 3);
+        assert!(stripped.iter().all(|i| i["type"] != json!("reasoning")));
+        assert!(stripped.iter().all(|i| i.get("id").is_none()));
+        assert_eq!(stripped[1]["call_id"], json!("call_abc"));
+    }
+
+    #[tokio::test]
+    async fn responses_auto_retries_once_when_upstream_rejects_replayed_encrypted_reasoning() {
+        use axum::response::IntoResponse;
+        use std::sync::{atomic::AtomicUsize, Mutex};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen_inputs = Arc::new(Mutex::new(Vec::<Vec<Value>>::new()));
+        let attempts_c = attempts.clone();
+        let seen_c = seen_inputs.clone();
+
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let attempts_c = attempts_c.clone();
+                let seen_c = seen_c.clone();
+                async move {
+                    let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                    if let Some(arr) = body.get("input").and_then(Value::as_array) {
+                        seen_c.lock().unwrap().push(arr.clone());
+                    }
+                    if n == 0 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": {
+                                    "message": "The encrypted_content for input[1] could not be decrypted."
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let sse = concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}]}}\n\n",
+                    );
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "openai".into(),
+                vendor: "openai".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiResponses,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "gpt-5.6-luna".into(),
+                provider_id: "openai".into(),
+                upstream_model: "gpt-5.6-luna".into(),
+                protocol: Protocol::OpenAiResponses,
+                endpoint_path: None,
+                context_tokens: 256_000,
+                enabled: true,
+            })
+            .unwrap();
+
+        let client = ApiLlmClient::new(Some(store), "").unwrap();
+        let mut assistant = LlmMessage::assistant("earlier");
+        assistant.responses_output = vec![
+            json!({
+                "type": "reasoning",
+                "id": "rs_from_other_org",
+                "encrypted_content": "other_org_ciphertext",
+                "summary": []
+            }),
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "earlier" }]
+            }),
+        ];
+        let resp = client
+            .complete(
+                CompletionRequest {
+                    model: "gpt-5.6-luna".into(),
+                    messages: vec![
+                        LlmMessage::user("first"),
+                        assistant,
+                        LlmMessage::user("second"),
+                    ],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("should recover via sanitized retry");
+        assert_eq!(resp.content, "recovered");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let recorded = seen_inputs.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].iter().any(|i| i["type"] == json!("reasoning")));
+        assert!(recorded[1].iter().all(|i| i["type"] != json!("reasoning")));
+    }
+
+    #[tokio::test]
+    async fn catalog_models_nonblocking_returns_immediately_and_populates_in_background() {
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                Json(json!({
+                    "data": [{ "id": "bg-fast-model" }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "slow-upstream".into(),
+                vendor: "openai".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiResponses,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+
+        let client = Arc::new(ApiLlmClient::new(Some(store), "").unwrap());
+        let started = Instant::now();
+        let initial = client.catalog_models_nonblocking(false).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "nonblocking catalog should not wait for slow upstream /models (took {:?})",
+            started.elapsed()
+        );
+        assert!(initial.is_empty());
+        assert!(client.is_upstream_scan_in_flight());
+
+        // Wait for background scan to finish and populate cache.
+        let mut populated = Vec::new();
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            populated = client.catalog_models_nonblocking(false).await;
+            if populated.iter().any(|m| m.id == "bg-fast-model") {
+                break;
+            }
+        }
+        assert!(
+            populated.iter().any(|m| m.id == "bg-fast-model"),
+            "expected background scan to populate discovered model, got: {populated:?}"
+        );
+        assert!(!client.is_upstream_scan_in_flight());
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_2056_skips_same_billing_family_sibling_and_fails_over_to_other_vendor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let m4_hits = Arc::new(AtomicUsize::new(0));
+        let flash_hits = Arc::new(AtomicUsize::new(0));
+        let glm_hits = Arc::new(AtomicUsize::new(0));
+        let m4_c = m4_hits.clone();
+        let flash_c = flash_hits.clone();
+        let glm_c = glm_hits.clone();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let m4_c = m4_c.clone();
+                let flash_c = flash_c.clone();
+                let glm_c = glm_c.clone();
+                async move {
+                    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                    match model {
+                        "MiniMax-M4" => {
+                            m4_c.fetch_add(1, Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    r#"{"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":2056}}"#,
+                                ))
+                                .unwrap()
+                        }
+                        "MiniMax-M3.1-Flash" => {
+                            flash_c.fetch_add(1, Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    r#"{"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":2056}}"#,
+                                ))
+                                .unwrap()
+                        }
+                        _ => {
+                            glm_c.fetch_add(1, Ordering::SeqCst);
+                            let sse = concat!(
+                                "data: {\"id\":\"g1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"跨厂商接管成功\"}}]}\n\n",
+                                "data: {\"id\":\"g1\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from(sse))
+                                .unwrap()
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_model_group(&group_fixture(
+                "fast-tier",
+                &["MiniMax-M4", "MiniMax-M3.1-Flash", "glm-5.3"],
+                FallbackPolicy::SameGroupOnly,
+                "",
+                &[],
+                true,
+            ))
+            .unwrap();
+        let client = ApiLlmClient::new(Some(store), "MiniMax-M4").unwrap();
+        for (model_id, vendor) in [
+            ("MiniMax-M4", Vendor::MiniMax),
+            ("MiniMax-M3.1-Flash", Vendor::MiniMax),
+            ("glm-5.3", Vendor::Glm),
+        ] {
+            client
+                .register_route(ModelRoute {
+                    model_id: model_id.into(),
+                    provider_id: "env-default".into(),
+                    vendor,
+                    protocol: Protocol::OpenAiChat,
+                    upstream_model: model_id.into(),
+                    base_url: format!("http://{addr}/v1"),
+                    endpoint_path: None,
+                    api_key: "sk-local".into(),
+                    extra_headers: json!({}),
+                    context_tokens: 128_000,
+                    strict_protocol: false,
+                })
+                .await;
+        }
+
+        let resp = client
+            .complete(
+                CompletionRequest {
+                    model: "MiniMax-M4".into(),
+                    messages: vec![LlmMessage::user("hello")],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("should skip same-family MiniMax sibling and succeed on glm-5.3");
+
+        assert_eq!(resp.content, "跨厂商接管成功");
+        assert_eq!(m4_hits.load(Ordering::SeqCst), 1, "primary MiniMax-M4 attempted once");
+        assert_eq!(
+            flash_hits.load(Ordering::SeqCst),
+            0,
+            "same-billing-family MiniMax-M3.1-Flash must be skipped without hitting upstream"
+        );
+        assert_eq!(glm_hits.load(Ordering::SeqCst), 1, "different-vendor glm-5.3 served immediately");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ungrouped_quota_exhausted_2056_fails_over_to_cross_vendor_default_model_on_same_router() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let m4_hits = Arc::new(AtomicUsize::new(0));
+        let glm_hits = Arc::new(AtomicUsize::new(0));
+        let m4_c = m4_hits.clone();
+        let glm_c = glm_hits.clone();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let m4_c = m4_c.clone();
+                let glm_c = glm_c.clone();
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if model == "MiniMax-M4" {
+                        m4_c.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"error":{"message":"已达到 Token Plan 用量上限 (2056)","code":2056}}"#,
+                            ))
+                            .unwrap()
+                    } else {
+                        glm_c.fetch_add(1, Ordering::SeqCst);
+                        let sse = concat!(
+                            "data: {\"id\":\"g2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"默认跨厂商兜底成功\"}}]}\n\n",
+                            "data: {\"id\":\"g2\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // No model groups configured (matches default prod DB): agent requests MiniMax-M4 while
+        // system default_model is glm-5.3 behind the same local router (`env-default`).
+        let store = LlmStore::open_in_memory().unwrap();
+        let client = ApiLlmClient::new(Some(store), "glm-5.3").unwrap();
+        for (model_id, vendor) in [
+            ("MiniMax-M4", Vendor::MiniMax),
+            ("glm-5.3", Vendor::Glm),
+        ] {
+            client
+                .register_route(ModelRoute {
+                    model_id: model_id.into(),
+                    provider_id: "env-default".into(),
+                    vendor,
+                    protocol: Protocol::OpenAiChat,
+                    upstream_model: model_id.into(),
+                    base_url: format!("http://{addr}/v1"),
+                    endpoint_path: None,
+                    api_key: "sk-local".into(),
+                    extra_headers: json!({}),
+                    context_tokens: 128_000,
+                    strict_protocol: false,
+                })
+                .await;
+        }
+
+        let resp = client
+            .complete(
+                CompletionRequest {
+                    model: "MiniMax-M4".into(),
+                    messages: vec![LlmMessage::user("hello")],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("ungrouped MiniMax-M4 2056 must fail over to cross-vendor default glm-5.3");
+
+        assert_eq!(resp.content, "默认跨厂商兜底成功");
+        assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(glm_hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 }

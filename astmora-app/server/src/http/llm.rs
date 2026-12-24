@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     path::{Path as FsPath, PathBuf},
 };
@@ -19,7 +19,8 @@ use tokio::sync::watch;
 use crate::{
     llm::{
         AcpTurnRequest, CompletionRequest, LlmClient, LlmMessage, ModelConfig, ModelGroupConfig,
-        Protocol, ProviderConfig,
+        Protocol, ProviderConfig, PublicOAuthSummary, StartOpenAiOAuthRequest,
+        OPENAI_API_RESOURCE,
     },
     mesh::{parse_mesh_node_id, MeshManager},
 };
@@ -356,6 +357,17 @@ fn resolve_provider_draft(
                                 "cannot reuse the saved 'api_key' for a different base_url origin; provide it explicitly",
                             ));
                         }
+                        if provider.api_key.is_empty()
+                            && store
+                                .get_provider_oauth(&provider.id)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        {
+                            return Err(bad_request(
+                                "cannot reuse OpenAI OAuth login for a different base_url origin; log out or provide an 'api_key' explicitly",
+                            ));
+                        }
                         if has_redacted_sensitive_header(&provider.extra_headers) {
                             return Err(bad_request(
                                 "cannot reuse saved sensitive headers for a different base_url origin; provide them explicitly",
@@ -378,13 +390,16 @@ struct PublicProviderView {
     vendor: String,
     base_url: String,
     has_api_key: bool,
+    auth_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth: Option<PublicOAuthSummary>,
     default_protocol: Protocol,
     extra_headers: Value,
     enabled: bool,
 }
 
-impl From<ProviderConfig> for PublicProviderView {
-    fn from(p: ProviderConfig) -> Self {
+impl PublicProviderView {
+    fn with_oauth(p: ProviderConfig, oauth: Option<PublicOAuthSummary>) -> Self {
         let mut extra_headers = p.extra_headers;
         if let Some(map) = extra_headers.as_object_mut() {
             for (name, value) in map.iter_mut() {
@@ -393,16 +408,50 @@ impl From<ProviderConfig> for PublicProviderView {
                 }
             }
         }
+        let has_api_key = !p.api_key.trim().is_empty();
+        let oauth_connected = oauth.as_ref().is_some_and(|o| o.connected);
+        let auth_mode = if has_api_key {
+            "api_key".to_owned()
+        } else if oauth_connected {
+            "oauth".to_owned()
+        } else {
+            "none".to_owned()
+        };
         Self {
             id: p.id,
             vendor: p.vendor,
             base_url: p.base_url,
-            has_api_key: !p.api_key.trim().is_empty(),
+            has_api_key,
+            auth_mode,
+            oauth,
             default_protocol: p.default_protocol,
             extra_headers,
             enabled: p.enabled,
         }
     }
+}
+
+impl From<ProviderConfig> for PublicProviderView {
+    fn from(p: ProviderConfig) -> Self {
+        Self::with_oauth(p, None)
+    }
+}
+
+fn load_provider_view(
+    store: &crate::llm::LlmStore,
+    provider_id: &str,
+) -> Option<PublicProviderView> {
+    let provider = store
+        .list_providers()
+        .ok()?
+        .into_iter()
+        .find(|p| p.id == provider_id)?;
+    let oauth = store
+        .get_provider_oauth(provider_id)
+        .ok()
+        .flatten()
+        .map(|r| r.public_summary());
+    Some(PublicProviderView::with_oauth(provider, oauth))
 }
 
 pub async fn catalog(
@@ -417,10 +466,22 @@ pub async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>
     let Some(store) = state.llm.api().store() else {
         return Ok(Json(json!({ "providers": [] })));
     };
+    let oauth_by_id: HashMap<String, PublicOAuthSummary> = store
+        .list_provider_oauth()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            let summary = r.public_summary();
+            (r.provider_id, summary)
+        })
+        .collect();
     let providers: Vec<PublicProviderView> = store
         .list_providers()?
         .into_iter()
-        .map(PublicProviderView::from)
+        .map(|p| {
+            let oauth = oauth_by_id.get(&p.id).cloned();
+            PublicProviderView::with_oauth(p, oauth)
+        })
         .collect();
     Ok(Json(json!({ "providers": providers })))
 }
@@ -440,6 +501,7 @@ pub async fn upsert_provider(
             "LLM persistent store is not configured",
         )
     })?;
+    let existing_oauth = store.get_provider_oauth(&provider.id).ok().flatten();
     if let Ok(existing_list) = store.list_providers() {
         if let Some(existing) = existing_list.into_iter().find(|p| p.id == provider.id) {
             if base_urls_same_origin(&existing.base_url, &provider.base_url) {
@@ -461,6 +523,11 @@ pub async fn upsert_provider(
                         "cannot reuse the saved 'api_key' for a different base_url origin; provide it explicitly",
                     ));
                 }
+                if provider.api_key.is_empty() && existing_oauth.is_some() {
+                    return Err(bad_request(
+                        "cannot reuse OpenAI OAuth login for a different base_url origin; log out or provide an 'api_key' explicitly",
+                    ));
+                }
                 if has_redacted_sensitive_header(&provider.extra_headers) {
                     return Err(bad_request(
                         "cannot reuse saved sensitive headers for a different base_url origin; provide them explicitly",
@@ -470,8 +537,14 @@ pub async fn upsert_provider(
         }
     }
     store.upsert_provider(&provider)?;
+    if provider.enabled {
+        state.llm.api().invalidate_upstream_scan();
+    } else {
+        state.llm.api().clear_provider_discovered_models(&provider.id);
+    }
+    let oauth_summary = existing_oauth.map(|r| r.public_summary());
     Ok(Json(
-        json!({ "provider": PublicProviderView::from(provider) }),
+        json!({ "provider": PublicProviderView::with_oauth(provider, oauth_summary) }),
     ))
 }
 
@@ -492,7 +565,171 @@ pub async fn delete_provider(
             format!("provider '{id}' not found"),
         ));
     }
+    state.llm.api().clear_provider_discovered_models(&id);
     Ok(Json(json!({ "deleted": id })))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI "Sign in with ChatGPT" (Plan Usage) OAuth 2.0 + PKCE endpoints
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct StartOpenAiOAuthBody {
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub default_protocol: Option<Protocol>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteOpenAiOAuthBody {
+    pub flow_id: String,
+    pub callback_url: String,
+}
+
+pub async fn start_openai_oauth(
+    State(state): State<AppState>,
+    Json(body): Json<StartOpenAiOAuthBody>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.llm.api().store().cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let provider_id = if body.provider_id.trim().is_empty() {
+        "openai".to_owned()
+    } else {
+        validate_entity_id(&body.provider_id, "provider_id", 128)?
+    };
+    let raw_base = if body.base_url.trim().is_empty() {
+        OPENAI_API_RESOURCE.to_owned()
+    } else {
+        body.base_url
+    };
+    let base_url = validate_provider_base_url(&raw_base)?;
+    let default_protocol = body.default_protocol.unwrap_or(Protocol::OpenAiResponses);
+    let enabled = body.enabled.unwrap_or(true);
+
+    let result = state
+        .llm
+        .api()
+        .oauth()
+        .start_flow(
+            state.llm.api().http_client().clone(),
+            store,
+            StartOpenAiOAuthRequest {
+                provider_id,
+                base_url,
+                default_protocol,
+                enabled,
+            },
+        )
+        .await?;
+    Ok(Json(
+        serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+pub async fn openai_oauth_status(
+    State(state): State<AppState>,
+    Path(flow_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let flow_id = validate_entity_id(&flow_id, "flow_id", 128)?;
+    let Some(snap) = state.llm.api().oauth().flow_status(&flow_id) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("oauth flow '{flow_id}' not found"),
+        ));
+    };
+    let provider = state
+        .llm
+        .api()
+        .store()
+        .and_then(|store| load_provider_view(store, &snap.provider_id));
+    Ok(Json(json!({
+        "flow_id": snap.flow_id,
+        "provider_id": snap.provider_id,
+        "status": snap.status,
+        "error": snap.error,
+        "oauth": snap.oauth,
+        "provider": provider,
+    })))
+}
+
+pub async fn complete_openai_oauth(
+    State(state): State<AppState>,
+    Json(body): Json<CompleteOpenAiOAuthBody>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.llm.api().store().cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let flow_id = validate_entity_id(&body.flow_id, "flow_id", 128)?;
+    let snap = state
+        .llm
+        .api()
+        .oauth()
+        .complete_flow_from_callback_url(
+            state.llm.api().http_client(),
+            &store,
+            &flow_id,
+            &body.callback_url,
+        )
+        .await?;
+    let provider = load_provider_view(&store, &snap.provider_id);
+    if provider.as_ref().is_some_and(|p| p.enabled) {
+        state.llm.api().invalidate_upstream_scan();
+    }
+    Ok(Json(json!({
+        "flow_id": snap.flow_id,
+        "provider_id": snap.provider_id,
+        "status": snap.status,
+        "error": snap.error,
+        "oauth": snap.oauth,
+        "provider": provider,
+    })))
+}
+
+pub async fn cancel_openai_oauth(
+    State(state): State<AppState>,
+    Path(flow_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let flow_id = validate_entity_id(&flow_id, "flow_id", 128)?;
+    let cancelled = state.llm.api().oauth().cancel_flow(&flow_id);
+    Ok(Json(json!({ "flow_id": flow_id, "cancelled": cancelled })))
+}
+
+pub async fn logout_provider_oauth(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = validate_entity_id(&id, "provider id", 128)?;
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let logged_out = state
+        .llm
+        .api()
+        .oauth()
+        .logout(state.llm.api().http_client(), store, &id)
+        .await?;
+    state.llm.api().clear_provider_discovered_models(&id);
+    let provider = load_provider_view(store, &id);
+    Ok(Json(json!({
+        "provider_id": id,
+        "logged_out": logged_out,
+        "provider": provider,
+    })))
 }
 
 pub async fn scan_providers(State(state): State<AppState>) -> Json<Value> {
@@ -1921,5 +2158,72 @@ mod tests {
         assert!(is_sensitive_header_name("Cookie"));
         assert!(!is_sensitive_header_name("X-Title"));
         assert!(!is_sensitive_header_name("HTTP-Referer"));
+    }
+
+    #[tokio::test]
+    async fn oauth_provider_view_redacts_tokens_and_blocks_cross_origin_reuse() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.llm.api().store().unwrap();
+
+        store
+            .upsert_provider(&provider(
+                "openai",
+                "https://api.openai.com/v1",
+                "",
+                json!({}),
+            ))
+            .unwrap();
+        store
+            .upsert_provider_oauth(&crate::llm::ProviderOAuthRecord {
+                provider_id: "openai".into(),
+                vendor: "openai".into(),
+                client_id: "oaiapp_secret_client".into(),
+                access_token: "secret-access-token".into(),
+                refresh_token: "secret-refresh-token".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                    .into(),
+                account_email: Some("owner@example.com".into()),
+                account_name: Some("Owner".into()),
+                account_sub: Some("sub-9".into()),
+                updated_at: chrono::Utc::now(),
+            })
+            .unwrap();
+
+        let Json(listed) = list_providers(State(state.clone())).await.unwrap_ok();
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(!serialized.contains("secret-access-token"));
+        assert!(!serialized.contains("secret-refresh-token"));
+        assert!(!serialized.contains("oaiapp_secret_client"));
+        let item = &listed["providers"][0];
+        assert_eq!(item["auth_mode"], "oauth");
+        assert_eq!(item["has_api_key"], false);
+        assert_eq!(item["oauth"]["connected"], true);
+        assert_eq!(item["oauth"]["account_email"], "owner@example.com");
+        assert_eq!(item["oauth"]["has_direct_usage"], true);
+
+        // Changing base_url to a different origin without providing api_key must be rejected.
+        let err = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                "openai",
+                "https://evil.example.invalid/v1",
+                "",
+                json!({}),
+            )),
+        )
+        .await
+        .err()
+        .expect("cross-origin OAuth reuse must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Logout clears OAuth state and returns updated view.
+        let Json(out) = logout_provider_oauth(State(state.clone()), Path("openai".to_owned()))
+            .await
+            .unwrap_ok();
+        assert_eq!(out["logged_out"], true);
+        assert_eq!(out["provider"]["auth_mode"], "none");
+        assert!(store.get_provider_oauth("openai").unwrap().is_none());
     }
 }

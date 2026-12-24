@@ -115,8 +115,9 @@ export function ModelGroupsCard() {
     queryFn: listLlmModelGroups,
   })
   const runtimeQuery = useQuery({
-    queryKey: ['runtime-overview-llm-health'],
+    queryKey: ['runtime-overview'],
     queryFn: fetchRuntimeOverview,
+    staleTime: 4_000,
   })
 
   const healthByModel = useMemo(() => {

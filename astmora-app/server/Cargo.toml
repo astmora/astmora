@@ -30,6 +30,7 @@ aes-gcm = "0.10"
 astmora-control = { path = "../../astmora-control", default-features = false }
 astmora-core = { path = "../../astmora-core", default-features = false }
 astmora-mesh = { path = "../../astmora-mesh", features = ["endpoint", "exit-stack"] }
+astmora-plugin-spec = { path = "../../astmora-plugin-spec" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 base64 = "0.22"

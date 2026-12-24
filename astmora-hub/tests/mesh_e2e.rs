@@ -271,7 +271,11 @@ async fn xfer_resumable_and_size_limit() {
 
     // Seed first 128 KiB into `.part` on receiver to simulate an interrupted transfer
     let pre_len = 128 * 1024usize;
-    std::fs::write(dest_b.join("xfer-resume-1.part"), &payload[..pre_len]).unwrap();
+    std::fs::write(
+        astmora_mesh::xfer::part_file_path(&dest_b, &node_a.node_id().to_string(), "xfer-resume-1"),
+        &payload[..pre_len],
+    )
+    .unwrap();
 
     let done = node_a
         .send_file(node_b.node_id(), &src_path, "xfer-resume-1")

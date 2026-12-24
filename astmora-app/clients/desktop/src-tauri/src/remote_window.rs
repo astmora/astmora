@@ -69,6 +69,7 @@ pub async fn open_remote_control_window(
     display_id: Option<i32>,
     always_on_top: Option<bool>,
     focus: Option<bool>,
+    compact_pip: Option<bool>,
 ) -> Result<String, String> {
     let trimmed_id = asset_id.trim();
     if trimmed_id.is_empty() {
@@ -98,16 +99,45 @@ pub async fn open_remote_control_window(
     } else {
         format!("{clean_name} · Astmora 远控")
     };
-    let label = remote_window_label(trimmed_id, if phone { None } else { clean_display }, display_id);
-
     let want_on_top = always_on_top.unwrap_or(false);
     let want_focus = focus.unwrap_or(true);
+    let is_compact_pip = compact_pip.unwrap_or(!phone && want_on_top && !want_focus);
+
+    // For auto-popped compact PiP windows, share a single per-device label regardless of display
+    // alias (`auto` vs `@virtual` vs `ISO-X11`) so a single AI action never spawns two PiP windows.
+    let label = if is_compact_pip {
+        let slug: String = trimmed_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(20)
+            .collect();
+        let hash = fnv1a_32(&format!("pip:{trimmed_id}"));
+        if slug.is_empty() {
+            format!("{REMOTE_WINDOW_PREFIX}pip-{hash:08x}")
+        } else {
+            format!("{REMOTE_WINDOW_PREFIX}pip-{slug}-{hash:08x}")
+        }
+    } else {
+        remote_window_label(trimmed_id, if phone { None } else { clean_display }, display_id)
+    };
+
+    #[cfg(target_os = "linux")]
+    let prev_focused_win_id: Option<u64> = if !want_focus {
+        niri_ipc_request(json!("FocusedWindow"))
+            .and_then(|r| r.get("FocusedWindow").cloned())
+            .and_then(|w| w.get("id").and_then(|v| v.as_u64()))
+    } else {
+        None
+    };
 
     let (width, height, min_w, min_h) = if phone {
         (448.0, 860.0, 280.0, 500.0)
+    } else if is_compact_pip {
+        // True corner PiP small window: 520×292 (16:9) stage + 32px ultra-compact header.
+        (520.0, 324.0, 360.0, 224.0)
     } else {
         // 850px height minus 40px top bar = exact 1440×810 (16:9.000) stage with zero black bars.
-        (1440.0, 850.0, 620.0, 400.0)
+        (1440.0, 850.0, 360.0, 224.0)
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
@@ -120,21 +150,35 @@ pub async fn open_remote_control_window(
         if want_focus {
             let _ = existing.set_focus();
         }
-        let _ = existing.emit(
-            "remote://switch-target",
-            json!({
-                "assetId": trimmed_id,
-                "name": clean_name,
-                "isPhone": phone,
-                "platform": platform.as_deref().unwrap_or(""),
-                "source": source.as_deref().unwrap_or("control"),
-                "display": display.as_deref().unwrap_or("auto"),
-                "displayId": display_id.unwrap_or(0).max(0),
-            }),
-        );
+        let switch_payload = json!({
+            "assetId": trimmed_id,
+            "name": clean_name,
+            "isPhone": phone,
+            "platform": platform.as_deref().unwrap_or(""),
+            "source": source.as_deref().unwrap_or("control"),
+            "display": display.as_deref().unwrap_or("auto"),
+            "displayId": display_id.unwrap_or(0).max(0),
+            "compact": is_compact_pip,
+        });
+        let _ = existing.emit("remote://switch-target", switch_payload.clone());
+        // Re-emit shortly after in case the existing WebView was still mid-cold-boot when reused.
+        let win_clone = existing.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let _ = win_clone.emit("remote://switch-target", switch_payload.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let _ = win_clone.emit("remote://switch-target", switch_payload);
+        });
         #[cfg(target_os = "linux")]
-        if want_on_top || phone {
-            float_window_in_niri(window_title.clone(), width as i32, height as i32, want_focus);
+        if want_on_top || phone || is_compact_pip {
+            float_window_in_niri(
+                window_title.clone(),
+                width as i32,
+                height as i32,
+                want_focus,
+                is_compact_pip,
+                prev_focused_win_id,
+            );
         }
         return Ok(label);
     }
@@ -145,6 +189,12 @@ pub async fn open_remote_control_window(
         percent_encode_query(clean_name),
         if phone { "1" } else { "0" },
     );
+    if is_compact_pip {
+        query.push_str("&compact=1");
+    }
+    if want_on_top {
+        query.push_str("&alwaysOnTop=1");
+    }
     if let Some(plat) = platform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push_str("&platform=");
         query.push_str(&percent_encode_query(plat));
@@ -183,6 +233,7 @@ pub async fn open_remote_control_window(
         .map(WebviewUrl::External)
         .unwrap_or_else(|| WebviewUrl::App(query.into()));
 
+    let xw_scale = crate::linux_xwayland_ui_scale();
     let mut builder = WebviewWindowBuilder::new(&app, &label, remote_url)
         .title(&window_title)
         .decorations(false)
@@ -194,11 +245,24 @@ pub async fn open_remote_control_window(
         .maximizable(!phone)
         .closable(true)
         .skip_taskbar(false)
-        .inner_size(width, height)
-        .min_inner_size(min_w, min_h)
+        .inner_size((width * xw_scale).round(), (height * xw_scale).round())
+        .min_inner_size((min_w * xw_scale).round(), (min_h * xw_scale).round())
         .focused(want_focus);
 
-    if existing_remote_count == 0 {
+    if is_compact_pip {
+        // Dock compact PiP to bottom-right corner on non-Wayland platforms; Niri handles docking via IPC below.
+        if let Some(mon) = app.primary_monitor().ok().flatten() {
+            let scale = mon.scale_factor().max(0.5);
+            let wa = mon.work_area();
+            let mon_w = f64::from(wa.size.width) / scale;
+            let mon_h = f64::from(wa.size.height) / scale;
+            let px = (f64::from(wa.position.x) / scale + mon_w - width * xw_scale - 24.0 * xw_scale)
+                .max(16.0);
+            let py = (f64::from(wa.position.y) / scale + mon_h - height * xw_scale - 148.0 * xw_scale)
+                .max(16.0);
+            builder = builder.position(px, py);
+        }
+    } else if existing_remote_count == 0 {
         builder = builder.center();
     } else {
         let step = ((existing_remote_count % 5) as f64) * 42.0;
@@ -219,8 +283,15 @@ pub async fn open_remote_control_window(
     configure_remote_webview_media(&win);
 
     #[cfg(target_os = "linux")]
-    if want_on_top || phone {
-        float_window_in_niri(window_title, width as i32, height as i32, want_focus);
+    if want_on_top || phone || is_compact_pip {
+        float_window_in_niri(
+            window_title,
+            width as i32,
+            height as i32,
+            want_focus,
+            is_compact_pip,
+            prev_focused_win_id,
+        );
     }
 
     Ok(label)
@@ -359,12 +430,27 @@ fn niri_ipc_request(value: serde_json::Value) -> Option<serde_json::Value> {
 #[cfg(target_os = "linux")]
 fn find_our_niri_window(expected_title: &str) -> Option<(u64, bool, Option<u64>)> {
     let my_pid = u64::from(std::process::id());
+    let is_x11 = std::env::var("GDK_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("x11"));
     let wins_resp = niri_ipc_request(json!("Windows"))?;
     let windows = wins_resp.get("Windows")?.as_array()?;
-    let win = windows.iter().find(|w| {
-        w.get("pid").and_then(|v| v.as_u64()) == Some(my_pid)
-            && w.get("title").and_then(|v| v.as_str()) == Some(expected_title)
-    })?;
+    let win = windows
+        .iter()
+        .find(|w| {
+            w.get("pid").and_then(|v| v.as_u64()) == Some(my_pid)
+                && w.get("title").and_then(|v| v.as_str()) == Some(expected_title)
+        })
+        .or_else(|| {
+            // Under XWayland (`xwayland-satellite`), niri reports the bridge PID instead of ours.
+            if !is_x11 {
+                return None;
+            }
+            windows.iter().find(|w| {
+                w.get("title").and_then(|v| v.as_str()) == Some(expected_title)
+                    && w.get("app_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| id.to_ascii_lowercase().contains("astmora"))
+            })
+        })?;
     let id = win.get("id")?.as_u64()?;
     let is_floating = win
         .get("is_floating")
@@ -379,10 +465,15 @@ fn find_our_niri_window(expected_title: &str) -> Option<(u64, bool, Option<u64>)
 /// window to the user's currently focused workspace, switch it to floating layout, and clamp its
 /// exact logical width & height so there is zero leftover blank canvas.
 #[cfg(target_os = "linux")]
-fn float_window_in_niri(expected_title: String, target_w: i32, target_h: i32, focus: bool) {
-    if std::env::var_os("NIRI_SOCKET").is_none()
-        || std::env::var("GDK_BACKEND").is_ok_and(|v| v == "x11")
-    {
+fn float_window_in_niri(
+    expected_title: String,
+    target_w: i32,
+    target_h: i32,
+    focus: bool,
+    dock_bottom_right: bool,
+    restore_focus_id: Option<u64>,
+) {
+    if std::env::var_os("NIRI_SOCKET").is_none() {
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -425,11 +516,13 @@ fn float_window_in_niri(expected_title: String, target_w: i32, target_h: i32, fo
                 }));
                 std::thread::sleep(std::time::Duration::from_millis(35));
             }
+            let eff_w = target_w.max(280);
+            let eff_h = target_h.max(220);
             let _ = niri_ipc_request(json!({
                 "Action": {
                     "SetWindowWidth": {
                         "id": win_id,
-                        "change": { "SetFixed": target_w.max(280) },
+                        "change": { "SetFixed": eff_w },
                     }
                 }
             }));
@@ -438,13 +531,101 @@ fn float_window_in_niri(expected_title: String, target_w: i32, target_h: i32, fo
                 "Action": {
                     "SetWindowHeight": {
                         "id": win_id,
-                        "change": { "SetFixed": target_h.max(400) },
+                        "change": { "SetFixed": eff_h },
                     }
                 }
             }));
+            if dock_bottom_right {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Some(out_resp) = niri_ipc_request(json!("FocusedOutput")) {
+                    let logical = out_resp
+                        .get("FocusedOutput")
+                        .and_then(|o| o.get("logical"));
+                    let out_w = logical
+                        .and_then(|l| l.get("width"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1920) as i32;
+                    let out_h = logical
+                        .and_then(|l| l.get("height"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1080) as i32;
+                    let pos_x = (out_w - eff_w - 24).max(16);
+                    // Leave 148px clearance at bottom-right so it sits cleanly above the desktop pet.
+                    let pos_y = (out_h - eff_h - 148).max(16);
+                    let _ = niri_ipc_request(json!({
+                        "Action": {
+                            "MoveFloatingWindow": {
+                                "id": win_id,
+                                "x": { "SetFixed": pos_x as f64 },
+                                "y": { "SetFixed": pos_y as f64 },
+                            }
+                        }
+                    }));
+                }
+            }
+            if !focus {
+                if let Some(prev_id) = restore_focus_id.filter(|&id| id != win_id) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let _ = niri_ipc_request(json!({
+                        "Action": {
+                            "FocusWindow": {
+                                "id": prev_id,
+                            }
+                        }
+                    }));
+                }
+            }
             break;
         }
     });
+}
+
+/// Switches a native desktop remote-control window cleanly between compact corner PiP (`520×324`)
+/// and expanded studio mode (`1280×760`).
+#[tauri::command]
+pub async fn set_remote_window_pip_mode(
+    window: tauri::WebviewWindow,
+    compact: bool,
+) -> Result<(), String> {
+    if !window.label().starts_with(REMOTE_WINDOW_PREFIX) {
+        return Ok(());
+    }
+    let _ = window.unmaximize();
+    let (target_w, target_h) = if compact {
+        (520.0_f64, 324.0_f64)
+    } else {
+        (1280.0_f64, 760.0_f64)
+    };
+    let xw_scale = crate::linux_xwayland_ui_scale();
+    let _ = window.set_always_on_top(compact);
+    window
+        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            (target_w * xw_scale).round(),
+            (target_h * xw_scale).round(),
+        )))
+        .map_err(|e| format!("切换小窗尺寸失败：{e}"))?;
+
+    if !compact {
+        let _ = window.center();
+    } else if let Some(mon) = window.current_monitor().ok().flatten() {
+        let scale = mon.scale_factor().max(0.5);
+        let wa = mon.work_area();
+        let mon_w = f64::from(wa.size.width) / scale;
+        let mon_h = f64::from(wa.size.height) / scale;
+        let px = (f64::from(wa.position.x) / scale + mon_w - target_w * xw_scale - 24.0 * xw_scale)
+            .max(16.0);
+        let py = (f64::from(wa.position.y) / scale + mon_h - target_h * xw_scale - 148.0 * xw_scale)
+            .max(16.0);
+        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(px, py)));
+    }
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        if let Ok(title) = window.title() {
+            float_window_in_niri(title, target_w as i32, target_h as i32, true, compact, None);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -459,6 +640,7 @@ pub async fn resize_remote_control_window(
     if window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
+    let xw_scale = crate::linux_xwayland_ui_scale();
     let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
     let current = window
         .inner_size()
@@ -472,9 +654,9 @@ pub async fn resize_remote_control_window(
         (left, work_w)
     });
     let max_w = monitor_bounds
-        .map(|(_, work_w)| (work_w - 24.0).max(480.0))
-        .unwrap_or(1600.0);
-    let target_w = width.clamp(280.0, max_w).round();
+        .map(|(_, work_w)| (work_w - 24.0 * xw_scale).max(480.0 * xw_scale))
+        .unwrap_or(1600.0 * xw_scale);
+    let target_w = (width * xw_scale).clamp(280.0 * xw_scale, max_w).round();
 
     if anchor_right.unwrap_or(false) {
         if let Ok(pos) = window.outer_position() {
@@ -511,11 +693,9 @@ pub async fn resize_remote_control_window(
         .set_size(tauri::Size::Logical(tauri::LogicalSize::new(target_w, cur_h)))
         .map_err(|e| format!("调整远程窗口宽度失败：{e}"))?;
     #[cfg(target_os = "linux")]
-    if std::env::var_os("NIRI_SOCKET").is_some()
-        && !std::env::var("GDK_BACKEND").is_ok_and(|v| v == "x11")
-    {
+    if std::env::var_os("NIRI_SOCKET").is_some() {
         if let Ok(title) = window.title() {
-            let w_px = target_w.round() as i32;
+            let w_px = (target_w / xw_scale).round() as i32;
             tauri::async_runtime::spawn_blocking(move || {
                 if let Some((win_id, _, _)) = find_our_niri_window(&title) {
                     let _ = niri_ipc_request(json!({
@@ -630,6 +810,9 @@ mod win_kb_grab {
         win_down: bool,
         win_combo_used: bool,
         last_win_tap_at: Option<Instant>,
+        alt_down: bool,
+        alt_combo_used: bool,
+        last_alt_tap_at: Option<Instant>,
     }
 
     static GRAB_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -639,6 +822,9 @@ mod win_kb_grab {
         win_down: false,
         win_combo_used: false,
         last_win_tap_at: None,
+        alt_down: false,
+        alt_combo_used: false,
+        last_alt_tap_at: None,
     });
 
     fn target_slot() -> &'static Mutex<Option<GrabTarget>> {
@@ -763,6 +949,45 @@ mod win_kb_grab {
                 }
             }
             return 1;
+        }
+
+        if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) {
+            if let Ok(mut st) = win_state_slot().lock() {
+                if is_down {
+                    if !st.alt_down {
+                        st.alt_down = true;
+                        st.alt_combo_used = false;
+                    }
+                } else if is_up {
+                    let was_combo = st.alt_combo_used;
+                    st.alt_down = false;
+                    st.alt_combo_used = false;
+                    if !was_combo {
+                        let now = Instant::now();
+                        let is_double = st
+                            .last_alt_tap_at
+                            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(420));
+                        if is_double {
+                            st.last_alt_tap_at = None;
+                            GRAB_ACTIVE.store(false, Ordering::Release);
+                            drop(st);
+                            emit_to_remote("remote://grab-released", json!({ "reason": "double_alt" }));
+                            return 1;
+                        }
+                        st.last_alt_tap_at = Some(now);
+                    }
+                }
+            }
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) };
+        }
+
+        if !is_modifier_vk(vk) && is_down {
+            if let Ok(mut st) = win_state_slot().lock() {
+                if st.alt_down || key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU) {
+                    st.alt_combo_used = true;
+                    st.last_alt_tap_at = None;
+                }
+            }
         }
 
         let win_held = win_state_slot().lock().map(|s| s.win_down).unwrap_or(false)

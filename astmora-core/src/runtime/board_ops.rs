@@ -906,15 +906,19 @@ impl Runtime {
                 else {
                     return ToolExecutionOutput::err("`dag_board(action=\"create\")` requires `title`");
                 };
-                let nodes: Vec<CreateDagNodeSpec> = args
+                let raw_nodes: Vec<crate::runtime::wave_scheduler::PlanDagNodeInput> = args
                     .get("nodes")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                if nodes.is_empty() {
+                if raw_nodes.is_empty() {
                     return ToolExecutionOutput::err(
                         "`dag_board(action=\"create\")` requires non-empty `nodes` array",
                     );
                 }
+                let parsed =
+                    crate::runtime::wave_scheduler::parse_plan_node_specs(&raw_nodes, false);
+                let nodes: Vec<CreateDagNodeSpec> =
+                    parsed.iter().map(|(s, _)| s.clone()).collect();
                 match self.create_dag(
                     CreateDagRequest {
                         id: None,
@@ -929,11 +933,17 @@ impl Runtime {
                     },
                     events,
                 ) {
-                    Ok(dag) => ToolExecutionOutput::ok_json(json!({
-                        "ok": true,
-                        "action": "create",
-                        "dag": dag,
-                    })),
+                    Ok(dag) => {
+                        for (node, (_, meta)) in dag.nodes.iter().zip(parsed.iter()) {
+                            let _ = self.board.set_dag_node_plan_meta(&dag.id, &node.id, meta);
+                        }
+                        let final_dag = self.board.get_dag(&dag.id).ok().flatten().unwrap_or(dag);
+                        ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "action": "create",
+                            "dag": final_dag,
+                        }))
+                    }
                     Err(e) => ToolExecutionOutput::err(e.to_string()),
                 }
             }

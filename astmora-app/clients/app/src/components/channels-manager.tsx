@@ -23,25 +23,28 @@ import { useEffect, useMemo, useState } from 'react'
 import { listAgents, type Agent } from '@/api'
 import {
   createChannel,
+  createWeComAiBot,
   deleteChannel,
   deleteChannelBinding,
+  deleteWeComAiBot,
   fetchChannelBindings,
   fetchChannels,
   fetchWeComAiBotStatus,
   logoutWechatChannel,
   pollWechatQrLogin,
-  reconnectWeComAiBot,
+  reconnectWeComAiBotById,
   restartChannel,
   startWechatQrLogin,
   testChannel,
   toggleChannel,
   updateChannel,
-  updateWeComAiBotConfig,
+  updateWeComAiBot,
   upsertChannelBinding,
   type ChannelKind,
   type ChannelRecord,
   type QrLoginStatusView,
   type SessionMode,
+  type WeComAiBotStatus,
 } from '@/components/channels/api'
 import { copyTextToClipboard } from '@/components/markdown-code'
 import { Button } from '@/components/ui/button'
@@ -217,10 +220,14 @@ export function ChannelsManager() {
   const [bindAlias, setBindAlias] = useState('')
   const [savingBinding, setSavingBinding] = useState(false)
 
-  // WeCom AI Bot modal
+  // WeCom AI Bot modal (supports editing existing bots + creating new bots)
   const [wecomModalOpen, setWecomModalOpen] = useState(false)
+  const [wecomEditingKey, setWecomEditingKey] = useState<string | null>(null)
+  const [wecomBotName, setWecomBotName] = useState('')
+  const [wecomCustomSlug, setWecomCustomSlug] = useState('')
   const [wecomBotId, setWecomBotId] = useState('')
   const [wecomSecret, setWecomSecret] = useState('')
+  const [wecomWsUrl, setWecomWsUrl] = useState('')
   const [wecomAgentId, setWecomAgentId] = useState('intelligence-hub')
   const [wecomWelcome, setWecomWelcome] = useState('')
   const [wecomEnabled, setWecomEnabled] = useState(true)
@@ -475,13 +482,42 @@ export function ChannelsManager() {
     }
   }
 
-  const openWeComModal = () => {
+  const wecomBots: WeComAiBotStatus[] = useMemo(() => {
     const st = wecomBotQuery.data
-    setWecomBotId(st?.bot_id ?? '')
+    if (!st) return []
+    if (Array.isArray(st.bots) && st.bots.length > 0) return st.bots
+    return [st]
+  }, [wecomBotQuery.data])
+
+  const editingWecomBot = useMemo(
+    () => (wecomEditingKey ? wecomBots.find((b) => b.id === wecomEditingKey) ?? null : null),
+    [wecomBots, wecomEditingKey],
+  )
+
+  const openWeComCreateModal = () => {
+    setWecomEditingKey(null)
+    setWecomBotName('')
+    setWecomCustomSlug('')
+    setWecomBotId('')
     setWecomSecret('')
-    setWecomAgentId(st?.default_agent_id || 'intelligence-hub')
-    setWecomWelcome(st?.welcome_text ?? '')
-    setWecomEnabled(st?.enabled ?? true)
+    setWecomWsUrl('wss://openws.work.weixin.qq.com')
+    setWecomAgentId(agents.find((a) => a.id === 'product-selector')?.id || 'intelligence-hub')
+    setWecomWelcome('')
+    setWecomEnabled(true)
+    setError('')
+    setWecomModalOpen(true)
+  }
+
+  const openWeComEditModal = (bot: WeComAiBotStatus) => {
+    setWecomEditingKey(bot.id || 'default')
+    setWecomBotName(bot.name || (bot.is_default ? '默认企微机器人' : bot.id))
+    setWecomCustomSlug(bot.id || 'default')
+    setWecomBotId(bot.bot_id ?? '')
+    setWecomSecret('')
+    setWecomWsUrl(bot.ws_url || 'wss://openws.work.weixin.qq.com')
+    setWecomAgentId(bot.default_agent_id || 'intelligence-hub')
+    setWecomWelcome(bot.welcome_text ?? '')
+    setWecomEnabled(bot.enabled ?? true)
     setError('')
     setWecomModalOpen(true)
   }
@@ -490,16 +526,37 @@ export function ChannelsManager() {
     setSavingWecom(true)
     setError('')
     try {
-      await updateWeComAiBotConfig({
-        enabled: wecomEnabled,
-        bot_id: wecomBotId.trim(),
-        ...(wecomSecret.trim() ? { secret: wecomSecret.trim() } : {}),
-        default_agent_id: wecomAgentId || 'intelligence-hub',
-        welcome_text: wecomWelcome.trim(),
-      })
+      if (wecomEditingKey === null) {
+        if (!wecomBotName.trim()) {
+          throw new Error('请填写机器人名称（如：智能选品报价助手）')
+        }
+        await createWeComAiBot({
+          ...(wecomCustomSlug.trim() ? { id: wecomCustomSlug.trim() } : {}),
+          name: wecomBotName.trim(),
+          enabled: wecomEnabled,
+          bot_id: wecomBotId.trim(),
+          secret: wecomSecret.trim(),
+          ws_url: wecomWsUrl.trim() || undefined,
+          default_agent_id: wecomAgentId || 'intelligence-hub',
+          welcome_text: wecomWelcome.trim() || undefined,
+        })
+        setNotice(`企业微信机器人「${wecomBotName.trim()}」已创建并开始连接。`)
+      } else {
+        await updateWeComAiBot(wecomEditingKey, {
+          name: wecomBotName.trim() || undefined,
+          enabled: wecomEnabled,
+          bot_id: wecomBotId.trim(),
+          ...(wecomSecret.trim() ? { secret: wecomSecret.trim() } : {}),
+          ws_url: wecomWsUrl.trim() || undefined,
+          default_agent_id: wecomAgentId || 'intelligence-hub',
+          welcome_text: wecomWelcome.trim(),
+        })
+        setNotice('企业微信智能机器人配置已保存。')
+      }
       setWecomModalOpen(false)
-      setNotice('企业微信智能机器人配置已保存。')
       invalidateAll()
+      void queryClient.invalidateQueries({ queryKey: ['plugins'] })
+      void queryClient.invalidateQueries({ queryKey: ['plugin-detail', 'wecom-aibot'] })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '保存企业微信智能机器人失败')
     } finally {
@@ -507,12 +564,13 @@ export function ChannelsManager() {
     }
   }
 
-  const handleReconnectWeComBot = async () => {
-    setBusyId('wecom-aibot')
+  const handleReconnectWeComBot = async (bot: WeComAiBotStatus) => {
+    const key = bot.id || 'default'
+    setBusyId(`wecom-reconnect-${key}`)
     setError('')
     try {
-      await reconnectWeComAiBot()
-      setNotice('已触发企业微信智能机器人重新连接。')
+      await reconnectWeComAiBotById(key)
+      setNotice(`已触发企业微信机器人「${bot.name || key}」重新连接。`)
       invalidateAll()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '重连失败')
@@ -521,17 +579,36 @@ export function ChannelsManager() {
     }
   }
 
-  const handleQuickChangeWeComAgent = async (nextAgentId: string) => {
-    if (!wecomBot?.configured) {
-      setWecomAgentId(nextAgentId)
-      openWeComModal()
+  const handleDeleteWeComBot = async (bot: WeComAiBotStatus) => {
+    if (bot.is_default || bot.id === 'default') return
+    if (!window.confirm(`确定删除企业微信机器人「${bot.name || bot.id}」？将断开其长连接并移除凭证与会话绑定。`)) {
       return
     }
-    setBusyId('wecom-aibot-agent')
+    setBusyId(`wecom-delete-${bot.id}`)
     setError('')
     try {
-      await updateWeComAiBotConfig({ default_agent_id: nextAgentId })
-      setNotice(`企业微信默认路由智能体已切换为 ${nextAgentId}。`)
+      await deleteWeComAiBot(bot.id)
+      setNotice(`已删除企业微信机器人「${bot.name || bot.id}」。`)
+      invalidateAll()
+      void queryClient.invalidateQueries({ queryKey: ['plugins'] })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '删除失败')
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const handleQuickChangeWeComAgent = async (bot: WeComAiBotStatus, nextAgentId: string) => {
+    const key = bot.id || 'default'
+    if (!bot.configured) {
+      openWeComEditModal({ ...bot, default_agent_id: nextAgentId })
+      return
+    }
+    setBusyId(`wecom-agent-${key}`)
+    setError('')
+    try {
+      await updateWeComAiBot(key, { default_agent_id: nextAgentId })
+      setNotice(`企业微信机器人「${bot.name || key}」默认智能体已切换为 ${nextAgentId}。`)
       invalidateAll()
       void queryClient.invalidateQueries({ queryKey: ['plugins'] })
       void queryClient.invalidateQueries({ queryKey: ['plugin-detail', 'wecom-aibot'] })
@@ -541,17 +618,6 @@ export function ChannelsManager() {
       setBusyId('')
     }
   }
-
-  const wecomBot = wecomBotQuery.data
-  const wecomBotPill = statusPill(
-    wecomBot?.authenticated
-      ? 'connected'
-      : wecomBot?.enabled
-        ? wecomBot.state === 'auth_failed' || wecomBot.state === 'disconnected'
-          ? 'error'
-          : 'starting'
-        : 'stopped',
-  )
 
   return (
     <div className="space-y-6">
@@ -567,84 +633,133 @@ export function ChannelsManager() {
         </div>
       )}
 
-      {/* 1. Built-in WeCom AI Bot (WebSocket long-connection) */}
+      {/* 1. Built-in WeCom AI Bots (Multi-bot WebSocket long-connection + File I/O) */}
       <SettingsGroup
-        title="企业微信智能机器人（长连接模式）"
-        description="基于企微官方 WebSocket 长连接（wss://openws.work.weixin.qq.com），无需公网 IP，支持流式输出与 /agent 切换。"
+        title="企业微信智能机器人（长连接 · 多机器人 · 收发文件）"
+        description="基于企微官方 WebSocket 长连接（wss://openws.work.weixin.qq.com），免公网 IP，支持并行添加多个独立机器人、接收解密文件/图片并自动回传导出报表。"
         label="企业微信智能机器人"
         action={
-          <Link
-            to="/plugins"
-            search={{ name: 'wecom-aibot' }}
-            className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-          >
-            在插件中心查看
-          </Link>
+          <div className="flex items-center gap-3">
+            <Button size="sm" variant="outline" onClick={openWeComCreateModal}>
+              <Plus size={14} />
+              新增企微机器人
+            </Button>
+            <Link
+              to="/plugins"
+              search={{ name: 'wecom-aibot' }}
+              className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              插件中心
+            </Link>
+          </div>
         }
       >
-        <SettingsRow
-          title={
-            <div className="flex flex-wrap items-center gap-2">
-              <Bot size={15} className="text-primary" />
-              <span className="font-medium">WeCom AI Bot (`wecom-aibot`)</span>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${wecomBotPill.badgeClass}`}
-              >
-                <span className={`size-1.5 rounded-full ${wecomBotPill.dotClass}`} />
-                {wecomBotPill.label}
-              </span>
-            </div>
-          }
-          description={
-            wecomBot ? (
-              <div className="space-y-0.5">
-                <p>
-                  Bot ID：{wecomBot.bot_id || '未配置'} · 默认智能体：
-                  {wecomBot.default_agent_id || 'intelligence-hub'} · 收/发：
-                  {wecomBot.messages_received}/{wecomBot.messages_replied}
-                </p>
-                {wecomBot.last_error && (
-                  <p className="text-destructive">错误：{wecomBot.last_error}</p>
-                )}
-              </div>
-            ) : (
-              '正在读取企业微信智能机器人状态...'
+        {wecomBots.length === 0 ? (
+          <SettingsRow
+            title="正在读取企业微信智能机器人状态..."
+            description="加载内置主机器人与已添加的独立企微机器人列表"
+            control={null}
+          />
+        ) : (
+          wecomBots.map((bot) => {
+            const key = bot.id || 'default'
+            const pill = statusPill(
+              bot.authenticated
+                ? 'connected'
+                : bot.enabled
+                  ? bot.state === 'auth_failed' || bot.state === 'disconnected'
+                    ? 'error'
+                    : 'starting'
+                  : 'stopped',
             )
-          }
-          control={
-            <div className="flex flex-wrap items-center gap-2">
-              <Select aria-label="企业微信默认智能体"
-              value={wecomBot?.default_agent_id || 'intelligence-hub'}
-              disabled={busyId === 'wecom-aibot-agent' || savingWecom}
-              onChange={(e) => void handleQuickChangeWeComAgent(e.target.value)}
-              className="h-8 max-w-52 rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none disabled:opacity-60">{agents.length === 0 && (
-                <option value={wecomBot?.default_agent_id || 'intelligence-hub'}>
-                  {wecomBot?.default_agent_id || 'intelligence-hub'}
-                </option>
-              )}
-              {agents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.nickname || a.name || a.id} ({a.id})
-                </option>
-              ))}</Select>
-              <Button size="sm" variant="outline" onClick={openWeComModal}>
-                <Settings2 size={14} />
-                配置
-              </Button>
-              {wecomBot?.configured && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busyId === 'wecom-aibot'}
-                  onClick={() => void handleReconnectWeComBot()}
-                >
-                  <RefreshCw size={14} className={busyId === 'wecom-aibot' ? 'animate-spin' : ''} />
-                  重连
-                </Button>
-              )}
-            </div>
-          }
-        />
+            return (
+              <SettingsRow
+                key={key}
+                title={
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Bot size={15} className="text-primary" />
+                    <span className="font-medium">
+                      {bot.name || (bot.is_default ? '默认企微机器人' : key)}
+                    </span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {key}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${pill.badgeClass}`}
+                    >
+                      <span className={`size-1.5 rounded-full ${pill.dotClass}`} />
+                      {pill.label}
+                    </span>
+                  </div>
+                }
+                description={
+                  <div className="space-y-0.5">
+                    <p>
+                      Bot ID：{bot.bot_id || '未配置'} · 默认智能体：
+                      {bot.default_agent_id || 'intelligence-hub'} · 消息收/发：
+                      {bot.messages_received}/{bot.messages_replied} · 文件收/发：
+                      {bot.files_received ?? 0}/{bot.files_sent ?? 0}
+                    </p>
+                    {bot.last_error && (
+                      <p className="text-destructive">错误：{bot.last_error}</p>
+                    )}
+                  </div>
+                }
+                control={
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      aria-label={`企业微信机器人 ${bot.name || key} 默认智能体`}
+                      value={bot.default_agent_id || 'intelligence-hub'}
+                      disabled={busyId === `wecom-agent-${key}` || savingWecom}
+                      onChange={(e) => void handleQuickChangeWeComAgent(bot, e.target.value)}
+                      className="h-8 max-w-52 rounded-lg border border-border-accent bg-background px-2.5 text-xs text-foreground outline-none disabled:opacity-60"
+                    >
+                      {agents.length === 0 && (
+                        <option value={bot.default_agent_id || 'intelligence-hub'}>
+                          {bot.default_agent_id || 'intelligence-hub'}
+                        </option>
+                      )}
+                      {agents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.nickname || a.name || a.id} ({a.id})
+                        </option>
+                      ))}
+                    </Select>
+                    <Button size="sm" variant="outline" onClick={() => openWeComEditModal(bot)}>
+                      <Settings2 size={14} />
+                      配置
+                    </Button>
+                    {bot.configured && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyId === `wecom-reconnect-${key}`}
+                        onClick={() => void handleReconnectWeComBot(bot)}
+                      >
+                        <RefreshCw
+                          size={14}
+                          className={busyId === `wecom-reconnect-${key}` ? 'animate-spin' : ''}
+                        />
+                        重连
+                      </Button>
+                    )}
+                    {!bot.is_default && key !== 'default' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyId === `wecom-delete-${key}`}
+                        onClick={() => void handleDeleteWeComBot(bot)}
+                        className="text-destructive hover:text-destructive"
+                      >
+                        <Trash2 size={14} />
+                      </Button>
+                    )}
+                  </div>
+                }
+              />
+            )
+          })
+        )}
       </SettingsGroup>
 
       {/* 2. Quick Add Multi-Channel */}
@@ -1367,22 +1482,44 @@ export function ChannelsManager() {
         </DialogContent>
       </Dialog>
 
-      {/* Dialog: WeCom AI Bot config */}
+      {/* Dialog: WeCom AI Bot create / edit */}
       <Dialog open={wecomModalOpen} onOpenChange={setWecomModalOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>配置企业微信智能机器人 (WeCom AI Bot)</DialogTitle>
+            <DialogTitle>
+              {wecomEditingKey === null
+                ? '新增企业微信智能机器人'
+                : `配置企业微信机器人 · ${editingWecomBot?.name || wecomEditingKey}`}
+            </DialogTitle>
             <DialogDescription>
-              填写企微后台智能机器人的 Bot ID 与 Secret，保存后自动建连。
+              填写企微后台智能机器人（API 长连接模式）的 Bot ID 与 Secret，保存后自动建连并开启文件/图片收发。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-xs">
+            <div className="space-y-1">
+              <label className="font-medium text-foreground">机器人名称</label>
+              <Input
+                value={wecomBotName}
+                onChange={(e) => setWecomBotName(e.target.value)}
+                placeholder="例如：智能选品报价助手"
+              />
+            </div>
+            {wecomEditingKey === null && (
+              <div className="space-y-1">
+                <label className="font-medium text-foreground">自定义标识 ID（可选）</label>
+                <Input
+                  value={wecomCustomSlug}
+                  onChange={(e) => setWecomCustomSlug(e.target.value)}
+                  placeholder="留空自动生成，如 selector-bot（仅小写字母/数字/-/_）"
+                />
+              </div>
+            )}
             <div className="space-y-1">
               <label className="font-medium text-foreground">Bot ID</label>
               <Input
                 value={wecomBotId}
                 onChange={(e) => setWecomBotId(e.target.value)}
-                placeholder="aibot_..."
+                placeholder="aib..."
               />
             </div>
             <div className="space-y-1">
@@ -1391,26 +1528,40 @@ export function ChannelsManager() {
                 type="password"
                 value={wecomSecret}
                 onChange={(e) => setWecomSecret(e.target.value)}
-                placeholder={wecomBot?.credential_saved ? '已保存，留空保持不变' : '填写 Bot Secret'}
+                placeholder={
+                  editingWecomBot?.credential_saved ? '已加密存入 Vault，留空保持不变' : '填写 Bot Secret'
+                }
               />
             </div>
             <div className="space-y-1">
-              <label className="font-medium text-foreground">默认智能体</label>
-              <Select value={wecomAgentId}
-              onChange={(e) => setWecomAgentId(e.target.value)}
-              className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70">{agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
-              {agents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.nickname || a.name || a.id} ({a.id})
-                </option>
-              ))}</Select>
+              <label className="font-medium text-foreground">默认路由智能体</label>
+              <Select
+                value={wecomAgentId}
+                onChange={(e) => setWecomAgentId(e.target.value)}
+                className="block h-9 w-full rounded-lg border border-border-accent/90 bg-card/85 px-3 text-sm text-foreground outline-none dark:bg-input/70"
+              >
+                {agents.length === 0 && <option value="intelligence-hub">intelligence-hub</option>}
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.nickname || a.name || a.id} ({a.id})
+                  </option>
+                ))}
+              </Select>
             </div>
             <div className="space-y-1">
               <label className="font-medium text-foreground">欢迎语（可选）</label>
               <Input
                 value={wecomWelcome}
                 onChange={(e) => setWecomWelcome(e.target.value)}
-                placeholder="进入会话时的欢迎消息"
+                placeholder="进入会话时的欢迎消息（留空使用默认）"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="font-medium text-foreground">WebSocket 接入地址（可选）</label>
+              <Input
+                value={wecomWsUrl}
+                onChange={(e) => setWecomWsUrl(e.target.value)}
+                placeholder="wss://openws.work.weixin.qq.com"
               />
             </div>
             <label className="flex items-center gap-2 text-xs text-foreground">
@@ -1428,7 +1579,7 @@ export function ChannelsManager() {
               取消
             </Button>
             <Button disabled={savingWecom} onClick={() => void handleSaveWeComBot()}>
-              {savingWecom ? '保存中...' : '保存并连接'}
+              {savingWecom ? '保存中...' : wecomEditingKey === null ? '创建并连接' : '保存并连接'}
             </Button>
           </DialogFooter>
         </DialogContent>

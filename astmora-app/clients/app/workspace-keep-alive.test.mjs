@@ -31,6 +31,7 @@ test('resolveKeepAliveRouteKey classifies all keep-alive routes and excludes red
   assert.equal(resolveKeepAliveRouteKey('/settings'), '/settings')
   assert.equal(resolveKeepAliveRouteKey('/contacts'), '/contacts')
   assert.equal(resolveKeepAliveRouteKey('/plugins'), '/plugins')
+  assert.equal(resolveKeepAliveRouteKey('/triggers'), '/triggers')
   assert.equal(resolveKeepAliveRouteKey('/credentials'), '/credentials')
   assert.equal(resolveKeepAliveRouteKey('/library'), '/library')
   assert.equal(resolveKeepAliveRouteKey('/devices'), null)

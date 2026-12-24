@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
 };
 
@@ -74,6 +74,48 @@ fn endpoint_addr_from_hub_answer(
     Ok(EndpointAddr::from_parts(endpoint_id, transport_addrs))
 }
 
+fn is_loopback_hub_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    }
+}
+
+fn filter_direct_addrs_for_publish(
+    overlay_filter: &OverlayFilter,
+    raw_addrs: impl IntoIterator<Item = SocketAddr>,
+    allow_loopback_publish: bool,
+    publish_addr_allowlist: Option<&[IpAddr]>,
+) -> Vec<SocketAddr> {
+    let mut filtered = overlay_filter.filter_socket_addrs(raw_addrs);
+    if !allow_loopback_publish {
+        filtered.retain(|sa| !sa.ip().to_canonical().is_loopback());
+    }
+    crate::net_filter::filter_publish_addrs(filtered, publish_addr_allowlist)
+}
+
+#[derive(Clone, Debug)]
+struct PendingPublish {
+    relay_url: RelayUrl,
+    raw_addrs: Vec<SocketAddr>,
+    caps: DeviceCapabilitiesDto,
+    allow_loopback_publish: bool,
+    publish_addr_allowlist: Option<Vec<IpAddr>>,
+}
+
+#[derive(Debug)]
+struct PublishWorkerGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PublishWorkerGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// Custom `iroh` `AddressLookup` backed strictly by the private `astmora-hub` directory API.
 ///
 /// Filters out local VPN/TUN/overlay/container virtual interface subnets on both publish and
@@ -82,13 +124,18 @@ fn endpoint_addr_from_hub_answer(
 #[derive(Clone, Debug)]
 pub struct HubAddressLookup {
     hub: Arc<HubClient>,
-    runtime: tokio::runtime::Handle,
     default_relay_url: RelayUrl,
     capabilities: Arc<RwLock<DeviceCapabilitiesDto>>,
     overlay_filter: Arc<OverlayFilter>,
     /// The relays this node is allowed to use (the live `RelayMap` content). A Hub answer that
     /// names any other relay is stripped of its relay transport address.
     known_relays: Arc<RwLock<HashSet<RelayUrl>>>,
+    publish_addr_allowlist: Option<Vec<IpAddr>>,
+    allow_loopback_publish: bool,
+    /// Single latest-wins channel serializing publishes so concurrent HTTP updates can never
+    /// complete out of order and overwrite newer addresses with stale ones.
+    publish_tx: Arc<tokio::sync::watch::Sender<Option<PendingPublish>>>,
+    _publish_worker: Arc<PublishWorkerGuard>,
 }
 
 impl HubAddressLookup {
@@ -100,14 +147,78 @@ impl HubAddressLookup {
         overlay_filter: Arc<OverlayFilter>,
         known_relays: Arc<RwLock<HashSet<RelayUrl>>>,
     ) -> Self {
+        let allow_loopback_publish = is_loopback_hub_url(hub.hub_url());
+        let (publish_tx, mut publish_rx) =
+            tokio::sync::watch::channel::<Option<PendingPublish>>(None);
+        let hub_worker = hub.clone();
+        let overlay_worker = overlay_filter.clone();
+        let handle = runtime.spawn(async move {
+            while publish_rx.changed().await.is_ok() {
+                let pending = publish_rx.borrow_and_update().clone();
+                let Some(pending) = pending else {
+                    continue;
+                };
+                overlay_worker.refresh().await;
+                let direct_addrs = filter_direct_addrs_for_publish(
+                    &overlay_worker,
+                    pending.raw_addrs,
+                    pending.allow_loopback_publish,
+                    pending.publish_addr_allowlist.as_deref(),
+                );
+                let req = UpdateEndpointAddrRequest {
+                    relay_url: pending.relay_url.to_string(),
+                    direct_addrs,
+                    capabilities: Some(pending.caps),
+                };
+                if let Err(err) = hub_worker.publish_addr(&req).await {
+                    warn!("failed to publish mesh endpoint addr to hub: {err}");
+                } else {
+                    debug!("published mesh endpoint addr to hub");
+                }
+            }
+        });
+
         Self {
+            hub,
+            default_relay_url,
+            capabilities,
+            overlay_filter,
+            known_relays,
+            publish_addr_allowlist: None,
+            allow_loopback_publish,
+            publish_tx: Arc::new(publish_tx),
+            _publish_worker: Arc::new(PublishWorkerGuard { handle }),
+        }
+    }
+
+    pub fn new_with_allowlist(
+        hub: Arc<HubClient>,
+        runtime: tokio::runtime::Handle,
+        default_relay_url: RelayUrl,
+        capabilities: Arc<RwLock<DeviceCapabilitiesDto>>,
+        overlay_filter: Arc<OverlayFilter>,
+        known_relays: Arc<RwLock<HashSet<RelayUrl>>>,
+        publish_addr_allowlist: Option<Vec<IpAddr>>,
+    ) -> Self {
+        Self::new(
             hub,
             runtime,
             default_relay_url,
             capabilities,
             overlay_filter,
             known_relays,
-        }
+        )
+        .with_publish_allowlist(publish_addr_allowlist)
+    }
+
+    pub fn with_publish_allowlist(mut self, allowlist: Option<Vec<IpAddr>>) -> Self {
+        self.publish_addr_allowlist = allowlist;
+        self
+    }
+
+    pub fn with_allow_loopback_publish(mut self, allow: bool) -> Self {
+        self.allow_loopback_publish = allow;
+        self
     }
 }
 
@@ -124,23 +235,14 @@ impl AddressLookup for HubAddressLookup {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let hub = self.hub.clone();
-        let overlay_filter = self.overlay_filter.clone();
-
-        self.runtime.spawn(async move {
-            overlay_filter.refresh().await;
-            let direct_addrs = overlay_filter.filter_socket_addrs(raw_addrs);
-            let req = UpdateEndpointAddrRequest {
-                relay_url: relay_url.to_string(),
-                direct_addrs,
-                capabilities: Some(caps),
-            };
-            if let Err(err) = hub.publish_addr(&req).await {
-                warn!("failed to publish mesh endpoint addr to hub: {err}");
-            } else {
-                debug!("published mesh endpoint addr to hub");
-            }
-        });
+        let pending = PendingPublish {
+            relay_url,
+            raw_addrs,
+            caps,
+            allow_loopback_publish: self.allow_loopback_publish,
+            publish_addr_allowlist: self.publish_addr_allowlist.clone(),
+        };
+        let _ = self.publish_tx.send(Some(pending));
     }
 
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
@@ -264,5 +366,121 @@ mod tests {
         let err = endpoint_addr_from_hub_answer(id, None, Vec::new())
             .expect_err("no usable transport address must fail the lookup");
         assert!(err.to_string().contains("no usable transport address"));
+    }
+
+    #[test]
+    fn filter_direct_addrs_enforces_loopback_and_publish_allowlist() {
+        let filter = OverlayFilter::default();
+        let raw: Vec<SocketAddr> = vec![
+            "127.0.0.1:16880".parse().unwrap(),
+            "10.123.45.5:16880".parse().unwrap(),
+            "10.0.0.2:16880".parse().unwrap(),
+            "198.51.100.20:16880".parse().unwrap(),
+        ];
+
+        // Non-loopback hub drops loopback AND overlay addresses.
+        let non_loopback = filter_direct_addrs_for_publish(&filter, raw.clone(), false, None);
+        assert_eq!(
+            non_loopback,
+            vec![
+                "10.0.0.2:16880".parse::<SocketAddr>().unwrap(),
+                "198.51.100.20:16880".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // Allowlist further restricts published direct addrs to only the configured IP(s).
+        let allow = vec!["198.51.100.20".parse::<IpAddr>().unwrap()];
+        let allowlisted =
+            filter_direct_addrs_for_publish(&filter, raw, true, Some(&allow));
+        assert_eq!(
+            allowlisted,
+            vec!["198.51.100.20:16880".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_address_lookup_publish_respects_publish_addr_allowlist() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<UpdateEndpointAddrRequest>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = &buf[header_end..header_end + content_len];
+            let parsed: UpdateEndpointAddrRequest = serde_json::from_slice(body).unwrap();
+            let resp_body = r#"{"node_id":"n","relay_url":"http://127.0.0.1:16881","direct_addrs":[],"updated_at":"","expires_at":""}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = tx.send(parsed);
+        });
+
+        let kp = crate::identity::DeviceKeypair::generate("disc-publish");
+        let hub_url = url::Url::parse(&format!("http://{server_addr}")).unwrap();
+        let hub = Arc::new(HubClient::new(hub_url, kp.secret_key).unwrap());
+        let relay: RelayUrl = "http://127.0.0.1:16881".parse().unwrap();
+        let allow_ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let lookup = HubAddressLookup::new(
+            hub,
+            tokio::runtime::Handle::current(),
+            relay.clone(),
+            Arc::new(RwLock::new(DeviceCapabilitiesDto::default())),
+            Arc::new(OverlayFilter::default()),
+            Arc::new(RwLock::new(HashSet::from([relay.clone()]))),
+        )
+        .with_publish_allowlist(Some(vec![allow_ip]));
+
+        let data = EndpointData::from_iter([
+            TransportAddr::Relay(relay),
+            TransportAddr::Ip("10.0.0.5:16880".parse().unwrap()),
+            TransportAddr::Ip("127.0.0.1:16880".parse().unwrap()),
+            TransportAddr::Ip("198.51.100.42:16880".parse().unwrap()),
+        ]);
+        lookup.publish(&data);
+
+        let published = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("publish should reach mock hub")
+            .expect("mock hub should send parsed request");
+        assert_eq!(
+            published.direct_addrs,
+            vec!["198.51.100.42:16880".parse::<SocketAddr>().unwrap()]
+        );
+        drop(lookup);
+        let _ = server.await;
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-live-session"
+description = "Enables the open_live_session command without any pre-configured scope."
+commands.allow = ["open_live_session"]
+
+[[permission]]
+identifier = "deny-open-live-session"
+description = "Denies the open_live_session command without any pre-configured scope."
+commands.deny = ["open_live_session"]

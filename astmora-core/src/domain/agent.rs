@@ -27,15 +27,6 @@ pub fn is_protected_system_agent_id(id: &str) -> bool {
     clean == HUB_AGENT_ID
 }
 
-pub fn canonical_governance_agent_id(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        AUDIT_OFFICER_ID | "triad:reviewer" | "reviewer" | "a" => Some(AUDIT_OFFICER_ID),
-        GATE_OFFICER_ID | "triad:guardian" | "guardian" | "b" => Some(GATE_OFFICER_ID),
-        BUILD_OFFICER_ID | "triad:builder" | "builder" | "c" => Some(BUILD_OFFICER_ID),
-        _ => None,
-    }
-}
-
 /// Normalize an optional per-agent global nickname:
 /// collapses whitespace/newlines to single spaces, returns `None` when empty,
 /// and clamps to 32 Unicode scalar values.
@@ -226,22 +217,6 @@ pub struct AgentConfig {
     pub is_hub: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Whether the async A→B→C self-optimization triad is enabled for this agent (default: true).
-    #[serde(default = "default_review_enabled", alias = "coach_enabled")]
-    pub review_enabled: bool,
-    /// Optional dedicated model for A (审校 · Reviewer). Falls back to agent model / default.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "coach_model"
-    )]
-    pub reviewer_model: Option<String>,
-    /// Optional dedicated model for B (守门 · Guardian). Falls back to reviewer_model / agent model / default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_model: Option<String>,
-    /// Optional dedicated model for C (实作 · Builder). Falls back to agent model / default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builder_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Default execution engine for this agent's main session (`api` or `acp:<agent_id>`).
@@ -276,7 +251,7 @@ pub struct AgentConfig {
     /// Optional fine-grained standalone skill additions beyond mounted plugins.
     #[serde(default)]
     pub extra_skills: Vec<String>,
-    /// Explicitly mounted plugin IDs authorized for this agent (e.g. `browser`, `web`, `wecom-aibot`).
+    /// Explicitly mounted plugin IDs authorized for this agent (e.g. `browser`, `web`, `coding`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
     /// Axis 4: Wakeup / background cadence mode.
@@ -333,18 +308,6 @@ impl AgentConfig {
         infer_agent_category(self.is_hub, &self.id, &self.plugins)
     }
 
-    /// Resolve the optional dedicated model configured for a given triad governance session.
-    pub fn model_for_triad_session(&self, session_id: &str) -> Option<&str> {
-        match session_id {
-            super::session::GUARDIAN_SESSION_ID => self
-                .guardian_model
-                .as_deref()
-                .or(self.reviewer_model.as_deref()),
-            super::session::BUILDER_SESSION_ID => self.builder_model.as_deref(),
-            _ => self.reviewer_model.as_deref(),
-        }
-    }
-
     /// Build the default primordial `intelligence-hub` agent config used on fresh cold start.
     pub fn default_hub() -> Self {
         let now = Utc::now();
@@ -357,10 +320,6 @@ impl AgentConfig {
                     .to_owned(),
             is_hub: true,
             model: None,
-            review_enabled: true,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
             reasoning_effort: None,
             engine: SessionEngine::Api,
             device_id: None,
@@ -381,118 +340,6 @@ impl AgentConfig {
             updated_at: now,
         }
     }
-
-    pub fn default_audit_officer() -> Self {
-        let now = Utc::now();
-        Self {
-            id: AUDIT_OFFICER_ID.to_owned(),
-            name: "审校官".to_owned(),
-            nickname: None,
-            description:
-                "系统进化审校官 (A)：只读取证、复盘各智能体会话与摩擦记录、提出高杠杆演进提案并终审隔离实作产物。"
-                    .to_owned(),
-            is_hub: false,
-            model: None,
-            review_enabled: false,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
-            reasoning_effort: None,
-            engine: SessionEngine::Api,
-            device_id: None,
-            workspace: None,
-            category: "meta".to_owned(),
-            blueprint_id: None,
-            blueprint_version: None,
-            permission_mode: Some("read_only".to_owned()),
-            persona: "triad_reviewer".to_owned(),
-            workflow: "state_machine_baton".to_owned(),
-            extra_skills: Vec::new(),
-            plugins: Vec::new(),
-            trigger: TriggerMode::EventOnly,
-            owned_projects: Vec::new(),
-            collab_peers: Vec::new(),
-            system_prompt: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    pub fn default_gate_officer() -> Self {
-        let now = Utc::now();
-        Self {
-            id: GATE_OFFICER_ID.to_owned(),
-            name: "守门官".to_owned(),
-            nickname: None,
-            description:
-                "系统进化守门官 (B)：严格只读、默认否决，核验源码契约与关联单测，拦截低价值噪音与风险提案。"
-                    .to_owned(),
-            is_hub: false,
-            model: None,
-            review_enabled: false,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
-            reasoning_effort: None,
-            engine: SessionEngine::Api,
-            device_id: None,
-            workspace: None,
-            category: "meta".to_owned(),
-            blueprint_id: None,
-            blueprint_version: None,
-            permission_mode: Some("read_only".to_owned()),
-            persona: "triad_guardian".to_owned(),
-            workflow: "state_machine_baton".to_owned(),
-            extra_skills: Vec::new(),
-            plugins: Vec::new(),
-            trigger: TriggerMode::EventOnly,
-            owned_projects: Vec::new(),
-            collab_peers: Vec::new(),
-            system_prompt: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    pub fn default_build_officer() -> Self {
-        let now = Utc::now();
-        Self {
-            id: BUILD_OFFICER_ID.to_owned(),
-            name: "实作官".to_owned(),
-            nickname: None,
-            description:
-                "系统进化实作官 (C)：在隔离暂存区与独立 Git Worktree 内完成 SOP、插件升级或代码补丁实作，并以真实测试通过交付。"
-                    .to_owned(),
-            is_hub: false,
-            model: None,
-            review_enabled: false,
-            reviewer_model: None,
-            guardian_model: None,
-            builder_model: None,
-            reasoning_effort: None,
-            engine: SessionEngine::Api,
-            device_id: None,
-            workspace: None,
-            category: "meta".to_owned(),
-            blueprint_id: None,
-            blueprint_version: None,
-            permission_mode: None,
-            persona: "triad_builder".to_owned(),
-            workflow: "state_machine_baton".to_owned(),
-            extra_skills: Vec::new(),
-            plugins: Vec::new(),
-            trigger: TriggerMode::EventOnly,
-            owned_projects: Vec::new(),
-            collab_peers: Vec::new(),
-            system_prompt: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-}
-
-pub fn default_review_enabled() -> bool {
-    true
 }
 
 /// File-backed hot store for `.data/agents/<id>/agent.json`.
@@ -527,9 +374,7 @@ impl AgentStore {
     }
 
     /// Removes legacy standalone governance officer directories (`audit-officer`,
-    /// `gate-officer`, `build-officer`) from disk. Triad review now executes as a
-    /// per-agent internal state machine (`SessionKind::Review`) without standalone
-    /// officer agents.
+    /// `gate-officer`, `build-officer`) from disk on startup.
     pub fn cleanup_legacy_governance_agents(&self) -> Result<Vec<String>, DomainError> {
         let mut removed = Vec::new();
         for id in GOVERNANCE_AGENT_IDS {
@@ -540,14 +385,6 @@ impl AgentStore {
             }
         }
         Ok(removed)
-    }
-
-    /// Legacy compatibility shim: standalone governance officer agents have been
-    /// retired in favor of per-agent internal review state machines. Calling this
-    /// cleans up any leftover legacy directories and returns an empty list.
-    pub fn ensure_governance_agents_bootstrapped(&self) -> Result<Vec<AgentConfig>, DomainError> {
-        let _ = self.cleanup_legacy_governance_agents()?;
-        Ok(Vec::new())
     }
 
     pub fn get(&self, id: &str) -> Result<AgentConfig, DomainError> {
@@ -709,9 +546,12 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
 
         // Simulate legacy standalone officer dirs on disk.
-        store.save(&AgentConfig::default_audit_officer()).unwrap();
-        store.save(&AgentConfig::default_gate_officer()).unwrap();
-        store.save(&AgentConfig::default_build_officer()).unwrap();
+        for id in GOVERNANCE_AGENT_IDS {
+            let mut cfg = AgentConfig::default_hub();
+            cfg.id = id.to_owned();
+            cfg.is_hub = false;
+            store.save(&cfg).unwrap();
+        }
 
         // `list()` never exposes retired standalone governance agents.
         assert_eq!(store.list().unwrap().len(), 1);
@@ -727,24 +567,7 @@ mod tests {
         for id in GOVERNANCE_AGENT_IDS {
             assert!(matches!(store.get(id), Err(DomainError::AgentNotFound(_))));
         }
-
-        // Legacy shim stays a safe no-op and never recreates standalone officers.
-        let officers = store.ensure_governance_agents_bootstrapped().unwrap();
-        assert!(officers.is_empty());
         assert_eq!(store.list().unwrap().len(), 1);
-
-        assert_eq!(
-            canonical_governance_agent_id("triad:reviewer"),
-            Some(AUDIT_OFFICER_ID)
-        );
-        assert_eq!(
-            canonical_governance_agent_id("triad:guardian"),
-            Some(GATE_OFFICER_ID)
-        );
-        assert_eq!(
-            canonical_governance_agent_id("triad:builder"),
-            Some(BUILD_OFFICER_ID)
-        );
     }
 
     #[test]

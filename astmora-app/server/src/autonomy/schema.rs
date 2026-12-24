@@ -125,6 +125,40 @@ CREATE TABLE IF NOT EXISTS autonomy_watermarks (
     value                   TEXT NOT NULL,
     updated_at              TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS evolution_proposals (
+    id                      TEXT PRIMARY KEY,
+    category                TEXT NOT NULL DEFAULT 'improvement',
+    title                   TEXT NOT NULL,
+    summary                 TEXT NOT NULL DEFAULT '',
+    evidence_markdown       TEXT NOT NULL DEFAULT '',
+    action_plan             TEXT NOT NULL DEFAULT '',
+    target_agent_id         TEXT NOT NULL DEFAULT '',
+    work_dir                TEXT NOT NULL DEFAULT '',
+    expected_benefit        TEXT NOT NULL DEFAULT '',
+    risk_level              TEXT NOT NULL DEFAULT 'medium',
+    source_brain            TEXT NOT NULL DEFAULT 'intelligence-hub/brain-ops',
+    dedup_key               TEXT NOT NULL DEFAULT '',
+    status                  TEXT NOT NULL DEFAULT 'pending',
+    linked_job_id           TEXT,
+    decision_note           TEXT NOT NULL DEFAULT '',
+    supersedes_gene_id      TEXT,
+    outcome_summary         TEXT NOT NULL DEFAULT '',
+    completed_at            TEXT,
+    verified_at             TEXT,
+    verification_note       TEXT NOT NULL DEFAULT '',
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_evolution_proposals_status
+    ON evolution_proposals (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_evolution_proposals_dedup
+    ON evolution_proposals (dedup_key, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_evolution_proposals_job
+    ON evolution_proposals (linked_job_id);
 "#;
 
 /// Standard RFC 2104 HMAC-SHA256 returned as lowercase hex string (zero external crate deps).

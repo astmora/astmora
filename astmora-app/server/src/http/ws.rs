@@ -35,9 +35,9 @@ use super::{
 pub(crate) const REPLAY_MAX_FRAMES: usize = 4_000;
 /// Upper bound of retained session buffers (evicts the oldest finished ones first).
 const REPLAY_MAX_SESSIONS: usize = 128;
-/// A just-finished turn stays replayable for this long so a refresh right after completion
-/// still restores the execution trace and the streamed answer.
-const REPLAY_DONE_GRACE: Duration = Duration::from_secs(15);
+/// A just-finished turn stays replayable for this long so a refresh or attach-mode reconnect
+/// right after completion still restores the execution trace and the streamed answer.
+const REPLAY_DONE_GRACE: Duration = Duration::from_secs(60);
 
 /// One `agent_stream` payload after the single-point sequencing pass. Live pushes and
 /// `replay_run_request` replays carry the exact same `seq`, which makes the client-side
@@ -52,8 +52,8 @@ pub struct SequencedAgentStreamFrame {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedRunFrame {
-    seq: u64,
-    event: Value,
+    pub(crate) seq: u64,
+    pub(crate) event: Value,
 }
 
 #[derive(Default)]
@@ -672,6 +672,7 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::ExternalVoiceState { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let notice_ping = json!({ "type": "service_notices" });
                             let choice_ping = json!({ "type": "choice" });

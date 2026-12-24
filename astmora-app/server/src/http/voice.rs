@@ -13,7 +13,7 @@ use axum::{
     },
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -34,7 +34,15 @@ use crate::{
         NewVoiceCall, VoiceCallKind, VoiceCallStatus, VoiceCallUrgency, DEFAULT_CALL_TIMEOUT_SECS,
         MAX_CALL_TIMEOUT_SECS, MIN_CALL_TIMEOUT_SECS,
     },
+    devices::{
+        control_tool::DeviceControlToolProvider,
+        live_control::LiveConfirmBroker,
+        live_motor::MotorEpisodeRegistry,
+        live_planner::LivePlannerEvent,
+        takeover::{ControlMode, DeviceTakeoverArbiter},
+    },
     domain::{HUB_AGENT_ID, MAIN_SESSION_ID},
+    mesh::MeshManager,
     runtime::{RuntimeEvent, TurnRequest},
 };
 
@@ -72,6 +80,10 @@ pub struct VoiceSessionQuery {
     pub speaker_verify: Option<bool>,
     #[serde(default)]
     pub speaker_threshold: Option<f32>,
+    #[serde(default)]
+    pub defer_actions: bool,
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -241,6 +253,8 @@ struct VoiceRuntimeConfig {
     voiceprint_threshold: f32,
     call_id: Option<String>,
     opening_line: Option<String>,
+    defer_actions: bool,
+    is_pet_client: bool,
 }
 
 #[derive(Debug)]
@@ -310,6 +324,7 @@ impl ActiveAsrHandle {
 /// 4. Sub-millisecond `barge_in` interruption (cancels TTS queue + `runtime.stop`).
 pub async fn session(
     State(state): State<AppState>,
+    mesh: Option<Extension<MeshManager>>,
     Query(query): Query<VoiceSessionQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -378,10 +393,17 @@ pub async fn session(
             .opening_line
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
+        defer_actions: query.defer_actions,
+        is_pet_client: query.defer_actions
+            || query
+                .client
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("pet")),
     };
+    let mesh_opt = mesh.map(|e| e.0);
 
     Ok(ws.on_upgrade(move |socket| async move {
-        handle_voice_session(socket, state, cfg).await;
+        handle_voice_session(socket, state, mesh_opt, cfg).await;
     }))
 }
 
@@ -389,7 +411,17 @@ fn send_json(out_tx: &mpsc::UnboundedSender<OutboundWs>, val: Value) {
     let _ = out_tx.send(OutboundWs::Text(val.to_string()));
 }
 
-async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: VoiceRuntimeConfig) {
+async fn handle_voice_session(
+    socket: WebSocket,
+    state: AppState,
+    mesh: Option<MeshManager>,
+    initial_cfg: VoiceRuntimeConfig,
+) {
+    // Non-pet voice calls (e.g. Workbench VoiceCallDialog / Mobile voice call) notify the desktop
+    // pet via AttentionBus so its background wake mic automatically pauses and never causes
+    // cross-process self-echo or double-listening collisions.
+    let _external_voice_guard =
+        (!initial_cfg.is_pet_client).then(|| state.bus.enter_external_voice_session());
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundWs>();
 
@@ -460,9 +492,16 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
         gen_rx,
     ));
 
+    let mut asr_gen_counter: u64 = 0;
+    let mut active_asr: Option<ActiveAsrHandle> = None;
+    let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut session_had_user_turn = false;
+    let mut has_proactive_opening = false;
+    let mut last_was_bare_wake = false;
+
     // If answering a proactive call (`call_id` or `opening_line`), stop ringing everywhere and
-    // immediately speak the opening line aloud while syncing it to the agent's session history.
-    let resolved_opening_line = {
+    // immediately speak the opening line aloud while syncing call openings to the agent session.
+    let (had_call_id, resolved_opening_line) = {
         let mut line = {
             let c = cfg.lock().await;
             c.opening_line.clone()
@@ -471,6 +510,7 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
             let c = cfg.lock().await;
             c.call_id.clone()
         };
+        let has_cid = call_id.is_some();
         if let Some(cid) = call_id {
             if let Some(answered) = state.bus.respond_voice_call(
                 &cid,
@@ -488,13 +528,16 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                 }
             }
         }
-        line
+        (has_cid, line)
     };
 
     if let Some(opening) = resolved_opening_line.filter(|s| !s.trim().is_empty()) {
         let opening_turn = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = gen_tx.send(opening_turn);
         let snap = cfg.lock().await.clone();
+
+        has_proactive_opening = true;
+        last_was_bare_wake = matches!(opening.trim(), "我在，你说" | "我在呢");
 
         send_json(
             &out_tx,
@@ -513,14 +556,18 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
             }),
         );
 
-        // Persist the proactive opening line out-of-band so the user's reply has full context
-        let st_persist = state.clone();
-        let aid = snap.agent_id.clone();
-        let sid = snap.session_id.clone();
-        let opening_persist = opening.clone();
-        tokio::spawn(async move {
-            persist_proactive_opening_to_session(&st_persist, &aid, &sid, &opening_persist).await;
-        });
+        // Persist real outbound call openings (`call_id` present) into the agent session unless
+        // already recorded by companion/proactive delivery; skip bare wake acks ("我在，你说").
+        if had_call_id {
+            let st_persist = state.clone();
+            let aid = snap.agent_id.clone();
+            let sid = snap.session_id.clone();
+            let opening_persist = opening.clone();
+            tokio::spawn(async move {
+                persist_proactive_opening_to_session(&st_persist, &aid, &sid, &opening_persist)
+                    .await;
+            });
+        }
 
         if snap.tts_enabled {
             let mut chunker = SpeechChunker::new();
@@ -568,10 +615,6 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
             }
         }
     }
-
-    let mut asr_gen_counter: u64 = 0;
-    let mut active_asr: Option<ActiveAsrHandle> = None;
-    let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         tokio::select! {
@@ -798,6 +841,68 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                                     "turn_id": new_gen,
                                 }));
                             }
+                            "speak" => {
+                                let text = parsed
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = gen_tx.send(new_gen);
+                                if let Some(handle) = active_turn_task.take() {
+                                    handle.abort();
+                                }
+                                let snap = cfg.lock().await.clone();
+                                if snap.tts_enabled {
+                                    let mut chunker = SpeechChunker::new();
+                                    let mut seq: u32 = 0;
+                                    let mut queued = false;
+                                    for sentence in chunker.push_delta(&text) {
+                                        let _ = tts_tx.send(TtsJob {
+                                            turn_id: new_gen,
+                                            seq,
+                                            text: sentence,
+                                            voice: snap.voice.clone(),
+                                            language: snap.language.clone(),
+                                            instructions: snap.instructions.clone(),
+                                            response_format: snap.tts_format.clone(),
+                                            is_final_marker: false,
+                                        });
+                                        seq += 1;
+                                        queued = true;
+                                    }
+                                    if let Some(tail) = chunker.finish() {
+                                        let _ = tts_tx.send(TtsJob {
+                                            turn_id: new_gen,
+                                            seq,
+                                            text: tail,
+                                            voice: snap.voice.clone(),
+                                            language: snap.language.clone(),
+                                            instructions: snap.instructions.clone(),
+                                            response_format: snap.tts_format.clone(),
+                                            is_final_marker: false,
+                                        });
+                                        seq += 1;
+                                        queued = true;
+                                    }
+                                    if queued {
+                                        let _ = tts_tx.send(TtsJob {
+                                            turn_id: new_gen,
+                                            seq,
+                                            text: String::new(),
+                                            voice: None,
+                                            language: None,
+                                            instructions: None,
+                                            response_format: snap.tts_format.clone(),
+                                            is_final_marker: true,
+                                        });
+                                    }
+                                }
+                            }
                             "text_input" => {
                                 let text = parsed
                                     .get("text")
@@ -808,8 +913,11 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                                 if text.is_empty() {
                                     continue;
                                 }
-                                if let Some(prev) = active_asr.take() {
-                                    prev.cancel();
+                                let is_cont = cfg.lock().await.continuous;
+                                if !is_cont {
+                                    if let Some(prev) = active_asr.take() {
+                                        prev.cancel();
+                                    }
                                 }
                                 let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                 let _ = gen_tx.send(new_gen);
@@ -817,20 +925,24 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                                     handle.abort();
                                 }
                                 let snap = cfg.lock().await.clone();
+                                session_had_user_turn = true;
+                                last_was_bare_wake = false;
                                 send_json(&out_tx, json!({
                                     "type": "asr_final",
                                     "text": text,
                                     "language": snap.language.clone().unwrap_or_default(),
                                     "turn_id": new_gen,
                                 }));
-                                active_turn_task = Some(tokio::spawn(run_hub_voice_turn(
+                                active_turn_task = Some(tokio::spawn(run_unified_voice_turn(
                                     state.clone(),
+                                    mesh.clone(),
                                     snap,
                                     new_gen,
                                     text,
                                     out_tx.clone(),
                                     tts_tx.clone(),
                                     active_turn_gen.clone(),
+                                    gen_tx.subscribe(),
                                 )));
                             }
                             _ => {}
@@ -926,12 +1038,105 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                             }));
                             continue;
                         }
+                        let snap = cfg.lock().await.clone();
+
+                        // Suppress pure mic-check noise / filler on fresh pet sessions before
+                        // touching the agent. Once a proactive question or real user turn is
+                        // active, short replies like "好的"/"不用了" are genuine answers and
+                        // must NOT be dropped.
+                        let suppress_fresh_noise = snap.is_pet_client
+                            && !session_had_user_turn
+                            && (!has_proactive_opening || last_was_bare_wake);
+                        if suppress_fresh_noise
+                            && crate::devices::live_smart::is_noise_or_dismissive_filler(&trimmed)
+                        {
+                            let tid = active_turn_gen.load(Ordering::SeqCst);
+                            send_json(&out_tx, json!({
+                                "type": "asr_final",
+                                "text": trimmed,
+                                "ignored": true,
+                                "language": language,
+                                "turn_id": tid,
+                            }));
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "idle",
+                                "turn_id": tid,
+                            }));
+                            continue;
+                        }
+
+                        // Desktop-pet local UI commands (open/close PiP, wake/proactive toggles,
+                        // hangup) are handled directly by the pet client without starting a server turn.
+                        if snap.is_pet_client && is_pet_local_ui_command(&trimmed) {
+                            let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = gen_tx.send(new_gen);
+                            if let Some(handle) = active_turn_task.take() {
+                                handle.abort();
+                            }
+                            let mut final_ev = json!({
+                                "type": "asr_final",
+                                "text": trimmed,
+                                "language": language,
+                                "turn_id": new_gen,
+                            });
+                            if let Some(v) = speaker_verified {
+                                final_ev["speaker_verified"] = json!(v);
+                            }
+                            if let Some(s) = speaker_score {
+                                final_ev["speaker_score"] = json!(s);
+                            }
+                            if let Some(n) = speaker_name {
+                                final_ev["speaker_name"] = json!(n);
+                            }
+                            send_json(&out_tx, final_ev);
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "idle",
+                                "turn_id": new_gen,
+                            }));
+                            continue;
+                        }
+
+                        // Legacy client-side action deferral (only when caller explicitly passes defer_actions=true).
+                        if snap.defer_actions
+                            && crate::devices::live_smart::looks_like_live_action_or_lookup(&trimmed)
+                        {
+                            let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = gen_tx.send(new_gen);
+                            if let Some(handle) = active_turn_task.take() {
+                                handle.abort();
+                            }
+                            let mut final_ev = json!({
+                                "type": "asr_final",
+                                "text": trimmed,
+                                "language": language,
+                                "deferred_to_live": true,
+                                "turn_id": new_gen,
+                            });
+                            if let Some(v) = speaker_verified {
+                                final_ev["speaker_verified"] = json!(v);
+                            }
+                            if let Some(s) = speaker_score {
+                                final_ev["speaker_score"] = json!(s);
+                            }
+                            if let Some(n) = speaker_name {
+                                final_ev["speaker_name"] = json!(n);
+                            }
+                            send_json(&out_tx, final_ev);
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "idle",
+                                "turn_id": new_gen,
+                            }));
+                            continue;
+                        }
+
                         let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         let _ = gen_tx.send(new_gen);
                         if let Some(handle) = active_turn_task.take() {
                             handle.abort();
                         }
-                        let snap = cfg.lock().await.clone();
                         let mut final_ev = json!({
                             "type": "asr_final",
                             "text": trimmed,
@@ -948,14 +1153,66 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
                             final_ev["speaker_name"] = json!(n);
                         }
                         send_json(&out_tx, final_ev);
-                        active_turn_task = Some(tokio::spawn(run_hub_voice_turn(
+
+                        // Instant warm response for bare wake/name calls ("小牛", "傻妞", "在吗")
+                        // so calling her name never triggers an "unheard fragment" error or a
+                        // multi-second turn just to say hello.
+                        if crate::devices::live_smart::is_bare_wake_call(&trimmed) {
+                            last_was_bare_wake = true;
+                            emit_instant_voice_reply(
+                                &snap,
+                                new_gen,
+                                "我在呢，你说。",
+                                &out_tx,
+                                &tts_tx,
+                            );
+                            continue;
+                        }
+
+                        // Guard ambient pet sessions against isolated unanchored ASR fragments
+                        // before any real user turn has occurred so background speech does not
+                        // pollute `intelligence-hub/main`.
+                        let short_direct_answer = {
+                            let c = trimmed.trim_matches(|ch: char| {
+                                ch.is_whitespace()
+                                    || matches!(
+                                        ch,
+                                        '.' | '。' | '!' | '！' | ',' | '，' | '?' | '？'
+                                    )
+                            });
+                            matches!(
+                                c,
+                                "好" | "好的" | "好啊" | "好呀" | "行" | "可以" | "是" | "是的"
+                                    | "对" | "嗯好" | "不要" | "不用" | "不是" | "来吧" | "发吧"
+                                    | "说说" | "看看"
+                            )
+                        };
+                        if snap.is_pet_client
+                            && !session_had_user_turn
+                            && (!short_direct_answer || last_was_bare_wake)
+                            && crate::devices::live_smart::is_bare_unanchored_fragment(&trimmed)
+                        {
+                            let label = trimmed.trim_matches(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(c, '.' | '。' | '!' | '！' | ',' | '，')
+                            });
+                            let ask = format!("刚只识别到「{label}」，没太听清，你想让我做什么？");
+                            emit_instant_voice_reply(&snap, new_gen, &ask, &out_tx, &tts_tx);
+                            continue;
+                        }
+
+                        session_had_user_turn = true;
+                        last_was_bare_wake = false;
+                        active_turn_task = Some(tokio::spawn(run_unified_voice_turn(
                             state.clone(),
+                            mesh.clone(),
                             snap,
                             new_gen,
                             trimmed,
                             out_tx.clone(),
                             tts_tx.clone(),
                             active_turn_gen.clone(),
+                            gen_tx.subscribe(),
                         )));
                     }
                     Some(InternalEvent::AsrClosed { asr_gen, error }) => {
@@ -997,6 +1254,38 @@ async fn handle_voice_session(socket: WebSocket, state: AppState, initial_cfg: V
     writer_task.abort();
 }
 
+fn normalize_proactive_dedupe_text(raw: &str) -> String {
+    let stripped = raw.trim().strip_prefix("[主动来电]").unwrap_or(raw).trim();
+    stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn proactive_opening_already_recorded(existing: &str, candidate: &str) -> bool {
+    if existing.contains(candidate) {
+        return true;
+    }
+    let norm_existing = normalize_proactive_dedupe_text(existing);
+    let norm_cand = normalize_proactive_dedupe_text(candidate);
+    if norm_cand.is_empty() || norm_existing.is_empty() {
+        return false;
+    }
+    if norm_existing.contains(&norm_cand) || norm_cand.contains(&norm_existing) {
+        return true;
+    }
+    // Catch TTS-truncated `[主动来电]` lines where punctuation (e.g. `17.4~24°C` -> `17.4 24°C`)
+    // and tail truncation diverge slightly from the full companion message just written.
+    let shared_prefix_chars = norm_existing
+        .chars()
+        .zip(norm_cand.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let cand_chars = norm_cand.chars().count();
+    shared_prefix_chars >= 12 && shared_prefix_chars * 2 >= cand_chars
+}
+
 async fn persist_proactive_opening_to_session(
     state: &AppState,
     agent_id: &str,
@@ -1015,6 +1304,17 @@ async fn persist_proactive_opening_to_session(
     let Ok(session) = session else {
         return;
     };
+    // Avoid duplicating when companion / proactive-trigger already delivered this message
+    // (including TTS-normalized punctuation or truncated `[主动来电]` variants).
+    if session
+        .entries
+        .iter()
+        .rev()
+        .take(6)
+        .any(|e| e.role == MessageRole::Assistant && proactive_opening_already_recorded(&e.content, trimmed))
+    {
+        return;
+    }
     let now = Utc::now();
     let content = format!("[主动来电] {trimmed}");
     if let Ok(seq) = state.runtime.archive().append(&NewHistoryEntry {
@@ -1074,6 +1374,10 @@ async fn open_upstream_asr(
     if continuous {
         upstream_url.query_pairs_mut().append_pair("continuous", "1");
     }
+    upstream_url.query_pairs_mut().append_pair(
+        "prompt",
+        "小牛,傻妞,打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation",
+    );
     if voiceprint_enabled {
         upstream_url
             .query_pairs_mut()
@@ -1241,6 +1545,413 @@ async fn open_upstream_asr(
         tx: cmd_tx,
         reader_task,
     })
+}
+
+fn emit_instant_voice_reply(
+    cfg: &VoiceRuntimeConfig,
+    turn_id: u64,
+    reply: &str,
+    out_tx: &mpsc::UnboundedSender<OutboundWs>,
+    tts_tx: &mpsc::UnboundedSender<TtsJob>,
+) {
+    send_json(
+        out_tx,
+        json!({
+            "type": "assistant_delta",
+            "text": reply,
+            "turn_id": turn_id,
+        }),
+    );
+    send_json(
+        out_tx,
+        json!({
+            "type": "assistant_done",
+            "text": reply,
+            "turn_id": turn_id,
+        }),
+    );
+    if cfg.tts_enabled {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq: 0,
+            text: reply.to_owned(),
+            voice: cfg.voice.clone(),
+            language: cfg.language.clone(),
+            instructions: cfg.instructions.clone(),
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: false,
+        });
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq: 1,
+            text: String::new(),
+            voice: None,
+            language: None,
+            instructions: None,
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: true,
+        });
+    } else {
+        send_json(out_tx, json!({ "type": "tts_done", "turn_id": turn_id }));
+        send_json(
+            out_tx,
+            json!({ "type": "state", "state": "idle", "turn_id": turn_id }),
+        );
+    }
+}
+
+fn is_pet_local_ui_command(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | '。' | '!' | '！' | ',' | '，' | '?' | '？' | '、' | ';' | '；'
+                )
+        })
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if matches!(
+        clean.as_str(),
+        "退下"
+            | "退下吧"
+            | "行了退下"
+            | "好了退下"
+            | "你可以退下了"
+            | "先退下"
+            | "挂断"
+            | "挂了吧"
+            | "先挂了"
+            | "拜拜"
+            | "再见"
+            | "先这样"
+            | "没事了"
+            | "不用了"
+            | "不需要了"
+            | "闭麦"
+            | "结束对话"
+            | "停止对话"
+    ) {
+        return true;
+    }
+    if clean.contains("小窗")
+        && ["打开", "开启", "呼出", "显示", "弹出", "看看", "关闭", "关掉", "收起", "隐藏"]
+            .iter()
+            .any(|v| clean.contains(v))
+    {
+        return true;
+    }
+    if (clean.contains("语音唤醒") || clean.contains("唤醒词"))
+        && ["打开", "开启", "启用", "关闭", "关掉", "停用"]
+            .iter()
+            .any(|v| clean.contains(v))
+    {
+        return true;
+    }
+    if (clean.contains("主动对话") || clean.contains("主动聊") || clean.contains("免打扰"))
+        && ["打开", "开启", "启用", "关闭", "关掉", "停用", "别打扰"]
+            .iter()
+            .any(|v| clean.contains(v))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_voice_emergency_stop(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | '?' | '？')
+        })
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "急停"
+            | "紧急停止"
+            | "全部停止"
+            | "立刻停止"
+            | "马上停止"
+            | "停止操作"
+            | "别动了"
+            | "停下来"
+            | "停下"
+            | "松手"
+            | "放开鼠标"
+            | "emergency stop"
+    )
+}
+
+fn strip_voice_target_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("[→ ") {
+        if let Some(idx) = rest.find("] ") {
+            return rest[idx + 2..].trim();
+        }
+    }
+    trimmed
+}
+
+fn emit_chunked_voice_reply(
+    cfg: &VoiceRuntimeConfig,
+    turn_id: u64,
+    reply: &str,
+    out_tx: &mpsc::UnboundedSender<OutboundWs>,
+    tts_tx: &mpsc::UnboundedSender<TtsJob>,
+) {
+    let clean = strip_voice_target_prefix(reply);
+    send_json(
+        out_tx,
+        json!({
+            "type": "assistant_delta",
+            "text": clean,
+            "turn_id": turn_id,
+        }),
+    );
+    send_json(
+        out_tx,
+        json!({
+            "type": "assistant_done",
+            "text": clean,
+            "turn_id": turn_id,
+        }),
+    );
+    if cfg.tts_enabled && !clean.is_empty() {
+        let mut chunker = SpeechChunker::new();
+        let mut seq: u32 = 0;
+        let mut queued = false;
+        for sentence in chunker.push_delta(clean) {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq,
+                text: sentence,
+                voice: cfg.voice.clone(),
+                language: cfg.language.clone(),
+                instructions: cfg.instructions.clone(),
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: false,
+            });
+            seq += 1;
+            queued = true;
+        }
+        if let Some(tail) = chunker.finish() {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq,
+                text: tail,
+                voice: cfg.voice.clone(),
+                language: cfg.language.clone(),
+                instructions: cfg.instructions.clone(),
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: false,
+            });
+            seq += 1;
+            queued = true;
+        }
+        if queued {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq,
+                text: String::new(),
+                voice: None,
+                language: None,
+                instructions: None,
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: true,
+            });
+            return;
+        }
+    }
+    send_json(out_tx, json!({ "type": "tts_done", "turn_id": turn_id }));
+    send_json(
+        out_tx,
+        json!({ "type": "state", "state": "idle", "turn_id": turn_id }),
+    );
+}
+
+/// Unified voice turn router shared by BOTH desktop pet (`小牛`) and Workbench `VoiceCallDialog`.
+/// Desktop/browser/screen-inspect/mode-switch commands hit the low-latency `live_smart` fast-lane
+/// directly on the server (with live progress updates, barge-in cancellation, streaming TTS, and
+/// main-session sync), while general conversation runs full streaming `intelligence-hub/main`.
+#[allow(clippy::too_many_arguments)]
+async fn run_unified_voice_turn(
+    state: AppState,
+    mesh: Option<MeshManager>,
+    cfg: VoiceRuntimeConfig,
+    turn_id: u64,
+    spoken_text: String,
+    out_tx: mpsc::UnboundedSender<OutboundWs>,
+    tts_tx: mpsc::UnboundedSender<TtsJob>,
+    active_turn_gen: Arc<AtomicU64>,
+    mut gen_rx: watch::Receiver<u64>,
+) {
+    if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+        return;
+    }
+
+    // 1. 0ms voice emergency stop (works identically from pet and Workbench voice call).
+    if is_voice_emergency_stop(&spoken_text) {
+        let _ = MotorEpisodeRegistry::global().stop_all();
+        let _ = LiveConfirmBroker::global().cancel_all(None, "用户语音急停");
+        let _ = DeviceTakeoverArbiter::global()
+            .emergency_stop(None, Some("用户语音急停".to_owned()));
+        emit_chunked_voice_reply(
+            &cfg,
+            turn_id,
+            "已急停并释放全部键鼠，说「继续」可以恢复。",
+            &out_tx,
+            &tts_tx,
+        );
+        return;
+    }
+
+    // 2. Unified fast-lane for desktop/screen/browser/mode-switch actions (same brain for pet & call).
+    if cfg.agent_id == HUB_AGENT_ID
+        && !cfg.defer_actions
+        && crate::devices::live_smart::looks_like_live_action_or_lookup(&spoken_text)
+    {
+        send_json(
+            &out_tx,
+            json!({
+                "type": "state",
+                "state": "thinking",
+                "turn_id": turn_id,
+            }),
+        );
+        send_json(
+            &out_tx,
+            json!({
+                "type": "assistant_tool",
+                "name": "live_control",
+                "label": friendly_tool_label("live_control"),
+                "status": "running",
+                "turn_id": turn_id,
+            }),
+        );
+
+        let (primary, _) = super::live_control::resolve_device_aliases(
+            Some("local"),
+            &state.devices,
+            mesh.as_ref(),
+        )
+        .await;
+        let provider = Arc::new(DeviceControlToolProvider::with_bus(
+            state.devices.clone(),
+            mesh.clone(),
+            Some(state.bus.clone()),
+        ));
+        let eff_display = if DeviceTakeoverArbiter::global()
+            .snapshot(&primary)
+            .control_mode
+            == ControlMode::Background
+        {
+            Some("ISO-X11".to_owned())
+        } else {
+            None
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_guard_gen = active_turn_gen.clone();
+        let cancel_watcher = tokio::spawn(async move {
+            loop {
+                if cancel_guard_gen.load(Ordering::SeqCst) != turn_id {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+                if gen_rx.changed().await.is_err() {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+            }
+        });
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<LivePlannerEvent>();
+        let out_prog = out_tx.clone();
+        let prog_gen = active_turn_gen.clone();
+        let prog_forwarder = tokio::spawn(async move {
+            while let Some(ev) = prog_rx.recv().await {
+                if prog_gen.load(Ordering::SeqCst) != turn_id {
+                    break;
+                }
+                if let LivePlannerEvent::Status { message, .. } = ev {
+                    let msg = message.trim();
+                    if !msg.is_empty() {
+                        send_json(
+                            &out_prog,
+                            json!({
+                                "type": "assistant_tool",
+                                "name": "live_control",
+                                "label": msg,
+                                "status": "running",
+                                "turn_id": turn_id,
+                            }),
+                        );
+                    }
+                }
+            }
+        });
+
+        let smart_res = crate::devices::live_smart::run_smart_live_command(
+            state.llm.api().clone(),
+            state.runtime.clone(),
+            provider,
+            &primary,
+            &spoken_text,
+            0,
+            eff_display,
+            None,
+            true,
+            cancel_rx,
+            Some(prog_tx),
+            |_| {},
+        )
+        .await;
+
+        cancel_watcher.abort();
+        prog_forwarder.abort();
+
+        if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+            return;
+        }
+
+        match smart_res {
+            Ok(val) => {
+                let reply = val
+                    .get("reply")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("已执行完成");
+                emit_chunked_voice_reply(&cfg, turn_id, reply, &out_tx, &tts_tx);
+            }
+            Err(err) => {
+                let msg = if err.contains("human_takeover") {
+                    "当前处于人工接管状态，说「继续」或在隔离屏小窗点「交还 AI」就能恢复。".to_owned()
+                } else {
+                    let short: String = err.chars().take(72).collect();
+                    format!("刚才操作没成功：{short}")
+                };
+                emit_chunked_voice_reply(&cfg, turn_id, &msg, &out_tx, &tts_tx);
+            }
+        }
+        return;
+    }
+
+    // 3. General conversation / multi-agent hub turn (streaming LLM + streaming TTS).
+    run_hub_voice_turn(
+        state,
+        cfg,
+        turn_id,
+        spoken_text,
+        out_tx,
+        tts_tx,
+        active_turn_gen,
+    )
+    .await;
 }
 
 async fn run_hub_voice_turn(
@@ -1756,6 +2467,7 @@ async fn wait_until_generation_changes(gen_rx: &mut watch::Receiver<u64>, expect
 
 pub(crate) fn friendly_tool_label(tool_name: &str) -> &'static str {
     match tool_name {
+        "live_control" => "正在操控隔离屏",
         "hub_overview" => "正在盘点全局态势",
         "hub_briefing" => "正在获取全局简报",
         "brain_dispatch" => "正在调度执行脑处理",
@@ -2350,5 +3062,20 @@ mod tests {
             }
         }
         assert!(saw_interrupted, "missing interrupted state after barge_in");
+    }
+
+    #[test]
+    fn proactive_opening_dedupe_matches_tts_normalized_and_truncated_variants() {
+        let full = "早。深圳现在 21.7°C 阴天，体感 22.5，今天 17.4~24°C，降水概率 24%——薄外套够了，伞带不带都行，包里塞把折叠的更稳。";
+        let tts_truncated = "早。深圳现在 21.7°C 阴天，体感 22.5，今天 17.4 24°C，降水概率 24%——薄外套够了，伞带";
+        assert!(proactive_opening_already_recorded(full, tts_truncated));
+        assert!(proactive_opening_already_recorded(
+            &format!("[主动来电] {tts_truncated}"),
+            tts_truncated
+        ));
+        assert!(!proactive_opening_already_recorded(
+            full,
+            "五点半了，盯了一下午屏幕吧？"
+        ));
     }
 }

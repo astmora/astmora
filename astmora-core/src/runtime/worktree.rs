@@ -98,6 +98,7 @@ pub struct WorktreeRemoveResult {
 pub struct WorktreeManager {
     data_dir: PathBuf,
     lock: Arc<Mutex<()>>,
+    git_op_lock: Arc<Mutex<()>>,
 }
 
 impl WorktreeManager {
@@ -105,6 +106,7 @@ impl WorktreeManager {
         Self {
             data_dir: data_dir.into(),
             lock: Arc::new(Mutex::new(())),
+            git_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -148,9 +150,10 @@ impl WorktreeManager {
             return Err("当前 Git 仓库尚未有任何 commit，无法创建 worktree".into());
         }
 
+        let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
         let base_branch = current_branch(&repo_root).unwrap_or_else(|| "HEAD".to_owned());
         let base_commit = rev_parse_head(&repo_root)?;
-        ensure_local_exclude(&repo_root, ".astmora/worktrees/");
+        ensure_worktree_local_excludes(&repo_root);
 
         let safe_id = sanitize_branch_token(session_id);
         let wt_root = repo_root.join(WORKTREE_SUBDIR);
@@ -176,6 +179,7 @@ impl WorktreeManager {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        drop(_git_guard);
 
         let wt_canon = fs::canonicalize(&wt_path).unwrap_or(wt_path);
         copy_worktree_env_includes(&repo_root, &wt_canon);
@@ -321,6 +325,22 @@ impl WorktreeManager {
         Ok((rec, diffs))
     }
 
+    /// Return true when the main repository hosting `id_or_session` currently has staged
+    /// (cached) changes in its Git index. Used by Plan Mode Wave auto-merge to avoid swallowing
+    /// pre-existing user-staged edits into a `--no-ff` merge commit.
+    pub fn has_staged_changes_in_repo(&self, id_or_session: &str) -> bool {
+        let Some(rec) = self.get(id_or_session) else {
+            return false;
+        };
+        let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
+        Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(&rec.repo_root)
+            .status()
+            .map(|s| !s.success())
+            .unwrap_or(true)
+    }
+
     /// Squash-merge (default) or standard-merge a completed worktree's changes into the main checkout,
     /// then clean up the linked worktree and temporary branch.
     pub fn merge_into_main(
@@ -328,6 +348,7 @@ impl WorktreeManager {
         id_or_session: &str,
         squash: bool,
     ) -> Result<WorktreeMergeResult, String> {
+        let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
         let rec = self
             .get(id_or_session)
             .ok_or_else(|| format!("未找到 worktree `{id_or_session}`"))?;
@@ -364,6 +385,10 @@ impl WorktreeManager {
             }
         }
 
+        // Ensure transient build/bytecode caches are excluded locally before staging worktree
+        // edits so parallel Wave worktrees never collide on untracked `.pyc` / cache binaries.
+        ensure_worktree_local_excludes(&rec.repo_root);
+
         // Auto-commit any uncommitted edits inside the isolated worktree onto its temporary branch
         // so Git merge can apply everything atomically.
         if is_worktree_dirty(&rec.path) {
@@ -395,17 +420,16 @@ impl WorktreeManager {
             }
         }
 
-        // Merge into main checkout (`--squash` leaves changes staged in main for user review/commit!).
+        // Merge into main checkout (`--squash` leaves changes staged in main for user review/commit;
+        // `--no-ff` creates an atomic merge commit so downstream Wave worktrees inherit `HEAD`).
+        let merge_msg = format!(
+            "astmora(wave-merge): {}",
+            rec.goal.lines().next().unwrap_or(&rec.id).trim()
+        );
         let merge_args: Vec<&str> = if squash {
             vec!["merge", "--squash", &rec.branch]
         } else {
-            vec![
-                "merge",
-                "--no-ff",
-                &rec.branch,
-                "-m",
-                "merge astmora worktree",
-            ]
+            vec!["merge", "--no-ff", &rec.branch, "-m", &merge_msg]
         };
         let merge_out = Command::new("git")
             .args(&merge_args)
@@ -701,7 +725,26 @@ fn remove_git_worktree_and_branch(
     Ok(())
 }
 
-/// Ensure `.astmora/worktrees/` is ignored locally via `<git-common-dir>/info/exclude`
+/// Transient build/bytecode cache patterns added locally to `<git-common-dir>/info/exclude`
+/// (without touching the repository's tracked `.gitignore`) so parallel worktrees never
+/// auto-commit colliding untracked binary caches (e.g., Python `__pycache__/*.pyc`).
+const WORKTREE_DEFAULT_EXCLUDES: &[&str] = &[
+    ".astmora/worktrees/",
+    "__pycache__/",
+    "*.py[cod]",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".DS_Store",
+];
+
+fn ensure_worktree_local_excludes(repo_root: &Path) {
+    for pattern in WORKTREE_DEFAULT_EXCLUDES {
+        ensure_local_exclude(repo_root, pattern);
+    }
+}
+
+/// Ensure a pattern is ignored locally via `<git-common-dir>/info/exclude`
 /// so the repo's `.gitignore` stays completely untouched.
 fn ensure_local_exclude(repo_root: &Path, pattern: &str) {
     let Some(common) = git_common_dir(repo_root) else {
@@ -918,5 +961,42 @@ mod tests {
         let main_content = fs::read_to_string(repo.join("main.rs")).unwrap();
         assert!(!main_content.contains("<<<<<<<"));
         assert!(main_content.contains("main"));
+    }
+
+    #[test]
+    fn parallel_worktrees_ignore_pycache_and_merge_without_conflict() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let mgr = WorktreeManager::new(&data);
+        let wt1 = mgr.create(&repo, "eng", "fork-a", "wave1 mod a").unwrap();
+        let wt2 = mgr.create(&repo, "eng", "fork-b", "wave1 mod b").unwrap();
+
+        fs::create_dir_all(wt1.path.join("src/__pycache__")).unwrap();
+        fs::write(wt1.path.join("src/a.py"), "A = 1\n").unwrap();
+        fs::write(
+            wt1.path.join("src/__pycache__/models.cpython-314.pyc"),
+            b"\x00\x01binary-a",
+        )
+        .unwrap();
+
+        fs::create_dir_all(wt2.path.join("src/__pycache__")).unwrap();
+        fs::write(wt2.path.join("src/b.py"), "B = 2\n").unwrap();
+        fs::write(
+            wt2.path.join("src/__pycache__/models.cpython-314.pyc"),
+            b"\xff\xfebinary-b",
+        )
+        .unwrap();
+
+        let m1 = mgr.merge_into_main("fork-a", false).unwrap();
+        let m2 = mgr.merge_into_main("fork-b", false).unwrap();
+        assert_eq!(m1.changed_files, vec!["src/a.py"]);
+        assert_eq!(m2.changed_files, vec!["src/b.py"]);
+        assert!(repo.join("src/a.py").is_file());
+        assert!(repo.join("src/b.py").is_file());
+        assert!(!repo.join("src/__pycache__/models.cpython-314.pyc").exists());
     }
 }

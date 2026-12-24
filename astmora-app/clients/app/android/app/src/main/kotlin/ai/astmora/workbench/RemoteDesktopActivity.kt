@@ -1,5 +1,6 @@
 package ai.astmora.workbench
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.PendingIntent
@@ -47,9 +48,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -229,6 +234,11 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var floatingOrb: LinearLayout
     private lateinit var orbDot: View
     private lateinit var orbLabel: TextView
+    private lateinit var voiceOrb: LinearLayout
+    private lateinit var voiceOrbLabel: TextView
+    private lateinit var liveVoiceBar: LinearLayout
+    private lateinit var liveVoiceStatusText: TextView
+    private lateinit var liveVoiceActionsRow: LinearLayout
     private lateinit var sheetBackdrop: FrameLayout
     private lateinit var sheetTitleView: TextView
     private lateinit var hudText: TextView
@@ -248,6 +258,19 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val bitrateButtons = arrayOfNulls<Button>(BITRATE_OPTIONS_MBPS.size)
 
     private lateinit var touchController: RemoteTouchController
+    private var liveVoiceClient: MeshLiveVoiceClient? = null
+    private var liveVoiceJob: kotlinx.coroutines.Job? = null
+    private var liveVoiceClearJob: kotlinx.coroutines.Job? = null
+    private var liveVoiceDismissedText: String = ""
+
+    private val micPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                ensureLiveVoiceClient().toggleVoiceListening(this)
+            } else {
+                Toast.makeText(this, "需要麦克风权限才能使用语音控屏", Toast.LENGTH_SHORT).show()
+            }
+        }
 
     private val toastCallback: (String) -> Unit = { msg ->
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -404,6 +427,10 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
+        liveVoiceClearJob?.cancel()
+        liveVoiceJob?.cancel()
+        liveVoiceClient?.close()
+        liveVoiceClient = null
         if (::touchController.isInitialized) {
             touchController.cancelAll()
         }
@@ -721,6 +748,8 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (inPip) {
             uiHandler.removeCallbacks(orbDimTask)
             floatingOrb.visibility = View.GONE
+            if (::voiceOrb.isInitialized) voiceOrb.visibility = View.GONE
+            if (::liveVoiceBar.isInitialized) liveVoiceBar.visibility = View.GONE
             sheetBackdrop.visibility = View.GONE
             keyBarScroll.visibility = View.GONE
             zoomResetBtn.visibility = View.GONE
@@ -729,6 +758,10 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         } else {
             floatingOrb.visibility = View.VISIBLE
             floatingOrb.alpha = 1f
+            if (::voiceOrb.isInitialized) {
+                voiceOrb.visibility = View.VISIBLE
+                voiceOrb.alpha = 1f
+            }
             cursorOverlay.visibility = View.VISIBLE
             if (keyBarVisible) keyBarScroll.visibility = View.VISIBLE
             scheduleOrbDim()
@@ -936,6 +969,73 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         )
         attachOrbDragBehavior()
 
+        // 4B) Companion Live Voice Floating Pill + Translucent Top Live Overlay
+        voiceOrb = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedDrawable(0xD9111622.toInt(), 0x883B82F6.toInt(), dp(20))
+            setPadding(dp(11), dp(8), dp(12), dp(8))
+            elevation = dp(8).toFloat()
+            setOnClickListener { toggleLiveVoiceFromOrb() }
+            setOnLongClickListener {
+                promptTextVoiceCommand()
+                true
+            }
+        }
+        voiceOrbLabel = TextView(this).apply {
+            setTextColor(0xFFF8FAFC.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            text = "🎤 声控"
+        }
+        voiceOrb.addView(voiceOrbLabel)
+        rootLayout.addView(
+            voiceOrb,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ),
+        )
+
+        liveVoiceBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedDrawable(0xE60B1713.toInt(), 0x9910B981.toInt(), dp(14))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            elevation = dp(10).toFloat()
+            visibility = View.GONE
+        }
+        liveVoiceStatusText = TextView(this).apply {
+            setTextColor(0xFFF8FAFC.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        liveVoiceBar.addView(liveVoiceStatusText)
+        liveVoiceActionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        liveVoiceBar.addView(
+            liveVoiceActionsRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) },
+        )
+        rootLayout.addView(
+            liveVoiceBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                topMargin = dp(14)
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+            },
+        )
+
         // 5) Dimmed Backdrop + Frosted Grouped Control Sheet
         sheetBackdrop = FrameLayout(this).apply {
             setBackgroundColor(0x7A000000)
@@ -1014,6 +1114,7 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
                     floatingOrb.post {
                         floatingOrb.translationX = maxOf(safeLeftInset, nw - floatingOrb.width - safeRightInset).toFloat()
                         floatingOrb.translationY = maxOf(safeTopInset, (nh * 0.16f).toInt()).toFloat()
+                        positionVoiceOrbBelowFloating()
                         scheduleOrbDim()
                     }
                 } else {
@@ -1126,6 +1227,26 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
             },
         )
 
+        val liveVoiceRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addAccentTileToRow(liveVoiceRow, "🎤 语音控屏") {
+            setToolbarExpanded(false)
+            toggleLiveVoiceFromOrb()
+        }
+        addAccentTileToRow(liveVoiceRow, "⌨ 文字指令") {
+            setToolbarExpanded(false)
+            promptTextVoiceCommand()
+        }
+        addAccentTileToRow(liveVoiceRow, "🛑 Live 急停") {
+            setToolbarExpanded(false)
+            ensureLiveVoiceClient().emergencyStop()
+        }
+        sheet.addView(
+            liveVoiceRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            },
+        )
+
         sheet.addView(makeDivider())
 
         // ── Android Target Controls ──
@@ -1145,7 +1266,7 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
             sendPhoneNavKey("recents")
             setToolbarExpanded(false)
         }
-        addTileToRow(navRow, "虚拟屏", false) {
+        addTileToRow(navRow, "隔离屏", false) {
             setToolbarExpanded(false)
             openVirtualDisplayPicker()
         }
@@ -1647,6 +1768,7 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
                         val maxY = maxOf(safeTopInset, rootH - floatingOrb.height - safeBottomInset).toFloat()
                         floatingOrb.translationX = (startTx + dx).coerceIn(safeLeftInset.toFloat(), maxX)
                         floatingOrb.translationY = (startTy + dy).coerceIn(safeTopInset.toFloat(), maxY)
+                        positionVoiceOrbBelowFloating()
                     }
                     true
                 }
@@ -1678,10 +1800,172 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         val maxY = maxOf(safeTopInset, rootH - orbH - safeBottomInset).toFloat()
         val targetY = floatingOrb.translationY.coerceIn(safeTopInset.toFloat(), maxY)
         if (animate) {
-            floatingOrb.animate().translationX(targetX).translationY(targetY).setDuration(180).start()
+            floatingOrb.animate().translationX(targetX).translationY(targetY).setDuration(180).withEndAction {
+                positionVoiceOrbBelowFloating()
+            }.start()
         } else {
             floatingOrb.translationX = targetX
             floatingOrb.translationY = targetY
+            positionVoiceOrbBelowFloating()
+        }
+    }
+
+    private fun positionVoiceOrbBelowFloating() {
+        if (!::voiceOrb.isInitialized || !::floatingOrb.isInitialized || rootW <= 0 || rootH <= 0) return
+        val w = voiceOrb.width.takeIf { it > 0 } ?: dp(78)
+        val h = voiceOrb.height.takeIf { it > 0 } ?: dp(34)
+        val maxX = maxOf(safeLeftInset, rootW - w - safeRightInset).toFloat()
+        val maxY = maxOf(safeTopInset, rootH - h - safeBottomInset).toFloat()
+        val fx = floatingOrb.translationX.coerceIn(safeLeftInset.toFloat(), maxX)
+        val fyBelow = floatingOrb.translationY + (floatingOrb.height.takeIf { it > 0 } ?: dp(36)) + dp(10)
+        val fy = if (fyBelow <= maxY) fyBelow else (floatingOrb.translationY - h - dp(10)).coerceIn(safeTopInset.toFloat(), maxY)
+        voiceOrb.translationX = fx
+        voiceOrb.translationY = fy
+    }
+
+    private fun ensureLiveVoiceClient(): MeshLiveVoiceClient {
+        liveVoiceClient?.let { return it }
+        val created = MeshLiveVoiceClient(this)
+        created.connect(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            isPhone = isPhoneTarget,
+            overrideBaseUrl = overrideBaseUrl,
+        )
+        liveVoiceClient = created
+        liveVoiceJob?.cancel()
+        liveVoiceJob = scope.launch {
+            created.state.collect { ui ->
+                renderLiveVoiceOverlay(ui)
+            }
+        }
+        return created
+    }
+
+    private fun toggleLiveVoiceFromOrb() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            ensureLiveVoiceClient().toggleVoiceListening(this)
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun promptTextVoiceCommand() {
+        val edit = EditText(this).apply {
+            hint = "输入跨设备或网页操控指令，例如：在 workstation 上查天气"
+            setSingleLine(false)
+            maxLines = 3
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Live 指令 (${deviceName.ifBlank { deviceId }})")
+            .setView(edit)
+            .setPositiveButton("发送") { _, _ ->
+                val text = edit.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    ensureLiveVoiceClient().sendCommand(text)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun renderLiveVoiceOverlay(ui: MeshLiveUiState) {
+        if (!::voiceOrb.isInitialized || !::liveVoiceBar.isInitialized) return
+        if (isInPictureInPictureMode) {
+            voiceOrb.visibility = View.GONE
+            liveVoiceBar.visibility = View.GONE
+            return
+        }
+        when (ui.voicePhase) {
+            MeshVoiceListeningPhase.Listening -> {
+                voiceOrb.background = roundedDrawable(0xE6DC2626.toInt(), 0xFFFCA5A5.toInt(), dp(20))
+                voiceOrbLabel.text = "🎤 听中…"
+            }
+            MeshVoiceListeningPhase.Finalizing, MeshVoiceListeningPhase.Thinking -> {
+                voiceOrb.background = roundedDrawable(0xE6D97706.toInt(), 0xFFFDE68A.toInt(), dp(20))
+                voiceOrbLabel.text = "🧠 执行"
+            }
+            MeshVoiceListeningPhase.Speaking -> {
+                voiceOrb.background = roundedDrawable(0xE6059669.toInt(), 0xFF6EE7B7.toInt(), dp(20))
+                voiceOrbLabel.text = "🔊 打断"
+            }
+            MeshVoiceListeningPhase.Idle -> {
+                voiceOrb.background = roundedDrawable(0xD9111622.toInt(), 0x883B82F6.toInt(), dp(20))
+                voiceOrbLabel.text = "🎤 声控"
+            }
+        }
+
+        val confirm = ui.pendingConfirms.firstOrNull()
+        val displayMsg = when {
+            confirm != null -> "⚠ ${confirm.summary}"
+            ui.voicePhase == MeshVoiceListeningPhase.Listening ->
+                ui.partialTranscript.takeIf { it.isNotBlank() }?.let { "🎙 $it" } ?: "🎙 正在聆听（再点发送）"
+            ui.voicePhase == MeshVoiceListeningPhase.Finalizing -> "🎙 正在识别…"
+            ui.voicePhase == MeshVoiceListeningPhase.Thinking -> ui.statusText.ifBlank { "🧠 正在执行…" }
+            ui.lastError.isNotBlank() -> "⚠ ${ui.lastError}"
+            ui.statusText.isNotBlank() -> ui.statusText
+            else -> ""
+        }
+
+        val shouldStayOpen = confirm != null || ui.voicePhase != MeshVoiceListeningPhase.Idle || ui.busy
+        if (displayMsg.isEmpty() || (!shouldStayOpen && displayMsg == liveVoiceDismissedText)) {
+            liveVoiceBar.visibility = View.GONE
+            liveVoiceClearJob?.cancel()
+            return
+        }
+        if (displayMsg != liveVoiceDismissedText && shouldStayOpen) {
+            liveVoiceDismissedText = ""
+        }
+
+        liveVoiceStatusText.text = "[${ui.targetDeviceName}] $displayMsg"
+        liveVoiceActionsRow.removeAllViews()
+        if (confirm != null) {
+            val denyBtn = makeCompactChip("拒绝", 0xFF334155.toInt(), 0xFF64748B.toInt()).apply {
+                setOnClickListener { ensureLiveVoiceClient().respondConfirm(confirm.confirmId, false) }
+            }
+            val allowBtn = makeCompactChip("允许", 0xFFD97706.toInt(), 0xFFFBBF24.toInt()).apply {
+                setOnClickListener { ensureLiveVoiceClient().respondConfirm(confirm.confirmId, true) }
+            }
+            liveVoiceActionsRow.addView(denyBtn)
+            liveVoiceActionsRow.addView(
+                allowBtn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { leftMargin = dp(8) },
+            )
+        } else {
+            val stopBtn = makeCompactChip("急停", 0x99EF4444.toInt(), 0xFFEF4444.toInt()).apply {
+                setOnClickListener { ensureLiveVoiceClient().emergencyStop() }
+            }
+            val hideBtn = makeCompactChip("收起", 0x801E293B.toInt(), 0xFF475569.toInt()).apply {
+                setOnClickListener {
+                    liveVoiceDismissedText = displayMsg
+                    liveVoiceBar.visibility = View.GONE
+                }
+            }
+            liveVoiceActionsRow.addView(stopBtn)
+            liveVoiceActionsRow.addView(
+                hideBtn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { leftMargin = dp(8) },
+            )
+        }
+        liveVoiceBar.visibility = View.VISIBLE
+
+        liveVoiceClearJob?.cancel()
+        if (!shouldStayOpen) {
+            liveVoiceClearJob = scope.launch {
+                kotlinx.coroutines.delay(5500L)
+                liveVoiceDismissedText = displayMsg
+                liveVoiceBar.visibility = View.GONE
+            }
         }
     }
 
@@ -1824,14 +2108,14 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun openVirtualDisplayPicker() {
         val opts = buildList {
-            add(0 to "主屏")
+            add(0 to "主屏幕")
             virtualSessions.forEach { s -> add(s.displayId to "${s.label} (#${s.displayId})") }
         }
         val labels = opts.map { (id, label) ->
             if (id == selectedDisplayId) "✓ $label" else label
         }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("选择手机屏幕 / 虚拟屏")
+            .setTitle("选择手机主屏幕 / 隔离屏")
             .setItems(labels) { _, which ->
                 val (id, label) = opts.getOrNull(which) ?: return@setItems
                 selectedDisplayId = id

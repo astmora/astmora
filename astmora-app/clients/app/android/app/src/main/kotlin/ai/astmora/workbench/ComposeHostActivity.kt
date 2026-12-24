@@ -53,6 +53,7 @@ open class ComposeHostActivity : ComponentActivity() {
         WorkbenchApi.startBridge(this)
         AstmoraOverlayService.restoreIfEnabled(this)
         ensureAccessibilityWithRoot()
+        ai.astmora.workbench.launcher.RootSystemBridge.ensureAutoProvisionedAsync(this)
         notificationRoute = intent.workbenchNotificationRoute()
         if (savedInstanceState == null) {
             incomingShare = intent.workbenchIncomingShare()
@@ -75,19 +76,21 @@ open class ComposeHostActivity : ComponentActivity() {
                 }
             }
             WorkbenchTheme(mode = themeMode) {
-                WorkbenchRoot(
-                    context = this,
-                    themeMode = themeMode,
-                    onThemeModeChange = { next ->
-                        WorkbenchThemeModeStore.write(this, next)
-                        themeMode = next
-                        AstmoraOverlayService.onThemeChanged()
-                    },
-                    notificationRoute = notificationRoute,
-                    onNotificationRouteHandled = { notificationRoute = null },
-                    incomingShare = incomingShare,
-                    onIncomingShareHandled = { incomingShare = null },
-                )
+                AuthenticatedWorkbenchHost(context = this) {
+                    WorkbenchRoot(
+                        context = this,
+                        themeMode = themeMode,
+                        onThemeModeChange = { next ->
+                            WorkbenchThemeModeStore.write(this, next)
+                            themeMode = next
+                            AstmoraOverlayService.onThemeChanged()
+                        },
+                        notificationRoute = notificationRoute,
+                        onNotificationRouteHandled = { notificationRoute = null },
+                        incomingShare = incomingShare,
+                        onIncomingShareHandled = { incomingShare = null },
+                    )
+                }
             }
         }
     }
@@ -96,6 +99,7 @@ open class ComposeHostActivity : ComponentActivity() {
         super.onResume()
         AstmoraBridgeService.setAppInForeground(this, true)
         ensureAccessibilityWithRoot()
+        ai.astmora.workbench.launcher.RootSystemBridge.ensureAutoProvisionedAsync(this)
         AstmoraOverlayService.clearInternalUnreadNotifications()
     }
 

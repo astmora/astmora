@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router'
 import { Select } from '@/components/ui/select'
 import {
   Activity,
@@ -22,16 +23,19 @@ import {
   WifiOff,
   Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
+import { formatTunBytes } from '@/lib/mesh-addr-utils'
 import {
   ApiHttpError,
   createMeshJumpRule,
   deleteMeshJumpRule,
   fetchMeshNetworkStatus,
+  fetchMeshStatus,
   isDeviceControlAllowedInContext,
   pingMeshNode,
   probeMeshNetworkTarget,
+  setMeshTunEnabled,
   updateMeshExitNetwork,
   updateMeshJumpRule,
   writeDesktopClipboardText,
@@ -39,6 +43,7 @@ import {
   type JumpRuleKind,
   type MeshNetworkStatusView,
   type MeshPingReport,
+  type MeshStatusView,
 } from '@/server-base'
 
 function formatBytes(bytes: number): string {
@@ -103,15 +108,19 @@ export function NetworkManagementPanel() {
   const controlAllowed = isDeviceControlAllowedInContext()
   const [forbiddenByServer, setForbiddenByServer] = useState(false)
   const [status, setStatus] = useState<MeshNetworkStatusView | null>(null)
+  const [meshStatus, setMeshStatus] = useState<MeshStatusView | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [tunBusy, setTunBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [pollError, setPollError] = useState('')
   const [copiedKey, setCopiedKey] = useState('')
 
   // Proxy port / bind draft
   const [proxyPortDraft, setProxyPortDraft] = useState('10890')
   const [proxyLanShare, setProxyLanShare] = useState(false)
+  const proxyDirtyRef = useRef(false)
 
   // Advertised subnet input
   const [manualSubnetInput, setManualSubnetInput] = useState('')
@@ -119,6 +128,7 @@ export function NetworkManagementPanel() {
   // Custom bypass rules editor
   const [excludeText, setExcludeText] = useState('')
   const [excludeDirty, setExcludeDirty] = useState(false)
+  const excludeDirtyRef = useRef(false)
 
   // Per-node live ping readings
   const [pings, setPings] = useState<Record<string, MeshPingReport>>({})
@@ -128,6 +138,7 @@ export function NetworkManagementPanel() {
   const [jumpFormOpen, setJumpFormOpen] = useState(false)
   const [jumpKind, setJumpKind] = useState<JumpRuleKind>('tcp_forward')
   const [jumpNodeId, setJumpNodeId] = useState('')
+  const jumpNodeIdRef = useRef('')
   const [jumpName, setJumpName] = useState('')
   const [jumpLocalPort, setJumpLocalPort] = useState('')
   const [jumpLanShare, setJumpLanShare] = useState(false)
@@ -136,6 +147,10 @@ export function NetworkManagementPanel() {
   const [probingJump, setProbingJump] = useState(false)
   const [probeSummary, setProbeSummary] = useState('')
   const [busyJumpId, setBusyJumpId] = useState('')
+
+  // Monotonic request sequence & in-flight mutation count prevent stale 8s polls from reverting mutations.
+  const reqSeqRef = useRef(0)
+  const mutationInFlightRef = useRef(0)
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg)
@@ -160,21 +175,31 @@ export function NetworkManagementPanel() {
   )
 
   const syncFormFromStatus = useCallback(
-    (next: MeshNetworkStatusView, forceResetText = false) => {
+    (
+      next: MeshNetworkStatusView,
+      opts?: { forceResetText?: boolean; forceResetProxy?: boolean },
+    ) => {
       setStatus(next)
-      setProxyPortDraft(String(next.config.exit_proxy_port || 10890))
-      setProxyLanShare(next.config.exit_proxy_bind === '0.0.0.0')
-      if (forceResetText || !excludeDirty) {
+      if (opts?.forceResetProxy || !proxyDirtyRef.current) {
+        setProxyPortDraft(String(next.config.exit_proxy_port ?? 10890))
+        setProxyLanShare(next.config.exit_proxy_bind === '0.0.0.0')
+        proxyDirtyRef.current = false
+      }
+      if (opts?.forceResetText || !excludeDirtyRef.current) {
         setExcludeText((next.config.exclude_routes ?? []).join('\n'))
+        excludeDirtyRef.current = false
         setExcludeDirty(false)
       }
-      if (!jumpNodeId && next.available_exit_nodes.length > 0) {
+      if (!jumpNodeIdRef.current && next.available_exit_nodes.length > 0) {
         const preferred =
           next.available_exit_nodes.find((n) => n.online) ?? next.available_exit_nodes[0]
-        if (preferred) setJumpNodeId(preferred.node_id)
+        if (preferred) {
+          jumpNodeIdRef.current = preferred.node_id
+          setJumpNodeId(preferred.node_id)
+        }
       }
     },
-    [excludeDirty, jumpNodeId],
+    [],
   )
 
   const refreshStatus = useCallback(
@@ -183,16 +208,30 @@ export function NetworkManagementPanel() {
         setLoading(false)
         return
       }
+      const seq = ++reqSeqRef.current
       if (!silent) setLoading(true)
       try {
-        const next = await fetchMeshNetworkStatus()
+        const [next, nextMesh] = await Promise.all([
+          fetchMeshNetworkStatus(),
+          fetchMeshStatus().catch(() => null),
+        ])
+        if (seq !== reqSeqRef.current || mutationInFlightRef.current > 0) return
         setForbiddenByServer(false)
+        setPollError('')
+        if (!silent) setError('')
         syncFormFromStatus(next)
+        if (nextMesh) setMeshStatus(nextMesh)
       } catch (caught) {
+        if (seq !== reqSeqRef.current) return
         if (caught instanceof ApiHttpError && caught.status === 403) {
           setForbiddenByServer(true)
-        } else if (!silent) {
-          setError(caught instanceof Error ? caught.message : String(caught))
+        } else {
+          const msg = caught instanceof Error ? caught.message : String(caught)
+          if (silent) {
+            setPollError(msg)
+          } else {
+            setError(msg)
+          }
         }
       } finally {
         if (!silent) setLoading(false)
@@ -210,21 +249,56 @@ export function NetworkManagementPanel() {
   }, [refreshStatus])
 
   const applyExitPatch = useCallback(
-    async (patch: ExitNetworkPatch, successMsg: string, forceResetText = false) => {
+    async (
+      patch: ExitNetworkPatch,
+      successMsg: string,
+      opts?: { forceResetText?: boolean; forceResetProxy?: boolean },
+    ) => {
       setSaving(true)
       setError('')
+      mutationInFlightRef.current += 1
       try {
         const next = await updateMeshExitNetwork(patch)
-        syncFormFromStatus(next, forceResetText)
+        reqSeqRef.current += 1
+        setPollError('')
+        syncFormFromStatus(next, opts)
         showNotice(successMsg)
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught))
       } finally {
+        mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
         setSaving(false)
       }
     },
     [showNotice, syncFormFromStatus],
   )
+
+  const handleToggleTun = async () => {
+    const nextEnabled = !(meshStatus?.tun?.running ?? false)
+    setTunBusy(true)
+    setError('')
+    mutationInFlightRef.current += 1
+    let ok = false
+    try {
+      const snap = await setMeshTunEnabled(nextEnabled)
+      reqSeqRef.current += 1
+      setMeshStatus((prev) => (prev ? { ...prev, tun: snap } : prev))
+      showNotice(
+        snap.running
+          ? `已开启虚拟网卡 ${snap.interface_name}（${snap.mesh_ip || meshStatus?.mesh_ip || ''}/24），同组设备现可通过 10.123.45.x 直接互访。`
+          : '已关闭虚拟网卡 (TUN)，恢复免权限用户态组网模式。',
+      )
+      ok = true
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
+      setTunBusy(false)
+    }
+    if (ok) {
+      void refreshStatus(true)
+    }
+  }
 
   const handleToggleAdvertiseSubnet = async (cidr: string) => {
     if (!status) return
@@ -248,14 +322,18 @@ export function NetworkManagementPanel() {
     }
     setSaving(true)
     setError('')
+    mutationInFlightRef.current += 1
     try {
       const next = await updateMeshExitNetwork({ advertise_routes: [...cur, trimmed] })
+      reqSeqRef.current += 1
+      setPollError('')
       syncFormFromStatus(next)
       setManualSubnetInput('')
       showNotice(`已宣告本机子网 ${trimmed}`)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
       setSaving(false)
     }
   }
@@ -269,6 +347,7 @@ export function NetworkManagementPanel() {
         exit_proxy_bind: proxyLanShare ? '0.0.0.0' : '127.0.0.1',
       },
       `已更新本地代理监听配置（${proxyLanShare ? '0.0.0.0' : '127.0.0.1'}:${port || '自动'}）`,
+      { forceResetProxy: true },
     )
   }
 
@@ -277,7 +356,9 @@ export function NetworkManagementPanel() {
       .split('\n')
       .map((l) => l.trim())
       .filter((l) => l.length > 0)
-    await applyExitPatch({ exclude_routes: lines }, '已保存并应用自定义直连分流规则', true)
+    await applyExitPatch({ exclude_routes: lines }, '已保存并应用自定义直连分流规则', {
+      forceResetText: true,
+    })
   }
 
   const handlePingNode = async (nodeId: string) => {
@@ -345,6 +426,7 @@ export function NetworkManagementPanel() {
     }
     setSaving(true)
     setError('')
+    mutationInFlightRef.current += 1
     try {
       const matched = status?.available_exit_nodes.find((n) => n.node_id === jumpNodeId)
       const next = await createMeshJumpRule({
@@ -358,6 +440,8 @@ export function NetworkManagementPanel() {
         remote_port: remotePortNum,
         enabled: true,
       })
+      reqSeqRef.current += 1
+      setPollError('')
       syncFormFromStatus(next)
       setJumpFormOpen(false)
       setJumpName('')
@@ -367,6 +451,7 @@ export function NetworkManagementPanel() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
       setSaving(false)
     }
   }
@@ -374,13 +459,17 @@ export function NetworkManagementPanel() {
   const handleToggleJumpRule = async (id: string, enabled: boolean) => {
     setBusyJumpId(id)
     setError('')
+    mutationInFlightRef.current += 1
     try {
       const next = await updateMeshJumpRule(id, { enabled })
+      reqSeqRef.current += 1
+      setPollError('')
       syncFormFromStatus(next)
       showNotice(enabled ? '已启动跳板规则' : '已暂停跳板规则')
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
       setBusyJumpId('')
     }
   }
@@ -388,13 +477,17 @@ export function NetworkManagementPanel() {
   const handleDeleteJumpRule = async (id: string) => {
     setBusyJumpId(id)
     setError('')
+    mutationInFlightRef.current += 1
     try {
       const next = await deleteMeshJumpRule(id)
+      reqSeqRef.current += 1
+      setPollError('')
       syncFormFromStatus(next)
       showNotice('已删除跳板规则')
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
+      mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1)
       setBusyJumpId('')
     }
   }
@@ -438,14 +531,20 @@ export function NetworkManagementPanel() {
   const showTunExitButton = Boolean(
     status?.tun_exit_supported || status?.tun_exit_active || cfg?.tun_exit_enabled,
   )
-  const bannerActive = Boolean(status?.proxy_active || status?.tun_exit_active)
+  const meshReady = Boolean(status?.mesh_ready || meshStatus?.status === 'ready')
+  const tun = meshStatus?.tun ?? null
+  const tunRunning = Boolean(tun?.running)
+  const selfMeshIp = (tun?.mesh_ip || meshStatus?.mesh_ip || '').trim()
+  const bannerActive = Boolean(status?.proxy_active || status?.tun_exit_active || tunRunning)
   const errorMessages = Array.from(
     new Set(
       [
         error,
+        pollError,
         status?.last_error,
         status?.system_proxy_error,
         status?.tun_exit_error,
+        ...(status?.bypass_rule_errors ?? []).map((msg) => `分流规则无效：${msg}`),
       ]
         .map((msg) => (msg || '').trim())
         .filter(Boolean),
@@ -498,7 +597,9 @@ export function NetworkManagementPanel() {
                           ? '本地混合代理在线（内网子网跳板就绪）'
                           : status?.tun_exit_active
                             ? 'Root 透明出口运行中（智能分流就绪）'
-                            : '出口代理未启用'}
+                            : tunRunning
+                              ? `虚拟网卡运行中（${tun?.interface_name || 'astmora0'}）· 出口代理未启用`
+                              : '虚拟网卡与出口代理未启用'}
                 </h2>
                 {hostBadge && (
                   <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
@@ -513,6 +614,11 @@ export function NetworkManagementPanel() {
                 ) : (
                   <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
                     Mesh 未连接
+                  </span>
+                )}
+                {tunRunning && (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                    虚拟网卡 · {tun?.interface_name || 'astmora0'}
                   </span>
                 )}
                 {status?.system_proxy_active && (
@@ -631,6 +737,88 @@ export function NetworkManagementPanel() {
           <span>{errorMessages.join(' · ')}</span>
         </div>
       )}
+
+      {/* Card 0: Optional Virtual NIC (TUN) */}
+      <section className="space-y-3 rounded-xl border border-border bg-card p-4" aria-label="虚拟网卡 (TUN)">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <span
+              className={`mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg border ${
+                tunRunning
+                  ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                  : 'border-border bg-muted/50 text-muted-foreground'
+              }`}
+            >
+              <Globe size={15} />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-foreground">虚拟网卡 (TUN)</h3>
+                {selfMeshIp && (
+                  <button
+                    type="button"
+                    onClick={() => void copyValue('self-mesh-ip', selfMeshIp, '本机虚拟组网 IP')}
+                    title="点击复制本机虚拟组网 IP"
+                    className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20 dark:text-brand-bright"
+                  >
+                    <span>{selfMeshIp}</span>
+                    {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
+                  </button>
+                )}
+                {tunRunning ? (
+                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                    运行中 · {tun?.interface_name || 'astmora0'}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[10.5px] text-muted-foreground">
+                    未开启（默认免权限）
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {tunRunning
+                  ? `已绑定 ${selfMeshIp}/24 · 已同步 ${tun?.peer_count ?? 0} 台同组路由 · 发送 ${formatTunBytes(tun?.tx_bytes ?? 0)} / 接收 ${formatTunBytes(tun?.rx_bytes ?? 0)}`
+                  : meshReady && selfMeshIp
+                    ? '可选功能（需管理员 / root 权限）：开启后可直接使用 10.123.45.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访，重启不断线。'
+                    : '需先在「设备管理」登录账号并开启 Mesh 组网，分配 10.123.45.x 虚拟组网 IP 后即可开启虚拟网卡。'}
+              </p>
+              {tun?.last_error && !tunRunning && (
+                <p
+                  className="truncate text-[11px] text-amber-600 dark:text-amber-400"
+                  title={tun.last_error}
+                >
+                  上次启动提示：{tun.last_error}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {(!meshReady || !selfMeshIp) && (
+              <Link
+                to="/settings"
+                search={{ tab: 'devices' }}
+                className="inline-flex h-8 items-center rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                去设备管理登录组网
+              </Link>
+            )}
+            <button
+              type="button"
+              disabled={tunBusy || !meshReady || !selfMeshIp}
+              onClick={() => void handleToggleTun()}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                tunRunning
+                  ? 'border border-destructive/35 bg-destructive/10 text-destructive hover:bg-destructive/15'
+                  : 'border border-border bg-background text-foreground hover:bg-muted'
+              }`}
+            >
+              {tunBusy ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />}
+              <span>{tunRunning ? '关闭虚拟网卡' : '开启虚拟网卡'}</span>
+            </button>
+          </div>
+        </div>
+      </section>
 
       {/* Card 1: This Host as Exit Node & Subnet Router */}
       <section className="space-y-3.5 rounded-xl border border-border bg-card p-4">
@@ -914,14 +1102,20 @@ export function NetworkManagementPanel() {
               min={0}
               max={65535}
               value={proxyPortDraft}
-              onChange={(e) => setProxyPortDraft(e.target.value)}
+              onChange={(e) => {
+                proxyDirtyRef.current = true
+                setProxyPortDraft(e.target.value)
+              }}
               className="h-7 w-24 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground focus:border-brand focus:outline-none"
             />
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
               <input
                 type="checkbox"
                 checked={proxyLanShare}
-                onChange={(e) => setProxyLanShare(e.target.checked)}
+                onChange={(e) => {
+                  proxyDirtyRef.current = true
+                  setProxyLanShare(e.target.checked)
+                }}
                 className="rounded border-border"
               />
               局域网共享 (0.0.0.0)
@@ -1303,6 +1497,7 @@ export function NetworkManagementPanel() {
             rows={4}
             value={excludeText}
             onChange={(e) => {
+              excludeDirtyRef.current = true
               setExcludeText(e.target.value)
               setExcludeDirty(true)
             }}
@@ -1389,7 +1584,10 @@ export function NetworkManagementPanel() {
               <div className="space-y-1">
                 <label className="text-[11px] font-medium text-muted-foreground">跳板节点</label>
                 <Select value={jumpNodeId}
-                onChange={(e) => setJumpNodeId(e.target.value)}
+                onChange={(e) => {
+                  jumpNodeIdRef.current = e.target.value
+                  setJumpNodeId(e.target.value)
+                }}
                 className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground focus:border-brand focus:outline-none"><option value="">请选择跳板节点…</option>
                 {(status?.available_exit_nodes ?? []).map((n) => (
                   <option key={n.node_id} value={n.node_id}>

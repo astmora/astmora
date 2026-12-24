@@ -1433,11 +1433,7 @@ async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriat
     general_fork.capability = Some(HubForkRole::General.capability_tag());
     runtime.sessions().create(&general_fork).await.unwrap();
 
-    for denied_sid in [
-        BRAIN_OPS_SESSION_ID,
-        action_sid.as_str(),
-        "fork-general-bridge",
-    ] {
+    for denied_sid in [action_sid.as_str(), "fork-general-bridge"] {
         let ctx = McpBridgeContext::from_query_str(Some(&format!("session={denied_sid}")));
         let McpBridgeResponse::Ok(mem_write_resp) = runtime
             .handle_mcp_bridge_request_with_context(
@@ -1462,7 +1458,76 @@ async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriat
         );
     }
 
-    // Zero-tool hub background sessions (`bg-companion-*`) expose zero tools over MCP bridge too.
+    // Back-brain (`brain-ops`) intentionally allows `memory_write` (for dynamic evolution &
+    // experience distillation), while still denying main-only tools like `schedule`.
+    let ops_ctx = McpBridgeContext::from_query_str(Some(&format!("session={BRAIN_OPS_SESSION_ID}")));
+    let McpBridgeResponse::Ok(ops_mem_resp) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {"name": "memory_write", "arguments": {"kind": "rule", "content": "backbrain evolution memory write"}}
+            }),
+            &ops_ctx,
+        )
+        .await
+    else {
+        panic!("expected Ok envelope for brain-ops memory_write");
+    };
+    assert_eq!(
+        ops_mem_resp["result"]["isError"], false,
+        "`memory_write` must be allowed in `brain-ops`: {ops_mem_resp}"
+    );
+    let McpBridgeResponse::Ok(ops_sched_resp) = runtime
+        .handle_mcp_bridge_request_with_context(
+            HUB_AGENT_ID,
+            Some("bridge-secret"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {"name": "schedule", "arguments": {"action": "list"}}
+            }),
+            &ops_ctx,
+        )
+        .await
+    else {
+        panic!("expected Ok envelope for brain-ops schedule");
+    };
+    assert_eq!(
+        ops_sched_resp["result"]["isError"], true,
+        "`schedule` must remain denied over MCP bridge in `brain-ops`: {ops_sched_resp}"
+    );
+
+    // Zero-tool hub background sessions declared via `RuntimeHook::session_plane_override`
+    // expose zero tools over MCP bridge too.
+    struct ZeroToolBgHook;
+    #[async_trait::async_trait]
+    impl crate::runtime::extensions::RuntimeHook for ZeroToolBgHook {
+        fn id(&self) -> &str {
+            "zero-tool-bg-test"
+        }
+        fn session_plane_override(
+            &self,
+            agent: &crate::domain::AgentConfig,
+            session: &HotSession,
+        ) -> Option<crate::runtime::extensions::SessionPlaneOverride> {
+            if agent.is_hub
+                && session.kind == SessionKind::Background
+                && (session.id.starts_with("bg-companion-")
+                    || session.capability.as_deref() == Some("companion_compose"))
+            {
+                Some(crate::runtime::extensions::SessionPlaneOverride::ZeroTools)
+            } else {
+                None
+            }
+        }
+    }
+    runtime.register_hook(Arc::new(ZeroToolBgHook));
+
     let mut companion_bg = HotSession::new_main(HUB_AGENT_ID);
     companion_bg.id = "bg-companion-bridge".into();
     companion_bg.kind = SessionKind::Background;

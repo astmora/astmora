@@ -146,15 +146,52 @@ async fn mesh_group_grants_zero_auth_remote_control_and_workbench_switch_e2e() {
     let (app_a, mesh_a, _dir_a) = build_full_server_node().await;
     let (app_b, mesh_b, _dir_b) = build_full_server_node().await;
 
-    // Both nodes connect anonymously to Hub (no password account required)
-    let status_a = mesh_a
+    // Anonymous connect MUST be rejected on HTTP and MeshManager (standalone needs no login;
+    // Mesh requires an account).
+    let (st_anon, anon_body) = http_json(
+        &app_a,
+        Method::POST,
+        "/api/mesh/hub/connect",
+        Some(json!({ "hub_url": hub_url })),
+    )
+    .await;
+    assert_eq!(
+        st_anon,
+        StatusCode::FORBIDDEN,
+        "anonymous mesh connect must be forbidden: {anon_body}"
+    );
+    assert!(mesh_a
         .connect_anonymous(Some(hub_url.clone()), Some("Host-Alpha".into()), None)
         .await
-        .unwrap();
-    let status_b = mesh_b
-        .connect_anonymous(Some(hub_url.clone()), Some("Host-Beta".into()), None)
+        .is_err());
+
+    // Host A registers an account (`@alpha`) -> automatically gets its dedicated account group
+    // with a fixed MG-... invite code!
+    let status_a = mesh_a
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "alpha".into(),
+            "secret1234".into(),
+            Some("Host-Alpha".into()),
+        )
         .await
-        .unwrap();
+        .expect("register @alpha on Host A");
+    assert_eq!(status_a.auth_mode, "account");
+    assert_eq!(status_a.account_handle.as_deref(), Some("alpha"));
+
+    // Host B registers its own account (`@beta`) before joining Host A's group.
+    let status_b = mesh_b
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "beta".into(),
+            "secret1234".into(),
+            Some("Host-Beta".into()),
+        )
+        .await
+        .expect("register @beta on Host B");
+    assert_eq!(status_b.auth_mode, "account");
 
     // Manual Mesh group creation via HTTP API MUST be rejected (403 Forbidden: 1 account = 1 group).
     let (st_forbidden, forbidden_body) = http_json(
@@ -173,19 +210,6 @@ async fn mesh_group_grants_zero_auth_remote_control_and_workbench_switch_e2e() {
         StatusCode::FORBIDDEN,
         "manual group creation must be forbidden: {forbidden_body}"
     );
-
-    // Host A registers an account (`@alpha`) -> automatically gets its dedicated account group
-    // with a fixed MG-... invite code!
-    mesh_a
-        .hub_auth(
-            true,
-            Some(hub_url.clone()),
-            "alpha".into(),
-            "secret1234".into(),
-            None,
-        )
-        .await
-        .expect("register @alpha on Host A");
 
     let (st_list, listed) = http_json(&app_a, Method::GET, "/api/mesh/groups", None).await;
     assert_eq!(st_list, StatusCode::OK, "list mesh groups failed: {listed}");
@@ -352,13 +376,25 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
     let (app_a, mesh_a, _dir_a) = build_full_server_node().await;
     let (app_b, mesh_b, _dir_b) = build_full_server_node().await;
 
-    // A and B are completely isolated anonymous devices (NOT in any Mesh Group, NOT same account)
+    // A and B are logged into two separate isolated accounts (NOT in any shared Mesh Group)
     let status_a = mesh_a
-        .connect_anonymous(Some(hub_url.clone()), Some("Target-PC".into()), None)
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "rc_target".into(),
+            "secret1234".into(),
+            Some("Target-PC".into()),
+        )
         .await
         .unwrap();
     let _status_b = mesh_b
-        .connect_anonymous(Some(hub_url.clone()), Some("Helper-Laptop".into()), None)
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "rc_helper".into(),
+            "secret1234".into(),
+            Some("Helper-Laptop".into()),
+        )
         .await
         .unwrap();
 
@@ -500,7 +536,15 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
         "old permanent session MUST be rejected after Host A manually refreshed permanent code: {old_rpc_val}"
     );
 
-    // 5. Verify optional account claim + unbind on full MeshManager
+    // 5. Verify account unbind returns cleanly to standalone mode (`disabled` / `none`),
+    //    and allows switching accounts on both devices into a shared account (`@demo_user`).
+    let unbound_a = mesh_a.hub_unbind_account().await.unwrap();
+    assert_eq!(unbound_a.status, "disabled");
+    assert_eq!(unbound_a.auth_mode, "none");
+    let unbound_b_initial = mesh_b.hub_unbind_account().await.unwrap();
+    assert_eq!(unbound_b_initial.status, "disabled");
+    assert_eq!(unbound_b_initial.auth_mode, "none");
+
     let reg_a = mesh_a
         .hub_auth(
             true,
@@ -510,7 +554,7 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
             None,
         )
         .await
-        .expect("anonymous device A claims into password account");
+        .expect("device A registers into @demo_user");
     assert_eq!(reg_a.account_handle.as_deref(), Some("demo_user"));
     let reg_b = mesh_b
         .hub_auth(
@@ -521,7 +565,7 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
             None,
         )
         .await
-        .expect("anonymous device B logs into same password account");
+        .expect("device B logs into same password account");
     assert_eq!(reg_b.account_id, reg_a.account_id);
 
     // Both A & B automatically share the account's dedicated Mesh group AND see the same MG-... invite code!
@@ -545,16 +589,27 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
         Some(account_invite_code.as_str())
     );
 
-    // Unbind B -> B switches cleanly back to anonymous mode and leaves @demo_user's account group!
+    // Unbind B -> B disconnects back to standalone mode (`disabled` / `none`) and cannot join groups while logged out!
     let unbound_b = mesh_b.hub_unbind_account().await.unwrap();
-    assert_eq!(unbound_b.auth_mode, "anonymous");
-    let groups_b_after = mesh_b.list_mesh_groups().await.unwrap();
-    assert!(groups_b_after.is_empty());
+    assert_eq!(unbound_b.status, "disabled");
+    assert_eq!(unbound_b.auth_mode, "none");
+    assert!(mesh_b.list_mesh_groups().await.is_err());
+    assert!(mesh_b.join_mesh_group(&account_invite_code).await.is_err());
 
-    // Manual group creation remains disabled after unbinding, while joining via invite code works!
+    // After logging into another account (`@guest_user`), B can join @demo_user's group via invite code and leave it.
+    let reg_guest = mesh_b
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "guest_user".into(),
+            "secret1234".into(),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(mesh_b
         .create_mesh_group(CreateMeshGroupRequest {
-            name: "Post-Unbind-Group".into(),
+            name: "Manual-Group".into(),
             description: String::new(),
             create_invite: true,
         })
@@ -562,14 +617,116 @@ async fn standalone_remote_control_dual_invites_zero_discovery_and_revocation_e2
         .is_err());
     let rejoined = mesh_b.join_mesh_group(&account_invite_code).await.unwrap();
     assert_eq!(rejoined.id, default_group.id);
-    // And as an external invited member, B can self-leave @demo_user's account group.
+    // And as an external invited member, B can self-leave @demo_user's account group (keeping its own @guest_user group).
     mesh_b
-        .remove_mesh_group_member(&default_group.id, &unbound_b.node_id)
+        .remove_mesh_group_member(&default_group.id, &reg_guest.node_id)
         .await
         .unwrap();
-    assert!(mesh_b.list_mesh_groups().await.unwrap().is_empty());
+    let remaining_groups = mesh_b.list_mesh_groups().await.unwrap();
+    assert!(!remaining_groups.iter().any(|g| g.id == default_group.id));
 
     let _ = mesh_b.hub_logout().await;
     let _ = mesh_a.hub_logout().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_session_reconnect_and_legacy_anonymous_self_heal_e2e() {
+    use astmora_server::{
+        config::ConfigStore,
+        mesh::{MeshManager, MeshPersistedState, INTERNAL_MESH_STATE_KEY},
+    };
+
+    let hub = start_test_hub().await;
+    let hub_url = hub.http_url().to_string();
+
+    // 1. Device A logs in normally with @maxenlin.
+    let dir_a = tempfile::tempdir().unwrap();
+    let store_a = ConfigStore::in_memory().unwrap();
+    let mesh_a = MeshManager::new(store_a.clone(), dir_a.path().to_path_buf());
+    let status_a = mesh_a
+        .hub_auth(
+            true,
+            Some(hub_url.clone()),
+            "maxenlin".into(),
+            "secret1234".into(),
+            Some("DESKTOP-DEV".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_a.auth_mode, "account");
+    assert_eq!(status_a.account_handle.as_deref(), Some("maxenlin"));
+    mesh_a.shutdown().await;
+
+    // 2. Simulate 30-day session token expiry: replace persisted session_token with an expired/invalid
+    //    token and restart MeshManager -> must seamlessly reconnect via Ed25519 and STAY auth_mode="account"!
+    let mut persisted: MeshPersistedState = store_a
+        .load_internal_json(INTERNAL_MESH_STATE_KEY)
+        .unwrap()
+        .unwrap();
+    persisted.session_token = Some("ahub_expired_invalid_token".to_owned());
+    store_a
+        .save_internal_json(INTERNAL_MESH_STATE_KEY, "expired token test", &persisted)
+        .unwrap();
+
+    let mesh_a_restarted = MeshManager::new(store_a.clone(), dir_a.path().to_path_buf());
+    mesh_a_restarted.start_if_configured().await;
+    let after_expired = mesh_a_restarted.status_view().await;
+    assert_eq!(after_expired.status, "ready");
+    assert_eq!(after_expired.auth_mode, "account");
+    assert_eq!(after_expired.account_handle.as_deref(), Some("maxenlin"));
+    mesh_a_restarted.shutdown().await;
+
+    // 3. Simulate the legacy corrupted state (`anonymous: true`, `account_handle: None`, `session_token: None`)
+    //    while Hub still has this device bound to @maxenlin -> must self-heal back to @maxenlin!
+    persisted.anonymous = true;
+    persisted.session_token = None;
+    persisted.account_handle = None;
+    persisted.enabled = true;
+    store_a
+        .save_internal_json(INTERNAL_MESH_STATE_KEY, "corrupted legacy state", &persisted)
+        .unwrap();
+
+    let mesh_a_healed = MeshManager::new(store_a.clone(), dir_a.path().to_path_buf());
+    mesh_a_healed.start_if_configured().await;
+    let healed_status = mesh_a_healed.status_view().await;
+    assert_eq!(healed_status.status, "ready");
+    assert_eq!(healed_status.auth_mode, "account");
+    assert_eq!(healed_status.account_handle.as_deref(), Some("maxenlin"));
+    mesh_a_healed.shutdown().await;
+
+    // 4. Simulate a legacy TRULY anonymous device (`anonymous: true`, never bound to any password account) ->
+    //    startup must clear anonymous state and return to standalone (`disabled` / `none`)!
+    let dir_anon = tempfile::tempdir().unwrap();
+    let store_anon = ConfigStore::in_memory().unwrap();
+    store_anon
+        .save_internal_json(
+            INTERNAL_MESH_STATE_KEY,
+            "legacy truly anonymous",
+            &MeshPersistedState {
+                hub_url: hub_url.clone(),
+                account_id: None,
+                account_handle: None,
+                account_email: None,
+                account_display_name: None,
+                account_avatar_url: None,
+                session_token: None,
+                access_key: None,
+                anonymous: true,
+                enabled: true,
+                user_disabled: false,
+                tun_enabled: false,
+                tun_enabled_by_exit: false,
+                tun_name: None,
+                last_mesh_ip: None,
+            },
+        )
+        .unwrap();
+    let mesh_anon = MeshManager::new(store_anon, dir_anon.path().to_path_buf());
+    mesh_anon.start_if_configured().await;
+    let anon_after = mesh_anon.status_view().await;
+    assert_eq!(anon_after.status, "disabled");
+    assert_eq!(anon_after.auth_mode, "none");
+
     hub.shutdown().await;
 }

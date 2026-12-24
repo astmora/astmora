@@ -22,34 +22,242 @@ use serde_json::{json, Value};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
 
 use crate::domain::validate_id;
-use crate::mesh::MeshManager;
+use crate::mesh::{is_local_or_same_account_mesh_or_trusted_web, MeshManager};
 use crate::plugins::{
     merge_plugin_data_files, AddMarketSourceRequest, ConfigurePeerSyncRequest,
     CredentialSyncExchangeRequest, CredentialSyncExchangeResponse, InstallMarketItemRequest,
     KvSyncExchangeRequest, KvSyncExchangeResponse, PluginDataError, PluginDataFilesSyncRequest,
     PluginDataFilesSyncResponse, PluginDataStore, PluginNetFetchRequest, PluginRegistry,
-    PluginRpcRequest, PluginUpsertCredentialRequest, SyncNativeModuleRequest,
-    UpdatePluginConfigRequest, UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
+    PluginRpcRequest, PluginRuntimeLocation, PluginUpsertCredentialRequest,
+    SyncNativeModuleRequest, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
+    PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
-use super::ApiError;
+use super::{ApiError, AppState};
+
+const INTERNAL_PLUGIN_RUNTIME_LOCATIONS_KEY: &str = "__astmora.plugin_runtime_locations";
+
+fn load_runtime_location_overrides(
+    config: &crate::config::ConfigStore,
+) -> std::collections::HashMap<String, String> {
+    config
+        .load_internal_json::<std::collections::HashMap<String, String>>(
+            INTERNAL_PLUGIN_RUNTIME_LOCATIONS_KEY,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn effective_runtime_location(
+    plugin: &crate::plugins::PluginRecord,
+    overrides: &std::collections::HashMap<String, String>,
+) -> PluginRuntimeLocation {
+    if let Some(raw) = overrides.get(&plugin.manifest.id) {
+        if let Some(loc) = PluginRuntimeLocation::parse(raw) {
+            return loc;
+        }
+    }
+    plugin.manifest.runtime_location
+}
+
+fn annotate_plugin_value_with_runtime_location(
+    plugin: &crate::plugins::PluginRecord,
+    overrides: &std::collections::HashMap<String, String>,
+) -> Value {
+    let mut val = serde_json::to_value(plugin).unwrap_or_else(|_| json!({}));
+    let eff = effective_runtime_location(plugin, overrides);
+    let overridden = overrides.contains_key(&plugin.manifest.id);
+    if let Some(map) = val.as_object_mut() {
+        map.insert("runtime_location".to_owned(), json!(eff.as_str()));
+        map.insert("runtime_location_overridden".to_owned(), json!(overridden));
+    }
+    val
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePluginRuntimeLocationBody {
+    /// `"server_proxied"` | `"client_local"` | `null` (reset to manifest default)
+    #[serde(default)]
+    pub runtime_location: Option<String>,
+}
+
+/// `GET /api/plugins/{id}/runtime-location`
+pub async fn get_plugin_runtime_location(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let record = registry
+        .get_record(&id, false)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let overrides = load_runtime_location_overrides(&state.config);
+    let eff = effective_runtime_location(&record, &overrides);
+    let manifest_default = record.manifest.runtime_location;
+    Ok(Json(json!({
+        "ok": true,
+        "plugin_id": id,
+        "runtime_location": eff.as_str(),
+        "manifest_default": manifest_default.as_str(),
+        "overridden": overrides.contains_key(&id),
+    })))
+}
+
+/// `PUT /api/plugins/{id}/runtime-location`
+pub async fn put_plugin_runtime_location(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Extension(registry): Extension<PluginRegistry>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号接入端修改插件运行位置",
+        ));
+    }
+    validate_id(&id).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let record = registry
+        .get_record(&id, false)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败：{e}")))?;
+    let body: UpdatePluginRuntimeLocationBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("JSON 格式错误：{e}")))?;
+
+    let mut overrides = load_runtime_location_overrides(&state.config);
+    match body.runtime_location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            overrides.remove(&id);
+        }
+        Some(raw) => {
+            let parsed = PluginRuntimeLocation::parse(raw).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("不支持的 runtime_location `{raw}`（可选 server_proxied | client_local）"),
+                )
+            })?;
+            overrides.insert(id.clone(), parsed.as_str().to_owned());
+        }
+    }
+    state
+        .config
+        .save_internal_json(
+            INTERNAL_PLUGIN_RUNTIME_LOCATIONS_KEY,
+            "Per-plugin Attach-mode runtime_location overrides",
+            &overrides,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let eff = effective_runtime_location(&record, &overrides);
+    registry.event_bus().publish(
+        "plugin.updated",
+        &id,
+        json!({ "runtime_location": eff.as_str() }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "plugin_id": id,
+        "runtime_location": eff.as_str(),
+        "overridden": overrides.contains_key(&id),
+    })))
+}
+
+/// Strips Astmora host auth cookies (`astmora_device_token`, `astmora_web_session`) while
+/// preserving the plugin backend's own session cookies across the Server proxy.
+fn filter_plugin_inbound_cookie(raw_cookie: &str) -> Option<String> {
+    let kept: Vec<&str> = raw_cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let name = pair.split('=').next().unwrap_or("").trim();
+            !name.eq_ignore_ascii_case("astmora_device_token")
+                && !name.eq_ignore_ascii_case("astmora_web_session")
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
+/// Rewrites upstream plugin `Set-Cookie` attributes so session cookies scope cleanly to
+/// `/api/plugins/{id}/app` and work over Mesh loopback tunnel ports without Domain mismatches.
+fn rewrite_plugin_set_cookie(raw_set_cookie: &str, prefix: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut saw_path = false;
+    for (idx, part) in raw_set_cookie.split(';').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            parts.push(trimmed.to_owned());
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("domain=") {
+            // Strip upstream Domain so browser binds cookie to the active host / loopback tunnel.
+            continue;
+        }
+        if let Some(raw_path) = trimmed
+            .strip_prefix("Path=")
+            .or_else(|| trimmed.strip_prefix("path="))
+        {
+            saw_path = true;
+            let p = raw_path.trim();
+            let scoped = if p.is_empty() || p == "/" {
+                prefix.to_owned()
+            } else if p.starts_with(prefix) {
+                p.to_owned()
+            } else if p.starts_with('/') {
+                format!("{prefix}{p}")
+            } else {
+                format!("{prefix}/{p}")
+            };
+            parts.push(format!("Path={scoped}"));
+            continue;
+        }
+        parts.push(trimmed.to_owned());
+    }
+    if !saw_path {
+        parts.push(format!("Path={prefix}"));
+    }
+    parts.join("; ")
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterExternalPluginBody {
     pub url: String,
 }
 
-pub async fn list_plugins(Extension(registry): Extension<PluginRegistry>) -> Json<Value> {
+pub async fn list_plugins(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Extension(registry): Extension<PluginRegistry>,
+) -> Json<Value> {
     let (summary, plugins) = registry.list_all().await;
+    let overrides = load_runtime_location_overrides(&state.config);
+    let annotated: Vec<Value> = plugins
+        .iter()
+        .map(|p| annotate_plugin_value_with_runtime_location(p, &overrides))
+        .collect();
     Json(json!({
         "ok": true,
         "schema_version": PLUGIN_PROTOCOL_SCHEMA_VERSION,
         "summary": summary,
-        "plugins": plugins,
+        "plugins": annotated,
     }))
 }
 
 pub async fn get_plugin(
+    axum::extract::State(state): axum::extract::State<AppState>,
     Extension(registry): Extension<PluginRegistry>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -57,9 +265,10 @@ pub async fn get_plugin(
         .get_record(&id, true)
         .await
         .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    let overrides = load_runtime_location_overrides(&state.config);
     Ok(Json(json!({
         "ok": true,
-        "plugin": record,
+        "plugin": annotate_plugin_value_with_runtime_location(&record, &overrides),
     })))
 }
 
@@ -1249,9 +1458,16 @@ async fn proxy_plugin_app_inner(
         let lower = k.as_str().to_ascii_lowercase();
         if is_hop_by_hop_header(&lower)
             || lower == "x-astmora-device-token"
-            || lower == "cookie"
             || lower == "accept-encoding"
         {
+            continue;
+        }
+        if lower == "cookie" {
+            if let Ok(raw_cookie) = v.to_str() {
+                if let Some(filtered) = filter_plugin_inbound_cookie(raw_cookie) {
+                    builder = builder.header(header::COOKIE, filtered);
+                }
+            }
             continue;
         }
         if let Ok(val) = v.to_str() {
@@ -1316,6 +1532,15 @@ async fn proxy_plugin_app_inner(
             || (is_plain_html && matches!(lower.as_str(), "content-length" | "etag"))
         {
             continue;
+        }
+        if lower == "set-cookie" {
+            if let Ok(raw_sc) = v.to_str() {
+                let rewritten = rewrite_plugin_set_cookie(raw_sc, &prefix);
+                if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                    continue;
+                }
+            }
         }
         if lower == "location" {
             if let Ok(loc) = v.to_str() {
@@ -1512,4 +1737,39 @@ pub async fn get_plugin_peer_sync_status(
         "ok": true,
         "status": status,
     }))
+}
+
+#[cfg(test)]
+mod plugin_proxy_cookie_tests {
+    use super::*;
+
+    #[test]
+    fn inbound_cookie_strips_host_auth_but_preserves_plugin_session() {
+        let filtered = filter_plugin_inbound_cookie(
+            "astmora_device_token=secret1; plugin_sid=abc123; astmora_web_session=secret2; theme=dark",
+        )
+        .unwrap();
+        assert_eq!(filtered, "plugin_sid=abc123; theme=dark");
+        assert!(filter_plugin_inbound_cookie("astmora_device_token=only").is_none());
+    }
+
+    #[test]
+    fn outbound_set_cookie_scopes_path_and_strips_domain() {
+        let prefix = "/api/plugins/crm/app";
+        assert_eq!(
+            rewrite_plugin_set_cookie(
+                "sid=xyz; Path=/; Domain=localhost; HttpOnly; SameSite=Lax",
+                prefix
+            ),
+            "sid=xyz; Path=/api/plugins/crm/app; HttpOnly; SameSite=Lax"
+        );
+        assert_eq!(
+            rewrite_plugin_set_cookie("sid=xyz; HttpOnly", prefix),
+            "sid=xyz; HttpOnly; Path=/api/plugins/crm/app"
+        );
+        assert_eq!(
+            rewrite_plugin_set_cookie("sid=xyz; Path=/api", prefix),
+            "sid=xyz; Path=/api/plugins/crm/app/api"
+        );
+    }
 }

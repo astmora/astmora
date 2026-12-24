@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router'
 import {
   Check,
   Copy,
@@ -7,8 +8,10 @@ import {
   KeyRound,
   Laptop,
   Loader2,
+  LogIn,
   Maximize2,
   MonitorPlay,
+  MousePointerClick,
   PowerOff,
   RefreshCw,
   ShieldCheck,
@@ -33,9 +36,7 @@ import {
 import {
   closeControlSession,
   connectControlByCode,
-  connectMeshAnonymous,
   controlEventsSseUrl,
-  DEFAULT_MESH_HUB_URL,
   fetchMeshStatus,
   getControlInvites,
   isTauriDesktop,
@@ -81,6 +82,7 @@ export function RemoteControlScreen() {
     null,
   )
   const [streamStatus, setStreamStatus] = useState<VirtualScreenStatus>('idle')
+  const [inlineInteractive, setInlineInteractive] = useState(true)
   const [streamMeta, setStreamMeta] = useState<VirtualScreenMeta | null>(null)
   const [streamStats, setStreamStats] = useState<VirtualScreenStats>({
     fps: 0,
@@ -93,7 +95,6 @@ export function RemoteControlScreen() {
   const [copiedKey, setCopiedKey] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
-  const autoConnectTriedRef = useRef(false)
 
   const copyText = (key: string, text?: string | null) => {
     if (!text) return
@@ -106,25 +107,10 @@ export function RemoteControlScreen() {
     })
   }
 
-  const refreshAll = useCallback(async (allowAutoConnect = false) => {
+  const refreshAll = useCallback(async () => {
     setLoading(true)
     try {
-      let status = await fetchMeshStatus().catch(() => null)
-      const configuredHub = (status?.hub_url || DEFAULT_MESH_HUB_URL).trim()
-      if (
-        allowAutoConnect &&
-        !autoConnectTriedRef.current &&
-        status &&
-        status.status !== 'ready' &&
-        configuredHub
-      ) {
-        autoConnectTriedRef.current = true
-        try {
-          status = await connectMeshAnonymous({ hub_url: configuredHub })
-        } catch {
-          // Keep current state; user can still retry manually.
-        }
-      }
+      const status = await fetchMeshStatus().catch(() => null)
       if (status) setMeshStatus(status)
       if (status?.status === 'ready') {
         const [invRes, sessRes] = await Promise.all([
@@ -138,6 +124,10 @@ export function RemoteControlScreen() {
         setInvites(invRes)
         setInboundSessions(sessRes.inbound ?? [])
         setOutboundSessions(sessRes.outbound ?? [])
+      } else {
+        setInvites({})
+        setInboundSessions([])
+        setOutboundSessions([])
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
@@ -147,7 +137,7 @@ export function RemoteControlScreen() {
   }, [])
 
   useEffect(() => {
-    void refreshAll(true)
+    void refreshAll()
   }, [refreshAll])
 
   // Real-time SSE listener: auto-updates one-time invite code when consumed, and reacts
@@ -408,7 +398,11 @@ export function RemoteControlScreen() {
                     meshReady ? 'bg-emerald-500' : 'bg-muted-foreground/50'
                   }`}
                 />
-                {meshReady ? '远控通道已就绪' : '正在连接中继网络'}
+                {meshReady
+                  ? '远控通道已就绪'
+                  : meshStatus?.status === 'connecting'
+                    ? '正在连接中继网络'
+                    : '需先登录账号'}
               </span>
             </div>
             <p className="text-xs text-muted-foreground">
@@ -420,13 +414,32 @@ export function RemoteControlScreen() {
           <button
             type="button"
             disabled={loading}
-            onClick={() => void refreshAll(true)}
+            onClick={() => void refreshAll()}
             className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
             <span>刷新状态</span>
           </button>
         </div>
+
+        {/* Login Required Notice when in standalone mode */}
+        {!meshReady && meshStatus?.status !== 'connecting' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-medium text-foreground">当前为单机模式，未登录组网账号</p>
+              <p className="text-muted-foreground">
+                单机自用无需登录；使用远程控制需要先登录或注册组网账号以接入中继网络。
+              </p>
+            </div>
+            <Link
+              to="/devices"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
+            >
+              <LogIn size={13} />
+              <span>前往登录账号</span>
+            </Link>
+          </div>
+        )}
 
         {/* Feedback Banners */}
         {error && (
@@ -509,6 +522,23 @@ export function RemoteControlScreen() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setInlineInteractive((v) => !v)}
+                  title={
+                    inlineInteractive
+                      ? '双击 Alt 释放鼠键，或点击切为只读观看'
+                      : '当前只读，点击启用鼠键控制'
+                  }
+                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                    inlineInteractive
+                      ? 'border-primary/35 bg-primary/10 text-primary hover:bg-primary/15'
+                      : 'border-border-accent bg-card text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }`}
+                >
+                  {inlineInteractive ? <MousePointerClick size={12} /> : <Eye size={12} />}
+                  <span>{inlineInteractive ? '可控' : '只读'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     if (document.fullscreenElement) {
                       void document.exitFullscreen()
@@ -540,7 +570,7 @@ export function RemoteControlScreen() {
                 fps={60}
                 quality={78}
                 bitrateMbps={8}
-                interactive
+                interactive={inlineInteractive}
                 active
                 compact={false}
                 fitMode="contain"
@@ -548,6 +578,10 @@ export function RemoteControlScreen() {
                 onMetaChange={setStreamMeta}
                 onStatusChange={setStreamStatus}
                 onStatsChange={setStreamStats}
+                onReleaseControl={() => {
+                  setInlineInteractive(false)
+                  setNotice('已双击 Alt 释放鼠键控制（已切为只读，点击「只读」可恢复）')
+                }}
               />
             </div>
           </div>

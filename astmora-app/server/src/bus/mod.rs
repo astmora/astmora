@@ -4,7 +4,10 @@ pub mod voice_call;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -66,6 +69,9 @@ pub enum BusSignal {
     DeviceControl {
         payload: Value,
     },
+    ExternalVoiceState {
+        active: bool,
+    },
 }
 
 /// Optional gatekeeper bridge attached by `HubControlService` to intercept specialist choices,
@@ -110,6 +116,28 @@ pub struct AttentionBus {
     approval_notices: Arc<Mutex<HashMap<String, String>>>,
     credential_notices: Arc<Mutex<HashMap<String, String>>>,
     gatekeeper: Arc<Mutex<Option<Arc<dyn BusGatekeeperBridge>>>>,
+    external_voice_sessions: Arc<AtomicUsize>,
+}
+
+/// RAII guard tracking an active non-pet voice call (`/api/voice/session` from Workbench/Web/App)
+/// so the desktop pet automatically mutes its background wake mic while the user is in a call.
+pub struct ExternalVoiceGuard {
+    bus: AttentionBus,
+}
+
+impl Drop for ExternalVoiceGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .bus
+            .external_voice_sessions
+            .fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            let _ = self
+                .bus
+                .signals
+                .send(BusSignal::ExternalVoiceState { active: false });
+        }
+    }
 }
 
 impl AttentionBus {
@@ -124,6 +152,7 @@ impl AttentionBus {
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
             gatekeeper: Arc::new(Mutex::new(None)),
+            external_voice_sessions: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -138,7 +167,22 @@ impl AttentionBus {
             approval_notices: Arc::new(Mutex::new(HashMap::new())),
             credential_notices: Arc::new(Mutex::new(HashMap::new())),
             gatekeeper: Arc::new(Mutex::new(None)),
+            external_voice_sessions: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn enter_external_voice_session(&self) -> ExternalVoiceGuard {
+        let prev = self.external_voice_sessions.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            let _ = self
+                .signals
+                .send(BusSignal::ExternalVoiceState { active: true });
+        }
+        ExternalVoiceGuard { bus: self.clone() }
+    }
+
+    pub fn has_active_external_voice_session(&self) -> bool {
+        self.external_voice_sessions.load(Ordering::SeqCst) > 0
     }
 
     pub fn voice_calls(&self) -> &VoiceCallBroker {
@@ -1018,6 +1062,38 @@ impl ToolProvider for WorkbenchToolProvider {
             }
             SessionKind::Background => vec![notify_user_tool_def(), call_user_tool_def()],
             SessionKind::Compact | SessionKind::Review => Vec::new(),
+        }
+    }
+
+    fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
+        use astmora_core::runtime::HubToolScope;
+        match name {
+            "ask_choice" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL),
+            "notify_user" | "call_user" => Some(HubToolScope::FORK_GENERAL),
+            _ => None,
+        }
+    }
+
+    fn tool_activation_policy(
+        &self,
+        name: &str,
+        agent: &AgentConfig,
+        _session: &astmora_core::domain::HotSession,
+    ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
+        use astmora_core::runtime::ToolActivationPolicy;
+        match name {
+            "ask_choice" | "notify_user" => {
+                if agent.is_hub {
+                    Some(ToolActivationPolicy::Resident)
+                } else {
+                    Some(ToolActivationPolicy::DeferredGroup {
+                        group: "orchestration",
+                        network_gated: false,
+                    })
+                }
+            }
+            "call_user" => Some(ToolActivationPolicy::Resident),
+            _ => None,
         }
     }
 

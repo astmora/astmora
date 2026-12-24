@@ -30,14 +30,6 @@ use super::{
     store::{HubAutonomyPolicy, HubDecisionStatus},
 };
 
-#[derive(Clone, Debug, Serialize)]
-pub struct OpenTriadCircuitView {
-    pub agent_id: String,
-    pub agent_name: String,
-    pub reason: String,
-    pub consecutive_failures: i64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DirtyRepoDebt {
     pub repo: String,
@@ -50,7 +42,6 @@ pub struct HubSensorReport {
     pub llm_all_degraded: bool,
     pub llm_healthy_models: Vec<String>,
     pub quota_exhausted_models: Vec<String>,
-    pub open_triad_circuits: Vec<OpenTriadCircuitView>,
     pub recent_incident_timeouts: usize,
     pub recent_friction_count: usize,
     pub health_alerts: Vec<String>,
@@ -165,7 +156,7 @@ pub fn incident_timeout_counter_after_freshness_gate(
 const INCIDENT_TIMEOUT_FRESHNESS: chrono::Duration = chrono::Duration::hours(1);
 
 impl HubControlService {
-    /// Pure read-only 0-Token scan across LLM health, Triad circuits, Router quota, dirty git
+    /// Pure read-only 0-Token scan across LLM health, Router quota, dirty git
     /// debt, recent timeouts, and friction events (emits zero bus notices).
     pub fn sense_system(&self) -> HubSensorReport {
         self.sense_system_inner(false)
@@ -206,19 +197,6 @@ impl HubControlService {
             llm_healthy_models,
             quota_exhausted_models,
         } = crate::autonomy::sensor::summarize_llm_health(&llm_health);
-
-        let mut open_triad_circuits = Vec::new();
-        for agent in self.0.runtime.agents().list().unwrap_or_default() {
-            let guard = self.0.triad.guard_status(&agent.id);
-            if guard.circuit_open {
-                open_triad_circuits.push(OpenTriadCircuitView {
-                    agent_id: agent.id.clone(),
-                    agent_name: agent.display_name().to_owned(),
-                    reason: guard.circuit_reason,
-                    consecutive_failures: guard.consecutive_failures,
-                });
-            }
-        }
 
         let dirty_repo_debts = {
             let cached = self.0.dirty_repo_cache.lock().ok().and_then(|guard| {
@@ -316,7 +294,7 @@ impl HubControlService {
         }
 
         let mut health_alerts = Vec::new();
-        let mut actionable_self_heal_alerts = Vec::new();
+        let actionable_self_heal_alerts = Vec::new();
         let routable_gateways = self.0.runtime.llm_client().routable_gateway_urls();
         let unreachable_gateways = detect_unreachable_gateways(routable_gateways);
         if !unreachable_gateways.is_empty() {
@@ -373,14 +351,6 @@ impl HubControlService {
                 quota_exhausted_models.join("、")
             ));
         }
-        if !open_triad_circuits.is_empty() && !llm_all_degraded {
-            let msg = format!(
-                "Triad 进化熔断 {} 个专家（LLM 已恢复，可诊断并复位）",
-                open_triad_circuits.len()
-            );
-            actionable_self_heal_alerts.push(msg.clone());
-            health_alerts.push(msg);
-        }
         if recent_incident_timeouts >= 2 {
             health_alerts.push(format!(
                 "近 24h 后台异常分诊超时 {} 次",
@@ -399,7 +369,6 @@ impl HubControlService {
             llm_all_degraded,
             llm_healthy_models,
             quota_exhausted_models,
-            open_triad_circuits,
             recent_incident_timeouts,
             recent_friction_count,
             health_alerts,
@@ -605,7 +574,6 @@ impl HubControlService {
         let mut sensor_val = serde_json::to_value(sensor).unwrap_or(Value::Null);
         if let Some(obj) = sensor_val.as_object_mut() {
             obj.remove("llm_health");
-            obj.remove("open_triad_circuits");
         }
         json!({
             "policy": policy,

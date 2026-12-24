@@ -11,13 +11,7 @@ use astmora_mesh::proto::{
 use crate::domain::{open_shared_in_memory, SharedSqlite};
 
 pub const LOCAL_NODE_ID: &str = "local-host";
-pub const BUILTIN_TRIAD_GROUP_ID: &str = "smgrp_triad_evolution";
 pub const BUILTIN_FEEDBACK_GROUP_ID: &str = "lgrp_feedback_triage";
-pub const STATE_MACHINE_KIND_TRIAD: &str = "triad_evolution";
-
-pub const TRIAD_ROLE_AGENT_REVIEWER: &str = astmora_core::domain::AUDIT_OFFICER_ID;
-pub const TRIAD_ROLE_AGENT_GUARDIAN: &str = astmora_core::domain::GATE_OFFICER_ID;
-pub const TRIAD_ROLE_AGENT_BUILDER: &str = astmora_core::domain::BUILD_OFFICER_ID;
 
 const LOCAL_GROUPS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS local_groups (
@@ -85,42 +79,6 @@ pub fn is_local_group_id(id: &str) -> bool {
 
 pub fn is_state_machine_group_id(id: &str) -> bool {
     id.trim().starts_with("smgrp_")
-}
-
-pub fn triad_role_agent_id(role: &str) -> &'static str {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "guardian"
-        | "guard"
-        | "b"
-        | TRIAD_ROLE_AGENT_GUARDIAN
-        | "triad:guardian"
-        | "triad-guardian" => TRIAD_ROLE_AGENT_GUARDIAN,
-        "builder"
-        | "build"
-        | "c"
-        | TRIAD_ROLE_AGENT_BUILDER
-        | "triad:builder"
-        | "triad-builder" => TRIAD_ROLE_AGENT_BUILDER,
-        _ => TRIAD_ROLE_AGENT_REVIEWER,
-    }
-}
-
-pub fn triad_role_display_name(role: &str) -> &'static str {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "guardian"
-        | "guard"
-        | "b"
-        | TRIAD_ROLE_AGENT_GUARDIAN
-        | "triad:guardian"
-        | "triad-guardian" => "守门官 (B)",
-        "builder"
-        | "build"
-        | "c"
-        | TRIAD_ROLE_AGENT_BUILDER
-        | "triad:builder"
-        | "triad-builder" => "实作官 (C)",
-        _ => "审校官 (A)",
-    }
 }
 
 pub fn parse_group_kind(raw: &str) -> GroupKind {
@@ -229,8 +187,7 @@ impl LocalGroupStore {
         Self::open(db)
     }
 
-    /// Removes legacy `state_machine` groups (such as `smgrp_triad_evolution`) now that
-    /// self-evolution runs as a dedicated per-agent state machine inside each agent workbench.
+    /// Removes legacy `state_machine` groups (such as `smgrp_triad_evolution`) on startup.
     pub fn cleanup_legacy_state_machine_groups(&self) -> Result<usize, String> {
         let mut conn = self
             .db
@@ -273,60 +230,6 @@ impl LocalGroupStore {
             );
         }
         Ok(ids.len())
-    }
-
-    pub fn ensure_builtin_triad_group(&self) -> Result<(), String> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self
-            .db
-            .lock()
-            .map_err(|_| "local_groups sqlite mutex poisoned".to_owned())?;
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_groups WHERE id = ?1)",
-                params![BUILTIN_TRIAD_GROUP_ID],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-
-        if !exists {
-            conn.execute(
-                "INSERT INTO local_groups
-                 (id, name, description, group_kind, state_machine_kind, target_agent_id, is_system, latest_seq, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'state_machine', ?4, '', 1, 1, ?5, ?5)",
-                params![
-                    BUILTIN_TRIAD_GROUP_ID,
-                    "三方进化协作群",
-                    "审校官 (A) · 守门官 (B) · 实作官 (C) 严格单令牌状态机协同，负责各业务智能体的复盘、拦截与隔离演进",
-                    STATE_MACHINE_KIND_TRIAD,
-                    now
-                ],
-            )
-            .map_err(|e| format!("seed builtin triad group: {e}"))?;
-
-            let welcome_body = "系统内置「三方进化协作群」已就绪。由 **审校官 (A) → 守门官 (B) → 实作官 (C) → 审校官 (A)** 按单令牌状态机接力演进各业务智能体；你也可以选择目标智能体并输入关注点，直接发起一轮进化。";
-            let payload_json = json!({
-                "triad_system": true,
-                "state_machine_kind": STATE_MACHINE_KIND_TRIAD,
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO local_group_events
-                 (group_id, seq, kind, sender_node_id, sender_name, task_id, body, payload_json, mentions_json, created_at)
-                 VALUES (?1, 1, 'system', ?2, '系统内核', NULL, ?3, ?4, '[]', ?5)",
-                params![
-                    BUILTIN_TRIAD_GROUP_ID,
-                    LOCAL_NODE_ID,
-                    welcome_body,
-                    payload_json,
-                    now
-                ],
-            )
-            .map_err(|e| format!("seed builtin triad welcome event: {e}"))?;
-        }
-
-        seed_triad_role_agents_with_conn(&conn, BUILTIN_TRIAD_GROUP_ID, &now)?;
-        Ok(())
     }
 
     /// Idempotently seeds the built-in system LocalChat group 「问题与优化反馈群」
@@ -457,43 +360,13 @@ impl LocalGroupStore {
         Ok(flag.unwrap_or(0) != 0)
     }
 
-    pub fn find_state_machine_groups_for_target(
-        &self,
-        target_agent_id: &str,
-    ) -> Result<Vec<String>, String> {
-        let conn = self
-            .db
-            .lock()
-            .map_err(|_| "local_groups sqlite mutex poisoned".to_owned())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id FROM local_groups
-                 WHERE group_kind = 'state_machine'
-                   AND state_machine_kind = ?1
-                   AND (target_agent_id = '' OR target_agent_id = ?2)
-                 ORDER BY CASE WHEN target_agent_id = ?2 THEN 0 ELSE 1 END, is_system DESC, updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(
-                params![STATE_MACHINE_KIND_TRIAD, target_agent_id.trim()],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(out)
-    }
-
     pub fn create_group(
         &self,
         name: &str,
         description: &str,
         group_kind: GroupKind,
-        state_machine_kind: Option<&str>,
-        target_agent_id: Option<&str>,
+        _state_machine_kind: Option<&str>,
+        _target_agent_id: Option<&str>,
         initial_agents: &[(String, String, String)],
     ) -> Result<GroupView, String> {
         let clean_name = name.trim();
@@ -501,47 +374,17 @@ impl LocalGroupStore {
             return Err("群名称不能为空".to_owned());
         }
         if group_kind == GroupKind::StateMachine {
-            return Err("自进化已改为每个智能体内置状态机，不再支持创建状态机协作群".to_owned());
+            return Err("自进化已收归中枢 Autonomy v3 引擎，不再支持创建状态机协作群".to_owned());
         }
         if group_kind == GroupKind::MeshE2ee {
             return Err("create_local_group 仅用于创建 local_chat 本地群聊".to_owned());
         }
-        let prefix = if group_kind == GroupKind::StateMachine {
-            "smgrp"
-        } else {
-            "lgrp"
-        };
-        let group_id = format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let group_id = format!("lgrp_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let clean_desc = description.trim();
-        let sm_kind = if group_kind == GroupKind::StateMachine {
-            state_machine_kind
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(STATE_MACHINE_KIND_TRIAD)
-        } else {
-            ""
-        };
-        let target_aid = if group_kind == GroupKind::StateMachine {
-            target_agent_id.map(str::trim).unwrap_or("")
-        } else {
-            ""
-        };
         let now = Utc::now().to_rfc3339();
-        let welcome_body = if group_kind == GroupKind::StateMachine {
-            if target_aid.is_empty() {
-                format!(
-                    "已创建状态机协作群「{clean_name}」，由审校官 (A) / 守门官 (B) / 实作官 (C) 按单令牌状态机协同负责全量业务智能体进化。"
-                )
-            } else {
-                format!(
-                    "已创建状态机协作群「{clean_name}」，绑定目标智能体 `{target_aid}`，由审校官 (A) / 守门官 (B) / 实作官 (C) 按单令牌状态机协同进化。"
-                )
-            }
-        } else {
-            format!(
-                "已创建本地群聊「{clean_name}」，支持拉入多个本机智能体自由 @ 协作，完全离线可用。"
-            )
-        };
+        let welcome_body = format!(
+            "已创建本地群聊「{clean_name}」，支持拉入多个本机智能体自由 @ 协作，完全离线可用。"
+        );
 
         {
             let mut conn = self
@@ -552,40 +395,34 @@ impl LocalGroupStore {
             tx.execute(
                 "INSERT INTO local_groups
                  (id, name, description, group_kind, state_machine_kind, target_agent_id, is_system, latest_seq, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, '', '', 0, 1, ?5, ?5)",
                 params![
                     group_id,
                     clean_name,
                     clean_desc,
                     group_kind_str(group_kind),
-                    sm_kind,
-                    target_aid,
                     now
                 ],
             )
             .map_err(|e| format!("insert local_group: {e}"))?;
 
-            if group_kind == GroupKind::StateMachine {
-                seed_triad_role_agents_with_conn(&tx, &group_id, &now)?;
-            } else {
-                for (aid, aname, role) in initial_agents {
-                    let clean_aid = aid.trim();
-                    if clean_aid.is_empty() {
-                        continue;
-                    }
-                    let clean_aname = if aname.trim().is_empty() {
-                        clean_aid
-                    } else {
-                        aname.trim()
-                    };
-                    tx.execute(
-                        "INSERT OR IGNORE INTO local_group_agents
-                         (group_id, agent_id, agent_name, role, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![group_id, clean_aid, clean_aname, role.trim(), now],
-                    )
-                    .map_err(|e| format!("insert initial local_group_agent: {e}"))?;
+            for (aid, aname, role) in initial_agents {
+                let clean_aid = aid.trim();
+                if clean_aid.is_empty() {
+                    continue;
                 }
+                let clean_aname = if aname.trim().is_empty() {
+                    clean_aid
+                } else {
+                    aname.trim()
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_group_agents
+                     (group_id, agent_id, agent_name, role, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![group_id, clean_aid, clean_aname, role.trim(), now],
+                )
+                .map_err(|e| format!("insert initial local_group_agent: {e}"))?;
             }
 
             tx.execute(
@@ -1283,47 +1120,6 @@ impl LocalGroupStore {
     }
 }
 
-fn seed_triad_role_agents_with_conn(
-    conn: &rusqlite::Connection,
-    group_id: &str,
-    now: &str,
-) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM local_group_agents
-         WHERE group_id = ?1
-           AND agent_id IN ('triad:reviewer', 'triad:guardian', 'triad:builder', 'triad-reviewer', 'triad-guardian', 'triad-builder')",
-        params![group_id],
-    )
-    .map_err(|e| format!("cleanup legacy triad virtual agents: {e}"))?;
-    let roles = [
-        (
-            TRIAD_ROLE_AGENT_REVIEWER,
-            "审校官 (A)",
-            "复盘业务智能体主会话提出高杠杆提案，并终审实作产物完成晋升",
-        ),
-        (
-            TRIAD_ROLE_AGENT_GUARDIAN,
-            "守门官 (B)",
-            "默认否决只读把关，校验上游审校证据并拦截低质或失实提案",
-        ),
-        (
-            TRIAD_ROLE_AGENT_BUILDER,
-            "实作官 (C)",
-            "隔离沙箱 / 独立 Worktree 执行与客观单测验证，零侵入主工作区",
-        ),
-    ];
-    for (aid, name, role_desc) in roles {
-        conn.execute(
-            "INSERT OR IGNORE INTO local_group_agents
-             (group_id, agent_id, agent_name, role, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![group_id, aid, name, role_desc, now],
-        )
-        .map_err(|e| format!("seed triad role agent {aid}: {e}"))?;
-    }
-    Ok(())
-}
-
 fn read_local_group_row(r: &rusqlite::Row<'_>) -> Result<GroupView, rusqlite::Error> {
     let kind_raw: String = r.get(3)?;
     let sm_kind_raw: String = r.get(4)?;
@@ -1402,8 +1198,17 @@ mod tests {
     #[test]
     fn legacy_state_machine_groups_are_cleaned_up_and_creation_rejected() {
         let store = LocalGroupStore::in_memory().unwrap();
-        // Even if legacy DB contains smgrp_triad_evolution, reopening cleans it up automatically.
-        store.ensure_builtin_triad_group().unwrap();
+        // Seed a legacy smgrp_ row directly to verify startup migration cleans it up.
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO local_groups
+                 (id, name, description, group_kind, state_machine_kind, target_agent_id, is_system, latest_seq, created_at, updated_at)
+                 VALUES ('smgrp_triad_evolution', 'legacy', '', 'state_machine', 'triad_evolution', '', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
         assert_eq!(store.cleanup_legacy_state_machine_groups().unwrap(), 1);
         assert!(store.list_groups().unwrap().is_empty());
 
@@ -1411,7 +1216,7 @@ mod tests {
             "研发专属进化群",
             "",
             GroupKind::StateMachine,
-            Some(STATE_MACHINE_KIND_TRIAD),
+            Some("triad_evolution"),
             Some("software-lead"),
             &[],
         );
@@ -1485,7 +1290,16 @@ mod tests {
     #[test]
     fn list_groups_never_exposes_state_machine_groups() {
         let store = LocalGroupStore::in_memory().unwrap();
-        store.ensure_builtin_triad_group().unwrap();
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO local_groups
+                 (id, name, description, group_kind, state_machine_kind, target_agent_id, is_system, latest_seq, created_at, updated_at)
+                 VALUES ('smgrp_triad_evolution', 'legacy', '', 'state_machine', 'triad_evolution', '', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
         let groups = store.list_groups().unwrap();
         assert!(
             groups.iter().all(|g| g.group_kind != GroupKind::StateMachine),

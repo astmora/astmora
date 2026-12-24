@@ -30,6 +30,7 @@ import {
   removePlugin,
   restartPluginRuntime,
   uninstallMarketPlugin,
+  updatePluginRuntimeLocation,
   updateUnifiedPluginConfig,
   type MarketPluginEntry,
   type PluginConfigField,
@@ -156,6 +157,21 @@ export function PluginDetailPane({
       await invalidateAll()
     },
     onError: (err) => setError(err instanceof Error ? err.message : '重启托管服务失败'),
+  })
+
+  const runtimeLocationMutation = useMutation({
+    mutationFn: (loc: 'server_proxied' | 'client_local') =>
+      updatePluginRuntimeLocation(manifest.id, loc),
+    onSuccess: async (res) => {
+      setError('')
+      setNotice(
+        res.runtime_location === 'server_proxied'
+          ? '已设为「Server 代理」（接入模式零环境依赖、后端全走 Server）'
+          : '已设为「客户端本机」（接入模式跑在当前电脑并走 Sync v1 增量同步）',
+      )
+      await invalidateAll()
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : '切换插件运行位置失败'),
   })
 
   const detailQuery = useQuery({
@@ -578,6 +594,43 @@ export function PluginDetailPane({
             {manifest.description && (
               <p className="text-[13px] leading-6 text-foreground/90">{manifest.description}</p>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+              <div>
+                <span className="font-medium text-foreground">接入模式运行位置</span>
+                <span className="ml-2 text-muted-foreground">
+                  {(detailQuery.data?.runtime_location ?? record.runtime_location ?? 'server_proxied') === 'server_proxied'
+                    ? '后端走 Server 代理（推荐，零本地依赖）'
+                    : '后端跑在客户端本机（直连本机网络 + Sync v1 同步）'}
+                </span>
+              </div>
+              <div className="inline-grid shrink-0 grid-cols-2 gap-0.5 rounded-md border border-border bg-background p-0.5">
+                <button
+                  type="button"
+                  disabled={runtimeLocationMutation.isPending}
+                  onClick={() => runtimeLocationMutation.mutate('server_proxied')}
+                  className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                    (detailQuery.data?.runtime_location ?? record.runtime_location ?? 'server_proxied') === 'server_proxied'
+                      ? 'bg-muted font-medium text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Server 代理
+                </button>
+                <button
+                  type="button"
+                  disabled={runtimeLocationMutation.isPending}
+                  onClick={() => runtimeLocationMutation.mutate('client_local')}
+                  className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                    (detailQuery.data?.runtime_location ?? record.runtime_location) === 'client_local'
+                      ? 'bg-muted font-medium text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  客户端本机
+                </button>
+              </div>
+            </div>
 
             {status.error && (
               <div

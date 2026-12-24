@@ -51,13 +51,16 @@ test('VirtualScreenStage and RemoteControlWindowScreen route control_session ove
   assert.match(winSrc, /invokeControlSessionAction/)
 })
 
-test('MeshGroupsPanel and DeviceHostsHub enforce account-equals-group (no manual create/dissolve) with fixed invite codes and zero-auth switch/control', () => {
+test('MeshGroupsPanel and DeviceHostsHub enforce login-only Mesh (no anonymous mode) and account-equals-group with fixed invite codes', () => {
   const panelSrc = readSrc('src/components/mesh-groups-panel.tsx')
   assert.match(panelSrc, /authenticateMeshHub/)
   assert.match(panelSrc, /unbindMeshHubAccount/)
   assert.doesNotMatch(panelSrc, /createMeshGroup\b/)
   assert.doesNotMatch(panelSrc, /deleteMeshGroup\b/)
   assert.doesNotMatch(panelSrc, /创建分组/)
+  assert.doesNotMatch(panelSrc, /免账号匿名模式/)
+  assert.doesNotMatch(panelSrc, /匿名设备密钥/)
+  assert.match(panelSrc, /需要登录/)
   assert.match(panelSrc, /joinMeshGroupByCode/)
   assert.match(panelSrc, /createMeshGroupInvite/)
   assert.match(panelSrc, /removeMeshGroupMember/)
@@ -73,16 +76,21 @@ test('MeshGroupsPanel and DeviceHostsHub enforce account-equals-group (no manual
 
   const hubSrc = readSrc('src/components/device-hosts-hub.tsx')
   assert.match(hubSrc, /<MeshGroupsPanel/)
+  assert.doesNotMatch(hubSrc, /connectMeshAnonymous/)
   assert.doesNotMatch(hubSrc, /离线设备/)
   assert.doesNotMatch(hubSrc, /通过匹配添加设备/)
   assert.match(hubSrc, /切回本机/)
+
+  const rcSrc = readSrc('src/screens/remote-control.tsx')
+  assert.doesNotMatch(rcSrc, /connectMeshAnonymous/)
+  assert.match(rcSrc, /需先登录账号/)
 
   const switcherSrc = readSrc('src/components/host-space-switcher.tsx')
   assert.match(switcherSrc, /n\.relation === 'mesh_group'/)
   assert.match(switcherSrc, /Mesh 分组/)
 })
 
-test('summarizeMemberAddrs classifies LAN/WAN/relay and filters overlay virtual subnets, and MeshGroupsPanel renders IPs + TUN toggle', () => {
+test('summarizeMemberAddrs classifies LAN/WAN/relay and filters overlay virtual subnets, MeshGroupsPanel renders IPs, and NetworkManagementPanel owns TUN toggle', () => {
   const summary = summarizeMemberAddrs(
     [
       '192.168.31.104:16880',
@@ -102,10 +110,17 @@ test('summarizeMemberAddrs classifies LAN/WAN/relay and filters overlay virtual 
 
   const panelSrc = readSrc('src/components/mesh-groups-panel.tsx')
   assert.match(panelSrc, /summarizeMemberAddrs/)
-  assert.match(panelSrc, /setMeshTunEnabled/)
+  assert.doesNotMatch(panelSrc, /setMeshTunEnabled/)
+  assert.doesNotMatch(panelSrc, /虚拟网卡 \(TUN\)/)
   assert.match(panelSrc, /pingMeshNode/)
   assert.match(panelSrc, /member\.mesh_ip/)
-  assert.match(panelSrc, /虚拟网卡 \(TUN\)/)
   assert.match(panelSrc, /内网 /)
   assert.match(panelSrc, /公网 /)
+
+  const networkSrc = readSrc('src/components/network-management-panel.tsx')
+  assert.match(networkSrc, /setMeshTunEnabled/)
+  assert.match(networkSrc, /fetchMeshStatus/)
+  assert.match(networkSrc, /虚拟网卡 \(TUN\)/)
+  assert.match(networkSrc, /开启虚拟网卡/)
+  assert.match(networkSrc, /关闭虚拟网卡/)
 })

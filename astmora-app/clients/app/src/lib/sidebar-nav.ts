@@ -649,6 +649,7 @@ export type HideableBuiltinNavId =
   | 'files'
   | 'world'
   | 'library'
+  | 'triggers'
   | 'credentials'
 
 export const HIDEABLE_BUILTIN_NAV_META: ReadonlyArray<{
@@ -659,6 +660,7 @@ export const HIDEABLE_BUILTIN_NAV_META: ReadonlyArray<{
   { id: 'files', label: '文件管理' },
   { id: 'world', label: '数字世界' },
   { id: 'library', label: '资料库' },
+  { id: 'triggers', label: '触发器' },
   { id: 'credentials', label: '凭证管理' },
 ]
 

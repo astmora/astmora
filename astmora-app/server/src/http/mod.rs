@@ -13,6 +13,7 @@ pub mod files;
 pub mod group_voice;
 pub mod groups;
 pub mod install;
+pub mod live_control;
 pub mod llm;
 pub mod mcp_bridge;
 pub mod mesh;
@@ -23,7 +24,7 @@ pub mod runtime_overview;
 pub mod security;
 pub mod system_updates;
 pub mod terminal;
-pub mod triad;
+pub mod triggers;
 pub mod voice;
 pub mod web_access;
 pub mod wecom;
@@ -354,12 +355,16 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state.runtime.register_tool_provider(groups.tool_provider());
     let boot_endurance = endurance.clone();
     tokio::spawn(async move {
+        // Yield briefly so the HTTP listener binds and serves the initial desktop/web UI burst
+        // without contending on SQLite locks or disk I/O during cold startup.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let _ = boot_endurance.reconcile_on_startup().await;
     });
     endurance.spawn_markdown_watcher();
     endurance.spawn_periodic_daemon();
     let boot_session_sync = session_sync.clone();
     tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let report = boot_session_sync.sync_all_sessions(false).await;
         tracing::info!(
             synced = report.synced,
@@ -370,22 +375,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         );
     });
     let library_state = library_engine.state().clone();
-    let triad_service = crate::triad::TriadService::open(
-        state.shared_db.clone(),
-        state.runtime.clone(),
-        library_state.experiences.clone(),
-        state.workspace_root.clone(),
-        daemon.device_branch_slug(),
-    )
-    .expect("initialize triad self-optimization service");
-    // Task #5: non-timeout dropped-run escalation notices (L2) need the bus.
-    triad_service.attach_bus(state.bus.clone());
-    // Autonomy v3: legacy per-agent automatic Triad hook is superseded by the Hub-Centric
-    // Darwinian Evolution Engine (`autonomy::evolution`) so specialist agents never run
-    // redundant fragmented Triad pipelines. Manual/legacy Triad tools & API remain available.
-    state
-        .runtime
-        .register_tool_provider(triad_service.tool_provider());
     let autonomy_kernel = crate::autonomy::AutonomyKernel::open(
         state.shared_db.clone(),
         state.runtime.clone(),
@@ -399,6 +388,9 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .register_tool_provider(std::sync::Arc::new(
             crate::autonomy::AutonomyToolProvider::new(autonomy_kernel.clone()),
         ));
+    state
+        .runtime
+        .register_hook(std::sync::Arc::new(crate::autonomy::AutonomyRuntimeHook));
     let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
         .expect("initialize apps launchpad store");
     let file_workbench = crate::files_ext::FileWorkbench::open(
@@ -427,7 +419,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         plugin_registry.clone(),
         state.workspace_root.clone(),
         state.devices.clone(),
-        triad_service.clone(),
     )
     .expect("initialize intelligence-hub control service");
     hub_control.attach_groups(groups.clone());
@@ -436,12 +427,37 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     // probe have all been wired by `attach_autonomy_kernel`.
     autonomy_kernel.spawn_pump();
     hub_control.spawn_background_hooks();
-    let hub_for_triad = hub_control.clone();
-    triad_service.attach_decision_recorder(std::sync::Arc::new(
-        move |aid, rid, status, summary| {
-            hub_for_triad.record_evolution_digest(aid, rid, status, summary);
-        },
-    ));
+    let trigger_engine = crate::triggers::TriggerEngine::open(
+        state.shared_db.clone(),
+        state.runtime.clone(),
+        autonomy_kernel.clone(),
+        state.bus.clone(),
+        plugin_registry.clone(),
+        state.workspace_root.clone(),
+    )
+    .expect("initialize unified trigger engine");
+    trigger_engine.spawn_scheduler();
+    let sync_data_dir = state.runtime.agents().paths().data_dir().to_path_buf();
+    let sync_service = crate::sync::SyncService::open(
+        state.shared_db.clone(),
+        plugin_registry.clone(),
+        library_state.vault_root.clone(),
+        sync_data_dir,
+        state.workspace_root.clone(),
+    )
+    .expect("initialize unified Sync Protocol v1 service");
+    plugin_registry
+        .sync_coordinator()
+        .attach_fs_sync(sync_service.fs.clone());
+    let mesh_agents = crate::mesh_agents::MeshAgentCoordinator::new(
+        mesh.clone(),
+        state.config.clone(),
+        state.runtime.clone(),
+        hub_control.clone(),
+    );
+    state
+        .runtime
+        .register_tool_provider(mesh_agents.tool_provider());
     Router::new()
         .route("/health", get(health))
         // Friendly root pointer on the API port: browsers landing on the API listener
@@ -573,11 +589,18 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/pair/devices/{id}",
             delete(daemon::revoke_paired_device),
         )
+        // Account Auth Gate & Astmora Hub Identity (Email OTP / Register / Password / Google & GitHub OAuth)
+        .route("/api/auth/status", get(mesh::get_auth_status))
+        .route("/api/auth/providers", get(mesh::get_auth_providers))
         // Astmora Mesh (TUN-less QUIC P2P + Hub Directory & Relay)
         .route("/api/mesh/status", get(mesh::get_mesh_status))
         .route("/api/mesh/hub/connect", post(mesh::hub_connect))
         .route("/api/mesh/hub/register", post(mesh::hub_register))
         .route("/api/mesh/hub/login", post(mesh::hub_login))
+        .route("/api/mesh/hub/email/send-code", post(mesh::hub_send_email_code))
+        .route("/api/mesh/hub/email/login", post(mesh::hub_email_login))
+        .route("/api/mesh/hub/oauth/start", post(mesh::hub_oauth_start))
+        .route("/api/mesh/hub/oauth/poll", post(mesh::hub_oauth_poll))
         .route("/api/mesh/hub/logout", post(mesh::hub_logout))
         .route("/api/mesh/hub/unbind", post(mesh::hub_unbind))
         .route("/api/mesh/nodes", get(mesh::list_mesh_nodes))
@@ -637,6 +660,15 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/mesh/network/probe",
             post(mesh::probe_mesh_network_target),
         )
+        // Wildcard Public Domain Ingress Route Management (Loopback Admin -> Hub)
+        .route(
+            "/api/mesh/domains",
+            get(mesh::list_mesh_domain_routes).post(mesh::create_mesh_domain_route),
+        )
+        .route(
+            "/api/mesh/domains/{id}",
+            patch(mesh::update_mesh_domain_route).delete(mesh::delete_mesh_domain_route),
+        )
         // Authenticated Mesh-Peer-Only Remote Execution RPCs (Hands + Remote ACP)
         .route("/api/mesh/rpc/info", get(mesh::rpc_info))
         .route("/api/mesh/rpc/tool", post(mesh::rpc_exec_tool))
@@ -647,6 +679,77 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         )
         .route("/api/mesh/rpc/acp/close", post(mesh::rpc_close_acp_window))
         .route("/api/mesh/rpc/acp/turn/ws", get(mesh::rpc_acp_turn_ws))
+        // Same-Account Mesh Agent Discovery, Direct Chat Proxy, and Agent-to-Agent Collaboration
+        .route(
+            "/api/mesh/rpc/agents",
+            get(crate::mesh_agents::rpc_list_agents),
+        )
+        .route(
+            "/api/mesh/rpc/agents/{agent_id}/ask",
+            post(crate::mesh_agents::rpc_ask_agent),
+        )
+        .route(
+            "/api/mesh/rpc/agents/{agent_id}/delegate",
+            post(crate::mesh_agents::rpc_delegate_agent),
+        )
+        .route(
+            "/api/mesh/rpc/agents/{agent_id}/delegate/{directive_id}",
+            get(crate::mesh_agents::rpc_delegate_status),
+        )
+        .route(
+            "/api/mesh/rpc/agents/{agent_id}/delegate/{directive_id}/stop",
+            post(crate::mesh_agents::rpc_delegate_stop),
+        )
+        .route("/api/mesh/agents", get(crate::mesh_agents::list_mesh_agents))
+        .route(
+            "/api/mesh/agents/self/{agent_id}",
+            patch(crate::mesh_agents::update_self_agent_mesh_share),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/sessions",
+            get(crate::mesh_agents::proxy_remote_agent_sessions)
+                .post(crate::mesh_agents::proxy_remote_agent_sessions),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/sessions/{session_id}/context",
+            get(crate::mesh_agents::proxy_remote_agent_session_context),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/history",
+            get(crate::mesh_agents::proxy_remote_agent_history),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/chat",
+            post(crate::mesh_agents::proxy_remote_agent_chat_sse),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/steer",
+            post(crate::mesh_agents::proxy_remote_agent_steer),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/stop",
+            post(crate::mesh_agents::proxy_remote_agent_stop),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/avatar",
+            get(crate::mesh_agents::proxy_remote_agent_avatar),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/ask",
+            post(crate::mesh_agents::local_ask_remote_agent),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/delegate",
+            post(crate::mesh_agents::local_delegate_remote_agent),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/delegate/{directive_id}",
+            get(crate::mesh_agents::local_delegate_remote_status),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/delegate/{directive_id}/stop",
+            post(crate::mesh_agents::local_delegate_remote_stop),
+        )
         .route(
             "/api/mesh/rpc/compute-share/catalog",
             get(crate::compute_share::rpc_catalog),
@@ -1008,6 +1111,39 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(crate::autonomy::http::trigger_evolution_run),
         )
         .route(
+            "/api/autonomy/evolution/opportunities",
+            get(crate::autonomy::http::get_evolution_opportunities),
+        )
+        .route(
+            "/api/autonomy/evolution/trace",
+            get(crate::autonomy::http::get_evolution_trace),
+        )
+        .route(
+            "/api/autonomy/evolution/apply-gene",
+            post(crate::autonomy::http::apply_evolution_gene),
+        )
+        .route(
+            "/api/autonomy/evolution/patrol",
+            post(crate::autonomy::http::trigger_backbrain_patrol),
+        )
+        .route(
+            "/api/autonomy/proposals",
+            get(crate::autonomy::http::list_evolution_proposals)
+                .post(crate::autonomy::http::submit_evolution_proposal),
+        )
+        .route(
+            "/api/autonomy/proposals/{id}/approve",
+            post(crate::autonomy::http::approve_evolution_proposal),
+        )
+        .route(
+            "/api/autonomy/proposals/{id}/dismiss",
+            post(crate::autonomy::http::dismiss_evolution_proposal),
+        )
+        .route(
+            "/api/autonomy/proposals/{id}/verify",
+            post(crate::autonomy::http::verify_evolution_proposal),
+        )
+        .route(
             "/api/autonomy/companion/reach-out",
             post(crate::autonomy::http::trigger_companion_reach_out),
         )
@@ -1103,6 +1239,45 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/plugins/{id}/runtime/restart",
             post(plugins::restart_plugin_runtime),
         )
+        .route(
+            "/api/plugins/{id}/runtime-location",
+            get(plugins::get_plugin_runtime_location).put(plugins::put_plugin_runtime_location),
+        )
+        // Unified Astmora Sync Protocol v1 (State Sync + FS Sync + Resumable Large-File Xfer)
+        .route(
+            "/api/sync/v1/state/exchange",
+            post(crate::sync::http::state_exchange),
+        )
+        .route(
+            "/api/sync/v1/state/{namespace}",
+            get(crate::sync::http::state_list_namespace),
+        )
+        .route(
+            "/api/sync/v1/events",
+            get(crate::sync::http::stream_sync_events),
+        )
+        .route(
+            "/api/sync/v1/fs/{scope}/diff",
+            post(crate::sync::http::fs_diff),
+        )
+        .route(
+            "/api/sync/v1/fs/{scope}/batch-pull",
+            post(crate::sync::http::fs_batch_pull),
+        )
+        .route(
+            "/api/sync/v1/fs/{scope}/batch-push",
+            post(crate::sync::http::fs_batch_push).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sync/v1/fs/{scope}/ack",
+            post(crate::sync::http::fs_ack),
+        )
+        .route(
+            "/api/sync/v1/fs/xfer/{ticket_id}",
+            get(crate::sync::http::fs_xfer_download)
+                .put(crate::sync::http::fs_xfer_upload)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/plugins/{id}/module", get(plugins::get_plugin_ui_module))
         .route("/api/plugins/{id}/pack", get(plugins::get_plugin_pack))
         .route("/api/plugins/{id}/ui", get(plugins::get_plugin_ui_bundle))
@@ -1182,6 +1357,95 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/control/sessions/{session_id}/screen/stream",
             get(control::control_session_stream_ws),
         )
+        // Astmora Live real-time control, 4-mode arbiter, overlay drawings, Confirm Pill & Six-Clocks
+        .route("/api/live-control/state", get(live_control::get_state))
+        .route("/api/live-control/mode", post(live_control::set_mode))
+        .route(
+            "/api/live-control/command",
+            post(live_control::execute_command),
+        )
+        .route("/api/live-control/draw", post(live_control::draw_overlay))
+        .route(
+            "/api/live-control/confirm/{confirm_id}",
+            post(live_control::resolve_confirm),
+        )
+        .route(
+            "/api/live-control/emergency-stop",
+            post(live_control::emergency_stop),
+        )
+        .route("/api/live-control/metrics", get(live_control::get_metrics))
+        .route("/api/live-control/ws", get(live_control::live_ws))
+        .route(
+            "/api/live-control/proactive-trigger",
+            post(live_control::trigger_proactive_dialogue),
+        )
+        .route("/api/live-control/plan", post(live_control::plan_live))
+        .route(
+            "/api/live-control/realtime/ws",
+            get(live_control::realtime_ws),
+        )
+        .route(
+            "/api/live-control/private-mode",
+            get(live_control::get_private_mode).post(live_control::set_private_mode),
+        )
+        .route(
+            "/api/live-control/app-notes",
+            get(live_control::list_app_notes).post(live_control::add_app_note),
+        )
+        .route(
+            "/api/live-control/app-notes/{app}",
+            delete(live_control::delete_app_notes),
+        )
+        .route("/api/live-control/macros", get(live_control::list_macros))
+        .route(
+            "/api/live-control/macros/distill",
+            post(live_control::distill_macro),
+        )
+        .route(
+            "/api/live-control/macros/run-heal",
+            post(live_control::run_macro_heal),
+        )
+        .route("/api/live-control/bench", post(live_control::run_benchmark))
+        .route(
+            "/api/live-control/motor/status",
+            get(live_control::get_motor_status),
+        )
+        .route(
+            "/api/live-control/motor/step",
+            post(live_control::step_motor),
+        )
+        .route(
+            "/api/live-control/motor/run",
+            post(live_control::run_motor),
+        )
+        .route(
+            "/api/live-control/motor/stop",
+            post(live_control::stop_motor),
+        )
+        .route(
+            "/api/live-control/text-screen/status",
+            get(live_control::get_text_screen_status),
+        )
+        .route(
+            "/api/live-control/text-screen/start",
+            post(live_control::start_text_screen),
+        )
+        .route(
+            "/api/live-control/text-screen/stop",
+            post(live_control::stop_text_screen),
+        )
+        .route(
+            "/api/live-control/text-screen/scan",
+            post(live_control::scan_text_screen_now),
+        )
+        .route(
+            "/api/live-control/text-screen/history",
+            get(live_control::get_text_screen_history),
+        )
+        .route(
+            "/api/live-control/text-screen/stream",
+            get(live_control::stream_text_screen),
+        )
         // WeChat OpeniLink configurable binding table (open_id <-> agent_id <-> device)
         .route(
             "/api/openilink/bindings",
@@ -1191,7 +1455,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/openilink/bindings/{open_id}",
             get(openilink::get_binding).delete(openilink::delete_binding),
         )
-        // WeCom (企业微信) AI Bot long-connection channel & routing table
+        // WeCom (企业微信) AI Bot multi-bot long-connection channel, file I/O & routing table
         .route("/api/wecom/status", get(wecom::get_status))
         .route(
             "/api/wecom/config",
@@ -1199,6 +1463,29 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         )
         .route("/api/wecom/reconnect", post(wecom::reconnect))
         .route("/api/wecom/send", post(wecom::send_message))
+        .route("/api/wecom/send-file", post(wecom::send_file))
+        .route("/api/wecom/bots", get(wecom::list_bots).post(wecom::create_bot))
+        .route(
+            "/api/wecom/bots/{id}",
+            get(wecom::get_bot)
+                .put(wecom::update_bot)
+                .post(wecom::update_bot)
+                .delete(wecom::delete_bot),
+        )
+        .route("/api/wecom/bots/{id}/reconnect", post(wecom::reconnect_bot))
+        .route("/api/wecom/bots/{id}/send", post(wecom::send_message_for_bot))
+        .route(
+            "/api/wecom/bots/{id}/send-file",
+            post(wecom::send_file_for_bot),
+        )
+        .route(
+            "/api/wecom/bots/{id}/bindings",
+            get(wecom::list_bot_bindings).post(wecom::upsert_bot_binding),
+        )
+        .route(
+            "/api/wecom/bots/{id}/bindings/{chat_key}",
+            delete(wecom::delete_bot_binding),
+        )
         .route(
             "/api/wecom/bindings",
             get(wecom::list_bindings).post(wecom::upsert_binding),
@@ -1332,6 +1619,26 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             get(llm::list_providers).post(llm::upsert_provider),
         )
         .route("/api/llm/providers/{id}", delete(llm::delete_provider))
+        .route(
+            "/api/llm/providers/{id}/oauth/logout",
+            post(llm::logout_provider_oauth),
+        )
+        .route(
+            "/api/llm/providers/oauth/openai/start",
+            post(llm::start_openai_oauth),
+        )
+        .route(
+            "/api/llm/providers/oauth/openai/status/{flow_id}",
+            get(llm::openai_oauth_status),
+        )
+        .route(
+            "/api/llm/providers/oauth/openai/complete",
+            post(llm::complete_openai_oauth),
+        )
+        .route(
+            "/api/llm/providers/oauth/openai/cancel/{flow_id}",
+            post(llm::cancel_openai_oauth),
+        )
         .route("/api/llm/providers/scan", post(llm::scan_providers))
         .route("/api/llm/providers/probe", post(llm::probe_provider))
         .route("/api/llm/providers/test", post(llm::test_provider))
@@ -1430,30 +1737,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/agent/{id}/chat", post(agent_chat_sse))
         .route("/api/agent/{id}/steer", post(steer_agent))
         .route("/api/agent/{id}/stop", post(stop_agent))
-        .route("/api/triad/overview", get(triad::get_global_triad_overview))
-        .route("/api/agent/{id}/review", get(triad::get_triad_overview))
-        .route(
-            "/api/agent/{id}/review/trigger",
-            post(triad::trigger_triad_cycle),
-        )
-        .route(
-            "/api/agent/{id}/review/proposals/{run_id}/rollback",
-            post(triad::rollback_triad_proposal),
-        )
-        .route(
-            "/api/agent/{id}/review/lessons/{role}/rollback",
-            post(triad::rollback_role_lessons),
-        )
-        .route(
-            "/api/agent/{id}/review/config",
-            patch(triad::update_triad_config),
-        )
-        // Legacy read/config aliases for backward compatibility
-        .route("/api/agent/{id}/coach", get(triad::get_triad_overview))
-        .route(
-            "/api/agent/{id}/coach/config",
-            patch(triad::update_triad_config),
-        )
         .route("/api/agent/{id}/forks", get(list_agent_forks))
         .route(
             "/api/agent/{id}/sessions",
@@ -1482,6 +1765,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route(
             "/api/agent/{id}/sessions/{session_id}/trace",
             get(get_session_trace),
+        )
+        .route(
+            "/api/agent/{id}/sessions/{session_id}/stream",
+            get(agent_session_stream_resume),
         )
         .route(
             "/api/agent/{id}/sessions/{session_id}/export-replay",
@@ -1628,6 +1915,35 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         // Host-managed autonomous wake-up schedules (SQLite persisted)
         .route("/api/schedules", get(list_schedules).post(create_schedule))
         .route("/api/schedules/{id}", delete(cancel_schedule))
+        // Unified Trigger Center (Schedule & External Triggers -> Agent / SystemMethod / Script)
+        .route(
+            "/api/triggers",
+            get(triggers::list_triggers).post(triggers::create_trigger),
+        )
+        .route("/api/triggers/runs", get(triggers::list_all_trigger_runs))
+        .route("/api/triggers/methods", get(triggers::list_trigger_methods))
+        .route("/api/triggers/preview-cron", post(triggers::preview_cron))
+        .route(
+            "/api/triggers/system/{id}/fire",
+            post(triggers::fire_system_builtin),
+        )
+        .route(
+            "/api/triggers/hook/{id_or_slug}",
+            post(triggers::external_trigger_hook),
+        )
+        .route(
+            "/api/triggers/{id}",
+            get(triggers::get_trigger)
+                .put(triggers::update_trigger)
+                .delete(triggers::delete_trigger),
+        )
+        .route("/api/triggers/{id}/toggle", post(triggers::toggle_trigger))
+        .route("/api/triggers/{id}/fire", post(triggers::fire_trigger))
+        .route(
+            "/api/triggers/{id}/rotate-secret",
+            post(triggers::rotate_trigger_secret),
+        )
+        .route("/api/triggers/{id}/runs", get(triggers::list_trigger_runs))
         // Hub System Core Management: sessions, tasks, patrol, capabilities
         .route("/api/hub/sessions", get(hub_list_sessions))
         .route("/api/hub/tasks", get(hub_list_tasks).post(hub_create_task))
@@ -1699,18 +2015,20 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
         .layer(Extension(plugin_data_store))
+        .layer(Extension(sync_service))
         .layer(Extension(web_access))
         .layer(Extension(daemon))
         .layer(Extension(mesh))
+        .layer(Extension(mesh_agents))
         .layer(Extension(groups))
         .layer(Extension(group_voice))
         .layer(Extension(wecom))
         .layer(Extension(channels))
         .layer(Extension(file_workbench))
         .layer(Extension(library_state))
-        .layer(Extension(triad_service))
         .layer(Extension(hub_control))
         .layer(Extension(autonomy_kernel))
+        .layer(Extension(trigger_engine))
         .layer(CorsLayer::permissive())
 }
 
@@ -2353,10 +2671,6 @@ async fn create_agent(
             .model
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
-        review_enabled: true,
-        reviewer_model: None,
-        guardian_model: None,
-        builder_model: None,
         reasoning_effort: None,
         engine,
         device_id,
@@ -2452,9 +2766,19 @@ async fn list_agent_models(
 
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut flat_models: Vec<String> = Vec::new();
+    let mut seen_api_model_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut api_models_view: Vec<Value> = Vec::new();
     for m in &snapshot.api_models {
         if !m.enabled {
+            continue;
+        }
+        // Compute-share proxy routes (`share.*` / `share~...`) are registered in `memory_routes`
+        // for request forwarding, and emitted with friendly peer display names below via
+        // `compute_share::prepare_model_catalog`. Skip them here so they never leak raw
+        // `share.<node_id>%3A<provider>` channel chips or duplicate `api_models` entries.
+        if m.provider_id.starts_with("share.")
+            || crate::compute_share::parse_share_model_id(&m.id).is_some()
+        {
             continue;
         }
         grouped
@@ -2464,16 +2788,21 @@ async fn list_agent_models(
         if !flat_models.contains(&m.id) {
             flat_models.push(m.id.clone());
         }
-        api_models_view.push(json!({
-            "id": m.id,
-            "provider_id": m.provider_id,
-            "upstream_model": m.upstream_model,
-            "protocol": m.protocol,
-            "context_tokens": m.context_tokens,
-            "vendor": provider_vendors.get(&m.provider_id).cloned().unwrap_or_default(),
-        }));
+        if seen_api_model_ids.insert(m.id.clone()) {
+            api_models_view.push(json!({
+                "id": m.id,
+                "provider_id": m.provider_id,
+                "upstream_model": m.upstream_model,
+                "protocol": m.protocol,
+                "context_tokens": m.context_tokens,
+                "vendor": provider_vendors.get(&m.provider_id).cloned().unwrap_or_default(),
+            }));
+        }
     }
-    if !snapshot.default_model.trim().is_empty() && !flat_models.contains(&snapshot.default_model) {
+    if !snapshot.default_model.trim().is_empty()
+        && crate::compute_share::parse_share_model_id(&snapshot.default_model).is_none()
+        && !flat_models.contains(&snapshot.default_model)
+    {
         flat_models.insert(0, snapshot.default_model.clone());
         grouped
             .entry("default".to_owned())
@@ -2483,7 +2812,14 @@ async fn list_agent_models(
     let (shared_groups, shared_models, shared_flat) =
         crate::compute_share::prepare_model_catalog(&state, &mesh, &daemon).await;
     for model in &shared_models {
-        api_models_view.push(model.clone());
+        let model_id = model
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if model_id.is_empty() || seen_api_model_ids.insert(model_id) {
+            api_models_view.push(model.clone());
+        }
     }
     for id in &shared_flat {
         if !flat_models.contains(id) {
@@ -2494,9 +2830,12 @@ async fn list_agent_models(
         .into_iter()
         .map(|(id, mut models)| {
             models.sort_by_key(|m| m.to_ascii_lowercase());
+            models.dedup();
             let vendor = provider_vendors.get(&id).cloned().unwrap_or_default();
             let name = if id == "default" {
                 "默认".to_owned()
+            } else if id == "env-default" {
+                "默认渠道".to_owned()
             } else if !vendor.is_empty() && !vendor.eq_ignore_ascii_case(&id) {
                 format!("{id} ({vendor})")
             } else {
@@ -2527,6 +2866,7 @@ async fn list_agent_models(
         "api_models": api_models_view,
         "api_providers": api_providers,
         "acp_agents": acp_agents,
+        "scanning": snapshot.scanning,
     }))
 }
 
@@ -3388,6 +3728,109 @@ async fn agent_chat_sse(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SessionStreamResumeQuery {
+    #[serde(default)]
+    after_seq: u64,
+}
+
+/// `GET /api/agent/{id}/sessions/{session_id}/stream?after_seq=<u64>`
+/// Replays buffered frames from `RunReplayHub` with `seq > after_seq` and seamlessly tails live
+/// frames for the active turn until completion (M2 attach-mode stream resumability).
+async fn agent_session_stream_resume(
+    State(state): State<AppState>,
+    Extension(replay_hub): Extension<std::sync::Arc<ws::RunReplayHub>>,
+    Path((id, session_id)): Path<(String, String)>,
+    Query(query): Query<SessionStreamResumeQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let _ = state.runtime.agents().get(&id)?;
+    let clean_sid = normalize_session_id(Some(&session_id), &id);
+
+    // Subscribe BEFORE snapshotting so no live frame is missed between replay and live tail.
+    let mut live_rx = replay_hub.subscribe();
+    let (_max_seq, buffered) = replay_hub.replay_snapshot(&id, &clean_sid);
+    let is_active = state.runtime.is_session_active(&id, &clean_sid);
+
+    let (tx, rx) = mpsc::unbounded_channel::<Value>();
+    let target_agent = id.clone();
+    let target_session = clean_sid.clone();
+    let after_seq = query.after_seq;
+
+    tokio::spawn(async move {
+        let mut last_sent = after_seq;
+        let mut saw_terminal = false;
+        for frame in buffered {
+            if frame.seq <= last_sent {
+                continue;
+            }
+            last_sent = frame.seq;
+            let ty = frame.event.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty == "done" || ty == "error" {
+                saw_terminal = true;
+            }
+            if tx
+                .send(json!({
+                    "seq": frame.seq,
+                    "replay": true,
+                    "event": frame.event,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !is_active || saw_terminal {
+            let _ = tx.send(json!({
+                "seq": last_sent,
+                "replay_end": true,
+                "active": false,
+            }));
+            return;
+        }
+        let _ = tx.send(json!({
+            "seq": last_sent,
+            "replay_end": true,
+            "active": true,
+        }));
+        loop {
+            match live_rx.recv().await {
+                Ok(frame) => {
+                    if frame.agent_id != target_agent
+                        || frame.session_id != target_session
+                        || frame.seq <= last_sent
+                    {
+                        continue;
+                    }
+                    last_sent = frame.seq;
+                    let ty = frame.event.get("type").and_then(Value::as_str).unwrap_or("");
+                    let terminal = ty == "done" || ty == "error";
+                    if tx
+                        .send(json!({
+                            "seq": frame.seq,
+                            "replay": false,
+                            "event": frame.event,
+                        }))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if terminal {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+
+    let stream = UnboundedReceiverStream::new(rx).map(|val| {
+        let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
+        Ok(Event::default().data(payload))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
 async fn steer_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3583,13 +4026,6 @@ async fn get_session(
     let session = if session_id == MAIN_SESSION_ID {
         let _ = state.runtime.agents().get(&id)?;
         state.runtime.sessions().load_or_create_main(&id).await?
-    } else if astmora_core::domain::is_triad_session_id(&session_id) {
-        let _ = state.runtime.agents().get(&id)?;
-        state
-            .runtime
-            .sessions()
-            .load_or_create_triad(&id, &session_id)
-            .await?
     } else if astmora_core::domain::is_hub_mind_session_id(&session_id) {
         let _ = state.runtime.agents().get(&id)?;
         state
@@ -6064,7 +6500,6 @@ mod tests {
             },
             library::LibraryEngine,
             plugins::PluginRegistry,
-            triad::TriadService,
             wecom::WeComBridge,
         };
 
@@ -6104,14 +6539,6 @@ mod tests {
             None,
         )
         .unwrap();
-        let triad = TriadService::open(
-            shared_db.clone(),
-            runtime.clone(),
-            library_engine.state().experiences.clone(),
-            dir.path().to_path_buf(),
-            "dev".to_owned(),
-        )
-        .unwrap();
         let kernel = AutonomyKernel::open(
             shared_db.clone(),
             runtime.clone(),
@@ -6135,7 +6562,6 @@ mod tests {
             plugins,
             dir.path().to_path_buf(),
             DeviceHub::in_memory().unwrap(),
-            triad,
         )
         .unwrap();
         kernel.attach_directive_dispatcher(hub_control.directive_dispatcher());

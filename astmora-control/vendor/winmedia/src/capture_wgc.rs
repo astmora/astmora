@@ -199,8 +199,11 @@ struct Nv12PoolSlot {
     in_use: Arc<AtomicBool>,
 }
 
-unsafe fn select_hardware_adapter(factory: &IDXGIFactory1) -> Option<IDXGIAdapter1> {
-    let mut best: Option<((u8, u64), IDXGIAdapter1, String, u32, u64)> = None;
+unsafe fn select_hardware_adapter(
+    factory: &IDXGIFactory1,
+    target_display: Option<&str>,
+) -> Option<IDXGIAdapter1> {
+    let mut best: Option<((u8, u8, u8, u64), IDXGIAdapter1, String, u32, u64, bool)> = None;
     for idx in 0..16 {
         let Ok(adapter) = factory.EnumAdapters1(idx) else {
             break;
@@ -220,18 +223,55 @@ unsafe fn select_hardware_adapter(factory: &IDXGIFactory1) -> Option<IDXGIAdapte
         if name.contains("Basic Render") {
             continue;
         }
+        let mut owns_target = false;
+        let mut has_attached_output = false;
+        for out_idx in 0..16 {
+            let Ok(output) = adapter.EnumOutputs(out_idx) else {
+                break;
+            };
+            let Ok(od) = output.GetDesc() else {
+                continue;
+            };
+            if !od.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            has_attached_output = true;
+            let oend = od
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(od.DeviceName.len());
+            let oname = String::from_utf16_lossy(&od.DeviceName[..oend]);
+            if let Some(want) = target_display {
+                if oname.eq_ignore_ascii_case(want) {
+                    owns_target = true;
+                    break;
+                }
+            } else {
+                owns_target = true;
+            }
+        }
         let vendor_rank = match desc.VendorId {
             0x8086 | 0x10DE | 0x1002 => 2u8,
             _ => 1u8,
         };
         let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
-        let score = (vendor_rank, desc.DedicatedVideoMemory as u64);
+        // Prefer the physical GPU that owns the target monitor (eliminates cross-GPU DWM readback
+        // on dual-GPU Optimus/MX laptops and lets WGC + hardware MFT share D3D11 zero-copy surfaces).
+        let score = (
+            u8::from(owns_target),
+            vendor_rank,
+            u8::from(has_attached_output),
+            desc.DedicatedVideoMemory as u64,
+        );
         if best.as_ref().is_none_or(|(b_score, ..)| score > *b_score) {
-            best = Some((score, adapter, name, desc.VendorId, vram_mb));
+            best = Some((score, adapter, name, desc.VendorId, vram_mb, owns_target));
         }
     }
-    if let Some((_, adapter, name, vendor, vram_mb)) = best {
-        eprintln!("[capture] D3D11 适配器: {name} vendor=0x{vendor:04x} vram={vram_mb}MB");
+    if let Some((_, adapter, name, vendor, vram_mb, owns_target)) = best {
+        eprintln!(
+            "[capture] D3D11 适配器: {name} vendor=0x{vendor:04x} vram={vram_mb}MB owns_display={owns_target}"
+        );
         Some(adapter)
     } else {
         None
@@ -549,7 +589,7 @@ impl WgcInner {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let adapter = select_hardware_adapter(&factory);
+            let adapter = select_hardware_adapter(&factory, display);
             if adapter.is_none() {
                 eprintln!("[capture] 未找到独立/核显 D3D11 适配器，将使用系统默认/WARP 路径");
             }

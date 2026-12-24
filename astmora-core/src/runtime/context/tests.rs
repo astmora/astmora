@@ -1634,6 +1634,38 @@ mod kv_prefix_invariance_tests {
         fn id(&self) -> &str {
             "resident-ext-test"
         }
+        fn tool_activation_policy(
+            &self,
+            name: &str,
+            agent: &AgentConfig,
+            _session: &HotSession,
+        ) -> Option<crate::runtime::extensions::ToolActivationPolicy> {
+            use crate::runtime::extensions::ToolActivationPolicy;
+            match name {
+                "resident_custom_tool" => Some(ToolActivationPolicy::Resident),
+                "experience_write" | "experience_recall" => {
+                    Some(ToolActivationPolicy::DeferredGroup {
+                        group: "memory",
+                        network_gated: false,
+                    })
+                }
+                "browser_control" => Some(ToolActivationPolicy::DeferredGroup {
+                    group: "browser",
+                    network_gated: true,
+                }),
+                "ask_choice" | "notify_user" => {
+                    if agent.is_hub {
+                        Some(ToolActivationPolicy::Resident)
+                    } else {
+                        Some(ToolActivationPolicy::DeferredGroup {
+                            group: "orchestration",
+                            network_gated: false,
+                        })
+                    }
+                }
+                _ => None,
+            }
+        }
         async fn execute(
             &self,
             _ctx: &ToolContext,
@@ -1857,6 +1889,39 @@ mod kv_prefix_invariance_tests {
         fn id(&self) -> &str {
             "group-ext-fixture"
         }
+        fn tool_activation_policy(
+            &self,
+            name: &str,
+            _agent: &AgentConfig,
+            session: &HotSession,
+        ) -> Option<crate::runtime::extensions::ToolActivationPolicy> {
+            use crate::runtime::extensions::ToolActivationPolicy;
+            if !name.starts_with("group_") {
+                return None;
+            }
+            let in_group = session.id.starts_with("group-")
+                || session
+                    .parent_session_id
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("group-"));
+            if in_group
+                && matches!(
+                    name,
+                    "group_members"
+                        | "group_read_events"
+                        | "group_search_messages"
+                        | "group_upload_file"
+                        | "group_skip_reply"
+                )
+            {
+                Some(ToolActivationPolicy::Resident)
+            } else {
+                Some(ToolActivationPolicy::DeferredGroup {
+                    group: "group",
+                    network_gated: false,
+                })
+            }
+        }
         async fn execute(
             &self,
             _ctx: &ToolContext,
@@ -2047,6 +2112,68 @@ mod kv_prefix_invariance_tests {
         fn id(&self) -> &str {
             "hub-brain-matrix-ext"
         }
+        fn hub_tool_scope(&self, name: &str) -> Option<crate::runtime::extensions::HubToolScope> {
+            use crate::runtime::extensions::HubToolScope;
+            match name {
+                "hub_briefing" | "brain_dispatch" | "decision_resolve" => {
+                    Some(HubToolScope::MAIN_DECISION)
+                }
+                "ask_choice" => Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL),
+                "notify_user" => Some(HubToolScope::FORK_GENERAL),
+                "hub_queue" => Some(
+                    HubToolScope::MAIN_DECISION | HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER,
+                ),
+                "directive_report"
+                | "hub_decide_choice"
+                | "hub_decide_approval"
+                | "hub_escalate_to_user" => Some(HubToolScope::OPS_BRAIN | HubToolScope::GATEKEEPER),
+                "hub_evolve" | "hub_fitness" | "hub_strategic_mind" | "hub_manage_autonomy" => {
+                    Some(HubToolScope::OPS_BRAIN)
+                }
+                "hub_manage_experts" | "hub_manage_plugins" => Some(HubToolScope::FORK_FORGE),
+                "hub_manage_schedules" => Some(HubToolScope::FORK_ACTION),
+                "experience_recall" => Some(
+                    HubToolScope::OPS_BRAIN
+                        | HubToolScope::FORK_RESEARCH
+                        | HubToolScope::FORK_GENERAL,
+                ),
+                "experience_write" => Some(HubToolScope::OPS_BRAIN | HubToolScope::FORK_GENERAL),
+                "browser_control" => Some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL),
+                "hub_overview" => Some(HubToolScope::NONE),
+                _ => None,
+            }
+        }
+        fn tool_activation_policy(
+            &self,
+            name: &str,
+            agent: &AgentConfig,
+            _session: &HotSession,
+        ) -> Option<crate::runtime::extensions::ToolActivationPolicy> {
+            use crate::runtime::extensions::ToolActivationPolicy;
+            match name {
+                "browser_control" => Some(ToolActivationPolicy::DeferredGroup {
+                    group: "browser",
+                    network_gated: true,
+                }),
+                "experience_recall" | "experience_write" => {
+                    Some(ToolActivationPolicy::DeferredGroup {
+                        group: "memory",
+                        network_gated: false,
+                    })
+                }
+                "ask_choice" | "notify_user" => {
+                    if agent.is_hub {
+                        Some(ToolActivationPolicy::Resident)
+                    } else {
+                        Some(ToolActivationPolicy::DeferredGroup {
+                            group: "orchestration",
+                            network_gated: false,
+                        })
+                    }
+                }
+                _ => None,
+            }
+        }
         async fn execute(
             &self,
             _ctx: &ToolContext,
@@ -2077,7 +2204,6 @@ mod kv_prefix_invariance_tests {
                 "hub_fitness",
                 "hub_strategic_mind",
                 "hub_manage_autonomy",
-                "hub_trigger_evolution",
                 "experience_recall",
                 "experience_write",
                 "browser_control",
@@ -2117,9 +2243,45 @@ mod kv_prefix_invariance_tests {
             .unwrap(),
         )
         .unwrap();
+        struct HubBackgroundPlaneHook;
+        #[async_trait::async_trait]
+        impl crate::runtime::extensions::RuntimeHook for HubBackgroundPlaneHook {
+            fn id(&self) -> &str {
+                "hub-bg-plane-test-hook"
+            }
+            fn session_plane_override(
+                &self,
+                agent: &AgentConfig,
+                session: &HotSession,
+            ) -> Option<crate::runtime::extensions::SessionPlaneOverride> {
+                use crate::runtime::extensions::SessionPlaneOverride;
+                if !agent.is_hub || session.kind != SessionKind::Background {
+                    return None;
+                }
+                if matches!(
+                    session.capability.as_deref().map(str::trim),
+                    Some("companion_compose" | "hub_evolution")
+                ) || session.id.starts_with("bg-companion-")
+                    || session.id.starts_with("bg-evolve-")
+                {
+                    return Some(SessionPlaneOverride::ZeroTools);
+                }
+                if session
+                    .capability
+                    .as_deref()
+                    .is_some_and(|c| c.trim() == "hub_gatekeeper")
+                    || session.id.starts_with("bg-gatekeeper-")
+                {
+                    return Some(SessionPlaneOverride::Gatekeeper);
+                }
+                None
+            }
+        }
+
         let creds = CredentialStore::open_in_memory().unwrap();
         let extensions = ExtensionRegistry::new();
         extensions.register_tool_provider(Arc::new(HubBrainMatrixExtTools));
+        extensions.register_hook(Arc::new(HubBackgroundPlaneHook));
         ContextManager::new(
             memory,
             CapabilityRegistry::new(tmp.path().join("caps")),
@@ -2229,6 +2391,11 @@ mod kv_prefix_invariance_tests {
                 "symbols",
                 "bash",
                 "shared_memory",
+                "memory_recall",
+                "memory_write",
+                "experience_recall",
+                "experience_write",
+                "mcp_call",
                 "session_open",
                 "session_status",
                 "session_close",
@@ -2240,7 +2407,6 @@ mod kv_prefix_invariance_tests {
                 "hub_fitness",
                 "hub_strategic_mind",
                 "hub_manage_autonomy",
-                "hub_trigger_evolution",
                 "hub_patrol_sessions",
                 "hub_queue",
                 "directive_report",
@@ -2253,7 +2419,6 @@ mod kv_prefix_invariance_tests {
                 "agent_foundry",
                 "capability_forge",
                 "workbench_browser",
-                "mcp_call",
                 "activate_tools",
             ],
         );
@@ -2559,6 +2724,20 @@ mod kv_prefix_invariance_tests {
                     .then_some(HubToolScope::FORK_ACTION | HubToolScope::FORK_GENERAL)
             }
 
+            fn tool_activation_policy(
+                &self,
+                name: &str,
+                _agent: &AgentConfig,
+                _session: &HotSession,
+            ) -> Option<crate::runtime::extensions::ToolActivationPolicy> {
+                (name == "device_control").then_some(
+                    crate::runtime::extensions::ToolActivationPolicy::DeferredGroup {
+                        group: "device",
+                        network_gated: false,
+                    },
+                )
+            }
+
             async fn execute(
                 &self,
                 _ctx: &ToolContext,
@@ -2614,5 +2793,184 @@ mod kv_prefix_invariance_tests {
         action_fork.capability = Some(HubForkRole::Action.capability_tag());
         let af_tools = mgr.session_tool_definitions(&hub, &action_fork, true);
         assert!(af_tools.iter().any(|t| t.name == "device_control"));
+    }
+
+    #[test]
+    fn back_brain_scoped_plugin_mounts_only_in_brain_ops_and_never_in_main() {
+        use crate::domain::BRAIN_OPS_SESSION_ID;
+        let tmp = tempdir().unwrap();
+        let caps_dir = tmp.path().join("caps");
+        let plugin_dir = caps_dir.join("plugins").join("backbrain-evo-test");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("PLUGIN.yaml"),
+            r#"schema_version: 2
+id: backbrain-evo-test
+name: Back-Brain Evolution Test
+version: 1.0.0
+brain_scope: back_brain
+default_back_brain_mount: true
+description: Back-brain only evolution strategy plugin
+capabilities:
+  - tools
+  - prompt
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("SKILL.md"),
+            "---\nname: backbrain-evo-test\ndescription: back-brain only\n---\n\nUNIQUE_BACKBRAIN_EVOLUTION_MARKER\n",
+        )
+        .unwrap();
+
+        // Also create 6 bulky normal plugins (> AUTO_INLINE_SKILL_BODY_BYTES combined) mounted on
+        // hub to prove dedicated `back_brain` plugins STILL expand inline in `brain-ops` instead of
+        // getting collapsed into 1-line index links.
+        let mut bulky_ids = Vec::new();
+        for i in 0..6 {
+            let pid = format!("bulky-normal-{i}");
+            let bdir = caps_dir.join("plugins").join(&pid);
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(
+                bdir.join("PLUGIN.yaml"),
+                format!("schema_version: 2\nid: {pid}\nname: Bulky {i}\nversion: 1.0.0\n"),
+            )
+            .unwrap();
+            let big_body = "x".repeat(4500);
+            std::fs::write(
+                bdir.join("SKILL.md"),
+                format!("---\nname: {pid}\ndescription: bulky normal plugin {i}\n---\n\n{big_body}\n"),
+            )
+            .unwrap();
+            bulky_ids.push(pid);
+        }
+
+        let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+        let memory = MemoryStore::open(paths.clone()).unwrap();
+        std::fs::create_dir_all(paths.data_dir().join("hub")).unwrap();
+        std::fs::write(
+            paths.data_dir().join("hub").join("mcp_servers.json"),
+            serde_json::to_string(&serde_json::json!({
+                "plugin-backbrain-evo-test": {
+                    "id": "plugin-backbrain-evo-test",
+                    "plugin_id": "backbrain-evo-test",
+                    "transport": "http",
+                    "url": "http://127.0.0.1:19999/mcp",
+                    "description": "back-brain evolution mcp",
+                    "args": Vec::<String>::new(),
+                    "env_keys": Vec::<String>::new(),
+                    "enabled": true,
+                    "updated_at": Utc::now()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let disabled = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
+        let mgr = ContextManager::new(
+            memory,
+            CapabilityRegistry::new(caps_dir),
+            CompactPolicy::default(),
+            tmp.path(),
+        )
+        .with_disabled_plugins_handle(disabled.clone())
+        .with_runtime_mode_handle(Arc::new(std::sync::RwLock::new(
+            crate::runtime::RuntimeMode::ConsumerApp,
+        )));
+
+        let mut hub = AgentConfig::default_hub();
+        hub.plugins = bulky_ids;
+        let mut main_sess = HotSession::new_main(HUB_AGENT_ID);
+        main_sess.entries.push(entry(1, MessageRole::User, "hi"));
+        let main_ctx = mgr
+            .assemble(&hub, &main_sess, AssembleOptions::default())
+            .unwrap();
+        assert!(
+            !main_ctx.messages[0]
+                .content
+                .contains("UNIQUE_BACKBRAIN_EVOLUTION_MARKER"),
+            "back_brain plugin SKILL must NEVER leak into Hub front-brain main"
+        );
+        assert!(
+            !main_ctx.messages[0]
+                .content
+                .contains("plugin-backbrain-evo-test"),
+            "back_brain plugin MCP must NEVER leak into Hub front-brain main"
+        );
+
+        let mut ops_sess = HotSession::new_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID);
+        ops_sess.entries.push(entry(1, MessageRole::User, "patrol"));
+        let ops_ctx = mgr
+            .assemble(&hub, &ops_sess, AssembleOptions::default())
+            .unwrap();
+        assert!(
+            ops_ctx.messages[0]
+                .content
+                .contains("UNIQUE_BACKBRAIN_EVOLUTION_MARKER"),
+            "default_back_brain_mount plugin SKILL must auto-mount into Hub brain-ops"
+        );
+        assert!(
+            ops_ctx.messages[0]
+                .content
+                .contains("plugin-backbrain-evo-test"),
+            "default_back_brain_mount plugin MCP must mount into Hub brain-ops"
+        );
+        assert!(ops_ctx.tools.iter().any(|t| t.name == "mcp_call"));
+
+        // Disabling the plugin immediately unmounts it from brain-ops.
+        disabled
+            .write()
+            .unwrap()
+            .insert("backbrain-evo-test".to_owned());
+        let ops_disabled = mgr
+            .assemble(&hub, &ops_sess, AssembleOptions::default())
+            .unwrap();
+        assert!(
+            !ops_disabled.messages[0]
+                .content
+                .contains("UNIQUE_BACKBRAIN_EVOLUTION_MARKER"),
+            "disabled back_brain plugin must be excluded from brain-ops"
+        );
+        assert!(!ops_disabled
+            .messages[0]
+            .content
+            .contains("plugin-backbrain-evo-test"));
+        disabled.write().unwrap().clear();
+
+        // Specialist opting in via `agent.plugins` gets it ONLY in specialist `brain-ops`, never in `main`.
+        let mut specialist = AgentConfig::default_hub();
+        specialist.id = "coder".into();
+        specialist.is_hub = false;
+        specialist.plugins.push("backbrain-evo-test".into());
+        let mut spec_main = HotSession::new_main("coder");
+        spec_main.entries.push(entry(1, MessageRole::User, "hi"));
+        let spec_main_ctx = mgr
+            .assemble(&specialist, &spec_main, AssembleOptions::default())
+            .unwrap();
+        assert!(!spec_main_ctx.messages[0]
+            .content
+            .contains("UNIQUE_BACKBRAIN_EVOLUTION_MARKER"));
+        assert!(!spec_main_ctx.messages[0]
+            .content
+            .contains("plugin-backbrain-evo-test"));
+
+        let mut spec_ops = HotSession::new_hub_mind("coder", BRAIN_OPS_SESSION_ID);
+        spec_ops
+            .entries
+            .push(entry(1, MessageRole::User, "reflect"));
+        let spec_ops_ctx = mgr
+            .assemble(&specialist, &spec_ops, AssembleOptions::default())
+            .unwrap();
+        assert!(spec_ops_ctx.messages[0]
+            .content
+            .contains("UNIQUE_BACKBRAIN_EVOLUTION_MARKER"));
+        assert!(spec_ops_ctx.messages[0]
+            .content
+            .contains("plugin-backbrain-evo-test"));
+        assert!(
+            spec_ops_ctx.tools.iter().any(|t| t.name == "memory_recall"),
+            "specialist brain-ops should have Round-0 memory_recall without extra activate_tools round"
+        );
     }
 }

@@ -11,6 +11,8 @@ import { createRoot } from 'react-dom/client'
 
 import { closeAllLiveSockets } from './api'
 import { resetClientsEndpointState } from './client'
+import { AuthGateScreen } from './components/auth-gate-screen'
+import { AppErrorBoundary, RootRouterErrorFallback } from './components/error-boundary'
 import { KeepAliveOutlet, type KeepAliveScreenRegistry } from './components/layout/keep-alive-outlet'
 import { AppsScreen } from './screens/apps'
 import { Contacts } from './screens/contacts'
@@ -19,10 +21,13 @@ import { EmbeddedAppScreen } from './screens/embedded-app'
 import { Files } from './screens/files'
 import { Home } from './screens/home'
 import { LibraryScreen } from './screens/library'
+import { LiveHudWindowScreen } from './screens/live-hud-window'
+import { LiveOverlayWindowScreen } from './screens/live-overlay-window'
 import { Plugins } from './screens/plugins'
 import { RemoteControlScreen } from './screens/remote-control'
 import { RemoteControlWindowScreen } from './screens/remote-control-window'
 import { Settings } from './screens/settings'
+import { TriggersScreen } from './screens/triggers'
 import { Messages } from './screens/messages'
 import {
   validateAppsSearch,
@@ -34,14 +39,24 @@ import {
   validateSettingsSearch,
 } from './lib/route-search'
 import { resetWorkspaceTabs } from './lib/workspace-tabs-store'
+import { useDesktopWindowDrag } from './lib/window-drag'
 import { installWebInteraction } from './interaction'
 import {
+  ApiHttpError,
+  AUTH_STATE_CHANGED_EVENT,
+  controlCurrentDesktopWindow,
+  fetchAccountAuthStatus,
   healActiveMeshTunnelIfStale,
   hydrateDesktopEnvironment,
   installAuthFetchInterceptor,
+  isTauriDesktop,
+  markDesktopLocalServerReady,
+  pollDesktopLocalServerReady,
   resolveActiveMeshTarget,
+  shouldWaitForLocalDesktopServer,
   SPACE_SWITCHED_EVENT,
   syncHealedMeshTunnelFromDesktop,
+  type AccountAuthStatusView,
 } from './server-base'
 import { Shell } from './shell'
 import { ThemeProvider } from './theme'
@@ -81,6 +96,12 @@ const credentialsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/credentials',
   component: Credentials,
+})
+
+const triggersRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/triggers',
+  component: TriggersScreen,
 })
 
 const pluginsRoute = createRoute({
@@ -165,6 +186,7 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/ext': EmbeddedAppScreen,
   '/contacts': Contacts,
   '/credentials': Credentials,
+  '/triggers': TriggersScreen,
   '/plugins': Plugins,
   '/library': LibraryScreen,
   '/world': WorldRouteScreen,
@@ -174,7 +196,8 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
 }
 
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, pluginsRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
+  defaultErrorComponent: RootRouterErrorFallback,
 })
 
 declare module '@tanstack/react-router' {
@@ -195,16 +218,226 @@ function SpaceHostShell() {
 }
 
 function createFreshQueryClient() {
-  return new QueryClient()
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: (failureCount, error) => {
+          if (error instanceof ApiHttpError) {
+            return error.status >= 502 && failureCount < 1
+          }
+          return failureCount < 5
+        },
+        retryDelay: (attemptIndex) => Math.min(400 * (attemptIndex + 1), 1200),
+      },
+    },
+  })
+}
+
+function recoverQueriesAfterLocalServerReady(queryClient: QueryClient) {
+  void queryClient
+    .cancelQueries()
+    .catch(() => {})
+    .finally(() => {
+      // Reset queries that failed or never loaded (including `retry: false` queries such as
+      // Mesh status, groups, plugins, apps, and LLM providers) while gently revalidating
+      // queries that already have data.
+      void queryClient.resetQueries({
+        predicate: (query) => query.state.status === 'error' || query.state.data === undefined,
+      })
+      void queryClient.invalidateQueries()
+    })
+}
+
+function LocalServerBootScreen({ onContinue }: { onContinue: () => void }) {
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const isDesktop = isTauriDesktop()
+  const dragHandlers = useDesktopWindowDrag({
+    enabled: isDesktop,
+    onStartDrag: () => controlCurrentDesktopWindow('start_dragging'),
+    onToggleMaximize: () => controlCurrentDesktopWindow('toggle_maximize'),
+  })
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setElapsedSec((prev) => prev + 1)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  return (
+    <div className="flex h-[var(--app-height,100svh)] w-full flex-col bg-background text-foreground select-none">
+      <div
+        className="flex h-[38px] w-full shrink-0 items-center justify-end border-b border-border/60 px-2"
+        onMouseDown={dragHandlers.onMouseDown}
+        onDoubleClick={dragHandlers.onDoubleClick}
+      >
+        {isDesktop && (
+          <div className="flex items-center gap-1" data-no-window-drag="true">
+            <button
+              type="button"
+              aria-label="最小化"
+              onClick={() => void controlCurrentDesktopWindow('minimize')}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              —
+            </button>
+            <button
+              type="button"
+              aria-label="关闭"
+              onClick={() => void controlCurrentDesktopWindow('close')}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 pb-12 text-center">
+        <div
+          className="size-6 animate-spin rounded-full border-2 border-muted-foreground/25 border-t-foreground"
+          aria-hidden
+        />
+        <p className="text-sm font-medium text-foreground">正在启动本地服务…</p>
+        {elapsedSec >= 3 && (
+          <p className="max-w-xs text-xs text-muted-foreground">
+            重新安装或更新后首次启动需要数秒初始化本地引擎，请稍候…
+          </p>
+        )}
+        {elapsedSec >= 5 && (
+          <button
+            type="button"
+            onClick={onContinue}
+            className="mt-1 inline-flex h-7 items-center rounded-md border border-border bg-secondary px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            立即进入
+          </button>
+        )}
+      </div>
+    </div>
+  )
 }
 
 function AppRoot() {
+  const [waitingForLocalServer, setWaitingForLocalServer] = useState<boolean>(() =>
+    shouldWaitForLocalDesktopServer(),
+  )
+  const [authStatus, setAuthStatus] = useState<AccountAuthStatusView | null>(null)
+  const [authChecking, setAuthChecking] = useState(true)
   const [spaceState, setSpaceState] = useState<{ epoch: number; queryClient: QueryClient }>(() => ({
     epoch: 0,
     queryClient: createFreshQueryClient(),
   }))
   const queryClientRef = useRef(spaceState.queryClient)
   queryClientRef.current = spaceState.queryClient
+
+  useEffect(() => {
+    if (waitingForLocalServer) return
+    let cancelled = false
+    let retryTimer: number | null = null
+
+    const loadAuthStatus = async (attempt = 0) => {
+      try {
+        const next = await fetchAccountAuthStatus()
+        if (cancelled) return
+        setAuthStatus(next)
+        setAuthChecking(false)
+      } catch {
+        if (cancelled) return
+        if (attempt < 6) {
+          retryTimer = window.setTimeout(() => {
+            void loadAuthStatus(attempt + 1)
+          }, 500)
+        } else {
+          // If the local daemon is temporarily unreachable or older without `/api/auth/status`,
+          // enforce login gate safely rather than silently bypassing authentication.
+          setAuthStatus({
+            require_auth: true,
+            authenticated: false,
+            hub_url: 'https://hub.astmora.ai',
+            default_hub_url: 'https://hub.astmora.ai',
+            mesh_status: 'disabled',
+          })
+          setAuthChecking(false)
+        }
+      }
+    }
+
+    setAuthChecking(true)
+    void loadAuthStatus(0)
+
+    const onAuthChanged = () => {
+      if (cancelled) return
+      void loadAuthStatus(0)
+    }
+    window.addEventListener(AUTH_STATE_CHANGED_EVENT, onAuthChanged)
+    return () => {
+      cancelled = true
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
+      window.removeEventListener(AUTH_STATE_CHANGED_EVENT, onAuthChanged)
+    }
+  }, [waitingForLocalServer])
+
+  // Wait cleanly for the Rust-managed local daemon to answer `/health` before firing the
+  // initial burst of workbench queries, preventing Windows closed-port TCP refusal stalls.
+  useEffect(() => {
+    if (!waitingForLocalServer) return
+    let cancelled = false
+    let unlistenReady: (() => void) | null = null
+
+    const finish = (markReady: boolean) => {
+      if (cancelled) return
+      cancelled = true
+      if (markReady) {
+        markDesktopLocalServerReady()
+      }
+      setWaitingForLocalServer(false)
+    }
+
+    const tauriListen = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen?: (event: string, handler: () => void) => Promise<() => void>
+          }
+        }
+      }
+    ).__TAURI__?.event?.listen
+
+    if (typeof tauriListen === 'function') {
+      void tauriListen('desktop://local-server-ready', () => {
+        finish(true)
+      })
+        .then((fn) => {
+          if (cancelled) fn()
+          else unlistenReady = fn
+        })
+        .catch(() => {})
+    }
+
+    let polling = false
+    const pollOnce = () => {
+      if (cancelled || polling) return
+      polling = true
+      void pollDesktopLocalServerReady()
+        .then((ready) => {
+          if (ready) finish(true)
+        })
+        .catch(() => {})
+        .finally(() => {
+          polling = false
+        })
+    }
+    pollOnce()
+    const pollTimer = window.setInterval(pollOnce, 350)
+    const ceilingTimer = window.setTimeout(() => finish(false), 18_000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(pollTimer)
+      window.clearTimeout(ceilingTimer)
+      if (unlistenReady) unlistenReady()
+    }
+  }, [waitingForLocalServer])
 
   useEffect(() => {
     let switchSeq = 0
@@ -255,6 +488,7 @@ function AppRoot() {
 
   // Auto-heal stale Mesh loopback tunnels after desktop reinstall / restart or local daemon reboot.
   useEffect(() => {
+    if (waitingForLocalServer) return
     let cancelled = false
     let timer: number | null = null
 
@@ -301,6 +535,7 @@ function AppRoot() {
     document.addEventListener('visibilitychange', onVisibility)
 
     let unlistenTauri: (() => void) | null = null
+    let unlistenLocalReady: (() => void) | null = null
     const tauriListen = (
       window as unknown as {
         __TAURI__?: {
@@ -324,6 +559,18 @@ function AppRoot() {
           else unlistenTauri = fn
         })
         .catch(() => {})
+      void tauriListen('desktop://local-server-ready', () => {
+        if (!cancelled) {
+          markDesktopLocalServerReady()
+          recoverQueriesAfterLocalServerReady(queryClientRef.current)
+          onWakeOrReconnect()
+        }
+      })
+        .then((fn) => {
+          if (cancelled) fn()
+          else unlistenLocalReady = fn
+        })
+        .catch(() => {})
     }
 
     return () => {
@@ -333,14 +580,46 @@ function AppRoot() {
       window.removeEventListener('focus', onWakeOrReconnect)
       document.removeEventListener('visibilitychange', onVisibility)
       if (unlistenTauri) unlistenTauri()
+      if (unlistenLocalReady) unlistenLocalReady()
     }
-  }, [spaceState.epoch])
+  }, [spaceState.epoch, waitingForLocalServer])
 
   return (
     <QueryClientProvider client={spaceState.queryClient}>
       <SpaceEpochContext.Provider value={spaceState.epoch}>
         <ThemeProvider>
-          <RouterProvider router={router} />
+          <AppErrorBoundary scope="root">
+            {waitingForLocalServer ? (
+              <LocalServerBootScreen onContinue={() => setWaitingForLocalServer(false)} />
+            ) : authChecking ? (
+              <div className="flex h-[var(--app-height,100svh)] w-full flex-col items-center justify-center gap-3 bg-background text-foreground">
+                <div
+                  className="size-6 animate-spin rounded-full border-2 border-muted-foreground/25 border-t-foreground"
+                  aria-hidden
+                />
+                <p className="text-xs text-muted-foreground">正在检查账号登录状态…</p>
+              </div>
+            ) : authStatus?.require_auth && !authStatus.authenticated ? (
+              <AuthGateScreen
+                initialHubUrl={authStatus.hub_url || authStatus.default_hub_url}
+                onAuthenticated={() => {
+                  void fetchAccountAuthStatus()
+                    .then((next) => {
+                      setAuthStatus(next)
+                      recoverQueriesAfterLocalServerReady(queryClientRef.current)
+                    })
+                    .catch(() => {
+                      setAuthStatus((prev) =>
+                        prev ? { ...prev, authenticated: true } : prev,
+                      )
+                      recoverQueriesAfterLocalServerReady(queryClientRef.current)
+                    })
+                }}
+              />
+            ) : (
+              <RouterProvider router={router} />
+            )}
+          </AppErrorBoundary>
         </ThemeProvider>
       </SpaceEpochContext.Provider>
     </QueryClientProvider>
@@ -364,14 +643,25 @@ installAuthFetchInterceptor()
 const root = document.getElementById('root')
 if (!root) throw new Error('missing root')
 
-const isRemoteControlWindow =
-  typeof window !== 'undefined' &&
-  new URLSearchParams(window.location.search).get('remote_window') === '1'
+const searchParams =
+  typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null
+
+const isRemoteControlWindow = searchParams?.get('remote_window') === '1'
+const isLiveOverlayWindow = searchParams?.get('live_overlay') === '1'
+const isLiveHudWindow = searchParams?.get('live_hud') === '1'
 
 void hydrateDesktopEnvironment().finally(() => {
   createRoot(root).render(
     <StrictMode>
-      {isRemoteControlWindow ? <RemoteWindowRoot /> : <AppRoot />}
+      {isLiveOverlayWindow ? (
+        <LiveOverlayWindowScreen />
+      ) : isLiveHudWindow ? (
+        <LiveHudWindowScreen />
+      ) : isRemoteControlWindow ? (
+        <RemoteWindowRoot />
+      ) : (
+        <AppRoot />
+      )}
     </StrictMode>,
   )
 })

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use astmora_mesh::proto::{
     AddGroupAgentRequest, ArtifactRef, CreateGroupRequest, CreateGroupTaskRequest, GroupAgentView,
     GroupCatchupResponse, GroupEventView, GroupFileView, GroupKind, GroupMemberRole,
@@ -159,6 +161,25 @@ CREATE TABLE IF NOT EXISTS group_summaries (
 
 const MAX_EVENT_BODY_BYTES: usize = 32 * 1024;
 const MAX_INLINE_ARTIFACT_BYTES: usize = 16 * 1024;
+const MAX_CLIENT_EVENT_MENTIONS: usize = 32;
+const ALLOWED_CLIENT_EVENT_KINDS: &[&str] = &[
+    "message",
+    "artifact.push",
+    "approval.request",
+    "approval.decision",
+    "system",
+    "e2ee.key",
+    "voice.call.signal",
+    "voice.call.record",
+];
+
+fn speak_policy_rank(policy: GroupSpeakPolicy) -> u8 {
+    match policy {
+        GroupSpeakPolicy::ReadOnly => 0,
+        GroupSpeakPolicy::MentionOnly => 1,
+        GroupSpeakPolicy::Free => 2,
+    }
+}
 
 fn visibility_str(v: GroupVisibility) -> &'static str {
     match v {
@@ -901,6 +922,7 @@ impl SqliteHubStore {
                                FROM devices d2
                                LEFT JOIN device_endpoints e2 ON e2.node_id = d2.node_id
                                WHERE d2.revoked_at IS NULL
+                                 AND d2.account_id = d.account_id
                                  AND d2.machine_id = d.machine_id
                                  AND d2.node_id != d.node_id
                                  AND (
@@ -1105,24 +1127,56 @@ impl SqliteHubStore {
             let target = fetch_member_sync(conn, &group_id, &target_node_id, &now_str)?
                 .ok_or_else(|| StoreError::NotFound("target member not found".into()))?;
 
+            let is_owner = actor.role == GroupMemberRole::Owner;
             let is_admin = matches!(actor.role, GroupMemberRole::Owner | GroupMemberRole::Admin);
             let is_self = actor_node_id == target_node_id;
-            if body.role.is_some() && !is_admin {
-                return Err(StoreError::Forbidden(
-                    "only group owner/admin can change member roles".into(),
-                ));
-            }
             if !is_admin && !is_self {
                 return Err(StoreError::Forbidden(
                     "not authorized to update another member".into(),
                 ));
             }
-            if target.role == GroupMemberRole::Owner
-                && body.role.is_some_and(|r| r != GroupMemberRole::Owner)
-            {
-                return Err(StoreError::Forbidden(
-                    "cannot demote group owner".into(),
-                ));
+            if let Some(requested_role) = body.role {
+                if requested_role == GroupMemberRole::Owner {
+                    return Err(StoreError::Forbidden(
+                        "cannot assign owner role via member update".into(),
+                    ));
+                }
+                if !is_owner {
+                    return Err(StoreError::Forbidden(
+                        "only group owner can change member roles".into(),
+                    ));
+                }
+                if target.role == GroupMemberRole::Owner {
+                    return Err(StoreError::Forbidden(
+                        "cannot demote group owner".into(),
+                    ));
+                }
+            }
+            if let Some(requested_policy) = body.speak_policy {
+                if !is_owner && target.role == GroupMemberRole::Owner {
+                    return Err(StoreError::Forbidden(
+                        "cannot change group owner's speak policy".into(),
+                    ));
+                }
+                if !is_owner && !is_self && target.role == GroupMemberRole::Admin {
+                    return Err(StoreError::Forbidden(
+                        "only group owner can change an admin's speak policy".into(),
+                    ));
+                }
+                if !is_admin && is_self {
+                    if target.speak_policy == GroupSpeakPolicy::ReadOnly
+                        && requested_policy != GroupSpeakPolicy::ReadOnly
+                    {
+                        return Err(StoreError::Forbidden(
+                            "read-only member cannot change their own speak policy".into(),
+                        ));
+                    }
+                    if speak_policy_rank(requested_policy) > speak_policy_rank(target.speak_policy) {
+                        return Err(StoreError::Forbidden(
+                            "members cannot upgrade their own speak policy".into(),
+                        ));
+                    }
+                }
             }
 
             let next_role = role_str(body.role.unwrap_or(target.role));
@@ -1159,11 +1213,20 @@ impl SqliteHubStore {
             if target.role == GroupMemberRole::Owner {
                 return Err(StoreError::Forbidden("cannot remove group owner".into()));
             }
+            let is_owner = actor.role == GroupMemberRole::Owner;
             let is_admin = matches!(actor.role, GroupMemberRole::Owner | GroupMemberRole::Admin);
-            if !is_admin && actor_node_id != target_node_id {
-                return Err(StoreError::Forbidden(
-                    "only owner/admin or the member themselves can leave/remove".into(),
-                ));
+            let is_self = actor_node_id == target_node_id;
+            if !is_self {
+                if !is_admin {
+                    return Err(StoreError::Forbidden(
+                        "only owner/admin or the member themselves can leave/remove".into(),
+                    ));
+                }
+                if target.role == GroupMemberRole::Admin && !is_owner {
+                    return Err(StoreError::Forbidden(
+                        "only group owner can remove an admin".into(),
+                    ));
+                }
             }
 
             let is_default_group = fetch_group_sync(conn, &group_id)?
@@ -1537,8 +1600,55 @@ impl SqliteHubStore {
                 ));
             }
             let kind = req.kind.trim();
-            if kind.is_empty() || kind.len() > 64 {
-                return Err(StoreError::InvalidInput("invalid event kind".into()));
+            if !ALLOWED_CLIENT_EVENT_KINDS.contains(&kind) {
+                return Err(StoreError::InvalidInput(format!(
+                    "unsupported or reserved event kind '{kind}'"
+                )));
+            }
+
+            let active_members: HashSet<String> = {
+                let mut mstmt = conn
+                    .prepare(
+                        "SELECT gm.node_id
+                         FROM group_members gm
+                         JOIN devices d ON d.node_id = gm.node_id
+                         WHERE gm.group_id = ?1 AND d.revoked_at IS NULL",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = mstmt
+                    .query_map(params![group_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                let mut set = HashSet::new();
+                for row in rows {
+                    set.insert(row.map_err(map_sqlite_err)?);
+                }
+                set
+            };
+            let mut filtered_mentions: Vec<GroupMention> = Vec::new();
+            for m in &req.mentions {
+                let clean_node = m.node_id.trim();
+                if clean_node.is_empty() || !active_members.contains(clean_node) {
+                    continue;
+                }
+                let clean_agent = m
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(128).collect::<String>());
+                if filtered_mentions
+                    .iter()
+                    .any(|x| x.node_id == clean_node && x.agent_id == clean_agent)
+                {
+                    continue;
+                }
+                filtered_mentions.push(GroupMention {
+                    node_id: clean_node.to_owned(),
+                    agent_id: clean_agent,
+                });
+                if filtered_mentions.len() >= MAX_CLIENT_EVENT_MENTIONS {
+                    break;
+                }
             }
 
             let tx = conn.transaction().map_err(map_sqlite_err)?;
@@ -1551,7 +1661,7 @@ impl SqliteHubStore {
                 req.task_id.as_deref(),
                 &req.body,
                 &req.payload,
-                &req.mentions,
+                &filtered_mentions,
                 req.artifact.as_ref(),
                 &now_str,
             )?;
@@ -1763,6 +1873,11 @@ impl SqliteHubStore {
             let now_str = Utc::now().to_rfc3339();
             let member = fetch_member_sync(conn, &group_id, &author.node_id, &now_str)?
                 .ok_or_else(|| StoreError::Forbidden("not a member of this group".into()))?;
+            if !matches!(member.role, GroupMemberRole::Owner | GroupMemberRole::Admin) {
+                return Err(StoreError::Forbidden(
+                    "only group owner or admin can post summary checkpoints".into(),
+                ));
+            }
             if member.speak_policy == GroupSpeakPolicy::ReadOnly {
                 return Err(StoreError::Forbidden(
                     "read-only member cannot post summary checkpoints".into(),
@@ -2766,17 +2881,26 @@ fn replace_stale_same_machine_members_tx(
     new_node_id: &str,
     now_str: &str,
 ) -> Result<usize, StoreError> {
-    let new_info: Option<(String, Option<String>)> = conn
+    let new_info: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT account_id, machine_id FROM devices WHERE node_id = ?1",
+            "SELECT d.account_id, d.machine_id, a.auth_kind
+             FROM devices d
+             JOIN accounts a ON a.id = d.account_id
+             WHERE d.node_id = ?1",
             params![new_node_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(map_sqlite_err)?;
-    let Some((new_account_id, Some(machine_id))) = new_info else {
+    let Some((new_account_id, Some(machine_id), new_auth_kind)) = new_info else {
         return Ok(0);
     };
+    // Security guard (HIGH-4): `machine_id` is client-supplied and unauthenticated for anonymous
+    // `device_key` devices. Only deduplicate offline members belonging to the EXACT SAME
+    // authenticated password account.
+    if new_auth_kind != "password" {
+        return Ok(0);
+    }
     let mid = machine_id.trim();
     if mid.is_empty() {
         return Ok(0);
@@ -2790,14 +2914,16 @@ fn replace_stale_same_machine_members_tx(
              LEFT JOIN device_endpoints e ON e.node_id = d.node_id
              WHERE gm.group_id = ?1
                AND gm.node_id != ?2
-               AND d.machine_id = ?3
-               AND (e.expires_at IS NULL OR e.expires_at <= ?4)",
+               AND d.account_id = ?3
+               AND d.machine_id = ?4
+               AND (e.expires_at IS NULL OR e.expires_at <= ?5)",
         )
         .map_err(map_sqlite_err)?;
     let candidates: Vec<(String, String, String)> = stmt
-        .query_map(params![group_id, new_node_id, mid, now_str], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_map(
+            params![group_id, new_node_id, new_account_id, mid, now_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .map_err(map_sqlite_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sqlite_err)?;
@@ -2805,7 +2931,7 @@ fn replace_stale_same_machine_members_tx(
 
     let mut replaced = 0usize;
     for (old_node_id, old_account_id, old_role) in candidates {
-        if old_role == "owner" && old_account_id != new_account_id {
+        if old_account_id != new_account_id {
             continue;
         }
         if old_role == "owner" {

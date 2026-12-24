@@ -241,6 +241,21 @@ fn budget_for_rtt(smoothed_rtt_ms: f64, fps: u32) -> usize {
     ((smoothed_rtt_ms / frame_ms).ceil() as usize + 2).clamp(3, 24)
 }
 
+/// Circuit-breaker in-flight budget for streams whose H.264 frames are already encoded
+/// (e.g. Android `ShellH264Streamer` hardware Surface encoder). Unlike pre-encode desktop
+/// capture where skipping a frame is free, dropping an already-encoded P-frame invalidates
+/// the entire GOP and triggers a heavy IDR spike, so normal Wi-Fi DTIM jitter (10-100ms)
+/// must never drop P-frames; only true multi-hundred-ms queue bloat should trip recovery.
+fn encoded_circuit_breaker_budget(smoothed_rtt_ms: f64, fps: u32) -> usize {
+    let rtt = if smoothed_rtt_ms <= 0.0 {
+        25.0
+    } else {
+        smoothed_rtt_ms
+    };
+    let frame_ms = 1000.0 / f64::from(fps.clamp(5, 120));
+    ((rtt / frame_ms).ceil() as usize + 18).clamp(24, 48)
+}
+
 /// Receiver-driven RTT-aware in-flight video frame pacer that keeps `/astmora/control/1` QUIC
 /// buffers near empty instead of letting 8MB stream windows build multi-second bufferbloat.
 pub(crate) struct FramePacingTracker {
@@ -310,12 +325,37 @@ impl FramePacingTracker {
                 .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_millis(250))
     }
 
+    /// Post-encode circuit breaker used by Android shell H.264 streams: never drops encoded
+    /// P-frames during normal Wi-Fi jitter; only trips on genuine multi-hundred-ms bloat.
+    pub(crate) fn allow_encoded_delta(&self, fps: u32) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while st
+            .in_flight
+            .front()
+            .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(2))
+        {
+            st.in_flight.pop_front();
+        }
+        let rtt = st.smoothed_rtt_ms;
+        if let Some(last_ack) = st.last_ack_at {
+            let stall_thresh = Duration::from_millis((rtt * 5.0).clamp(900.0, 2500.0) as u64);
+            if st.in_flight.len() >= 8 && now.duration_since(last_ack) > stall_thresh {
+                return false;
+            }
+        }
+        st.in_flight.len() < encoded_circuit_breaker_budget(rtt, fps)
+    }
+
     pub(crate) fn on_frame_sent(&self, pts_us: u64) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.in_flight.len() >= 32 {
+        if st.in_flight.len() >= 64 {
             st.in_flight.pop_front();
         }
         st.in_flight.push_back((pts_us, Instant::now()));
@@ -509,10 +549,12 @@ impl Drop for LocalStreamHandle {
 }
 
 pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
-    // Separate control/audio events (`ctrl_tx`, cap 32) from video frames (`video_tx`, depth 2 with
-    // IDR flush) so heavy 20Mbps video bursts can never delay or drop cursor shapes, meta, or audio.
+    let is_mobile = is_mobile_platform(host_platform());
+    // Separate control/audio events (`ctrl_tx`, cap 32) from video frames (`video_tx`, depth 3
+    // desktop / depth 4 mobile with IDR flush) so heavy bursts never delay audio or drop
+    // already-encoded H.264 P-frames on brief Wi-Fi/WAN micro-stutters.
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlStreamPacket>(32);
-    let (video_tx, video_rx) = video_queue_channel(2);
+    let (video_tx, video_rx) = video_queue_channel(if is_mobile { 4 } else { 3 });
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let target_fps = Arc::new(AtomicU32::new(start.fps.clamp(1, 120)));
@@ -551,7 +593,6 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         ctrl,
     };
 
-    let is_mobile = is_mobile_platform(host_platform());
     let want_desktop_h264 = start.codec.eq_ignore_ascii_case("h264")
         && !is_mobile
         && cfg!(all(
@@ -708,7 +749,7 @@ async fn run_android_shell_h264_stream(
     let init_bitrate = target_bitrate
         .load(Ordering::Acquire)
         .clamp(1_000_000, 32_000_000);
-    let init_max_edge = target_max_edge.load(Ordering::Acquire).clamp(720, 2400);
+    let init_max_edge = target_max_edge.load(Ordering::Acquire).clamp(720, 3200);
 
     let init_audio = audio_enabled.load(Ordering::Acquire);
 
@@ -865,12 +906,19 @@ async fn run_android_shell_h264_stream(
                     }
                     let keyframe = (payload[1] & VIDEO_FLAG_KEYFRAME) != 0;
                     if dropped_since_idr && !keyframe {
+                        // Retry keyframe request periodically while discarding P-frames so a
+                        // cooldown-deferred or lost KEYFRAME command can never wedge the stream.
+                        if last_drop_idr_at.elapsed() >= Duration::from_millis(450) {
+                            last_drop_idr_at = Instant::now();
+                            reader_kf.store(true, Ordering::Release);
+                            reader_notify.notify_one();
+                        }
                         continue;
                     }
                     let cur_fps = reader_fps.load(Ordering::Acquire).clamp(15, 120);
-                    if !keyframe && !reader_pacing.allow_delta(cur_fps) {
+                    if !keyframe && !reader_pacing.allow_encoded_delta(cur_fps) {
                         dropped_since_idr = true;
-                        if last_drop_idr_at.elapsed() >= Duration::from_millis(400) {
+                        if last_drop_idr_at.elapsed() >= Duration::from_millis(450) {
                             last_drop_idr_at = Instant::now();
                             reader_kf.store(true, Ordering::Release);
                             reader_notify.notify_one();
@@ -967,7 +1015,7 @@ async fn run_android_shell_h264_stream(
             break;
         }
         let next_fps = target_fps.load(Ordering::Acquire).clamp(15, 120);
-        let next_max_edge = target_max_edge.load(Ordering::Acquire).clamp(720, 2400);
+        let next_max_edge = target_max_edge.load(Ordering::Acquire).clamp(720, 3200);
         if next_fps != active_fps || next_max_edge != active_max_edge {
             let _ = write_half.write_all(b"STOP\n").await;
             let _ = write_half.flush().await;
@@ -1091,6 +1139,38 @@ async fn run_h264_stream(
     }
 }
 
+/// Computes the safe DPI scale percentage to apply when the host monitor achieved
+/// `(applied_w, applied_h)` for a requested `(requested_w, requested_h, scale)`.
+///
+/// Prevents a high-DPI viewer (e.g. 4K @ 150%) from forcing oversized 150%+ DPI onto a lower-res
+/// physical monitor (e.g. 1920x1080) that cannot reach the requested resolution, while still
+/// honoring explicit DPI presets (where `applied == requested`).
+#[cfg(any(test, all(feature = "desktop-host", any(target_os = "linux", windows))))]
+fn effective_dpi_scale_percent(
+    requested_w: u16,
+    requested_h: u16,
+    applied_w: u32,
+    applied_h: u32,
+    scale: Option<u16>,
+    force_scale: bool,
+) -> Option<u16> {
+    let scale_pct = scale?.clamp(100, 300);
+    let rw = u32::from(requested_w.max(1));
+    let rh = u32::from(requested_h.max(1));
+    if applied_w >= rw * 80 / 100 && applied_h >= rh * 80 / 100 {
+        return Some(scale_pct);
+    }
+    if !force_scale {
+        return None;
+    }
+    let ratio = (f64::from(applied_w) / f64::from(rw))
+        .min(f64::from(applied_h) / f64::from(rh))
+        .clamp(0.25, 1.0);
+    let proportional = (f64::from(scale_pct) * ratio).round() as u16;
+    let snapped = ((proportional + 12) / 25) * 25;
+    Some(snapped.clamp(100, 300))
+}
+
 #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
 #[derive(Default)]
 struct ResolutionGuard {
@@ -1098,6 +1178,34 @@ struct ResolutionGuard {
     originals: Vec<(String, capture::OriginalOutputMode)>,
     #[cfg(windows)]
     originals: Vec<(String, winmedia::OriginalDisplayMode)>,
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+fn is_noop_resize_request(
+    cur_w: u16,
+    cur_h: u16,
+    target_w: u16,
+    target_h: u16,
+    last_scale: Option<u16>,
+    target_scale: Option<u16>,
+) -> bool {
+    cur_w == target_w
+        && cur_h == target_h
+        && (target_scale.is_none() || target_scale == last_scale)
+}
+
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+fn should_reopen_after_resize(
+    current_display: &str,
+    applied_display: &str,
+    cur_w: u16,
+    cur_h: u16,
+    applied_w: u32,
+    applied_h: u32,
+) -> bool {
+    !applied_display.eq_ignore_ascii_case(current_display)
+        || applied_w != u32::from(cur_w)
+        || applied_h != u32::from(cur_h)
 }
 
 #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
@@ -1109,18 +1217,26 @@ impl ResolutionGuard {
         h: u16,
         scale: Option<u16>,
         force_scale: bool,
+        restore_on_drop: bool,
     ) -> anyhow::Result<(String, u32, u32)> {
         #[cfg(target_os = "linux")]
         {
-            let (chosen, orig) = capture::set_display_resolution(display, w, h)?;
+            let initial_scale = scale.map(|p| p.clamp(100, 300));
+            let (chosen, orig) =
+                capture::set_display_resolution_and_scale(display, w, h, initial_scale)?;
             let name = chosen.name;
             let mut applied_w = chosen.width;
             let mut applied_h = chosen.height;
-            let matched_close = force_scale
-                || (chosen.width >= u32::from(w) * 80 / 100
-                    && chosen.height >= u32::from(h) * 80 / 100);
-            if matched_close {
-                if let Some(scale_pct) = scale {
+            let desired_scale = effective_dpi_scale_percent(
+                w,
+                h,
+                chosen.width,
+                chosen.height,
+                scale,
+                force_scale,
+            );
+            if desired_scale != initial_scale {
+                if let Some(scale_pct) = desired_scale {
                     if let Ok((scaled, _)) = capture::set_display_resolution_and_scale(
                         Some(&name),
                         chosen.width.min(u32::from(u16::MAX)) as u16,
@@ -1132,10 +1248,11 @@ impl ResolutionGuard {
                     }
                 }
             }
-            if !self
-                .originals
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+            if restore_on_drop
+                && !self
+                    .originals
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(&name))
             {
                 self.originals.push((name.clone(), orig));
             }
@@ -1143,29 +1260,27 @@ impl ResolutionGuard {
         }
         #[cfg(windows)]
         {
+            let _ = restore_on_drop;
             // First apply the closest supported hardware resolution without forcing DPI scale,
-            // then apply DPI scale if explicitly requested (`force_scale`) or when the resulting
-            // resolution approximates the requested size.
+            // then apply an appropriately matched/proportional DPI scale so a 4K@150% viewer
+            // never forces oversized 150% DPI onto a 1080p physical monitor.
             let (chosen, mut orig) = winmedia::set_display_resolution(display, w, h)?;
             let name = chosen.device_name;
             let mut applied_w = chosen.width;
             let mut applied_h = chosen.height;
-            let matched_close = force_scale
-                || (chosen.width >= u32::from(w) * 80 / 100
-                    && chosen.height >= u32::from(h) * 80 / 100);
-            if matched_close {
-                if let Some(scale_pct) = scale {
-                    if let Ok((scaled, dpi_orig)) = winmedia::set_display_resolution_and_scale(
-                        Some(&name),
-                        chosen.width.min(u32::from(u16::MAX)) as u16,
-                        chosen.height.min(u32::from(u16::MAX)) as u16,
-                        Some(scale_pct),
-                    ) {
-                        applied_w = scaled.width;
-                        applied_h = scaled.height;
-                        if orig.dpi_restore.is_none() {
-                            orig.dpi_restore = dpi_orig.dpi_restore;
-                        }
+            if let Some(scale_pct) =
+                effective_dpi_scale_percent(w, h, chosen.width, chosen.height, scale, force_scale)
+            {
+                if let Ok((scaled, dpi_orig)) = winmedia::set_display_resolution_and_scale(
+                    Some(&name),
+                    chosen.width.min(u32::from(u16::MAX)) as u16,
+                    chosen.height.min(u32::from(u16::MAX)) as u16,
+                    Some(scale_pct),
+                ) {
+                    applied_w = scaled.width;
+                    applied_h = scaled.height;
+                    if orig.dpi_restore.is_none() {
+                        orig.dpi_restore = dpi_orig.dpi_restore;
                     }
                 }
             }
@@ -1264,6 +1379,47 @@ fn push_h264_packet(
 }
 
 #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+fn is_linux_virtual_display_target(
+    display: Option<&str>,
+    virtual_session: &Option<Arc<capture::VirtualDisplaySession>>,
+) -> bool {
+    if virtual_session.is_some() {
+        return true;
+    }
+    let Some(name) = display.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("@virtual") {
+        return true;
+    }
+    session::desktop_bridge::SharedDesktopHub::global()
+        .virtual_displays()
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(name))
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
+fn pick_awakened_physical_display(displays: &[capture::CaptureDisplay]) -> Option<String> {
+    displays
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            !d.description.starts_with("DRM/KMS (")
+                && !capture::is_virtual_head(&d.name, &d.description)
+        })
+        .max_by_key(|&(idx, d)| {
+            (
+                d.primary,
+                d.x == 0 && d.y == 0,
+                u64::from(d.width) * u64::from(d.height),
+                d.hz.unwrap_or(0),
+                std::cmp::Reverse(idx),
+            )
+        })
+        .map(|(_, d)| d.name.clone())
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn h264_worker_loop(
     start: ControlStreamStart,
@@ -1295,54 +1451,108 @@ fn h264_worker_loop(
         || existing_displays
             .iter()
             .all(|d| d.description.starts_with("DRM/KMS ("));
-    let want_virtual = no_active_wayland_output
-        || display_opt.is_some_and(|d| d.eq_ignore_ascii_case("@virtual"));
+    let explicit_virtual = display_opt.is_some_and(|d| d.eq_ignore_ascii_case("@virtual"));
+    let want_virtual = no_active_wayland_output || explicit_virtual;
     let mut virtual_session: Option<Arc<capture::VirtualDisplaySession>> = None;
     let mut resolved_display: Option<String> = display_opt
         .filter(|d| !d.eq_ignore_ascii_case("@virtual"))
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            if want_virtual {
+                return None;
+            }
+            // Prefer the primary / origin (0,0) / highest-refresh monitor so dual-4K Linux setups
+            // never accidentally default to a secondary 60Hz output.
+            existing_displays
+                .iter()
+                .enumerate()
+                .max_by_key(|&(idx, d)| {
+                    (
+                        d.primary,
+                        d.x == 0 && d.y == 0,
+                        u64::from(d.width) * u64::from(d.height),
+                        d.hz.unwrap_or(0),
+                        std::cmp::Reverse(idx),
+                    )
+                })
+                .map(|(_, d)| d.name.clone())
+        });
 
     if want_virtual {
-        match crate::desktop::acquire_linux_virtual_display() {
-            Ok(sess) => {
-                if let Some(first) = sess.assigned_displays.first() {
-                    eprintln!("[control/virtual-display] 已自动启用虚拟显示输出: {first}");
-                    info!(display = %first, "auto-enabled headless Linux virtual display for remote control");
-                    resolved_display = Some(first.clone());
+        if no_active_wayland_output {
+            match crate::desktop::acquire_linux_virtual_display() {
+                Ok(sess) => {
+                    if let Some(first) = sess.assigned_displays.first() {
+                        eprintln!("[control/virtual-display] 已自动启用无头虚拟显示输出: {first}");
+                        info!(display = %first, "auto-enabled headless Linux virtual display for remote control");
+                        resolved_display = Some(first.clone());
+                    }
+                    virtual_session = Some(sess);
                 }
-                virtual_session = Some(sess);
+                Err(err) => {
+                    eprintln!("[control/virtual-display] 自动启用无头虚拟显示失败: {err:#}");
+                    warn!(%err, "failed to auto-enable headless Linux virtual display; continuing with direct capture");
+                }
             }
-            Err(err) => {
-                eprintln!("[control/virtual-display] 自动启用虚拟显示失败: {err:#}");
-                warn!(%err, "failed to auto-enable Linux virtual display; continuing with direct capture");
+        } else if let Some(first_virt) = session::desktop_bridge::SharedDesktopHub::global()
+            .virtual_displays()
+            .into_iter()
+            .next()
+        {
+            resolved_display = Some(first_virt);
+        } else {
+            match crate::desktop::ensure_extend_virtual_display_sync(
+                start.target_width,
+                start.target_height,
+                start.target_scale_percent,
+            ) {
+                Ok(vd) => {
+                    if let Some(first_virt) = vd
+                        .get("virtualDisplays")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                    {
+                        info!(display = %first_virt, "created Extend Linux virtual display for @virtual stream");
+                        resolved_display = Some(first_virt.to_owned());
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, "failed to create Extend Linux virtual display for @virtual; falling back to direct capture");
+                }
             }
         }
     }
 
     let mut res_guard = ResolutionGuard::default();
-    if let (Some(tw), Some(th)) = (start.target_width, start.target_height) {
-        match res_guard.set_resolution(
-            resolved_display.as_deref(),
-            tw,
-            th,
-            start.target_scale_percent,
-            false,
-        ) {
-            Ok((applied_name, aw, ah)) => {
-                info!(
-                    display = %applied_name,
-                    target_w = tw,
-                    target_h = th,
-                    applied_w = aw,
-                    applied_h = ah,
-                    scale = ?start.target_scale_percent,
-                    "matched Linux display resolution to viewer"
-                );
-                resolved_display = Some(applied_name);
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Err(err) => {
-                debug!(%err, target_w = tw, target_h = th, "skipping Linux local-resolution match");
+    let mut last_applied_scale: Option<u16> = None;
+    if is_linux_virtual_display_target(resolved_display.as_deref(), &virtual_session) {
+        if let (Some(tw), Some(th)) = (start.target_width, start.target_height) {
+            match res_guard.set_resolution(
+                resolved_display.as_deref(),
+                tw,
+                th,
+                start.target_scale_percent,
+                false,
+                false,
+            ) {
+                Ok((applied_name, aw, ah)) => {
+                    info!(
+                        display = %applied_name,
+                        target_w = tw,
+                        target_h = th,
+                        applied_w = aw,
+                        applied_h = ah,
+                        scale = ?start.target_scale_percent,
+                        "matched Linux display resolution to viewer"
+                    );
+                    resolved_display = Some(applied_name);
+                    last_applied_scale = start.target_scale_percent;
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(err) => {
+                    debug!(%err, target_w = tw, target_h = th, "skipping Linux local-resolution match");
+                }
             }
         }
     }
@@ -1376,6 +1586,7 @@ fn h264_worker_loop(
                             Ok(src) => src,
                             Err(retry_err) => {
                                 drop(virtual_session);
+                                crate::desktop::sync_linux_virtual_displays_hub();
                                 if let Some(tx_init) = init_tx.take() {
                                     let _ = tx_init.send(Err(retry_err));
                                 }
@@ -1390,6 +1601,7 @@ fn h264_worker_loop(
                     }
                 } else if let Some(tx_init) = init_tx.take() {
                     drop(virtual_session);
+                    crate::desktop::sync_linux_virtual_displays_hub();
                     let _ = tx_init.send(Err(first_err));
                     return;
                 } else {
@@ -1410,6 +1622,7 @@ fn h264_worker_loop(
             );
             if let Some(tx_init) = init_tx.take() {
                 drop(virtual_session);
+                crate::desktop::sync_linux_virtual_displays_hub();
                 let _ = tx_init.send(Err(err));
                 return;
             }
@@ -1426,6 +1639,7 @@ fn h264_worker_loop(
             Err(err) => {
                 if let Some(tx_init) = init_tx.take() {
                     drop(virtual_session);
+                    crate::desktop::sync_linux_virtual_displays_hub();
                     let _ = tx_init.send(Err(err));
                     return;
                 }
@@ -1446,6 +1660,21 @@ fn h264_worker_loop(
             u32::from(w),
             u32::from(h),
         );
+        static ACTIVE_LINUX_STREAMS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        ACTIVE_LINUX_STREAMS.fetch_add(1, Ordering::AcqRel);
+        session::desktop_bridge::SharedDesktopHub::global()
+            .set_stream_active(true, Some(display_name.clone()));
+        struct LinuxStreamActiveGuard;
+        impl Drop for LinuxStreamActiveGuard {
+            fn drop(&mut self) {
+                if ACTIVE_LINUX_STREAMS.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    session::desktop_bridge::SharedDesktopHub::global()
+                        .set_stream_active(false, None);
+                }
+            }
+        }
+        let _stream_active_guard = LinuxStreamActiveGuard;
         let backend = format!("{}+{}", source.backend_name(), backend_label);
         info!(width = w, height = h, fps, bitrate, %backend, %display_name, "started Linux H.264 control stream");
 
@@ -1469,9 +1698,14 @@ fn h264_worker_loop(
                     .into_iter()
                     .map(|d| {
                         let is_active = d.name.eq_ignore_ascii_case(&display_name);
-                        let is_virt = virtual_session
-                            .as_ref()
-                            .is_some_and(|s| s.created_virtual_displays.iter().any(|c| c.eq_ignore_ascii_case(&d.name)))
+                        let is_virt = capture::is_virtual_head(&d.name, &d.description)
+                            || virtual_session
+                                .as_ref()
+                                .is_some_and(|s| {
+                                    s.created_virtual_displays
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(&d.name))
+                                })
                             || hub_virtuals.iter().any(|c| c.eq_ignore_ascii_case(&d.name));
                         json!({
                             "name": d.name,
@@ -1500,10 +1734,12 @@ fn h264_worker_loop(
             display: Some(display_name.clone()),
             display_id: None,
             backend: backend.clone(),
-            control_state: initial_status
-                .get("controlState")
-                .cloned()
-                .unwrap_or(Value::Null),
+            control_state: serde_json::to_value(
+                session::desktop_bridge::SharedDesktopHub::global().status(),
+            )
+            .ok()
+            .or_else(|| initial_status.get("controlState").cloned())
+            .unwrap_or(Value::Null),
             displays: live_displays,
             cursor_hidden: hide_remote_cursor && source.is_cursor_hidden(),
         });
@@ -1527,40 +1763,101 @@ fn h264_worker_loop(
         let mut last_encoded_nv12: Option<Arc<Vec<u8>>> = None;
         let mut refine_remaining: u8 = 0;
         let mut last_sent = Instant::now() - Duration::from_secs(2);
+        let mut last_phys_probe_at = Instant::now();
+        let mut phys_awake_streak: u8 = 0;
 
         while !stop.load(Ordering::Acquire) {
+            if virtual_session.is_some()
+                && !explicit_virtual
+                && last_phys_probe_at.elapsed() >= Duration::from_secs(5)
+            {
+                last_phys_probe_at = Instant::now();
+                let awake = capture::capture_displays()
+                    .ok()
+                    .and_then(|list| pick_awakened_physical_display(&list));
+                if let Some(phys_name) = awake {
+                    phys_awake_streak = phys_awake_streak.saturating_add(1);
+                    if phys_awake_streak >= 2 {
+                        info!(
+                            physical_display = %phys_name,
+                            previous_virtual = %display_name,
+                            "physical Linux display woke up; releasing temporary headless virtual display"
+                        );
+                        resolved_display = Some(phys_name);
+                        virtual_session = None;
+                        crate::desktop::sync_linux_virtual_displays_hub();
+                        let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                            "type": "notice",
+                            "message": "检测到物理显示器已唤醒，已自动关闭临时无头虚拟屏并切回物理屏",
+                        })));
+                        reopen_needed = true;
+                        break;
+                    }
+                } else {
+                    phys_awake_streak = 0;
+                }
+            }
             if let Some(res_op) = pending_resolution.lock().ok().and_then(|mut s| s.take()) {
                 match res_op {
                     PendingResolutionOp::Set {
                         width: tw,
                         height: th,
                         scale_percent,
-                    } => match res_guard.set_resolution(
-                        Some(&display_name),
-                        tw,
-                        th,
-                        scale_percent,
-                        scale_percent.is_some(),
-                    ) {
-                        Ok((applied_name, aw, ah)) => {
-                            resolved_display = Some(applied_name);
-                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
-                                "type": "notice",
-                                "message": format!(
-                                    "已切换分辨率：{aw}×{ah}{}",
-                                    scale_percent.map(|s| format!(" @ {s}%")).unwrap_or_default()
-                                ),
-                            })));
-                            reopen_needed = true;
-                            break;
+                    } if is_linux_virtual_display_target(Some(&display_name), &virtual_session) => {
+                        if is_noop_resize_request(
+                            w,
+                            h,
+                            tw,
+                            th,
+                            last_applied_scale,
+                            scale_percent,
+                        ) {
+                            debug!(display = %display_name, w, h, ?scale_percent, "ignoring no-op Linux virtual resize");
+                            continue;
                         }
-                        Err(err) => {
-                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
-                                "type": "notice",
-                                "message": format!("切换分辨率失败：{err}"),
-                            })));
+                        match res_guard.set_resolution(
+                            Some(&display_name),
+                            tw,
+                            th,
+                            scale_percent,
+                            scale_percent.is_some(),
+                            false,
+                        ) {
+                            Ok((applied_name, aw, ah)) => {
+                                let needs_reopen = should_reopen_after_resize(
+                                    &display_name,
+                                    &applied_name,
+                                    w,
+                                    h,
+                                    aw,
+                                    ah,
+                                );
+                                resolved_display = Some(applied_name);
+                                last_applied_scale = scale_percent.or(last_applied_scale);
+                                if needs_reopen {
+                                    let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                                        "type": "notice",
+                                        "message": format!(
+                                            "已切换分辨率：{aw}×{ah}{}",
+                                            scale_percent.map(|s| format!(" @ {s}%")).unwrap_or_default()
+                                        ),
+                                    })));
+                                    reopen_needed = true;
+                                    break;
+                                }
+                                debug!(display = %display_name, aw, ah, "virtual display pixel dims unchanged; keeping capture/encoder alive");
+                            }
+                            Err(err) => {
+                                let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                                    "type": "notice",
+                                    "message": format!("切换分辨率失败：{err}"),
+                                })));
+                            }
                         }
-                    },
+                    }
+                    PendingResolutionOp::Set { .. } => {
+                        debug!(display = %display_name, "ignoring resolution resize on physical Linux monitor");
+                    }
                     PendingResolutionOp::Restore => {
                         res_guard.restore_all();
                         let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
@@ -1716,6 +2013,7 @@ fn h264_worker_loop(
         std::thread::sleep(Duration::from_millis(120));
     }
     drop(virtual_session);
+    crate::desktop::sync_linux_virtual_displays_hub();
     stop.store(true, Ordering::Release);
 }
 
@@ -1791,6 +2089,10 @@ fn h264_worker_loop(
     use metrics::Clock;
 
     winmedia::com_init();
+    // Enable 1 ms Windows multimedia timer resolution + media thread priority so 60/120 FPS
+    // WGC/MFT frame pacing never overshoots into 15.625 ms OS timer quantums (~20-30 FPS stutter).
+    let _high_res_timer = winmedia::HighResTimerGuard::acquire();
+    winmedia::boost_media_thread_priority();
     let _ = winmedia::ensure_console_session();
     let clock = Clock::shared();
     let max_w = start.max_edge.clamp(640, 3840);
@@ -1829,6 +2131,7 @@ fn h264_worker_loop(
                     th,
                     start.target_scale_percent,
                     false,
+                    true,
                 ) {
                     Ok((applied_name, aw, ah)) => {
                         info!(
@@ -2048,6 +2351,7 @@ fn h264_worker_loop(
                                 th,
                                 scale_percent,
                                 scale_percent.is_some(),
+                                true,
                             ) {
                                 Ok((applied_name, aw, ah)) => {
                                     resolved_display = Some(applied_name);
@@ -2449,5 +2753,130 @@ mod tests {
         assert_eq!(budget_for_rtt(136.0, 60), 11);
         assert_eq!(budget_for_rtt(500.0, 60), 24);
         assert_eq!(budget_for_rtt(2.0, 30), 3);
+
+        // Post-encode Android shell circuit breaker tolerates normal Wi-Fi jitter bursts
+        // without dropping P-frames, only tripping on genuine multi-hundred-ms bloat.
+        let mobile_pacer = FramePacingTracker::new(true);
+        for i in 1..=20u64 {
+            mobile_pacer.on_frame_sent(i * 16_666);
+            assert!(
+                mobile_pacer.allow_encoded_delta(60),
+                "normal Wi-Fi burst frame {i} must not drop encoded P-frames"
+            );
+        }
+        for i in 21..=24u64 {
+            mobile_pacer.on_frame_sent(i * 16_666);
+        }
+        assert!(
+            !mobile_pacer.allow_encoded_delta(60),
+            "circuit breaker must trip once >= 24 frames pile up unacked"
+        );
+        mobile_pacer.on_ack(24 * 16_666);
+        assert!(mobile_pacer.allow_encoded_delta(60));
+    }
+
+    #[test]
+    fn effective_dpi_scale_percent_prevents_4k_scale_bleeding_onto_1080p_physical_monitor() {
+        // 4K @ 150% requested against a 1080p physical monitor must NOT force 150% DPI.
+        assert_eq!(
+            effective_dpi_scale_percent(3840, 2160, 1920, 1080, Some(150), false),
+            None
+        );
+        assert_eq!(
+            effective_dpi_scale_percent(3840, 2160, 1920, 1080, Some(150), true),
+            Some(100)
+        );
+        // 4K @ 200% requested against a 2K monitor scales proportionally to 125%.
+        assert_eq!(
+            effective_dpi_scale_percent(3840, 2160, 2560, 1440, Some(200), true),
+            Some(125)
+        );
+        // Exact match (e.g. ZakoVDD 4K@150% or manual 1080p DPI preset) applies requested scale.
+        assert_eq!(
+            effective_dpi_scale_percent(3840, 2160, 3840, 2160, Some(150), true),
+            Some(150)
+        );
+        assert_eq!(
+            effective_dpi_scale_percent(1920, 1080, 1920, 1080, Some(125), true),
+            Some(125)
+        );
+    }
+
+    #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+    #[test]
+    fn noop_resize_and_reopen_guards_prevent_encoder_thrash() {
+        assert!(is_noop_resize_request(1920, 1080, 1920, 1080, Some(150), Some(150)));
+        assert!(is_noop_resize_request(1920, 1080, 1920, 1080, Some(150), None));
+        assert!(!is_noop_resize_request(1920, 1080, 1920, 1080, Some(150), Some(100)));
+        assert!(!is_noop_resize_request(1920, 1080, 2560, 1440, Some(150), Some(150)));
+
+        assert!(!should_reopen_after_resize("DP-5", "DP-5", 1920, 1080, 1920, 1080));
+        assert!(should_reopen_after_resize("DP-5", "DP-5", 1920, 1080, 1440, 810));
+        assert!(should_reopen_after_resize("DP-5", "DP-6", 1920, 1080, 1920, 1080));
+    }
+
+    #[cfg(all(feature = "desktop-host", target_os = "linux"))]
+    #[test]
+    fn pick_awakened_physical_display_ignores_virtual_and_drm_fallback() {
+        let only_virtual_and_drm = vec![
+            capture::CaptureDisplay {
+                name: "DP-8".into(),
+                description: "MicroDisplay Corporation - MoraDesk VDD - DP-8".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                hz: Some(60),
+                primary: true,
+            },
+            capture::CaptureDisplay {
+                name: "DP-1".into(),
+                description: "DRM/KMS (card1-DP-1)".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                hz: Some(60),
+                primary: false,
+            },
+        ];
+        assert_eq!(pick_awakened_physical_display(&only_virtual_and_drm), None);
+
+        let mixed = vec![
+            capture::CaptureDisplay {
+                name: "DP-8".into(),
+                description: "MicroDisplay Corporation - MoraDesk VDD - DP-8".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                hz: Some(60),
+                primary: true,
+            },
+            capture::CaptureDisplay {
+                name: "HDMI-A-1".into(),
+                description: "Guangxi 27C1U".into(),
+                x: 2560,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                hz: Some(60),
+                primary: false,
+            },
+            capture::CaptureDisplay {
+                name: "DP-1".into(),
+                description: "Technical Concepts Ltd R27U91".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                hz: Some(144),
+                primary: false,
+            },
+        ];
+        assert_eq!(
+            pick_awakened_physical_display(&mixed).as_deref(),
+            Some("DP-1")
+        );
     }
 }

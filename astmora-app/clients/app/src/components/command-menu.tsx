@@ -3,6 +3,7 @@ import { useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Bell,
   BookOpen,
+  Cpu,
   FileText,
   Folder,
   Home,
@@ -11,6 +12,7 @@ import {
   LayoutGrid,
   MessageSquare,
   MonitorSmartphone,
+  Network,
   Palette as PaletteIcon,
   PanelBottom,
   Plus,
@@ -18,6 +20,7 @@ import {
   Server,
   Settings,
   Users,
+  Zap,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -504,6 +507,17 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">插件管理、角色模板与外部服务</span>
           </CommandItem>
           <CommandItem
+            value="触发器 定时 cron webhook 外部触发 自动化 脚本 triggers schedule"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/triggers' })
+            }}
+          >
+            <Zap size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>触发器</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">定时任务、外部 Webhook 与自动化脚本</span>
+          </CommandItem>
+          <CommandItem
             value="凭证管理 密钥 外部系统 token secret credentials vault"
             onSelect={() => {
               setOpen(false)
@@ -525,7 +539,7 @@ export function CommandMenu() {
             <span>通讯录</span>
           </CommandItem>
           <CommandItem
-            value="设备管理 算力分享 devices hosts compute share"
+            value="设备管理 devices hosts"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/settings', search: { tab: 'devices' } })
@@ -533,7 +547,29 @@ export function CommandMenu() {
           >
             <MonitorSmartphone size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>设备管理</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · 多设备接入与算力分享</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · 多设备接入与在线终端</span>
+          </CommandItem>
+          <CommandItem
+            value="网络管理 虚拟网卡 tun 出口代理 子网跳板 network proxy exit"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/settings', search: { tab: 'network' } })
+            }}
+          >
+            <Network size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>网络管理 · 虚拟网卡</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · 虚拟网卡 (TUN)、出口与跳板</span>
+          </CommandItem>
+          <CommandItem
+            value="模型与引擎 算力分享 models providers acp compute share"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/settings', search: { tab: 'models' } })
+            }}
+          >
+            <Cpu size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>模型与引擎 · 算力分享</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · API 渠道、ACP 与算力分享</span>
           </CommandItem>
           <CommandItem
             value="设置 settings"

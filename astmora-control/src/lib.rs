@@ -5,14 +5,17 @@
 
 pub mod desktop;
 pub mod desktop_audio;
+pub mod isolated_x11;
 pub mod mobile_bridge;
 pub mod proto;
 pub mod stream_engine;
 pub mod transport;
 
 pub use desktop::{
-    execute_local_action, host_platform, init_platform_desktop, local_device_info,
-    maybe_run_display_watchdog_from_env, maybe_run_session0_broker,
+    active_virtual_display_rect, apply_desktop_gui_env, execute_local_action, host_platform,
+    init_platform_desktop, local_device_info, maybe_run_display_watchdog_from_env,
+    maybe_run_session0_broker, move_pid_windows_to_display, register_local_action_extension,
+    LocalActionExtension, LocalActionFuture,
 };
 pub use proto::{
     AudioPcmFrame, ControlDeviceInfo, ControlProtoError, ControlRpcRequest, ControlRpcResponse,

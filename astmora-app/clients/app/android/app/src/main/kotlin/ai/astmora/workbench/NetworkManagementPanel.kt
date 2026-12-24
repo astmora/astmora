@@ -192,6 +192,7 @@ data class MeshNetworkStatusData(
     val exitHealth: ExitHealthData = ExitHealthData(),
     val activeSubnetRoutes: List<ActiveSubnetRouteData> = emptyList(),
     val jumpRules: List<MeshJumpRuleData> = emptyList(),
+    val bypassRuleErrors: List<String> = emptyList(),
     val lastError: String = "",
 )
 
@@ -427,6 +428,7 @@ internal object MeshNetworkClient {
             exitHealth = parseExitHealth(obj["exit_health"] as? JsonObject),
             activeSubnetRoutes = routes,
             jumpRules = jumps,
+            bypassRuleErrors = obj.strList("bypass_rule_errors"),
             lastError = obj.str("last_error"),
         )
     }
@@ -491,7 +493,8 @@ internal object MeshNetworkClient {
             val reqBuilder = Request.Builder()
                 .url(fullUrl)
                 .header("Accept", "application/json")
-            val authToken = ServerEndpointStore.tokenForUrl(fullUrl)
+            val authToken = EmbeddedMeshEngine.authTokenForUrl(fullUrl)
+                .ifBlank { ServerEndpointStore.tokenForUrl(fullUrl) }
             if (authToken.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer $authToken")
             }
@@ -711,6 +714,7 @@ internal fun NetworkManagementPanel(
     // Proxy listener draft
     var proxyPortDraft by remember { mutableStateOf("10890") }
     var proxyLanShare by remember { mutableStateOf(false) }
+    var proxyDraftDirty by remember { mutableStateOf(false) }
 
     // Subnet & bypass drafts
     var manualSubnetInput by remember { mutableStateOf("") }
@@ -738,10 +742,17 @@ internal fun NetworkManagementPanel(
         Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
     }
 
-    fun applyNetworkSnapshot(next: MeshNetworkStatusData, syncExclude: Boolean = false) {
+    fun applyNetworkSnapshot(
+        next: MeshNetworkStatusData,
+        syncExclude: Boolean = false,
+        syncProxy: Boolean = false,
+    ) {
         networkStatus = next
-        proxyPortDraft = (next.config.exitProxyPort.takeIf { it in 0..65535 } ?: 10890).toString()
-        proxyLanShare = next.config.exitProxyBind == "0.0.0.0"
+        if (syncProxy || !proxyDraftDirty) {
+            proxyPortDraft = (next.config.exitProxyPort.takeIf { it in 0..65535 } ?: 10890).toString()
+            proxyLanShare = next.config.exitProxyBind == "0.0.0.0"
+            proxyDraftDirty = false
+        }
         if (syncExclude || !excludeExpanded) {
             excludeDraft = next.config.excludeRoutes.joinToString("\n")
         }
@@ -769,23 +780,39 @@ internal fun NetworkManagementPanel(
             target.localStatus.rootfsReady &&
             target.localStatus.binaryReady
 
+        val errors = mutableListOf<String>()
         val meshRes = LocalMeshClient.fetchStatus(target.baseUrl)
-        meshRes.onSuccess {
-            meshStatus = it
-            if (target.isLocalKernel) localKernelRunning = true
-        }
+        meshRes.fold(
+            onSuccess = { cur ->
+                meshStatus = cur
+                if (target.isLocalKernel) localKernelRunning = true
+                if (target.isEmbeddedVpn &&
+                    !cur.tunActive &&
+                    cur.tun?.running != true &&
+                    AstmoraVpnService.stateFlow.value.running &&
+                    !AstmoraVpnService.isTransitioning()
+                ) {
+                    AstmoraVpnService.stopAndAwait(context)
+                }
+            },
+            onFailure = { err ->
+                errors += err.message ?: "读取本机 Mesh 状态失败"
+            },
+        )
         val netRes = MeshNetworkClient.fetchNetworkStatus(target.baseUrl)
         netRes.fold(
             onSuccess = { snap ->
                 applyNetworkSnapshot(snap)
-                errorMsg = ""
             },
             onFailure = { err ->
-                if (!silent) {
-                    errorMsg = err.message ?: "读取网络管理状态失败"
-                }
+                errors += err.message ?: "读取网络管理状态失败"
             },
         )
+        if (errors.isEmpty()) {
+            errorMsg = ""
+        } else if (!silent || errorMsg.isBlank()) {
+            errorMsg = errors.distinct().joinToString(" · ")
+        }
         if (!silent) loading = false
     }
 
@@ -795,6 +822,7 @@ internal fun NetworkManagementPanel(
             busyAction = "mode"
             errorMsg = ""
             noticeMsg = ""
+            val warnings = mutableListOf<String>()
             if (nextMode == NetworkTakeoverMode.SYSTEM_VPN) {
                 // Capture Root kernel's exit preferences before switching so we can mirror them
                 // to the embedded VPN engine if it has no pinned exit node yet.
@@ -804,35 +832,19 @@ internal fun NetworkManagementPanel(
                     MeshNetworkClient.updateExitConfig(
                         rootUrl,
                         buildJsonObject { put("tun_exit_enabled", false) },
-                    )
+                    ).onFailure { err ->
+                        warnings += "关闭 Root 透明出口失败：${err.message ?: "未知错误"}"
+                    }
                 }
                 val embeddedUrl = EmbeddedMeshEngine.ensureStarted(context).getOrElse { err ->
                     errorMsg = err.message ?: "无法启动内置系统 VPN 引擎"
                     busyAction = ""
                     return@launch
                 }
-                // Auto-bootstrap EmbeddedMeshEngine from Root kernel's Hub & Mesh groups so
-                // switching to System VPN mode on a Root phone works with zero manual re-login.
-                val rootMesh = LocalMeshClient.fetchStatus(rootUrl).getOrNull()
+                // EmbeddedMeshEngine requires an explicit logged-in account (anonymous mode is disabled).
                 val embMesh = LocalMeshClient.fetchStatus(embeddedUrl).getOrNull()
-                if (rootMesh != null && rootMesh.status == "ready" && embMesh?.status != "ready") {
-                    val vpnDeviceName = "${rootMesh.deviceName.ifBlank { "Android" }}-VPN"
-                    LocalMeshClient.connectAnonymous(
-                        baseUrl = embeddedUrl,
-                        deviceName = vpnDeviceName,
-                        hubUrl = rootMesh.hubUrl,
-                    )
-                }
-                val embGroups = LocalMeshClient.listMeshGroups(embeddedUrl).getOrNull().orEmpty()
-                if (embGroups.isEmpty()) {
-                    val rootGroups = LocalMeshClient.listMeshGroups(rootUrl).getOrNull().orEmpty()
-                    rootGroups.forEach { grp ->
-                        val code = grp.activeInvite?.inviteUri?.ifBlank { null }
-                            ?: grp.activeInvite?.code?.ifBlank { null }
-                        if (!code.isNullOrBlank()) {
-                            LocalMeshClient.joinMeshGroup(embeddedUrl, code)
-                        }
-                    }
+                if (embMesh?.status != "ready" || embMesh.authMode != "account") {
+                    warnings += "内置系统 VPN 引擎尚未登录组网账号，请先在「Mesh 账号组网」登录账号后再开启系统 VPN 出口"
                 }
                 if (rootSnap != null) {
                     val embSnap = MeshNetworkClient.fetchNetworkStatus(embeddedUrl).getOrNull()
@@ -851,7 +863,9 @@ internal fun NetworkManagementPanel(
                                 },
                             )
                         }
-                        MeshNetworkClient.updateExitConfig(embeddedUrl, syncPatch)
+                        MeshNetworkClient.updateExitConfig(embeddedUrl, syncPatch).onFailure { err ->
+                            warnings += "同步出口配置失败：${err.message ?: "未知错误"}"
+                        }
                     }
                 }
                 NetworkTakeoverMode.save(context, NetworkTakeoverMode.SYSTEM_VPN)
@@ -860,13 +874,19 @@ internal fun NetworkManagementPanel(
             } else {
                 // Stop system VPN first so it releases the Android VPN slot cleanly before Root mode.
                 if (AstmoraVpnService.stateFlow.value.running) {
-                    AstmoraVpnService.stopAndAwait(context)
+                    AstmoraVpnService.stopAndAwait(context).onFailure { err ->
+                        warnings += "停止系统 VPN 失败：${err.message ?: "未知错误"}"
+                    }
                 }
                 NetworkTakeoverMode.save(context, NetworkTakeoverMode.ROOT_TRANSPARENT)
                 preferredMode = NetworkTakeoverMode.ROOT_TRANSPARENT
                 noticeMsg = "已切换为 Root 透明模式（免占系统 VPN 槽位）"
             }
             refreshAll(silent = false, modeOverride = nextMode)
+            if (warnings.isNotEmpty()) {
+                val joined = warnings.distinct().joinToString("；")
+                errorMsg = if (errorMsg.isBlank()) joined else "$joined · $errorMsg"
+            }
             busyAction = ""
         }
     }
@@ -923,7 +943,12 @@ internal fun NetworkManagementPanel(
         }
     }
 
-    fun applyExitPatch(patch: JsonObject, successMsg: String, syncExclude: Boolean = false) {
+    fun applyExitPatch(
+        patch: JsonObject,
+        successMsg: String,
+        syncExclude: Boolean = false,
+        syncProxy: Boolean = false,
+    ) {
         val base = targetBaseUrl.ifBlank { return }
         if (busyAction.isNotEmpty()) return
         scope.launch {
@@ -931,7 +956,7 @@ internal fun NetworkManagementPanel(
             errorMsg = ""
             MeshNetworkClient.updateExitConfig(base, patch).fold(
                 onSuccess = { next ->
-                    applyNetworkSnapshot(next, syncExclude = syncExclude)
+                    applyNetworkSnapshot(next, syncExclude = syncExclude, syncProxy = syncProxy)
                     noticeMsg = successMsg
                 },
                 onFailure = { err ->
@@ -1050,7 +1075,16 @@ internal fun NetworkManagementPanel(
                 Text(text = noticeMsg, color = colors.statusOnline, fontSize = 12.sp)
             }
         }
-        if (errorMsg.isNotBlank()) {
+        val bannerErrors = buildList {
+            if (errorMsg.isNotBlank()) add(errorMsg.trim())
+            val netErr = networkStatus?.lastError?.trim().orEmpty()
+            if (netErr.isNotBlank()) add(netErr)
+            networkStatus?.bypassRuleErrors.orEmpty()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { add("分流规则无效：$it") }
+        }.distinct()
+        if (bannerErrors.isNotEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1059,7 +1093,7 @@ internal fun NetworkManagementPanel(
                     .border(1.dp, colors.destructive.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 9.dp),
             ) {
-                Text(text = errorMsg, color = colors.destructive, fontSize = 12.sp)
+                Text(text = bannerErrors.joinToString("\n"), color = colors.destructive, fontSize = 12.sp)
             }
         }
 
@@ -1147,11 +1181,12 @@ internal fun NetworkManagementPanel(
                         }
                         Text(
                             text = if (tun != null && tun.running) {
+                                val boundAddrText = if (meshIp.isNotBlank()) "$meshIp/24" else tun.cidr
                                 if (targetIsEmbeddedVpn) {
                                     val exitTraffic = networkStatus?.tunExitTraffic
                                     val exitLabel = networkStatus?.effectiveExitNodeName?.ifBlank { null }
                                     buildString {
-                                        append("已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组 ${tun.peerCount} 台")
+                                        append("已绑定 $boundAddrText · 同组 ${tun.peerCount} 台")
                                         if (exitLabel != null) {
                                             append(" · 出口 $exitLabel")
                                         } else {
@@ -1165,7 +1200,7 @@ internal fun NetworkManagementPanel(
                                         }
                                     }
                                 } else {
-                                    "已绑定 ${meshIp.ifBlank { tun.cidr }}/24 · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
+                                    "已绑定 $boundAddrText · 同组路由 ${tun.peerCount} 台 · ↑${formatNetworkBytes(tun.txBytes)} / ↓${formatNetworkBytes(tun.rxBytes)}"
                                 }
                             } else if (targetIsEmbeddedVpn) {
                                 "Android 系统 VPN 模式：同时接管 10.123.45.x 组网互通 + 智能分流出口（外网自动走出口节点，国内与局域网直连）。"
@@ -1485,7 +1520,10 @@ internal fun NetworkManagementPanel(
                     )
                     NetworkCompactInput(
                         value = proxyPortDraft,
-                        onValueChange = { proxyPortDraft = it.filter { ch -> ch.isDigit() }.take(5) },
+                        onValueChange = {
+                            proxyPortDraft = it.filter { ch -> ch.isDigit() }.take(5)
+                            proxyDraftDirty = true
+                        },
                         placeholder = "10890",
                         modifier = Modifier.width(86.dp),
                     )
@@ -1494,7 +1532,10 @@ internal fun NetworkManagementPanel(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { proxyLanShare = !proxyLanShare },
+                            .clickable {
+                                proxyLanShare = !proxyLanShare
+                                proxyDraftDirty = true
+                            },
                     ) {
                         Text(
                             text = if (proxyLanShare) "局域网共享 (0.0.0.0)" else "仅本机 (127.0.0.1)",
@@ -1517,6 +1558,7 @@ internal fun NetworkManagementPanel(
                                     put("exit_proxy_bind", bind)
                                 },
                                 "已更新代理监听（$bind:$port）",
+                                syncProxy = true,
                             )
                         },
                     )
@@ -1617,7 +1659,9 @@ internal fun NetworkManagementPanel(
                 } else {
                     onlineCandidates.forEachIndexed { idx, node ->
                         if (idx > 0) NetworkThinDivider(colors)
-                        val isSelectedExit = cfg?.exitNodeId == node.nodeId || node.active
+                        val isPinnedExit = cfg?.exitNodeId == node.nodeId
+                        val isActiveExit = node.active
+                        val isPinnedDegraded = isPinnedExit && !isActiveExit
                         val ping = pingResults[node.nodeId]
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1628,7 +1672,13 @@ internal fun NetworkManagementPanel(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (isSelectedExit) colors.statusOnline else colors.brandBright),
+                                    .background(
+                                        when {
+                                            isActiveExit -> colors.statusOnline
+                                            isPinnedDegraded -> colors.statusWarning
+                                            else -> colors.brandBright
+                                        },
+                                    ),
                             )
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1665,8 +1715,10 @@ internal fun NetworkManagementPanel(
                                     if (node.advertiseExit) {
                                         NetworkStatusPill(text = "可作出口", active = true)
                                     }
-                                    if (isSelectedExit) {
+                                    if (isActiveExit) {
                                         NetworkStatusPill(text = "当前出口", active = true)
+                                    } else if (isPinnedDegraded) {
+                                        NetworkStatusPill(text = "已固定(降级)", active = false, warning = true)
                                     }
                                 }
                                 Text(
@@ -1712,27 +1764,28 @@ internal fun NetworkManagementPanel(
                                     }
                                 },
                             )
-                            if (node.advertiseExit || isSelectedExit) {
+                            if (node.advertiseExit || isPinnedExit || isActiveExit) {
                                 NetworkChipButton(
-                                    text = if (isSelectedExit) "取消" else "设为出口",
-                                    primary = !isSelectedExit,
+                                    text = if (isPinnedExit) "取消" else "设为出口",
+                                    primary = !isPinnedExit && !isActiveExit,
                                     enabled = busyAction.isEmpty(),
                                     onClick = {
-                                        val patch = if (isSelectedExit) {
+                                        val patch = if (isPinnedExit) {
                                             buildJsonObject {
                                                 put("exit_node_id", JsonNull)
-                                                put("auto_select_exit", false)
+                                                put("auto_select_exit", true)
                                             }
                                         } else {
                                             buildJsonObject {
                                                 put("exit_node_id", node.nodeId)
-                                                put("auto_select_exit", false)
-                                                put("exit_proxy_enabled", true)
+                                                if (cfg?.exitProxyEnabled != true && cfg?.tunExitEnabled != true && !targetIsEmbeddedVpn) {
+                                                    put("exit_proxy_enabled", true)
+                                                }
                                             }
                                         }
                                         applyExitPatch(
                                             patch,
-                                            if (isSelectedExit) "已取消固定出口节点" else "已将「${node.name}」设为出口节点",
+                                            if (isPinnedExit) "已取消固定出口节点，恢复自动选择" else "已将「${node.name}」设为出口节点",
                                         )
                                     },
                                 )
@@ -2384,17 +2437,27 @@ private fun NetworkThinDivider(colors: WorkbenchColors) {
 }
 
 @Composable
-private fun NetworkStatusPill(text: String, active: Boolean) {
+private fun NetworkStatusPill(text: String, active: Boolean, warning: Boolean = false) {
     val colors = LocalWorkbenchColors.current
+    val bgColor = when {
+        active -> colors.statusOnline.copy(alpha = 0.14f)
+        warning -> colors.statusWarning.copy(alpha = 0.16f)
+        else -> colors.muted
+    }
+    val fgColor = when {
+        active -> colors.statusOnline
+        warning -> colors.statusWarning
+        else -> colors.mutedForeground
+    }
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (active) colors.statusOnline.copy(alpha = 0.14f) else colors.muted)
+            .background(bgColor)
             .padding(horizontal = 7.dp, vertical = 2.dp),
     ) {
         Text(
             text = text,
-            color = if (active) colors.statusOnline else colors.mutedForeground,
+            color = fgColor,
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
         )

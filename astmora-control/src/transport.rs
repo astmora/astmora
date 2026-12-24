@@ -231,7 +231,7 @@ async fn serve_live_control_stream<W, R>(
                         };
                         let _ = ev_tx.try_send(pong);
                     }
-                    "ack" => {
+                    "ack" | "frame_ack" => {
                         if let Some(pts_us) = val
                             .get("pts_us")
                             .or_else(|| val.get("ptsUs"))

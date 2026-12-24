@@ -11,12 +11,15 @@ use astmora_node::{
 use clap::{Parser, Subcommand};
 use tracing::info;
 
-#[cfg(any(feature = "port-forward", feature = "relay"))]
+#[cfg(any(feature = "port-forward", feature = "relay", feature = "ingress"))]
 use std::net::SocketAddr;
 #[cfg(feature = "port-forward")]
 use astmora_mesh::EndpointId;
 #[cfg(feature = "port-forward")]
 use astmora_node::{spawn_local_tcp_forwarder, ExposeRule};
+
+#[cfg(feature = "ingress")]
+use astmora_node::NodeIngressConfig;
 
 #[cfg(feature = "relay")]
 use astmora_mesh::RelayScope;
@@ -131,6 +134,30 @@ enum Commands {
         #[cfg(feature = "relay")]
         #[arg(long, env = "ASTMORA_RELAY_REGION", default_value = "")]
         relay_region: String,
+        /// Enable wildcard public domain HTTPS/WebSocket Edge Ingress (`*.astmora.ai` -> Mesh QUIC)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_ENABLE_INGRESS", default_value_t = false)]
+        enable_ingress: bool,
+        /// Wildcard base domain for public Edge Ingress (default `astmora.ai`)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_DOMAIN", default_value = "astmora.ai")]
+        ingress_domain: String,
+        /// Public HTTPS bind address for Edge Ingress (default `0.0.0.0:443`)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_HTTPS_BIND", default_value = "0.0.0.0:443")]
+        ingress_https_bind: SocketAddr,
+        /// Optional public HTTP bind address for 301 HTTPS redirects (e.g. `0.0.0.0:80`)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_HTTP_BIND")]
+        ingress_http_bind: Option<SocketAddr>,
+        /// PEM certificate chain path (`fullchain.pem`) for Edge Ingress (hot-reloaded every 30s)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_CERT", default_value = "/etc/astmora-ingress/fullchain.pem")]
+        ingress_cert: PathBuf,
+        /// PEM private key path (`privkey.pem`) for Edge Ingress (hot-reloaded every 30s)
+        #[cfg(feature = "ingress")]
+        #[arg(long, env = "ASTMORA_INGRESS_KEY", default_value = "/etc/astmora-ingress/privkey.pem")]
+        ingress_key: PathBuf,
         /// Disable the compiled-in Hands/ACP handler at runtime
         #[cfg(feature = "hands")]
         #[arg(long, default_value_t = false)]
@@ -318,6 +345,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             relay_scope,
             #[cfg(feature = "relay")]
             relay_region,
+            #[cfg(feature = "ingress")]
+            enable_ingress,
+            #[cfg(feature = "ingress")]
+            ingress_domain,
+            #[cfg(feature = "ingress")]
+            ingress_https_bind,
+            #[cfg(feature = "ingress")]
+            ingress_http_bind,
+            #[cfg(feature = "ingress")]
+            ingress_cert,
+            #[cfg(feature = "ingress")]
+            ingress_key,
             #[cfg(feature = "hands")]
             no_hands,
             #[cfg(feature = "hands")]
@@ -362,6 +401,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allow_jump_lan,
                 #[cfg(feature = "port-forward")]
                 expose: parsed_expose,
+                #[cfg(feature = "ingress")]
+                ingress: if enable_ingress {
+                    Some(NodeIngressConfig {
+                        domain_base: ingress_domain,
+                        https_bind: ingress_https_bind,
+                        http_bind: ingress_http_bind,
+                        cert_path: ingress_cert,
+                        key_path: ingress_key,
+                    })
+                } else {
+                    None
+                },
                 #[cfg(feature = "relay")]
                 relay: if enable_relay {
                     Some(NodeRelayConfig {
@@ -425,6 +476,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "  [Mesh Group] {} ({}) — {} members ({} online)",
                     g.name, g.id, g.member_count, g.online_count
                 );
+            }
+            #[cfg(feature = "ingress")]
+            {
+                if let Some(ref ingress) = running.ingress {
+                    println!(
+                        "  [Edge Ingress]  *.{} (https={}, http_redirect={:?})",
+                        ingress.domain_base(),
+                        ingress.https_addr(),
+                        ingress.http_addr()
+                    );
+                }
             }
             #[cfg(feature = "relay")]
             {

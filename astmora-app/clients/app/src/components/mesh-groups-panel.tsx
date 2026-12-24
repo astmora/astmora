@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Globe,
   KeyRound,
   Laptop,
   Loader2,
@@ -27,7 +26,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { formatTunBytes, summarizeMemberAddrs } from '@/lib/mesh-addr-utils'
+import { summarizeMemberAddrs } from '@/lib/mesh-addr-utils'
 import { openVirtualScreenPip } from '@/lib/virtual-screen-store'
 import {
   authenticateMeshHub,
@@ -38,7 +37,6 @@ import {
   pingMeshNode,
   removeMeshGroupMember,
   setMeshNodeIp,
-  setMeshTunEnabled,
   switchToMeshNode,
   unbindMeshHubAccount,
   updateMeshGroupMemberRole,
@@ -67,6 +65,13 @@ function memberDisplayName(member: MeshGroupMemberView): string {
 function isPhoneOs(os?: string | null): boolean {
   const lower = (os || '').trim().toLowerCase()
   return lower === 'android' || lower === 'harmonyos' || lower === 'ohos'
+}
+
+function extractHandleFromDefaultGroupName(name?: string | null): string {
+  const trimmed = (name || '').trim()
+  const match = trimmed.match(/[（(]@([^）)]+)[）)]/)
+  const handle = match?.[1]?.trim() || ''
+  return handle && !handle.startsWith('anon_') ? handle : ''
 }
 
 function isLikelyMobileDevice(): boolean {
@@ -106,8 +111,8 @@ export function MeshGroupsPanel({
   const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null)
   const [qrOpenGroupId, setQrOpenGroupId] = useState<string | null>(null)
 
-  // Optional Account Login / Register
-  const [authPanelOpen, setAuthPanelOpen] = useState(false)
+  // Account Login / Register (required to enable Mesh; standalone local use needs no login)
+  const [authPanelOpen, setAuthPanelOpen] = useState(true)
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login')
   const [authHandle, setAuthHandle] = useState('')
   const [authPassword, setAuthPassword] = useState('')
@@ -129,16 +134,28 @@ export function MeshGroupsPanel({
   const [memberActionKey, setMemberActionKey] = useState<string | null>(null)
   const [pingingNodeId, setPingingNodeId] = useState<string | null>(null)
   const [pingMap, setPingMap] = useState<Record<string, { label: string; rttMs: number }>>({})
-  const [tunBusy, setTunBusy] = useState(false)
 
   const [copiedKey, setCopiedKey] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
 
   const meshReady = meshStatus?.status === 'ready'
   const selfNodeId = meshStatus?.node_id || ''
-  const isAccountBound =
-    meshStatus?.auth_mode === 'account' && Boolean(meshStatus?.account_handle)
+  const ownDefaultGroup = groups.find((g) => {
+    if (!g.is_account_default || !g.owner_account_id) return false
+    if (meshStatus?.account_id && meshStatus.account_id === g.owner_account_id) return true
+    const selfMember = g.members.find((m) => m.node_id === selfNodeId)
+    return Boolean(selfMember && selfMember.account_id === g.owner_account_id)
+  })
+  const effectiveAccountHandle =
+    meshStatus?.account_handle?.trim() ||
+    extractHandleFromDefaultGroupName(ownDefaultGroup?.name) ||
+    ''
+  const isAccountBound = Boolean(
+    (meshStatus?.auth_mode === 'account' && effectiveAccountHandle) ||
+      (meshReady && ownDefaultGroup && effectiveAccountHandle),
+  )
 
   const copyText = (key: string, text?: string | null) => {
     if (!text) return
@@ -153,18 +170,25 @@ export function MeshGroupsPanel({
   const fetchGroups = useCallback(async () => {
     if (!meshReady || !controlAllowed) {
       setGroups([])
+      setLoadError('')
       return
     }
     setLoadingGroups(true)
     try {
       const list = await listMeshGroups()
       setGroups(list)
+      setLoadError('')
       setExpandedGroupId((prev) => {
         if (prev && list.some((g) => g.id === prev)) return prev
         return list[0]?.id ?? null
       })
-    } catch {
-      // Keep previous list on transient error.
+    } catch (caught) {
+      // Surface load errors while keeping any previously loaded list visible.
+      setLoadError(
+        caught instanceof Error && caught.message
+          ? caught.message
+          : '加载 Mesh 分组列表失败',
+      )
     } finally {
       setLoadingGroups(false)
     }
@@ -250,9 +274,11 @@ export function MeshGroupsPanel({
     setNotice('')
     try {
       await unbindMeshHubAccount()
-      setNotice('已退出账号并切换回免账号匿名模式（通过邀请码加入的其他分组已保留）。')
+      setGroups([])
+      setJoinOpen(false)
+      setAuthPanelOpen(true)
+      setNotice('已退出账号并断开组网，请重新登录以继续使用。')
       await onAfterChange()
-      await fetchGroups()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -412,26 +438,6 @@ export function MeshGroupsPanel({
     }
   }
 
-  const handleToggleTun = async () => {
-    const nextEnabled = !(meshStatus?.tun?.running ?? false)
-    setTunBusy(true)
-    setError('')
-    setNotice('')
-    try {
-      const snap = await setMeshTunEnabled(nextEnabled)
-      setNotice(
-        snap.running
-          ? `已开启虚拟网卡 ${snap.interface_name}（${snap.mesh_ip || meshStatus?.mesh_ip || ''}/24），同组设备现可通过 10.123.45.x 直接互访。`
-          : '已关闭虚拟网卡 (TUN)，恢复免权限用户态组网模式。',
-      )
-      await onAfterChange()
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
-    } finally {
-      setTunBusy(false)
-    }
-  }
-
   const handleEditMemberIp = async (member: MeshGroupMemberView) => {
     const input = window.prompt(
       `为设备「${memberDisplayName(member)}」设置固定 Mesh IP（填完整如 10.123.45.4 或直接填尾号如 4；若已被本账号其他设备占用将自动互换）：`,
@@ -499,133 +505,78 @@ export function MeshGroupsPanel({
 
   return (
     <div className="space-y-3.5 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-      {/* Top Status Strip: Account & Virtual NIC side-by-side on wide screens */}
-      <div className={`grid grid-cols-1 gap-3 ${meshReady ? 'xl:grid-cols-2' : ''}`}>
-        {/* Optional Account Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-2.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-brand/12 text-brand dark:text-brand-bright">
-              <Shield size={14} />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-foreground">
-                  {isAccountBound
-                    ? `已登录账号：@${meshStatus?.account_handle}`
-                    : '未登录账号（免账号匿名模式）'}
-                </span>
-                {isAccountBound ? (
-                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                    账号专属分组
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                    匿名设备密钥
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-muted-foreground">
+      {/* Account Bar (Standalone local use requires no login; Mesh requires account login) */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-brand/12 text-brand dark:text-brand-bright">
+            <Shield size={14} />
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-medium text-foreground">
                 {isAccountBound
-                  ? '每个注册账号即一个专属组网分组；同账号设备自动入组，其他设备/服务器可通过下方固定邀请码加入。'
-                  : '每个注册账号即一个专属组网分组；注册或登录账号即自动拥有专属分组，也可免账号通过邀请码加入他人分组。'}
-              </p>
+                  ? `已登录账号：@${effectiveAccountHandle}${meshStatus?.account_email ? ` (${meshStatus.account_email})` : ''}`
+                  : '未登录 Astmora 账号'}
+              </span>
+              {isAccountBound ? (
+                <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                  账号专属分组
+                </span>
+              ) : (
+                <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                  需要登录
+                </span>
+              )}
+              {meshReady && meshStatus?.mesh_ip && (
+                <button
+                  type="button"
+                  onClick={() => copyText('self-mesh-ip', meshStatus.mesh_ip)}
+                  title="点击复制本机虚拟组网 IP（虚拟网卡可在「网络管理」中开启）"
+                  className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20 dark:text-brand-bright"
+                >
+                  <span>{meshStatus.mesh_ip}</span>
+                  {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
+                </button>
+              )}
             </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {isAccountBound ? (
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={() => void handleUnbindAccount()}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-              >
-                {authBusy ? <Loader2 size={12} className="animate-spin" /> : <LogOut size={12} />}
-                <span>退出账号</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthPanelOpen((v) => !v)
-                  setError('')
-                }}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
-              >
-                <LogIn size={12} />
-                <span>{authPanelOpen ? '收起账号表单' : '登录 / 注册账号'}</span>
-              </button>
+            <p className="text-[11px] text-muted-foreground">
+              {isAccountBound
+                ? '每个注册账号即一个专属组网分组；同账号设备自动入组，其他设备/服务器可通过下方固定邀请码加入。'
+                : '本软件需要登录 Astmora 账号后才能使用；登录后自动加入你的专属多设备加密组网。'}
+            </p>
+            {!isAccountBound && meshStatus?.last_error && (
+              <p className="truncate text-[11px] text-amber-600 dark:text-amber-400" title={meshStatus.last_error}>
+                {meshStatus.last_error}
+              </p>
             )}
           </div>
         </div>
 
-        {/* Optional Virtual NIC (TUN) Bar */}
-        {meshReady && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-2.5">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <span
-                className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md ${
-                  meshStatus?.tun?.running
-                    ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                    : 'bg-muted text-muted-foreground'
-                }`}
-              >
-                <Globe size={14} />
-              </span>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs font-medium text-foreground">虚拟网卡 (TUN)</span>
-                  {meshStatus?.mesh_ip && (
-                    <button
-                      type="button"
-                      onClick={() => copyText('self-mesh-ip', meshStatus.mesh_ip)}
-                      title="点击复制本机虚拟组网 IP"
-                      className="inline-flex items-center gap-1 rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand hover:bg-brand/20 dark:text-brand-bright"
-                    >
-                      <span>{meshStatus.mesh_ip}</span>
-                      {copiedKey === 'self-mesh-ip' ? <Check size={10} /> : <Copy size={10} />}
-                    </button>
-                  )}
-                  {meshStatus?.tun?.running ? (
-                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                      运行中 · {meshStatus.tun.interface_name}
-                    </span>
-                  ) : (
-                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                      未开启（默认免权限）
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-muted-foreground">
-                  {meshStatus?.tun?.running
-                    ? `已绑定 ${meshStatus.tun.mesh_ip || meshStatus.mesh_ip || ''}/24 · 已同步 ${meshStatus.tun.peer_count} 台同组路由 · 发送 ${formatTunBytes(meshStatus.tun.tx_bytes)} / 接收 ${formatTunBytes(meshStatus.tun.rx_bytes)}`
-                    : '可选功能（需管理员 / root 权限）：开启后可直接使用 10.123.45.x 虚拟组网 IP 进行 SSH / Ping / HTTP 互访，重启不断线。'}
-                </p>
-                {meshStatus?.tun?.last_error && !meshStatus.tun.running && (
-                  <p className="truncate text-[11px] text-amber-600 dark:text-amber-400" title={meshStatus.tun.last_error}>
-                    上次启动提示：{meshStatus.tun.last_error}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                disabled={tunBusy || !meshStatus?.mesh_ip}
-                onClick={() => void handleToggleTun()}
-                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                  meshStatus?.tun?.running
-                    ? 'border-destructive/35 bg-destructive/10 text-destructive hover:bg-destructive/15'
-                    : 'border-border bg-card text-foreground hover:bg-muted'
-                }`}
-              >
-                {tunBusy && <Loader2 size={12} className="animate-spin" />}
-                <span>{meshStatus?.tun?.running ? '关闭虚拟网卡' : '开启虚拟网卡'}</span>
-              </button>
-            </div>
-          </div>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          {isAccountBound ? (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() => void handleUnbindAccount()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+            >
+              {authBusy ? <Loader2 size={12} className="animate-spin" /> : <LogOut size={12} />}
+              <span>退出账号</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setAuthPanelOpen((v) => !v)
+                setError('')
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+            >
+              <LogIn size={12} />
+              <span>{authPanelOpen ? '收起登录表单' : '登录 / 注册账号'}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Collapsible Optional Account Form */}
@@ -714,7 +665,8 @@ export function MeshGroupsPanel({
           </Link>
           <button
             type="button"
-            disabled={!meshReady}
+            disabled={!meshReady || !isAccountBound}
+            title={!isAccountBound ? '请先登录账号后再加入分组' : undefined}
             onClick={() => {
               const nextOpen = !joinOpen
               setJoinOpen(nextOpen)
@@ -735,10 +687,17 @@ export function MeshGroupsPanel({
       </div>
 
       {/* Notices */}
-      {error && (
+      {(error || loadError) && (
         <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          <span className="min-w-0 break-all">{error}</span>
-          <button type="button" onClick={() => setError('')} className="shrink-0 opacity-75 hover:opacity-100">
+          <span className="min-w-0 break-all">{error || loadError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError('')
+              setLoadError('')
+            }}
+            className="shrink-0 opacity-75 hover:opacity-100"
+          >
             <X size={12} />
           </button>
         </div>
@@ -825,9 +784,9 @@ export function MeshGroupsPanel({
         </div>
       ) : groups.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
-          {meshReady
-            ? '暂未加入任何账号分组。点击上方「登录 / 注册账号」自动拥有你的专属分组与固定邀请码，或点击「邀请码加入」加入他人账号的分组。'
-            : '内置组网连接就绪后即可登录账号拥有专属分组，或通过邀请码加入他人分组。'}
+          {meshReady && isAccountBound
+            ? '暂未加入任何账号分组。点击「邀请码加入」即可加入他人账号分组。'
+            : '当前为单机模式（单机自用无需登录）。如需多设备组网，请在上方登录或注册账号以开启组网并自动拥有专属分组。'}
         </div>
       ) : (
         <div className="space-y-2">
