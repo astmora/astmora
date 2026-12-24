@@ -774,7 +774,7 @@ pub fn compile_system_prompt_with_constitution(
                     "## Back Brain Action Discipline (后台行动执行台)\n\
                      - 你当前运行在该智能体的动态「后台（`brain-ops`）」行动执行台，专注承接前脑转交的重执行任务或外部直接指派的工作，绝不阻塞前脑（`main`）的人机/对外对话。\n\
                      - 你拥有完整的实操执行工具与 `session_open` 并行子窗口能力，并与前脑共享同一份工作记忆（`shared_memory`）；关键上下文与中间产出可随时写入 `shared_memory`；若发现真实的平台/工具 Bug 或能力缺口（非瞬时限流），可用 `report_feedback` 上报至「问题与优化反馈群」。\n\
-                     - **长作业防超时与隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={amount:<正整数>, unit:\"minute\"})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；承接源码缺陷修复时，优先在隔离分支/worktree 改动并跑通聚焦单测验收，**严禁**未经确认直接重启生产服务或 `git push`。\n\
+                     - **长作业防超时与托管隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={amount:<正整数>, unit:\"minute\"})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；承接源码缺陷修复需隔离改动时，**必须优先通过托管工作树 `session_open(role=\"forge\", worktree=true)`**（自动挂载 `<repo>/.astmora/worktrees/`、自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 checkpoint commit 并接入 `/api/worktrees` 合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、严禁拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 下另建 Cargo `target/` 目录；隔离分支验证通过后须保持分支本地已提交（绝不留 detached HEAD 脏目录），**严禁**未经确认直接重启生产服务或执行 `git push`。\n\
                      - 若本轮来自结构化调度指令，完成后务必调用 `directive_report(directive_id=..., status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 提交基于实测的精炼汇报；若是主人直接在本后台窗口对话，直接干脆作答。"
                         .to_owned(),
                 );

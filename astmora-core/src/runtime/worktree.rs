@@ -274,8 +274,9 @@ impl WorktreeManager {
             .find(|r| r.id == needle || r.session_id == needle || r.branch == needle)
     }
 
-    /// Called when a Fork finishes: auto-removes zero-change worktrees, or marks dirty ones
-    /// `ReadyForReview` with up-to-date diff stats.
+    /// Called when a Fork finishes: auto-removes zero-change worktrees, or checkpoints dirty
+    /// edits as a local commit on the isolated `astmora/<id>` branch and marks `ReadyForReview`
+    /// with up-to-date diff stats (never touching `main` and never running `git push`).
     pub fn finalize_after_fork(&self, session_id: &str) -> Option<WorktreeFinalizeOutcome> {
         let mut rec = self.get(session_id)?;
         if !rec.path.is_dir() {
@@ -294,6 +295,22 @@ impl WorktreeManager {
                 worktree_id: rec.id,
             });
         }
+
+        // Persist uncommitted worktree edits into a local checkpoint commit on the isolated
+        // `astmora/<id>` branch so completed worktrees never linger as dirty uncommitted trees.
+        {
+            let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
+            ensure_worktree_local_excludes(&rec.repo_root);
+            if let Err(err) = auto_commit_worktree_checkpoint(&rec) {
+                tracing::warn!(
+                    worktree_id = %rec.id,
+                    branch = %rec.branch,
+                    %err,
+                    "failed to auto-commit worktree checkpoint on finalize; preserving dirty tree"
+                );
+            }
+        }
+        let diffs = diff_worktree_vs_base(&rec).unwrap_or(diffs);
 
         rec.status = WorktreeStatus::ReadyForReview;
         rec.changed_files = diffs.iter().map(|f| f.path.clone()).collect();
@@ -391,34 +408,7 @@ impl WorktreeManager {
 
         // Auto-commit any uncommitted edits inside the isolated worktree onto its temporary branch
         // so Git merge can apply everything atomically.
-        if is_worktree_dirty(&rec.path) {
-            let add = Command::new("git")
-                .args(["add", "-A"])
-                .current_dir(&rec.path)
-                .output()
-                .map_err(|e| format!("worktree git add: {e}"))?;
-            if !add.status.success() {
-                return Err(format!(
-                    "worktree 暂存失败：{}",
-                    String::from_utf8_lossy(&add.stderr).trim()
-                ));
-            }
-            let msg = format!(
-                "astmora(worktree): {}",
-                rec.goal.lines().next().unwrap_or(&rec.id).trim()
-            );
-            let commit = Command::new("git")
-                .args(["commit", "-m", &msg])
-                .current_dir(&rec.path)
-                .output()
-                .map_err(|e| format!("worktree git commit: {e}"))?;
-            if !commit.status.success() {
-                return Err(format!(
-                    "worktree 临时提交失败：{}",
-                    String::from_utf8_lossy(&commit.stderr).trim()
-                ));
-            }
-        }
+        auto_commit_worktree_checkpoint(&rec)?;
 
         // Merge into main checkout (`--squash` leaves changes staged in main for user review/commit;
         // `--no-ff` creates an atomic merge commit so downstream Wave worktrees inherit `HEAD`).
@@ -730,6 +720,7 @@ fn remove_git_worktree_and_branch(
 /// auto-commit colliding untracked binary caches (e.g., Python `__pycache__/*.pyc`).
 const WORKTREE_DEFAULT_EXCLUDES: &[&str] = &[
     ".astmora/worktrees/",
+    "target/",
     "__pycache__/",
     "*.py[cod]",
     ".pytest_cache/",
@@ -737,6 +728,50 @@ const WORKTREE_DEFAULT_EXCLUDES: &[&str] = &[
     ".ruff_cache/",
     ".DS_Store",
 ];
+
+fn auto_commit_worktree_checkpoint(rec: &WorktreeRecord) -> Result<bool, String> {
+    if !is_worktree_dirty(&rec.path) {
+        return Ok(false);
+    }
+    let add = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&rec.path)
+        .output()
+        .map_err(|e| format!("worktree git add: {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "worktree 暂存失败：{}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    // Check if anything was actually staged after local excludes (e.g. only ignored caches).
+    let has_staged = Command::new("git")
+        .args(["diff", "--cached", "--quiet"])
+        .current_dir(&rec.path)
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(false);
+    if !has_staged {
+        return Ok(false);
+    }
+    let summary = rec.goal.lines().next().unwrap_or(&rec.id).trim();
+    let msg = format!(
+        "astmora(worktree): {}",
+        if summary.is_empty() { &rec.id } else { summary }
+    );
+    let commit = Command::new("git")
+        .args(["commit", "-m", &msg])
+        .current_dir(&rec.path)
+        .output()
+        .map_err(|e| format!("worktree git commit: {e}"))?;
+    if !commit.status.success() {
+        return Err(format!(
+            "worktree 临时提交失败：{}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    Ok(true)
+}
 
 fn ensure_worktree_local_excludes(repo_root: &Path) {
     for pattern in WORKTREE_DEFAULT_EXCLUDES {
@@ -998,5 +1033,46 @@ mod tests {
         assert!(repo.join("src/a.py").is_file());
         assert!(repo.join("src/b.py").is_file());
         assert!(!repo.join("src/__pycache__/models.cpython-314.pyc").exists());
+    }
+
+    #[test]
+    fn finalize_after_fork_auto_commits_dirty_worktree_onto_isolated_branch() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let mgr = WorktreeManager::new(&data);
+        let wt = mgr
+            .create(&repo, "proj-astmora", "fork-fix-1", "fix bug in foo")
+            .unwrap();
+        fs::write(wt.path.join("fix.rs"), "pub fn fixed() -> bool { true }\n").unwrap();
+        // Also create a stray target/ file to prove target/ is excluded from auto-commit.
+        fs::create_dir_all(wt.path.join("target/debug")).unwrap();
+        fs::write(wt.path.join("target/debug/bin"), b"junk").unwrap();
+
+        match mgr.finalize_after_fork("fork-fix-1").unwrap() {
+            WorktreeFinalizeOutcome::PreservedForReview(rec) => {
+                assert_eq!(rec.status, WorktreeStatus::ReadyForReview);
+                assert_eq!(rec.changed_files, vec!["fix.rs"]);
+            }
+            other => panic!("expected PreservedForReview, got {other:?}"),
+        }
+
+        // Worktree working tree must now be clean, with 1 local commit ahead of base_commit.
+        assert!(
+            !is_worktree_dirty(&wt.path),
+            "finalized worktree should have no uncommitted drift"
+        );
+        assert_eq!(count_commits_ahead(&wt.path, &wt.base_commit), 1);
+
+        // Main repo HEAD is still untouched, and merge_into_main lands the commit cleanly.
+        assert!(!repo.join("fix.rs").exists());
+        let merged = mgr.merge_into_main("fork-fix-1", false).unwrap();
+        assert_eq!(merged.changed_files, vec!["fix.rs"]);
+        assert!(repo.join("fix.rs").is_file());
+        assert!(!repo.join("target/debug/bin").exists());
+        assert!(!wt.path.exists());
     }
 }

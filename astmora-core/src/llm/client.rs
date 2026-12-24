@@ -811,6 +811,12 @@ impl ApiLlmClient {
         let mut seen_urls = HashSet::new();
         let mut unique_endpoints = Vec::new();
         for ep in endpoints {
+            // Compute-share proxy endpoints intentionally block `/v1/models` (POST-only proxy)
+            // and populate their model list through the compute-share catalog; skip probing
+            // `/models` so background scans do not spam `status=405` warnings every minute.
+            if is_compute_share_proxy_endpoint(&ep) {
+                continue;
+            }
             let Some(models_url) = upstream_models_url(&ep.base_url) else {
                 continue;
             };
@@ -2688,6 +2694,14 @@ fn split_endpoint_url(endpoint: &str) -> (String, Option<String>) {
         }
     }
     (trimmed.to_owned(), None)
+}
+
+fn is_compute_share_proxy_endpoint(ep: &ProviderConfig) -> bool {
+    ep.id.trim().starts_with("share.")
+        || ep
+            .base_url
+            .to_ascii_lowercase()
+            .contains("/api/compute-share/proxy/")
 }
 
 fn upstream_models_url(base_url: &str) -> Option<String> {
@@ -5343,5 +5357,41 @@ mod tests {
         assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
         assert_eq!(glm_hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn skips_compute_share_proxy_during_upstream_models_scan() {
+        let share_by_id = ProviderConfig {
+            id: "share.abc123:openai".into(),
+            vendor: "openai".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            api_key: String::new(),
+            default_protocol: Protocol::OpenAiChat,
+            extra_headers: json!({}),
+            enabled: true,
+        };
+        assert!(is_compute_share_proxy_endpoint(&share_by_id));
+
+        let share_by_url = ProviderConfig {
+            id: "custom-id".into(),
+            vendor: "openai".into(),
+            base_url: "http://127.0.0.1:8000/api/compute-share/proxy/node1/openai".into(),
+            api_key: String::new(),
+            default_protocol: Protocol::OpenAiChat,
+            extra_headers: json!({}),
+            enabled: true,
+        };
+        assert!(is_compute_share_proxy_endpoint(&share_by_url));
+
+        let normal = ProviderConfig {
+            id: "env-default".into(),
+            vendor: "openai".into(),
+            base_url: "http://127.0.0.1:8317/v1".into(),
+            api_key: "sk-local".into(),
+            default_protocol: Protocol::OpenAiChat,
+            extra_headers: json!({}),
+            enabled: true,
+        };
+        assert!(!is_compute_share_proxy_endpoint(&normal));
     }
 }
