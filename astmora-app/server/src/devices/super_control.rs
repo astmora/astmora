@@ -1118,11 +1118,16 @@ pub fn resolve_step_to_rpc(
                 p.insert("key".to_owned(), json!(key));
             }
             "scroll" => {
+                // fb_fc4fd8bf0137: repo-wide authoritative convention is `dy > 0 = down`
+                // (desktop input.action, isolated_x11, live_motor's OpenSkydive bridge all
+                // agree). The previous `dy < 0 → "down"` here inverted phone scrolls;
+                // default stays "down" (unwrap_or(3) > 0) so callers omitting dy are
+                // unaffected.
                 let dir = step
                     .get("direction")
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| {
-                        if step.get("dy").and_then(Value::as_i64).unwrap_or(-3) < 0 {
+                        if step.get("dy").and_then(Value::as_i64).unwrap_or(3) > 0 {
                             "down"
                         } else {
                             "up"
@@ -1976,5 +1981,31 @@ mod tests {
         .unwrap();
         assert_eq!(click_p["kind"], "mouse");
         assert_eq!(click_p["action"], "click");
+    }
+
+    #[test]
+    fn phone_scroll_arm_follows_repo_wide_dy_convention() {
+        // fb_fc4fd8bf0137: repo-wide convention is `dy > 0 = down`, `dy < 0 = up`,
+        // omitted `dy` defaults to `"down"`. Explicit `direction` always wins.
+        let cases = [
+            (json!({ "op": "scroll", "x": 720, "y": 1584, "dy": 5 }), "down"),
+            (json!({ "op": "scroll", "x": 720, "y": 1584, "dy": -5 }), "up"),
+            (json!({ "op": "scroll", "x": 720, "y": 1584 }), "down"),
+        ];
+        for (step, want) in cases {
+            let (act, params, _) = resolve_step_to_rpc("dev-phone", true, &step, None, 0).unwrap();
+            assert_eq!(act, "input.action");
+            assert_eq!(params["operation"], "scroll");
+            assert_eq!(params["direction"], want, "step={step}");
+        }
+        let (_, p, _) = resolve_step_to_rpc(
+            "dev-phone",
+            true,
+            &json!({ "op": "scroll", "direction": "up", "dy": 5 }),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p["direction"], "up", "explicit direction must win over dy");
     }
 }

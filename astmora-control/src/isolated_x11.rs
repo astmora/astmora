@@ -680,10 +680,13 @@ pub async fn dispatch_input(params: &Value) -> Result<Value, String> {
                         // using the repo-wide convention `dy > 0 = down` — see
                         // desktop.rs main-screen scroll arm (`dy < 0 → btn4`, and the
                         // "Web console sends `dy > 0` for scroll-down" comment) plus
-                        // live_motor.rs ("astmora-control dy > 0 = down") and
-                        // super_control.rs (dy < 0 → "down"). The pre-fix code here had it
-                        // inverted (`dy > 0 → button4`), which turned `up` + `dy = -300`
-                        // into a scroll to the very bottom.
+                        // live_motor.rs ("astmora-control dy > 0 = down"). The pre-fix
+                        // code here had it inverted (`dy > 0 → button4`), which turned
+                        // `up` + `dy = -300` into a scroll to the very bottom.
+                        // (fb_fc4fd8bf0137: the old citation of "super_control.rs
+                        // (dy < 0 → down)" was removed — that phone arm was the
+                        // repo's single inverted outlier and has since been flipped
+                        // to `dy > 0 = down` to match this convention.)
                         let direction = params
                             .get("direction")
                             .and_then(Value::as_str)
@@ -699,9 +702,12 @@ pub async fn dispatch_input(params: &Value) -> Result<Value, String> {
                             Some("down") | Some("downward") | Some("backward") => false,
                             _ => match dy {
                                 // dy > 0 = down (repo-wide convention), dy < 0 = up.
-                                // Missing dy defaults to a 3-notch down scroll, matching
-                                // desktop.rs (`unwrap_or(-1)` → button4... kept as pre-fix
-                                // default direction but now consistently derived).
+                                // Missing dy defaults to a 3-notch down scroll in this
+                                // driver (None ⇒ go_up=false ⇒ button5). Note: desktop.rs's
+                                // own default is `unwrap_or(-1)` ⇒ button4 (up) — the two
+                                // defaults differ; this driver keeps its pre-fix
+                                // down-default while desktop.rs's up-default is a
+                                // separate, deliberate choice, NOT a matching reference.
                                 Some(v) => v < 0.0,
                                 None => false,
                             },
