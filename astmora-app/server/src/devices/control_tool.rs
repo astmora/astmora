@@ -1854,7 +1854,10 @@ pub fn device_control_tool_def() -> ToolDefinition {
             "direction": { "type": "string", "description": "Scroll direction: up|down|left|right." },
             "dy": { "type": "integer", "description": "Desktop wheel scroll delta." },
             "submit": { "type": "boolean", "description": "Press Enter/Submit after typing." },
-            "clear": { "type": "boolean", "description": "Clear input field before typing on Android." },
+            "clear": {
+                "type": "boolean",
+                "description": "Clear input field before typing on Android. Recommended `true` for web-page search inputs (e.g. Chrome page content search boxes): without it, typed text may concatenate with existing field content. Coordinate `x`/`y` (or `target`) is required for the focus-hit typing path; otherwise the legacy focused/BFS fallback applies (fb_dfc14c7373a6)."
+            },
             "display": {
                 "type": "string",
                 "description": "Desktop screen target (fixed dual-screen model on Linux): `ISO-X11` (or `隔离屏`, DEFAULT for all agents — persistent reusable isolated desktop that keeps logged-in WeChat/Chrome alive across server restarts and never hijacks host mouse/keyboard) vs `main` (or `主屏幕` — user's real physical main screen, use ONLY when user explicitly asks to operate their main screen)."

@@ -576,6 +576,9 @@ public final class ControlAccessibilityEngine {
         }
 
         // 输入文本（type / setText / clearText）
+        // fb_dfc14c7373a6：type 必须先命中可编辑节点（坐标命中测试优先，其次点按聚焦后的
+        // FOCUS_INPUT），严禁在未确认 editable 焦点前落入 BFS 树序兜底——否则 Chrome 地址栏
+        // EditText（浅层）必然先于 WebView 深层输入框命中，文字被拼进地址栏。
         if ("type".equals(op) || "settext".equals(op) || "cleartext".equals(op)) {
             String value = "cleartext".equals(op) ? "" : text;
             boolean clear = args.optBoolean("clear", "settext".equals(op) || "cleartext".equals(op));
@@ -584,8 +587,45 @@ public final class ControlAccessibilityEngine {
             if (!target.isEmpty()) {
                 node = resolveNodeTarget(target, displayId);
             }
+            int optX = args.optInt("x", -1);
+            int optY = args.optInt("y", -1);
             if (node == null) {
-                node = findEditableNode(svc, beforeRoot);
+                // 路径1：命中测试——visible editable 节点 boundsInScreen 包含 (x,y)
+                if (optX >= 0 && optY >= 0) {
+                    node = findEditableNodeAt(beforeRoot, optX, optY);
+                }
+                if (node == null && optX >= 0 && optY >= 0) {
+                    // 路径2：点按聚焦——在 (x,y) 处 dispatchAccessibilityGesture tap，
+                    // 等待 ~400ms 让窗口/WebView 建立输入焦点，再取 FOCUS_INPUT。
+                    if (!confirmSensitive && containsSensitivePrompt(beforeRoot)) {
+                        return sensitiveBlocked("检测到密码/生物识别界面，请用户接管确认");
+                    }
+                    try {
+                        dispatchGestureTap(svc, displayId, optX, optY, 60);
+                    } catch (Throwable t) {
+                        return agentErr("focus_tap_failed: 聚焦点按失败 " + t);
+                    }
+                    long deadline = SystemClock.uptimeMillis() + 400L;
+                    while (SystemClock.uptimeMillis() < deadline) {
+                        Thread.sleep(50L);
+                        AccessibilityNodeInfo focusTry = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                        if (focusTry != null && focusTry.isEditable()) {
+                            node = focusTry;
+                            break;
+                        }
+                    }
+                    if (node == null) {
+                        // 路径3：仅认 FOCUS_INPUT 已聚焦的 editable（不再是任意树序首个）
+                        AccessibilityNodeInfo focused = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                        if (focused != null && focused.isEditable()) {
+                            node = focused;
+                        }
+                    }
+                }
+                if (node == null && (optX < 0 || optY < 0)) {
+                    // 路径4：无坐标场景的旧语义——FOCUS_INPUT 优先，其次 BFS 树序首个
+                    node = findEditableNode(svc, beforeRoot);
+                }
             }
             if (node != null) {
                 if (!confirmSensitive && passwordField(node)) {
@@ -593,6 +633,14 @@ public final class ControlAccessibilityEngine {
                 }
                 boolean filled = fillEditableNode(svc, node, value, clear);
                 if (filled) {
+                    // fb_dfc14c7373a6：落字回读——ACTION_SET_TEXT 成功 ≠ 界面真的收到文本。
+                    String readBack = readBackNodeText(node);
+                    String expect = expectedFilledText(readBack, value, clear);
+                    if (readBack == null || !readBack.contains(expect)) {
+                        return agentErr("fill_verify_failed: 输入落字校验失败（期望包含 "
+                                + clip64(expect) + "，实际 " + (readBack == null ? "null" : clip64(readBack))
+                                + "）");
+                    }
                     if (submit) {
                         boolean submitted = false;
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -607,10 +655,15 @@ public final class ControlAccessibilityEngine {
                                             .put("displayId", displayId)));
                         }
                     }
-                    return finishActionAndObserve(svc, displayId, op, target, beforeSig, "accessibility_node");
+                    JSONObject typed = finishActionAndObserve(svc, displayId, op, target, beforeSig, "accessibility_node");
+                    typed.put("focus_hit", true);
+                    typed.put("filled_text", clip64(readBack));
+                    return typed;
                 }
+                return agentErr("fill_not_applied: 可编辑控件已命中但文本未落（set_text/paste 均失败）");
             }
-            if (shellPrivileged && shellInvoker != null) {
+            // fb_dfc14c7373a6：node == null 且坐标在案 → 显式报错，不再坠入 shell 剪贴板兜底
+            if (optX < 0 && optY < 0 && shellPrivileged && shellInvoker != null) {
                 JSONObject shellArgs = new JSONObject();
                 shellArgs.put("operation", "type");
                 shellArgs.put("text", value);
@@ -620,8 +673,14 @@ public final class ControlAccessibilityEngine {
                 JSONObject shellRes = shellInvoker.invoke(
                         new JSONObject().put("cmd", "shell.input").put("arguments", shellArgs));
                 if (shellRes != null && shellRes.optBoolean("ok", false)) {
-                    return finishActionAndObserve(svc, displayId, op, target, beforeSig, "shell_clipboard_paste");
+                    JSONObject pasted = finishActionAndObserve(svc, displayId, op, target, beforeSig, "shell_clipboard_paste");
+                    pasted.put("focus_hit", false);
+                    pasted.put("filled_text", clip64(value));
+                    return pasted;
                 }
+            }
+            if (optX >= 0 && optY >= 0) {
+                return agentErr("focus_not_hit: 输入焦点未命中可编辑文本域（坐标/目标未落在输入框）");
             }
             return agentErr("ui_node_missing: 未找到可输入控件");
         }
@@ -1054,6 +1113,93 @@ public final class ControlAccessibilityEngine {
             }
         }
         return null;
+    }
+
+    /** fb_dfc14c7373a6: 命中测试——返回 visible 且 editable、boundsInScreen 包含 (x,y) 的节点。 */
+    private static AccessibilityNodeInfo findEditableNodeAt(AccessibilityNodeInfo root, int x, int y) {
+        if (root == null) return null;
+        ArrayDeque<AccessibilityNodeInfo> q = new ArrayDeque<>();
+        q.add(root);
+        int seen = 0;
+        while (!q.isEmpty() && seen < 200) {
+            AccessibilityNodeInfo n = q.poll();
+            if (n == null) continue;
+            seen++;
+            if (n.isEditable() && n.isVisibleToUser()) {
+                Rect b = new Rect();
+                n.getBoundsInScreen(b);
+                if (b.contains(x, y)) {
+                    return n;
+                }
+            }
+            int cc = safeChildCount(n);
+            for (int c = 0; c < cc; c++) {
+                AccessibilityNodeInfo ch = safeChildAt(n, c);
+                if (ch != null) q.add(ch);
+            }
+        }
+        return null;
+    }
+
+    /** fb_dfc14c7373a6: 点按聚焦——对 (x,y) 下发一次无障碍 gesture tap。 */
+    private static void dispatchGestureTap(
+            AccessibilityService svc, int displayId, int x, int y, long durationMs) {
+        int[] phys = queryPhysicalSize(svc);
+        AgentGestureOverlay.showTap(
+                svc, displayId, x, y, null, phys[0], phys[1], "AI 点击聚焦", false);
+        if (Build.VERSION.SDK_INT >= 24) {
+            Path p = new Path();
+            p.moveTo(x, y);
+            GestureDescription.Builder g = new GestureDescription.Builder();
+            g.addStroke(new GestureDescription.StrokeDescription(p, 0L, Math.max(40L, durationMs)));
+            final boolean[] done = { false };
+            boolean dispatched = svc.dispatchGesture(g.build(), new AccessibilityService.GestureResultCallback() {
+                @Override public void onCompleted(GestureDescription gestureDescription) {
+                    synchronized (done) { done[0] = true; done.notifyAll(); }
+                }
+                @Override public void onCancelled(GestureDescription gestureDescription) {
+                    synchronized (done) { done[0] = true; done.notifyAll(); }
+                }
+            }, null);
+            if (dispatched) {
+                synchronized (done) {
+                    long deadline = SystemClock.uptimeMillis() + 600L;
+                    while (!done[0] && SystemClock.uptimeMillis() < deadline) {
+                        try { done.wait(100L); } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** fb_dfc14c7373a6: 落字回读——读回目标节点当前 text（refresh 一次取最新值）。 */
+    private static String readBackNodeText(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        try {
+            node.refresh();
+        } catch (Throwable ignored) {
+        }
+        CharSequence t = node.getText();
+        return t == null ? "" : t.toString();
+    }
+
+    /** fb_dfc14c7373a6（纯静态，供 JUnit 复用同语义）: 期望落字文本。 */
+    public static String expectedFilledText(String before, String value, boolean clear) {
+        return value == null ? "" : value;
+    }
+
+    /** fb_dfc14c7373a6（纯静态，供 JUnit 复用同语义）: boundsRect 是否包含坐标点。 */
+    public static boolean rectContains(int l, int t, int r, int b, int x, int y) {
+        return x >= l && x <= r && y >= t && y <= b;
+    }
+
+    /** fb_dfc14c7373a6（纯静态，供 JUnit 复用同语义）: filled_text 摘要裁剪到 ≤64 字符。 */
+    public static String clip64(String s) {
+        if (s == null) return "";
+        return s.length() <= 64 ? s : s.substring(0, 61) + "…";
     }
 
     private static boolean fillEditableNode(
