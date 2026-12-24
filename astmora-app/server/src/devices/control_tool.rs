@@ -130,9 +130,19 @@ impl ControlDeviceEntry {
         self.kind == "phone"
     }
 
+    /// The key the caller may pass as `device_id` to unambiguously target this entry
+    /// (fb_f1820217a650 ②). Always `id` — kept as a helper so the contract stays
+    /// documented in one place even if keying rules evolve.
+    fn invoke_id(&self) -> &str {
+        &self.id
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "id": self.id,
+            // Directly usable as `device_id` in subsequent device_control calls —
+            // same value as `id`, surfaced explicitly so list output is self-documenting.
+            "invoke_id": self.invoke_id(),
             "node_id": self.node_id,
             "kind": self.kind,
             "name": self.name,
@@ -519,6 +529,38 @@ impl DeviceControlToolProvider {
             if let Some(matched) = Self::match_origin_device(&devices, origin, target_kind) {
                 return Ok(matched);
             }
+        }
+
+        // fb_f1820217a650 ①: no device_id, no kind hint that picked a unique phone, and no
+        // originating client device (agent/MCP calls have `origin_device = None`). Falling
+        // through to the local desktop here would silently screenshot / click the real host
+        // screen. Refuse instead and list the online devices with their invoke ids.
+        if origin_device.is_none() {
+            let online: Vec<&ControlDeviceEntry> =
+                devices.iter().filter(|d| d.online).collect();
+            let list = online
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}（invoke_id=`{}`，kind={}，transport={}）",
+                        d.name,
+                        d.invoke_id(),
+                        d.kind,
+                        d.transport
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            return Err(format!(
+                "device_control 需要显式 `device_id` 才能对设备执行 `{}` 类动作：agent 调用没有来源设备，\
+                 不会自动回落到本机桌面（避免误截/误控真实主屏）。请从下列在线设备中选择 `device_id`：{}",
+                preferred_kind.unwrap_or("observe/act"),
+                if list.is_empty() {
+                    "当前没有在线设备（可先执行 device_control(action=\"list\", refresh=true)）".to_owned()
+                } else {
+                    list
+                }
+            ));
         }
 
         if let Some(local) = devices.iter().find(|d| d.is_local && d.online) {
@@ -1086,9 +1128,14 @@ impl DeviceControlToolProvider {
                     "ok": true,
                     "device": {
                         "id": target.id,
+                        "invoke_id": target.invoke_id(),
                         "name": target.name,
                         "kind": target.kind,
                         "host_platform": target.host_platform,
+                        // fb_f1820217a650 ③: observe/screen self-verification — surface the
+                        // exact target so callers can prove they captured the right screen.
+                        "transport": target.transport,
+                        "is_local": target.is_local,
                     },
                     "rpc_action": rpc_action,
                     "result": result,
@@ -1935,6 +1982,79 @@ mod tests {
     use super::*;
     use crate::devices::DeviceCapabilities;
     use tokio::sync::mpsc;
+
+    /// fb_f1820217a650 ①: an agent-side call without `device_id` (origin_device = None)
+    /// must NOT silently fall back to the local desktop; it errors and lists devices
+    /// with usable invoke ids.
+    #[tokio::test]
+    async fn observe_without_device_id_and_origin_errors_with_device_list() {
+        let hub = DeviceHub::in_memory().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let _guard = hub
+            .register_connection_with_caps(
+                "android-native-test1",
+                "mobile",
+                Some("android"),
+                Some("Pixel 9"),
+                Some("127.0.0.1"),
+                DeviceCapabilities {
+                    hands: false,
+                    control: true,
+                    full_disk: false,
+                    os: Some("android".into()),
+                    workspace: None,
+                    acp_agents: Vec::new(),
+                    mesh_node_id: None,
+                    interactive: true,
+                    focused: false,
+                    visible: true,
+                },
+                tx,
+            )
+            .expect("connect mock android device");
+        let provider = DeviceControlToolProvider::new(hub, None);
+        let out = provider
+            .exec_device_control(&dummy_ctx(), &json!({ "action": "screen" }))
+            .await;
+        assert!(
+            !out.ok,
+            "observe without device_id must error, got: {}",
+            out.content
+        );
+        let err = out.content;
+        assert!(
+            err.contains("device_id") && err.contains("invoke_id=`android-native-test1`"),
+            "err={err}"
+        );
+        assert!(
+            err.contains("本机桌面") && err.contains("Pixel 9"),
+            "err={err}"
+        );
+    }
+
+    /// fb_f1820217a650 ②: `list` output carries `invoke_id` on every entry.
+    #[tokio::test]
+    async fn list_output_includes_invokable_device_ids() {
+        let hub = DeviceHub::in_memory().unwrap();
+        let provider = DeviceControlToolProvider::new(hub, None);
+        let out = provider
+            .exec_device_control(&dummy_ctx(), &json!({ "action": "list" }))
+            .await;
+        assert!(out.ok, "list failed: {}", out.content);
+        let payload: Value = serde_json::from_str(&out.content).unwrap();
+        let devices = payload
+            .get("devices")
+            .and_then(Value::as_array)
+            .expect("devices array");
+        assert!(!devices.is_empty());
+        for d in devices {
+            assert_eq!(
+                d.get("invoke_id").and_then(Value::as_str),
+                d.get("id").and_then(Value::as_str),
+                "invoke_id must mirror id on {d}"
+            );
+        }
+    }
 
     fn dummy_ctx() -> ToolContext {
         ToolContext {

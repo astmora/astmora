@@ -28,6 +28,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.AlarmClock;
 import android.provider.Settings;
 import android.util.Base64;
@@ -103,6 +104,8 @@ public final class AndroidControlExecutor {
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** fb_6fb93aa309a5: openApp/openUrl 前台切换回读轮询上限（ms）。 */
+    private static final long FOREGROUND_VERIFY_TIMEOUT_MS = 1200L;
 
     public AndroidControlExecutor(Context context) {
         this.context = context.getApplicationContext();
@@ -940,14 +943,10 @@ public final class AndroidControlExecutor {
             return errObj("app_not_found: 无法启动包名 " + pkg);
         }
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        // fb_6fb93aa309a5 + fb_5da02119ef5d A: startActivity 成功不代表前台切换成功
+        // （通知栏下拉/抽屉打开态前台是 com.android.systemui），必须回读前台包名自证。
         context.startActivity(launch);
-        JSONObject out = new JSONObject();
-        out.put("ok", true);
-        out.put("package", pkg);
-        if (!label.isEmpty()) {
-            out.put("label", label);
-        }
-        return out;
+        return verifyForegroundSwitch(pkg, label, launch, 0);
     }
 
     private JSONObject openUrl(JSONObject args) throws Exception {
@@ -962,10 +961,113 @@ public final class AndroidControlExecutor {
         Intent intent = new Intent(Intent.ACTION_VIEW, uri);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(intent);
+        // fb_6fb93aa309a5: 同 openApp —— 回读前台验证浏览器确实接管前台。
+        return verifyForegroundSwitch(null, value, intent, 0);
+    }
+
+    /**
+     * fb_6fb93aa309a5 + fb_5da02119ef5d A：startActivity 后回读前台包名，最多重试一轮。
+     * - 目标包在前台 → ok=true + foregroundVerified=true（open_url 要求离开 systemui/原前台）。
+     * - 前台仍是 com.android.systemui（通知栏/抽屉遮挡）→ back 收起后重试一次 startActivity。
+     * - 仍不在前台 → ok=false + foregroundVerified=false + foreground_mismatch=true
+     *   + actualForegroundPackage + 指引文案。
+     */
+    private JSONObject verifyForegroundSwitch(
+            String expectedPkg, String label, Intent launch, int retryRound) throws Exception {
+        final long deadline = SystemClock.elapsedRealtime() + FOREGROUND_VERIFY_TIMEOUT_MS;
+        String beforePkg = ControlAccessibilityEngine.currentForegroundPackage();
+        String fg = "";
+        while (true) {
+            fg = ControlAccessibilityEngine.currentForegroundPackage();
+            boolean matched = expectedPkg != null
+                    ? fg.equals(expectedPkg)
+                    : (!fg.isEmpty() && !fg.equals(beforePkg)
+                        && !"com.android.systemui".equals(fg) && !"android".equals(fg));
+            if (matched) {
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                if (expectedPkg != null) {
+                    out.put("package", expectedPkg);
+                } else {
+                    out.put("url", label);
+                }
+                out.put("foregroundPackage", fg);
+                out.put("foregroundVerified", true);
+                if (expectedPkg != null && label != null && !label.isEmpty()) {
+                    out.put("label", label);
+                }
+                if (retryRound > 0) {
+                    out.put("retried", true);
+                }
+                return out;
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                break;
+            }
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        // 通知栏/抽屉遮挡：systemui 在前台压住了新启动的 Activity → back 收起重试一轮。
+        if (retryRound == 0
+                && ("com.android.systemui".equals(fg) || fg.isEmpty())
+                && dismissOverlaysOnce()) {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            context.startActivity(launch);
+            return verifyForegroundSwitch(expectedPkg, label, launch, 1);
+        }
         JSONObject out = new JSONObject();
-        out.put("ok", true);
-        out.put("url", value);
+        out.put("ok", false);
+        out.put("error", "app_foreground_not_switched: 前台仍为 "
+                + (fg.isEmpty() ? "(unknown)" : fg)
+                + "，目标应用未能接管前台（可能被通知栏/抽屉遮挡，或应用启动被系统拦截）。"
+                + "可先执行 back/home 收起通知栏后重试。");
+        out.put("foregroundPackage", fg.isEmpty() ? "" : fg);
+        out.put("actualForegroundPackage", fg.isEmpty() ? "" : fg);
+        out.put("foregroundVerified", false);
+        out.put("foreground_mismatch", true);
+        if (expectedPkg != null) {
+            out.put("package", expectedPkg);
+        } else {
+            out.put("url", label);
+        }
         return out;
+    }
+
+    /**
+     * 收起通知栏/抽屉：优先走无障碍 GLOBAL_ACTION_BACK；无障碍未连接时退回 shell input back。
+     */
+    private boolean dismissOverlaysOnce() {
+        try {
+            if (ControlAccessibilityEngine.isConnected()) {
+                JSONObject backArgs = new JSONObject().put("operation", "back");
+                JSONObject res = ControlAccessibilityEngine.performAgentActionSync(
+                        backArgs, isShellAlive(), req -> {
+                            try {
+                                return callShellRpc(req, 4000);
+                            } catch (Throwable t) {
+                                return null;
+                            }
+                        });
+                return res != null && res.optBoolean("ok", false);
+            }
+            if (isShellAlive()) {
+                JSONObject shellReq = new JSONObject();
+                shellReq.put("cmd", "shell.input");
+                shellReq.put("arguments", new JSONObject().put("operation", "back"));
+                JSONObject resp = callShellRpc(shellReq, 4000);
+                return resp != null && resp.optBoolean("ok", false);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private JSONObject setClipboard(JSONObject args) throws Exception {
