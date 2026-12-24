@@ -454,6 +454,7 @@ fn handle_arbiter_control_command(
     name: &str,
     kind: &str,
     platform: &str,
+    user_channel_browser: Option<&crate::browser::BrowserManager>,
 ) -> Value {
     let mode = params
         .get("mode")
@@ -494,6 +495,10 @@ fn handle_arbiter_control_command(
                 let _ = arbiter.resume_agent("local");
             }
             let s = arbiter.resume_agent(device_id);
+            // fb_996e7028b25c: symmetric browser demotion on the USER channel only.
+            if let Some(mgr) = user_channel_browser {
+                let _ = mgr.hand_back_to_agent_by_user("用户交还控制权（设备通道联动）");
+            }
             emit_control_bus_event(
                 bus,
                 has_desktop_client,
@@ -603,6 +608,7 @@ pub async fn invoke_device(
     Extension(mesh): Extension<MeshManager>,
     bus: Option<Extension<AttentionBus>>,
     mesh_peer: Option<Extension<MeshPeerContext>>,
+    browser: Option<Extension<crate::browser::BrowserManager>>,
     Path(raw_id): Path<String>,
     Json(body): Json<InvokeControlBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -695,6 +701,11 @@ pub async fn invoke_device(
     };
 
     // Unified takeover arbitration for phone & desktop (`device.control` or `desktop.control`).
+    let user_browser = if body.ai {
+        None
+    } else {
+        browser.as_ref().map(|Extension(b)| b)
+    };
     if action == "device.control" || (action == "desktop.control" && is_mobile_bridge) {
         let res = handle_arbiter_control_command(
             &raw_id,
@@ -705,6 +716,7 @@ pub async fn invoke_device(
             &dev_name,
             &dev_kind,
             &dev_platform,
+            user_browser,
         );
         return Ok(Json(json!({
             "ok": true,
@@ -723,6 +735,7 @@ pub async fn invoke_device(
             &dev_name,
             &dev_kind,
             &dev_platform,
+            user_browser,
         );
     }
 
@@ -1682,6 +1695,7 @@ async fn bridge_ws_and_isolated_x11(
                                     &label.name,
                                     &label.kind,
                                     &label.platform,
+                                    None,
                                 );
                                 let _ = out_tx.try_send(Message::Text(
                                     json!({
@@ -2117,6 +2131,7 @@ async fn bridge_ws_and_control_stream<W, R>(
                                     &label.name,
                                     &label.kind,
                                     &label.platform,
+                                    None,
                                 );
                                 let _ = text_tx.try_send(Message::Text(
                                     json!({
@@ -3482,6 +3497,7 @@ async fn run_mobile_h264_relay(
                                     &label.name,
                                     &label.kind,
                                     &label.platform,
+                                    None,
                                 );
                                 let _ = text_tx.try_send(Message::Text(
                                     json!({
@@ -4023,6 +4039,7 @@ async fn run_mobile_jpeg_relay(
                                     &label.name,
                                     &label.kind,
                                     &label.platform,
+                                    None,
                                 );
                                 let _ = out_tx.try_send(Message::Text(
                                     json!({

@@ -2311,7 +2311,10 @@ async fn desktop_control(params: &Value) -> Result<Value, String> {
                     "controlState": hub.status(),
                 }))
             }
+            // fb_996e7028b25c: release_inputs is a PURE input-device release with zero
+            // display-topology side effects; display restoration is opt-in via `display_restore`.
             "release_inputs" | "reset" => {
+                let virtuals_before = hub.virtual_displays();
                 #[cfg(windows)]
                 let released = tokio::task::spawn_blocking(winmedia::desktop::release_all_inputs)
                     .await
@@ -2325,9 +2328,24 @@ async fn desktop_control(params: &Value) -> Result<Value, String> {
                 .unwrap_or(false);
                 #[cfg(all(not(windows), not(target_os = "linux")))]
                 let released = true;
+                let virtuals_after = hub.virtual_displays();
+                if virtuals_before != virtuals_after {
+                    return Err(format!(
+                        "release_inputs violated display-topology invariance (before={virtuals_before:?} after={virtuals_after:?}); refusing silent topology mutation"
+                    ));
+                }
                 Ok(json!({
                     "ok": released,
                     "mode": "release_inputs",
+                    "controlState": hub.status(),
+                }))
+            }
+            // fb_996e7028b25c: explicit, opt-in display restoration without virtual-display mutation.
+            "display_restore" => {
+                hub.set_agent_display(None);
+                Ok(json!({
+                    "ok": true,
+                    "mode": "display_restore",
                     "controlState": hub.status(),
                 }))
             }
@@ -4402,5 +4420,46 @@ mod tests {
         let wins = r#"[{"id":58,"pid":225591,"workspace_id":1},{"id":99,"pid":1234,"workspace_id":null}]"#;
         let list = parse_niri_windows_json(wins);
         assert_eq!(list, vec![(58, 225591, Some(1)), (99, 1234, None)]);
+    }
+
+    #[tokio::test]
+    async fn release_inputs_leaves_display_topology_untouched() {
+        let hub = SharedDesktopHub::global();
+        let virtuals_before = hub.virtual_displays();
+        let agent_display_before = hub.agent_display();
+
+        let res = execute_local_action(
+            "desktop.control",
+            &json!({ "mode": "release_inputs" }),
+            false,
+        )
+        .await
+        .expect("release_inputs should succeed on this platform");
+
+        assert_eq!(hub.virtual_displays(), virtuals_before);
+        assert_eq!(hub.agent_display(), agent_display_before);
+        assert_eq!(res.get("mode").and_then(Value::as_str), Some("release_inputs"));
+        assert!(res.get("virtualDisplay").is_none());
+    }
+
+    #[tokio::test]
+    async fn display_restore_resets_agent_display_without_virtual_mutation() {
+        let hub = SharedDesktopHub::global();
+        let agent_display_saved = hub.agent_display();
+        hub.set_agent_display(Some("DP-TEST".to_owned()));
+        let virtuals_before = hub.virtual_displays();
+
+        let res = execute_local_action(
+            "desktop.control",
+            &json!({ "mode": "display_restore" }),
+            false,
+        )
+        .await
+        .expect("display_restore should succeed");
+
+        assert_eq!(res.get("mode").and_then(Value::as_str), Some("display_restore"));
+        assert!(hub.agent_display().is_none());
+        assert_eq!(hub.virtual_displays(), virtuals_before);
+        hub.set_agent_display(agent_display_saved);
     }
 }

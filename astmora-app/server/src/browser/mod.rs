@@ -3215,6 +3215,13 @@ impl BrowserManager {
         })
     }
 
+    /// fb_996e7028b25c: user-side hand-back of browser control (Human/HumanRequested →
+    /// Agent). Called from authenticated user channels (HTTP `/api/browser/control` with
+    /// `mode=agent`, Web collab panel button). Returns the new control state.
+    pub fn hand_back_to_agent_by_user(&self, reason: &str) -> ControlState {
+        self.set_control_mode(ControlMode::Agent, "", reason)
+    }
+
     pub fn set_control_mode(&self, mode: ControlMode, owner: &str, reason: &str) -> ControlState {
         let next = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4519,6 +4526,29 @@ pub fn detect_high_risk_action(probe_text: &str, selector: Option<&str>) -> Opti
     None
 }
 
+/// fb_996e7028b25c: initiator-safety guard for the `browser_control` hand-back action.
+///
+/// Mirrors `DeviceTakeoverArbiter::resume_agent_by` (fb_cc7f35537a33): a Human takeover
+/// whose `owner` was set by the USER channel (`owner == "user"` from
+/// `/api/browser/control` mode=human) can only be lifted by the user. An AI tool call
+/// (`hand_back_ai` / `resume_agent` action) is denied with actionable guidance; other
+/// modes (HumanRequested raised by the agent itself) may be reverted by the agent so the
+/// original request_human flow keeps working.
+fn hand_back_ai_guarded(mgr: &BrowserManager, agent_id: &str) -> ToolExecutionOutput {
+    let cur = mgr.current_control();
+    if cur.mode == ControlMode::Human && cur.owner == "user" {
+        return ToolExecutionOutput::err(
+            "用户已主动接管浏览器（用户发起），AI 不能自行交还控制权；请让用户在协作面板或浏览器工具栏点击「交还控制权给 Agent」。",
+        );
+    }
+    let ctrl = mgr.set_control_mode(ControlMode::Agent, "", "agent handed control back");
+    ToolExecutionOutput::ok_json(json!({
+        "ok": true,
+        "control": ctrl,
+        "handed_back_by": agent_id,
+    }))
+}
+
 /// First-party `ToolProvider` exposing live shared Chromium CDP control (`browser_control`) to Agents.
 struct BrowserToolProvider {
     mgr: BrowserManager,
@@ -4709,6 +4739,10 @@ impl BrowserToolProvider {
                     let ctrl =
                         mgr.set_control_mode(ControlMode::HumanRequested, &ctx.agent.id, reason);
                     return ToolExecutionOutput::ok_json(json!({ "ok": true, "control": ctrl }));
+                }
+                // fb_996e7028b25c: symmetric hand-back entry with initiator safety gate.
+                "hand_back_ai" | "resume_agent" => {
+                    return hand_back_ai_guarded(&mgr, &ctx.agent.id);
                 }
                 "open" => {
                     let raw = args
@@ -5628,8 +5662,11 @@ impl BrowserToolProvider {
                 ToolExecutionOutput::ok_json(json!({ "ok": true, "control": ctrl }))
             }
 
+            // fb_996e7028b25c: AI-initiated hand-back denied when active takeover was user-issued.
+            "hand_back_ai" | "resume_agent" => hand_back_ai_guarded(&mgr, &ctx.agent.id),
+
             other => ToolExecutionOutput::err(format!(
-                "unsupported browser_control action `{other}` (use state|snapshot|screenshot|wait_for|inspect|logs|open|click|type|fill_credential|key|scroll|navigate|switch_tab|close_tab|eval|request_human)"
+                "unsupported browser_control action `{other}` (use state|snapshot|screenshot|wait_for|inspect|logs|open|click|type|fill_credential|key|scroll|navigate|switch_tab|close_tab|eval|request_human|hand_back_ai)"
             )),
         }
     }
@@ -5941,7 +5978,7 @@ fn browser_control_tool_def() -> ToolDefinition {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["state", "snapshot", "screenshot", "wait_for", "inspect", "logs", "open", "click", "type", "fill_credential", "key", "scroll", "navigate", "switch_tab", "close_tab", "eval", "request_human"],
+                    "enum": ["state", "snapshot", "screenshot", "wait_for", "inspect", "logs", "open", "click", "type", "fill_credential", "key", "scroll", "navigate", "switch_tab", "close_tab", "eval", "request_human", "hand_back_ai"],
                     "description": "Browser operation to perform."
                 },
                 "url": { "type": "string", "description": "URL for `open`." },
@@ -6008,6 +6045,35 @@ mod tests {
         assert!(!traversal.contains('\\'));
         assert!(!traversal.contains('.'));
         assert_eq!(traversal, "etc_passwd");
+    }
+
+    /// fb_996e7028b25c (defect A): AI-side hand_back_ai must NEVER lift a
+    /// user-initiated Human takeover (initiator safety red line, fb_cc7f35537a33
+    /// family), while agent-raised HumanRequested states stay revertible.
+    #[test]
+    fn hand_back_ai_guarded_respects_user_initiated_takeover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = BrowserManager::new(tmp.path().to_path_buf());
+        let slot = root.for_agent(None);
+
+        slot.set_control_mode(ControlMode::Human, "user", "用户手动接管");
+        let out = hand_back_ai_guarded(&slot, "proj-astmora");
+        assert!(!out.ok, "AI must not lift a user takeover");
+        assert!(
+            out.content.contains("不能自行交还"),
+            "denial must carry actionable guidance"
+        );
+        assert_eq!(slot.current_control().mode, ControlMode::Human);
+
+        slot.set_control_mode(ControlMode::HumanRequested, "proj-astmora", "request_human flow");
+        let out2 = hand_back_ai_guarded(&slot, "proj-astmora");
+        assert!(out2.ok, "agent-raised HumanRequested is revertible by the agent");
+        assert_eq!(slot.current_control().mode, ControlMode::Agent);
+
+        slot.set_control_mode(ControlMode::Human, "user", "用户手动接管");
+        slot.hand_back_to_agent_by_user("用户点击交还");
+        assert_eq!(slot.current_control().mode, ControlMode::Agent);
+        assert!(slot.current_control().owner.is_empty());
     }
 
     #[test]

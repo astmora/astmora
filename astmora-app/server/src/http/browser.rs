@@ -373,7 +373,8 @@ pub async fn set_browser_control(
     let browser = browser.for_agent(query.agent_id.as_deref().or(body.agent_id.as_deref()));
     let (mode, owner) = match body.mode.trim().to_ascii_lowercase().as_str() {
         "human" => (ControlMode::Human, "user"),
-        "agent" => (ControlMode::Agent, ""),
+        // fb_996e7028b25c: `agent`/`hand_back_ai` is the USER-side lift of a browser takeover.
+        "agent" | "hand_back_ai" => (ControlMode::Agent, ""),
         "human_requested" => (ControlMode::HumanRequested, "agent"),
         other => {
             return Err(ApiError::new(

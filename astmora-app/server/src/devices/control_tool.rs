@@ -1917,7 +1917,7 @@ pub fn device_control_tool_def() -> ToolDefinition {
             "limit": { "type": "integer", "description": "Max UI nodes for `ui_snapshot`." },
             "app": { "type": "string", "description": "Desktop app display/binary name (for `open_app`, e.g. `微信`, `chrome`) or Android app name / package name (for `virtual` open/show/close or `system` app_open)." },
             "url": { "type": "string", "description": "URL to open in the target device's browser (`open_url` on desktop/phone, or `system` op=`url_open` on Android)." },
-            "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs|set_mode|emergency_stop) or desktop `virtual` apply (off|extend|exclusive)." },
+            "mode": { "type": "string", "description": "Mode for `desktop_control` (status|human_takeover|resume_agent|select_display|release_inputs|display_restore|set_mode|emergency_stop) or desktop `virtual` apply (off|extend|exclusive). `release_inputs` releases held input devices ONLY (zero display-topology side effects); `display_restore` explicitly resets the agent display selection to primary." },
             "steps": {
                 "type": "array",
                 "items": { "type": "object" },
