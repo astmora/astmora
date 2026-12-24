@@ -91,7 +91,7 @@ const BROWSER_AGENT_SYSTEM_PROMPT: &str = r#"你是 Astmora 自主闭环网页�
 4. 滚动页面: {"op":"scroll","direction":"down","px":650,"note":"向下滚动查看更多"}
    (direction 可选: down / up / top / bottom)
 5. 浏览器导航: {"op":"back","note":"后退"} / {"op":"forward","note":"前进"} / {"op":"reload","note":"刷新"}
-6. 标签页管理: {"op":"new_tab","url":"https://...","note":"新开标签页"} / {"op":"switch_tab","index":0,"note":"切标签"} / {"op":"close_tab","note":"关闭当前标签"}
+6. 标签页管理: {"op":"new_tab","url":"https://...","note":"新开标签页"} / {"op":"switch_tab","index":0,"note":"切标签"} / {"op":"close_tab","note":"关闭当前标签"} / {"op":"close_tab","index":1,"note":"按序号关指定标签"} / {"op":"close_tab","title":"京东","note":"按标题关键词关指定标签"}
 7. 按键/等待: {"op":"key","key":"Enter","note":"按回车"} / {"op":"wait","ms":800,"note":"等待加载"}
 8. 完成汇报: {"op":"done","summary":"用1~2句自然简洁中文汇报最终结果或页面查到的关键信息"}
 
@@ -1778,16 +1778,68 @@ pub async fn execute_local_browser_cdp(params: Value, _ai: bool) -> Result<Value
             if !is_cdp_alive(http).await {
                 return Err("可见浏览器尚未启动".to_owned());
             }
-            let tab = resolve_target_tab(http, req_tab_id).await?;
-            close_tab(http, &tab.id).await?;
+            // fb_bc2b96985d22 ②: semantic close — target by explicit tab_id, else by
+            // `index` (0-based), else by fuzzy `title` match, else the current tab.
+            // Closes exactly ONE tab; never falls through to Ctrl+W-style window close.
+            let tabs = list_page_tabs(http).await?;
+            if tabs.is_empty() {
+                return Err("当前浏览器没有任何标签页".to_owned());
+            }
+            let chosen: CdpTab = if let Some(req_id) = req_tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+                tabs.iter()
+                    .find(|t| t.id == req_id)
+                    .cloned()
+                    .ok_or_else(|| format!("没有 id 为 {req_id} 的标签页"))?
+            } else if let Some(idx) = params.get("index").and_then(|v| v.as_u64()) {
+                let idx = idx as usize;
+                tabs.get(idx)
+                    .cloned()
+                    .ok_or_else(|| format!("没有第 {} 个标签页", idx + 1))?
+            } else if let Some(title_q) = params
+                .get("title")
+                .or_else(|| params.get("title_contains"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let q = title_q.to_ascii_lowercase();
+                tabs.iter()
+                    .find(|t| t.title.to_ascii_lowercase().contains(&q))
+                    .cloned()
+                    .ok_or_else(|| format!("没有标题包含「{title_q}」的标签页"))?
+            } else if let Some(url_q) = params
+                .get("url_contains")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let q = url_q.to_ascii_lowercase();
+                tabs.iter()
+                    .find(|t| t.url.to_ascii_lowercase().contains(&q))
+                    .cloned()
+                    .ok_or_else(|| format!("没有 URL 包含「{url_q}」的标签页"))?
+            } else {
+                resolve_target_tab(http, req_tab_id).await?
+            };
+            close_tab(http, &chosen.id).await?;
+
             let remaining = list_page_tabs(http).await.unwrap_or_default();
+            // fb_bc2b96985d22 ②: survival check — after closing the (only) tab, report
+            // whether the browser window itself is still alive so the planner never
+            // mistakes a window teardown for a tab close.
+            let browser_alive = is_cdp_alive(http).await;
             let next_id = remaining.first().map(|t| t.id.clone());
             *active_tab_slot().lock().await = next_id.clone();
             Ok(json!({
                 "ok": true,
-                "closed_tab_id": tab.id,
+                "closed_tab_id": chosen.id,
+                "closed_tab_title": chosen.title,
+                "closed_tab_url": chosen.url,
                 "tab_id": next_id,
                 "remaining_tabs": remaining.len(),
+                // true = the Chrome/Edge window itself survived (empty window or other
+                // tabs remain); false = the window went down with the last tab.
+                "browser_window_alive": browser_alive,
             }))
         }
         "key" => {

@@ -786,7 +786,14 @@ public final class ControlAccessibilityEngine {
         }
         out.put("displayId", displayId);
         out.put("method", method);
+        // fb_5da02119ef5d A: `effect` is an AUXILIARY REFERENCE signal derived from the
+        // accessibility-tree signature diff, NOT a success oracle. Tree-blind views
+        // (Canvas/WebView/游戏) repaint the screen without touching the tree, so
+        // `no_effect` does not mean "nothing happened" and `changed` does not mean
+        // "the intended action happened". Success verification should cross-check the
+        // status readback fields below (foregroundPackage / nodeCount / snapshotId).
         out.put("effect", effect);
+        out.put("effect_semantics", "auxiliary_reference_only");
         if (usableRoot(afterRoot)) {
             JSONObject snap = collectTreeForDisplay(afterRoot, displayId, 120);
             out.put("snapshotId", snap.optString("snapshotId", ""));

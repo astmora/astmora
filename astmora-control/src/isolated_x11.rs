@@ -541,13 +541,13 @@ pub async fn dispatch_input(params: &Value) -> Result<Value, String> {
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "text 输入缺少 text 字段".to_owned())?;
+                let mut pasted = false;
                 if !text.is_empty() {
                     // fb_2e3b3638ff26: `xdotool type` delivers raw X keysym events that host
                     // IME engines (ibus/fcitx) inside already-running apps can still reinterpret
                     // and replace with random CJK. Route ALL text — ASCII included — through the
                     // isolated X clipboard + Ctrl+V paste, which bypasses the IME entirely and
                     // covers apps spawned before the env-strip fix (option A) landed.
-                    let mut pasted = false;
                     if which_in_path("xclip") {
                         if clipboard_set(text).await.is_ok() {
                             tokio::time::sleep(Duration::from_millis(35)).await;
@@ -572,8 +572,21 @@ pub async fn dispatch_input(params: &Value) -> Result<Value, String> {
                     }
                 }
                 if params.get("submit").and_then(Value::as_bool).unwrap_or(false) {
-                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    // fb_5da02119ef5d B: the paste path sleeps 35ms then keys Return —
+                    // but the focused app (Chrome omnibox, LibreOffice) can still be
+                    // digesting the XClipboard paste event when Return lands, so the
+                    // first Enter gets swallowed. Widen the paste→submit window to
+                    // 200ms and re-issue Return once after 120ms (double-submit is a
+                    // no-op on search boxes, while a swallowed Enter leaves the action
+                    // silently unconfirmed).
+                    let pasted_path = pasted;
+                    let settle_ms: u64 = if pasted_path { 200 } else { 60 };
+                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                     run_iso_cmd("xdotool", &["key", "--clearmodifiers", "Return"], 4).await?;
+                    if pasted_path {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        run_iso_cmd("xdotool", &["key", "--clearmodifiers", "Return"], 4).await?;
+                    }
                 }
             }
             _ => {

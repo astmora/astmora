@@ -210,6 +210,164 @@ pub fn compute_diff_percent(before: &[u8; THUMB_PIXELS], after: &[u8; THUMB_PIXE
     ((changed as f32) * 100.0 / (THUMB_PIXELS as f32) * 100.0).round() / 100.0
 }
 
+/// Raw per-block diff stats (fb_bc2b96985d22 ①a): hovering usually repaints only a small
+/// surface with a small luminance shift (selection highlight border), while a real
+/// activation (dialog opens, view changes, page navigates) shifts a larger area by a
+/// larger magnitude. Returning both counters lets callers grade the change instead of
+/// collapsing it into a single boolean that a hover highlight fails to trip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffStats {
+    /// Blocks (of 1024) whose luminance moved by >= 12/255 (the classic `changed` test).
+    pub changed_blocks: usize,
+    /// Blocks whose luminance moved by >= 3/255 — sensitive enough to catch hover
+    /// highlight borders that the coarse threshold misses.
+    pub soft_blocks: usize,
+    /// Largest single-block luminance delta in the frame.
+    pub max_delta: u8,
+}
+
+impl DiffStats {
+    /// Grades the observed change into a coarse `change_kind` (fb_bc2b96985d22 ①a).
+    ///
+    /// * `activation` — big area AND/OR big magnitude: a view really changed.
+    /// * `hover` — small area with only a gentle repaint: the control reacted (hover
+    ///   highlight) but did not activate. The click likely needs `double_click` or the
+    ///   wrong element was hit.
+    /// * `none` — nothing perceptible changed.
+    pub fn change_kind(&self) -> &'static str {
+        let hard_pct = self.changed_blocks as f32 * 100.0 / THUMB_PIXELS as f32;
+        let soft_pct = self.soft_blocks as f32 * 100.0 / THUMB_PIXELS as f32;
+        if hard_pct >= 0.8 || self.max_delta >= 96 {
+            return "activation";
+        }
+        // Hover signature: a few blocks repainted softly (selection border/underline).
+        if soft_pct >= 0.15 || self.max_delta >= 12 {
+            return "hover";
+        }
+        "none"
+    }
+}
+
+/// Computes raw diff stats (fb_bc2b96985d22 ①a) — hover-sensitive frame change detector.
+pub fn compute_diff_stats(before: &[u8; THUMB_PIXELS], after: &[u8; THUMB_PIXELS]) -> DiffStats {
+    let mut changed_blocks = 0usize;
+    let mut soft_blocks = 0usize;
+    let mut max_delta: u8 = 0;
+    for i in 0..THUMB_PIXELS {
+        let delta = (i16::from(before[i]) - i16::from(after[i])).abs();
+        let delta = if delta > u8::MAX as i16 { u8::MAX } else { delta as u8 };
+        if delta > max_delta {
+            max_delta = delta;
+        }
+        if delta >= 12 {
+            changed_blocks += 1;
+            soft_blocks += 1;
+        } else if delta >= 3 {
+            soft_blocks += 1;
+        }
+    }
+    DiffStats { changed_blocks, soft_blocks, max_delta }
+}
+
+/// Extracts a compact `windows` list from a `desktop.observe` / `ui_snapshot`-style
+/// response so `control.act` can diff window sets before/after the action
+/// (fb_bc2b96985d22 ①b). Returns `(id, title)` pairs; empty when the response carries
+/// no window list (phones / UIA trees without window enumeration).
+pub fn extract_window_list(val: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(wins) = val.get("windows").and_then(Value::as_array) else {
+        return out;
+    };
+    for w in wins {
+        let id = w
+            .get("id")
+            .or_else(|| w.get("window_id"))
+            .or_else(|| w.get("wid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = w
+            .get("title")
+            .or_else(|| w.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (id, title) {
+            (Some(i), Some(t)) => out.push((i.to_owned(), t.to_owned())),
+            (None, Some(t)) => out.push((format!("title:{t}"), t.to_owned())),
+            _ => continue,
+        }
+    }
+    out
+}
+
+/// Computes the before/after window-set delta (fb_bc2b96985d22 ①b) so callers can
+/// decide "did my click actually open/activate the target window" without a second
+/// `observe` round trip. `None` when neither side exposed a window list.
+pub fn compute_windows_delta(
+    before: &Option<Vec<(String, String)>>,
+    after: &Option<Vec<(String, String)>>,
+) -> Option<Value> {
+    match (before, after) {
+        (Some(b), Some(a)) => {
+            let b_keys: Vec<&String> = b.iter().map(|(i, _)| i).collect();
+            let a_keys: Vec<&String> = a.iter().map(|(i, _)| i).collect();
+            let opened: Vec<Value> = a
+                .iter()
+                .filter(|(i, _)| !b_keys.contains(&i))
+                .map(|(i, t)| json!({ "id": i, "title": t }))
+                .collect();
+            let closed: Vec<Value> = b
+                .iter()
+                .filter(|(i, _)| !a_keys.contains(&i))
+                .map(|(i, t)| json!({ "id": i, "title": t }))
+                .collect();
+            let opened_count = opened.len();
+            let closed_count = closed.len();
+            Some(json!({
+                "opened": opened,
+                "closed": closed,
+                "opened_count": opened_count,
+                "closed_count": closed_count,
+                // "windows_changed" is the one-line signal for LLM planners: a new window
+                // (dialog/app/view) appeared or an existing one went away.
+                "windows_changed": opened_count > 0 || closed_count > 0,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Fetches a `desktop.observe`-style window list via the provided raw invoke channel
+/// (fb_bc2b96985d22 ①b). Best-effort: any failure returns `None` and `control.act`
+/// simply omits `windows_delta` instead of failing the action.
+pub async fn fetch_window_list<F, Fut>(invoke_raw: &F) -> Option<Vec<(String, String)>>
+where
+    F: Fn(String, Value) -> Fut + Copy,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let res = invoke_raw(
+        "desktop.observe".to_owned(),
+        json!({
+            "windows_only": true,
+            "include_windows": true,
+            "no_image": true,
+        }),
+    )
+    .await;
+    match res {
+        Ok(val) => {
+            let wins = extract_window_list(&val);
+            if wins.is_empty() {
+                None
+            } else {
+                Some(wins)
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(32 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality.clamp(35, 95));
@@ -1165,6 +1323,14 @@ where
         None
     };
 
+    // fb_bc2b96985d22 ①b: snapshot the window list before the action so the response
+    // can carry a `windows_delta` (opened/closed window diff) without a second observe.
+    let windows_before = if verify && !is_phone {
+        fetch_window_list(&invoke_raw).await
+    } else {
+        None
+    };
+
     let action_res = invoke_raw(rpc_action.clone(), rpc_params.clone()).await?;
 
     let mut out = json!({
@@ -1207,10 +1373,29 @@ where
         }
         update_cached_thumb(device_id, display_id, after_thumb);
         let changed = diff_pct >= 0.8;
+        // fb_bc2b96985d22 ①a: hover-sensitive grading — a click that only produced a
+        // hover highlight (selection border) must be distinguishable from a click that
+        // actually activated the control, so the planner can retry with double_click.
+        let stats = before_thumb
+            .as_ref()
+            .map(|b| compute_diff_stats(b, &after_thumb))
+            .unwrap_or(DiffStats {
+                changed_blocks: THUMB_PIXELS,
+                soft_blocks: THUMB_PIXELS,
+                max_delta: 255,
+            });
+        let change_kind = stats.change_kind();
         out["verify"] = json!({
             "changed": changed,
             "diff_percent": diff_pct,
             "settled_ms": waited_ms,
+            // `change_kind` grades the pixel change: activation | hover | none.
+            // "hover" = the control reacted visually but likely did NOT activate.
+            "change_kind": change_kind,
+            "soft_diff_percent": ((stats.soft_blocks as f32) * 100.0
+                / (THUMB_PIXELS as f32) * 100.0)
+                .round()
+                / 100.0,
         });
         out["screen_width"] = json!(sw);
         out["screen_height"] = json!(sh);
@@ -1226,6 +1411,15 @@ where
         };
         if include_img {
             out["image_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&jpeg));
+        }
+    }
+
+    // fb_bc2b96985d22 ①b: post-action window diff (desktop only). Present whenever both
+    // sides exposed a window list; `windows_changed=false` means no window opened/closed.
+    if verify && !is_phone {
+        let windows_after = fetch_window_list(&invoke_raw).await;
+        if let Some(delta) = compute_windows_delta(&windows_before, &windows_after) {
+            out["windows_delta"] = delta;
         }
     }
 
@@ -1651,6 +1845,102 @@ mod tests {
 
         let jpeg = encode_rgb_jpeg(&canvas, 68).expect("jpeg encode");
         assert!(jpeg.len() > 500 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+    }
+
+    #[test]
+    fn diff_stats_grade_hover_vs_activation() {
+        // fb_bc2b96985d22 ①a: a hover highlight (small area, gentle shift) must grade
+        // as "hover" while a real activation (large area, strong shift) grades as
+        // "activation", and a still frame grades as "none".
+        let before = [128u8; THUMB_PIXELS];
+        let mut hover = before;
+        // Hover signature: 6 blocks (~0.6%) shift by 20/255 — selection border repaint.
+        for i in 0..6 {
+            hover[i] = before[i].saturating_add(20);
+        }
+        let stats = compute_diff_stats(&before, &hover);
+        assert_eq!(stats.change_kind(), "hover", "stats={stats:?}");
+        assert_eq!(stats.changed_blocks, 6);
+        assert_eq!(stats.soft_blocks, 6);
+        assert_eq!(stats.max_delta, 20);
+
+        // Activation: 200 blocks (~20%) shift hard.
+        let mut activation = before;
+        for i in 0..200 {
+            activation[i] = before[i].saturating_add(90);
+        }
+        let stats2 = compute_diff_stats(&before, &activation);
+        assert_eq!(stats2.change_kind(), "activation", "stats={stats2:?}");
+        assert_eq!(stats2.changed_blocks, 200);
+
+        // No change at all.
+        let stats3 = compute_diff_stats(&before, &before);
+        assert_eq!(stats3.change_kind(), "none");
+        assert_eq!(stats3.max_delta, 0);
+
+        // Single-block flash at extreme magnitude also counts as activation.
+        let mut flash = before;
+        flash[0] = 255;
+        flash[1] = 0;
+        let stats4 = compute_diff_stats(&before, &flash);
+        assert_eq!(stats4.max_delta, 128);
+        // Luma delta: 128->0 is 128 (128->255 is 127); activation-worthy by magnitude.
+        assert!(stats4.max_delta >= 96);
+        assert_eq!(stats4.change_kind(), "activation");
+    }
+
+    #[test]
+    fn windows_delta_reports_opened_and_closed_windows() {
+        // fb_bc2b96985d22 ①b: the act response must let callers judge "did my click
+        // open/activate the target" without a second observe round trip.
+        let before = Some(vec![
+            ("1".to_owned(), "LibreOffice Start Center".to_owned()),
+            ("2".to_owned(), "Terminal".to_owned()),
+        ]);
+        let after = Some(vec![
+            ("1".to_owned(), "LibreOffice Start Center".to_owned()),
+            ("2".to_owned(), "Terminal".to_owned()),
+            ("3".to_owned(), "Untitled 1 — LibreOffice Writer".to_owned()),
+        ]);
+        let delta = compute_windows_delta(&before, &after).expect("delta");
+        assert_eq!(delta["windows_changed"], true);
+        assert_eq!(delta["opened_count"], 1);
+        assert_eq!(delta["closed_count"], 0);
+        assert_eq!(delta["opened"][0]["title"], "Untitled 1 — LibreOffice Writer");
+
+        // Same window sets: no change.
+        let same = compute_windows_delta(&before, &before).expect("delta");
+        assert_eq!(same["windows_changed"], false);
+        assert_eq!(same["opened_count"], 0);
+        assert_eq!(same["closed_count"], 0);
+
+        // Closed a window.
+        let closed_case = compute_windows_delta(
+            &after,
+            &Some(vec![("1".to_owned(), "LibreOffice Start Center".to_owned())]),
+        )
+        .expect("delta");
+        assert_eq!(closed_case["closed_count"], 2);
+        assert_eq!(closed_case["opened_count"], 0);
+
+        // Missing either side: omitted (None), not a false negative.
+        assert!(compute_windows_delta(&None, &after).is_none());
+        assert!(compute_windows_delta(&before, &None).is_none());
+
+        // Parser: extract_window_list reads id/title from an observe-style response.
+        let obs = json!({
+            "ok": true,
+            "windows": [
+                { "id": "0x04a0001", "title": "Calculator" },
+                { "wid": "0x04a0002", "name": "Files" },
+                { "title": "NoIdWindow" },
+            ]
+        });
+        let wins = extract_window_list(&obs);
+        assert_eq!(wins.len(), 3);
+        assert_eq!(wins[0], ("0x04a0001".to_owned(), "Calculator".to_owned()));
+        assert_eq!(wins[1], ("0x04a0002".to_owned(), "Files".to_owned()));
+        assert_eq!(wins[2].0, "title:NoIdWindow");
     }
 
     #[test]
