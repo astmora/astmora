@@ -44,6 +44,10 @@ pub struct PlanDagNodeInput {
     pub capability: Option<String>,
     #[serde(default)]
     pub target_model: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub max_retries: Option<u32>,
 }
 
 /// Pure scheduling decision returned by [`select_dispatchable_wave_nodes`].
@@ -246,13 +250,160 @@ pub(crate) fn parse_plan_node_specs(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned),
+                verify_cmd: item
+                    .verify_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                max_retries: item
+                    .max_retries
+                    .map(|n| n.min(3))
+                    .or(if default_worktree_when_scoped {
+                        Some(1)
+                    } else {
+                        Some(0)
+                    }),
             };
             (spec, meta)
         })
         .collect()
 }
 
-fn build_wave_node_goal(dag: &BoardDag, node: &DagNode) -> String {
+const SNAPSHOT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".astmora",
+    "__pycache__",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+];
+
+fn collect_compact_workspace_files(base_cwd: &Path, max_entries: usize) -> Vec<String> {
+    let mut files = Vec::new();
+    let Ok(rd) = std::fs::read_dir(base_cwd) else {
+        return files;
+    };
+    let mut top: Vec<_> = rd.flatten().collect();
+    top.sort_by_key(|e| e.file_name());
+    for entry in top {
+        if files.len() >= max_entries {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if SNAPSHOT_IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let mut has_child = false;
+            if let Ok(sub_rd) = std::fs::read_dir(&path) {
+                let mut children: Vec<_> = sub_rd.flatten().collect();
+                children.sort_by_key(|e| e.file_name());
+                for child in children {
+                    if files.len() >= max_entries {
+                        break;
+                    }
+                    let cname = child.file_name().to_string_lossy().to_string();
+                    if SNAPSHOT_IGNORED_DIRS.contains(&cname.as_str()) {
+                        continue;
+                    }
+                    has_child = true;
+                    let rel = if child.path().is_dir() {
+                        format!("{name}/{cname}/")
+                    } else {
+                        format!("{name}/{cname}")
+                    };
+                    files.push(rel);
+                }
+            }
+            if !has_child && files.len() < max_entries {
+                files.push(format!("{name}/"));
+            }
+        } else {
+            files.push(name);
+        }
+    }
+    files
+}
+
+/// Build a compact XML snapshot of the workspace file tree + README head for zero-round-trip
+/// Plan Mode Drafting (avoids wasting Round 0–2 on `bash`/`glob`/`read` probes).
+pub(crate) fn build_workspace_snapshot_xml(base_cwd: &Path) -> String {
+    let files = collect_compact_workspace_files(base_cwd, 40);
+    let mut out = String::from("<workspace-snapshot>\n");
+    out.push_str(&format!("cwd: {}\n", base_cwd.display()));
+    if files.is_empty() {
+        out.push_str("files: (empty workspace)\n");
+    } else {
+        out.push_str("files:\n");
+        for f in &files {
+            out.push_str(&format!("  - {f}\n"));
+        }
+    }
+    let readme = base_cwd.join("README.md");
+    if let Ok(content) = std::fs::read_to_string(&readme) {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            let snippet: String = trimmed.chars().take(1200).collect();
+            out.push_str("README.md:\n");
+            out.push_str(&snippet);
+            if trimmed.chars().count() > 1200 {
+                out.push_str("\n...(truncated)");
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str("</workspace-snapshot>");
+    out
+}
+
+fn load_upstream_contract_files(dag: &BoardDag, node: &DagNode, base_cwd: &Path) -> Vec<(String, String)> {
+    const MAX_TOTAL_BYTES: usize = 10_240;
+    const MAX_FILE_BYTES: usize = 6_144;
+    let mut loaded = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = MAX_TOTAL_BYTES;
+    for dep_id in &node.depends_on {
+        let Some(dep) = dag.nodes.iter().find(|n| n.id == *dep_id) else {
+            continue;
+        };
+        for raw_scope in &dep.write_scope {
+            let rel = normalize_scope_path(raw_scope);
+            if rel.is_empty() || rel == "*" || !seen.insert(rel.clone()) {
+                continue;
+            }
+            let full = base_cwd.join(&rel);
+            if !full.is_file() || budget == 0 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&full) else {
+                continue;
+            };
+            let take_limit = budget.min(MAX_FILE_BYTES);
+            let snippet = if text.len() <= take_limit {
+                text
+            } else {
+                let mut end = take_limit;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}\n...(truncated)", &text[..end])
+            };
+            budget = budget.saturating_sub(snippet.len());
+            loaded.push((rel, snippet));
+        }
+    }
+    loaded
+}
+
+fn build_wave_node_goal(dag: &BoardDag, node: &DagNode, base_cwd: &Path) -> String {
     let mut parts = vec![format!(
         "[Plan Wave Node `{}` / DAG `{}`] {}",
         node.id, dag.id, node.title
@@ -260,8 +411,30 @@ fn build_wave_node_goal(dag: &BoardDag, node: &DagNode) -> String {
     if !dag.title.trim().is_empty() {
         parts.push(format!("- Overall Plan: {}", dag.title.trim()));
     }
+    if !dag.detail.trim().is_empty() {
+        let brief: String = dag.detail.trim().chars().take(1200).collect();
+        parts.push(format!("- Shared Architecture Contract:\n{brief}"));
+    }
     if !node.detail.trim().is_empty() {
         parts.push(format!("- Task Specification:\n{}", node.detail.trim()));
+    }
+    let ws_files = collect_compact_workspace_files(base_cwd, 30);
+    if !ws_files.is_empty() {
+        parts.push(format!("- Workspace Files: {}", ws_files.join(", ")));
+    }
+    if !node.verify_cmd.trim().is_empty() {
+        parts.push(format!(
+            "- Kernel Merge Gate (`verify_cmd`): `{}` (must pass before auto-merge to HEAD).",
+            node.verify_cmd.trim()
+        ));
+    }
+    if node.retry_count > 0 && !node.result_summary.trim().is_empty() {
+        parts.push(format!(
+            "- Previous Attempt Failed (auto-retry {}/{}):\n  {}\n  Fix the exact root cause above cleanly on this retry.",
+            node.retry_count,
+            node.max_retries,
+            node.result_summary.trim()
+        ));
     }
     match node.exec_mode {
         DagNodeExecMode::ReadOnly => {
@@ -277,7 +450,11 @@ fn build_wave_node_goal(dag: &BoardDag, node: &DagNode) -> String {
                 node.write_scope.join(", ")
             };
             parts.push(format!(
-                "- Execution Mode: `worktree_write` isolated Git worktree (KERNEL-FENCED to `write_scope`: `{scope_text}`). ONLY create/edit files inside `{scope_text}` — do NOT create extra test files or docs outside your scope (tests belong in the QA wave). Be crisp and fast: inspect upstream contract once if needed, write clean complete code in 1 pass, run a single quick syntax/import check (`python3 -m py_compile` / `cargo check`), and finish in 2–4 tool rounds."
+                "- Execution Mode: `worktree_write` isolated Git worktree (KERNEL-FENCED to `write_scope`: `{scope_text}`).\n\
+                   1) ONLY create/edit files inside `{scope_text}` (out-of-scope writes are blocked by the kernel).\n\
+                   2) Workspace files and upstream contract source code are ALREADY pre-loaded below — write your complete file directly on Round 0.\n\
+                   3) NEVER inspect sibling `.astmora/worktrees/*` dirs, NEVER run `git log`/`git branch`/`git commit`/`rm -rf __pycache__`, and NEVER build `/tmp` integration test harnesses (the kernel auto-excludes build caches, auto-commits, auto-merges, and runs integration tests in the QA wave).\n\
+                   4) Run at most one quick syntax/import check (`python3 -m py_compile` / `cargo check`), then call `session_done` immediately (target 2–3 tool rounds total)."
             ));
         }
         DagNodeExecMode::MainWrite => {
@@ -314,6 +491,16 @@ fn build_wave_node_goal(dag: &BoardDag, node: &DagNode) -> String {
                 "- Completed Upstream Dependencies:\n{}",
                 upstream_lines.join("\n")
             ));
+        }
+        let contract_files = load_upstream_contract_files(dag, node, base_cwd);
+        if !contract_files.is_empty() {
+            let mut block = String::from(
+                "- Pre-Loaded Upstream Contract Files (already injected — do NOT re-read):",
+            );
+            for (rel, content) in contract_files {
+                block.push_str(&format!("\n--- FILE: {rel} ---\n{content}\n--- END FILE ---"));
+            }
+            parts.push(block);
         }
     }
     parts.join("\n")
@@ -468,6 +655,16 @@ impl Runtime {
                     });
 
                 let parsed = parse_plan_node_specs(&raw_nodes, true);
+                for (spec, meta) in &parsed {
+                    if let Some(cmd) = meta.verify_cmd.as_deref() {
+                        if let Err(reason) = self.check_verify_cmd_security(cmd, base_cwd) {
+                            return ToolExecutionOutput::err(format!(
+                                "rejected unsafe `verify_cmd` on node `{}`: {reason}",
+                                spec.id.as_deref().unwrap_or(&spec.title)
+                            ));
+                        }
+                    }
+                }
                 let create_specs: Vec<CreateDagNodeSpec> =
                     parsed.iter().map(|(s, _)| s.clone()).collect();
                 let dag = match self.create_dag(
@@ -693,11 +890,27 @@ impl Runtime {
         let repo_supports_worktree = is_git_repo_dir(base_cwd);
         let router_cfg = self.decision_router_config();
         for node in selection.selected {
-            let goal = build_wave_node_goal(&dag, &node);
+            let goal = build_wave_node_goal(&dag, &node, base_cwd);
             let is_read_only = node.exec_mode == DagNodeExecMode::ReadOnly;
             let use_worktree =
                 node.exec_mode == DagNodeExecMode::WorktreeWrite && repo_supports_worktree;
-            let resolved_model = if !node.target_model.trim().is_empty() {
+            let resolved_model = if node.retry_count > 0 {
+                router_cfg
+                    .plan_retry_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        if !node.target_model.trim().is_empty() {
+                            Some(node.target_model.trim().to_owned())
+                        } else {
+                            router_cfg
+                                .model_for_wave_mode(node.exec_mode)
+                                .map(ToOwned::to_owned)
+                        }
+                    })
+            } else if !node.target_model.trim().is_empty() {
                 Some(node.target_model.trim().to_owned())
             } else {
                 router_cfg
@@ -780,7 +993,198 @@ impl Runtime {
         Ok(report)
     }
 
-    /// Attempt automatic squash-merge of an isolated `worktree_write` fork into the main checkout
+    /// Validate an automated Plan Wave `verify_cmd` against the runtime's `bash` security policy
+    /// (capped downward at `WorkspaceWrite` so a gate command can never run with `DangerFullAccess`).
+    /// Only commands receiving `GuardVerdict::Allow` may execute unattended.
+    pub(in crate::runtime) fn check_verify_cmd_security(
+        &self,
+        cmd: &str,
+        target_cwd: &Path,
+    ) -> Result<(), String> {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut gate_policy = self.security_policy();
+        if gate_policy.mode == super::security::PermissionMode::DangerFullAccess {
+            gate_policy.mode = super::security::PermissionMode::WorkspaceWrite;
+        }
+        gate_policy.protect_runtime_data = true;
+        gate_policy.protect_sensitive_paths = true;
+        let verdict = super::security::evaluate_tool_security(
+            &gate_policy,
+            "bash",
+            &json!({ "command": trimmed }),
+            target_cwd,
+            target_cwd,
+            self.agents.paths().data_dir(),
+        );
+        match verdict {
+            super::security::GuardVerdict::Allow { .. } => Ok(()),
+            super::security::GuardVerdict::Deny { reason, .. } => Err(format!(
+                "blocked by security policy (`{trimmed}`): {reason}"
+            )),
+            super::security::GuardVerdict::AskApproval { reason, .. } => Err(format!(
+                "requires interactive approval and cannot auto-run as verify_cmd (`{trimmed}`): {reason}"
+            )),
+        }
+    }
+
+    /// Run pre-merge gates inside the node's worktree (or checkout) BEFORE merging onto `HEAD`
+    /// and unlocking downstream waves:
+    /// 1) Actual Git `changed_files` vs declared `write_scope` check (closes `bash` redirect/sed drift).
+    /// 2) Security-checked `verify_cmd` execution with 60s timeout.
+    /// Returns `Err(diagnostic)` on any violation so broken or drifted outputs never pollute `HEAD`.
+    pub(in crate::runtime) async fn run_plan_wave_verify_gate(
+        &self,
+        fork_session_id: &str,
+        dag_id: Option<&str>,
+        dag_node_id: Option<&str>,
+        fallback_cwd: &Path,
+    ) -> Result<Option<String>, String> {
+        let (Some(did), Some(nid)) = (dag_id, dag_node_id) else {
+            return Ok(None);
+        };
+        let Ok(Some(dag)) = self.board.get_dag(did) else {
+            return Ok(None);
+        };
+        let Some(node) = dag.nodes.iter().find(|n| n.id == nid) else {
+            return Ok(None);
+        };
+
+        // Gate 1: Verify actual Git changed files inside a `worktree_write` fork stay strictly
+        // within declared `write_scope` (closes out-of-scope writes made via `bash` / scripts).
+        if node.exec_mode == DagNodeExecMode::WorktreeWrite
+            && !node.write_scope.is_empty()
+            && !node
+                .write_scope
+                .iter()
+                .any(|s| normalize_scope_path(s) == "*")
+        {
+            if let Ok((_rec, diffs)) = self.worktrees.diff_worktree(fork_session_id) {
+                let out_of_scope: Vec<String> = diffs
+                    .iter()
+                    .map(|d| normalize_scope_path(&d.path))
+                    .filter(|rel| {
+                        !rel.is_empty()
+                            && !node.write_scope.iter().any(|scope| {
+                                let s = normalize_scope_path(scope);
+                                s == "*" || rel == &s || rel.starts_with(&format!("{s}/"))
+                            })
+                    })
+                    .collect();
+                if !out_of_scope.is_empty() {
+                    let _ = self.archive.record_event(
+                        &dag.owner_agent_id,
+                        fork_session_id,
+                        "security_audit",
+                        &json!({
+                            "action": "blocked_wave_merge_scope_drift",
+                            "dag_id": did,
+                            "node_id": nid,
+                            "write_scope": node.write_scope,
+                            "out_of_scope_files": out_of_scope,
+                        }),
+                    );
+                    return Err(format!(
+                        "Plan Wave Merge Scope Fence FAILED: node `{nid}` modified file(s) outside declared write_scope {:?}: {} (strictly confine ALL file mutations, including bash commands, to your write_scope)",
+                        node.write_scope,
+                        out_of_scope.join(", ")
+                    ));
+                }
+            }
+        }
+
+        // Gate 2: Security-checked `verify_cmd` execution inside worktree / checkout.
+        let cmd = node.verify_cmd.trim();
+        if cmd.is_empty() {
+            return Ok(None);
+        }
+        let target_cwd = self
+            .worktrees
+            .worktree_root_for_session(fork_session_id)
+            .unwrap_or_else(|| fallback_cwd.to_path_buf());
+        if let Err(sec_err) = self.check_verify_cmd_security(cmd, &target_cwd) {
+            let _ = self.archive.record_event(
+                &dag.owner_agent_id,
+                fork_session_id,
+                "security_audit",
+                &json!({
+                    "action": "blocked_verify_cmd",
+                    "dag_id": did,
+                    "node_id": nid,
+                    "verify_cmd": cmd,
+                    "reason": sec_err,
+                }),
+            );
+            return Err(format!("Plan Wave Verify Gate SECURITY BLOCKED: {sec_err}"));
+        }
+        let exec_fut = tokio::process::Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(&target_cwd)
+            .output();
+        match tokio::time::timeout(std::time::Duration::from_secs(60), exec_fut).await {
+            Ok(Ok(out)) if out.status.success() => Ok(Some(format!(
+                "\n[Plan Wave Verify Gate PASS: `{cmd}`]"
+            ))),
+            Ok(Ok(out)) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                let snippet: String = detail.chars().take(600).collect();
+                Err(format!(
+                    "Plan Wave Verify Gate FAILED (`{cmd}`, exit={code}): {snippet}"
+                ))
+            }
+            Ok(Err(e)) => Err(format!("Plan Wave Verify Gate spawn failed (`{cmd}`): {e}")),
+            Err(_) => Err(format!(
+                "Plan Wave Verify Gate timed out after 60s (`{cmd}`)"
+            )),
+        }
+    }
+
+    /// Automatically retry a failed Plan Mode Wave node when `retry_count < max_retries`.
+    /// Discards any dirty failed worktree so the retry begins cleanly from `HEAD`, records an
+    /// audit event, and immediately triggers wave dispatch with the failure diagnostic injected.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn maybe_auto_retry_failed_wave_node(
+        &self,
+        agent: AgentConfig,
+        parent_session_id: String,
+        fork_session_id: &str,
+        dag_id: &str,
+        dag_node_id: &str,
+        err_summary: &str,
+    ) -> bool {
+        let Ok(Some(plan_state)) = self.board.find_plan_state_by_dag(dag_id) else {
+            return false;
+        };
+        if !plan_state.auto_execute || plan_state.phase != SessionPlanPhase::Executing {
+            return false;
+        }
+        let compact_err = super::board_ops::compact_one_line(err_summary, 360);
+        let Ok(Some(retried)) = self.board.retry_dag_node(dag_id, dag_node_id, &compact_err) else {
+            return false;
+        };
+        let _ = self.worktrees.discard(fork_session_id, true);
+        let _ = self.archive.record_event(
+            &plan_state.agent_id,
+            &plan_state.session_id,
+            "dag_node_auto_retried",
+            &json!({
+                "dag_id": dag_id,
+                "node_id": dag_node_id,
+                "retry_count": retried.retry_count,
+                "max_retries": retried.max_retries,
+                "previous_error": compact_err,
+            }),
+        );
+        self.schedule_next_wave_after_dag_finish(agent, parent_session_id, dag_id, false);
+        true
+    }
+
+    /// Attempt automatic merge of an isolated `worktree_write` fork into the main checkout
     /// when it belongs to an auto-executing Plan Mode DAG. Returns an optional status note to
     /// append to the fork's completion summary.
     pub(in crate::runtime) fn maybe_auto_merge_plan_worktree(
@@ -980,8 +1384,7 @@ mod tests {
                     &DagNodePlanMeta {
                         exec_mode: mode,
                         write_scope: scope.into_iter().map(str::to_owned).collect(),
-                        capability: None,
-                        target_model: None,
+                        ..Default::default()
                     },
                 )
                 .expect("meta");

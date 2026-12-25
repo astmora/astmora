@@ -779,7 +779,7 @@ fn def_plan_mode() -> ToolDefinition {
                 "max_parallel_windows": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max concurrent windows for this DAG (defaults to 5)." },
                 "nodes": {
                     "type": "array",
-                    "description": "Ordered compact 3-Wave DAG nodes for `submit`: Wave 0 shared interface/schema contracts (`worktree_write`), Wave 1 parallel disjoint-scope modules (`worktree_write`, kernel-fenced to `write_scope`), and Wave 2 combined test-writing + acceptance verification (`qa_verify` — do NOT split test writing and test execution into two serial waves).",
+                    "description": "Ordered compact 3-Wave DAG nodes for `submit`: Wave 0 shared interface/schema contracts (`worktree_write`), Wave 1 parallel disjoint-scope modules (`worktree_write`, MUST list Wave 0 contract node IDs in `depends_on` so Wave 0 merges & pre-injects verified contracts first; kernel-fenced at both tool and pre-merge Git diff boundaries), and Wave 2 combined test-writing + acceptance verification (`qa_verify` — do NOT split test writing and test execution into two serial waves).",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -798,7 +798,17 @@ fn def_plan_mode() -> ToolDefinition {
                                 "description": "Relative directory/file paths this node will edit (disjoint scopes run in parallel worktrees)."
                             },
                             "capability": { "type": "string" },
-                            "target_model": { "type": "string" }
+                            "target_model": { "type": "string" },
+                            "verify_cmd": {
+                                "type": "string",
+                                "description": "Optional fast gate command run by the kernel inside the worktree before auto-merging onto HEAD (e.g. `python3 -m py_compile src/models.py` or `cargo check`). Non-zero exit blocks merge and triggers automatic retry."
+                            },
+                            "max_retries": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 3,
+                                "description": "Automatic retry attempts on execution or verify_cmd gate failure (defaults to 1 in plan_mode)."
+                            }
                         },
                         "required": ["title"]
                     }
@@ -838,7 +848,9 @@ fn def_dag_board() -> ToolDefinition {
                             "exec_mode": { "type": "string", "enum": ["worktree_write", "main_write", "read_only", "qa_verify"] },
                             "write_scope": { "type": "array", "items": { "type": "string" } },
                             "capability": { "type": "string" },
-                            "target_model": { "type": "string" }
+                            "target_model": { "type": "string" },
+                            "verify_cmd": { "type": "string" },
+                            "max_retries": { "type": "integer", "minimum": 0, "maximum": 3 }
                         },
                         "required": ["title"]
                     }

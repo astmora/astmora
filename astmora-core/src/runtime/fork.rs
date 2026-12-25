@@ -1498,13 +1498,63 @@ impl Runtime {
         self.cleanup_closed_session_state(&agent.id, &sid);
 
         let _ = self.clear_window_attention(&agent.id, &sid, None);
+        let mut gate_note: Option<String> = None;
+        let outcome = if outcome.is_ok() && !was_cancelled {
+            match self
+                .run_plan_wave_verify_gate(
+                    &sid,
+                    dag_id.as_deref(),
+                    dag_node_id.as_deref(),
+                    &cwd,
+                )
+                .await
+            {
+                Ok(note) => {
+                    gate_note = note;
+                    outcome
+                }
+                Err(gate_err) => Err(gate_err),
+            }
+        } else {
+            outcome
+        };
         let auto_merge_note = if outcome.is_ok() && !was_cancelled {
             self.maybe_auto_merge_plan_worktree(&sid, dag_id.as_deref(), dag_node_id.as_deref())
         } else {
             None
         };
+        let mut auto_retried = false;
         let wt_note = if auto_merge_note.is_some() {
             auto_merge_note
+        } else if outcome.is_err() && !was_cancelled {
+            if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
+                if let Err(ref err_msg) = outcome {
+                    auto_retried = self.maybe_auto_retry_failed_wave_node(
+                        agent.clone(),
+                        parent_session_id.clone(),
+                        &sid,
+                        did,
+                        nid,
+                        err_msg,
+                    );
+                }
+            }
+            if auto_retried {
+                None
+            } else {
+                match self.worktrees.finalize_after_fork(&sid) {
+                    Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
+                        "\n[Worktree `{}` (`{}`) 已保留供审阅：{} 个文件 +{} -{}；可用 `/diff` 切 Worktree 审阅或 `/worktree merge {}` 合并]",
+                        wt.id,
+                        wt.branch,
+                        wt.changed_files.len(),
+                        wt.additions,
+                        wt.deletions,
+                        wt.id
+                    )),
+                    _ => None,
+                }
+            }
         } else {
             match self.worktrees.finalize_after_fork(&sid) {
                 Some(super::worktree::WorktreeFinalizeOutcome::PreservedForReview(wt)) => Some(format!(
@@ -1522,6 +1572,9 @@ impl Runtime {
         let finished_at = Utc::now();
         let (ok, summary_text) = match outcome {
             Ok(mut summary) if !was_cancelled => {
+                if let Some(note) = gate_note {
+                    summary.push_str(&note);
+                }
                 if let Some(note) = wt_note {
                     summary.push_str(&note);
                 }
@@ -1577,18 +1630,20 @@ impl Runtime {
                 (false, msg)
             }
             Err(err) => {
-                if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
-                    let _ = self.finish_dag_node(
-                        did,
-                        nid,
-                        if was_cancelled {
-                            crate::domain::DagNodeStatus::Cancelled
-                        } else {
-                            crate::domain::DagNodeStatus::Failed
-                        },
-                        Some(&super::board_ops::compact_one_line(&err, 240)),
-                        None,
-                    );
+                if !auto_retried {
+                    if let (Some(did), Some(nid)) = (dag_id.as_deref(), dag_node_id.as_deref()) {
+                        let _ = self.finish_dag_node(
+                            did,
+                            nid,
+                            if was_cancelled {
+                                crate::domain::DagNodeStatus::Cancelled
+                            } else {
+                                crate::domain::DagNodeStatus::Failed
+                            },
+                            Some(&super::board_ops::compact_one_line(&err, 240)),
+                            None,
+                        );
+                    }
                 }
                 let status = if was_cancelled {
                     ForkRunStatus::Cancelled
@@ -1638,8 +1693,8 @@ impl Runtime {
             },
         );
 
-        // Skip waking parent when the fork was explicitly cancelled or auto-callback is disabled.
-        if !callback || was_cancelled {
+        // Skip waking parent when the fork was explicitly cancelled, auto-retried, or auto-callback is disabled.
+        if !callback || was_cancelled || auto_retried {
             return;
         }
 

@@ -108,6 +108,9 @@ pub struct DecisionRouterConfig {
     /// Optional model for `qa_verify` Wave nodes when `node.target_model` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_qa_model: Option<String>,
+    /// Optional fallback/stronger model automatically used when a Wave node fails and auto-retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_retry_model: Option<String>,
 }
 
 impl Default for DecisionRouterConfig {
@@ -128,6 +131,7 @@ impl Default for DecisionRouterConfig {
             plan_scout_model: None,
             plan_worker_model: None,
             plan_qa_model: None,
+            plan_retry_model: None,
         }
     }
 }
@@ -203,6 +207,12 @@ impl DecisionRouterConfig {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.plan_qa_model = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("ASTMORA_PLAN_RETRY_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.plan_retry_model = Some(trimmed.to_owned());
             }
         }
         if let Ok(v) = std::env::var("ASTMORA_DECISION_CHAT_THRESHOLD") {
@@ -308,13 +318,13 @@ impl DecisionRouteResult {
                     "调用 `plan_mode(action=\"submit\", ...)` 提交 Wave DAG 蓝图后等待用户确认批准。".to_owned()
                 };
                 lines.push(format!(
-                    "已进入规划模式（Drafting 只读态）：\n\
-                     1) 已有大型代码库跨模块调研时，并行调用 `session_open(read_only=true, background=true)` 开 2~4 个只读侦察子窗；若是清晰的新项目/空仓库，1 轮快速看清目录后直接提交规划，不要反复空转；\n\
+                    "已进入规划模式（Drafting 只读态，**禁止调用 `bash`**）：\n\
+                     1) 工作区文件快照与 README 已附在下方 `<workspace-snapshot>`；若是需求清晰的新项目/空仓库，**请在本轮直接调用 `plan_mode(action=\"submit\")`**，不要空转调 `bash`/`glob`/`read`！仅在大型存量代码库跨模块调研时才并行调用 `session_open(read_only=true, background=true)`；\n\
                      2) 调用 `plan_mode(action=\"submit\", title=..., nodes=[...])` 生成紧凑的 **3 波次** Wave DAG：\n\
-                        - Wave 0：共享契约/数据模型节点（`exec_mode=\"worktree_write\"`）；\n\
-                        - Wave 1：将 `write_scope` 互不相交的独立模块标为 `exec_mode=\"worktree_write\"` 并发执行（内核会硬拦截越界写，确保每个节点只写自己的文件）；\n\
-                        - Wave 2：**合并写集成测试与全链路验收**为单个 `exec_mode=\"qa_verify\"` 节点（切勿把“写测试”和“跑测试”拆成两个串行波次浪费时间）；\n\
-                        - 注意：**切勿用 `glob` 探测 `.git`**（`glob` 跳过隐藏目录），内核自动检测 Git 并在非 Git 目录安全降级，Wave 0/1 并行写节点一律保持 `worktree_write`；\n\
+                        - Wave 0：共享契约/数据模型节点（`exec_mode=\"worktree_write\"`，建议填轻量化 `verify_cmd` 如 `python3 -m py_compile src/models.py` 作为合流门禁，内核门禁通过才合流并把契约源码自动直注给 Wave 1）；\n\
+                        - Wave 1：将 `write_scope` 互不相交的独立实现模块标为 `exec_mode=\"worktree_write\"` 并发执行——**凡消费共享契约的 Wave 1 节点必须显式声明 `depends_on: [\"<wave0-id>\"]`**（勿省略依赖把实现和契约同波发射，否则吃不到上游契约直注与门禁保护）；内核硬拦截写工具与合流前的 `bash` 越界改动；\n\
+                        - Wave 2：**合并写集成测试与全链路验收**为单个 `exec_mode=\"qa_verify\"` 节点（切勿拆成两波串行）；\n\
+                        - 注意：**切勿用 `glob` 探测 `.git`**，Wave 0/1 并行写节点一律保持 `worktree_write`；\n\
                      3) {exec_note}"
                 ));
             }

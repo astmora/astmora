@@ -105,6 +105,18 @@ fn ensure_dag_node_plan_columns(conn: &Connection) -> Result<(), DomainError> {
             "target_model",
             "ALTER TABLE dag_nodes ADD COLUMN target_model TEXT NOT NULL DEFAULT ''",
         ),
+        (
+            "verify_cmd",
+            "ALTER TABLE dag_nodes ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "max_retries",
+            "ALTER TABLE dag_nodes ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "retry_count",
+            "ALTER TABLE dag_nodes ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+        ),
     ];
     for (col, ddl) in migrations {
         if !existing.contains(*col) {
@@ -375,6 +387,10 @@ pub struct DagNodePlanMeta {
     pub capability: Option<String>,
     #[serde(default)]
     pub target_model: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +411,12 @@ pub struct DagNode {
     pub capability: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verify_cmd: String,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub retry_count: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub window_agent_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -657,13 +679,17 @@ impl BoardStore {
             serde_json::to_string(&meta.write_scope).unwrap_or_else(|_| "[]".to_owned());
         let cap = meta.capability.as_deref().unwrap_or("").trim().to_owned();
         let model = meta.target_model.as_deref().unwrap_or("").trim().to_owned();
+        let verify_cmd = meta.verify_cmd.as_deref().unwrap_or("").trim().to_owned();
+        let max_retries = meta.max_retries.unwrap_or(0).min(3) as i64;
         let conn = self.conn.lock().expect("board sqlite mutex poisoned");
         conn.execute(
             "UPDATE dag_nodes
              SET exec_mode = ?3,
                  write_scope_json = ?4,
                  capability = ?5,
-                 target_model = ?6
+                 target_model = ?6,
+                 verify_cmd = ?7,
+                 max_retries = ?8
              WHERE dag_id = ?1 AND id = ?2",
             params![
                 dag_id,
@@ -672,6 +698,8 @@ impl BoardStore {
                 scope_json,
                 cap,
                 model,
+                verify_cmd,
+                max_retries,
             ],
         )
         .map_err(|e| DomainError::Storage(format!("update dag_node plan meta: {e}")))?;
@@ -1005,6 +1033,9 @@ impl BoardStore {
                 write_scope: Vec::new(),
                 capability: String::new(),
                 target_model: String::new(),
+                verify_cmd: String::new(),
+                max_retries: 0,
+                retry_count: 0,
                 window_agent_id: String::new(),
                 window_session_id: String::new(),
                 started_at: None,
@@ -1176,6 +1207,9 @@ impl BoardStore {
             write_scope: Vec::new(),
             capability: String::new(),
             target_model: String::new(),
+            verify_cmd: String::new(),
+            max_retries: 0,
+            retry_count: 0,
             window_agent_id: String::new(),
             window_session_id: String::new(),
             started_at: None,
@@ -1235,7 +1269,8 @@ impl BoardStore {
                 "SELECT n.dag_id, n.id, n.title, n.detail, n.depends_on_json, n.status,
                         n.window_agent_id, n.window_session_id, n.started_at, n.finished_at,
                         n.result_summary, n.created_at, n.updated_at,
-                        n.exec_mode, n.write_scope_json, n.capability, n.target_model
+                        n.exec_mode, n.write_scope_json, n.capability, n.target_model,
+                        n.verify_cmd, n.max_retries, n.retry_count
                  FROM dag_nodes n
                  JOIN dags d ON d.id = n.dag_id
                  WHERE d.status = 'active'
@@ -1256,6 +1291,9 @@ impl BoardStore {
                     let write_scope_raw: String = r.get(14)?;
                     let capability: String = r.get(15)?;
                     let target_model: String = r.get(16)?;
+                    let verify_cmd: String = r.get(17)?;
+                    let max_retries: i64 = r.get(18)?;
+                    let retry_count: i64 = r.get(19)?;
                     Ok(DagNode {
                         dag_id: r.get(0)?,
                         id: r.get(1)?,
@@ -1267,6 +1305,9 @@ impl BoardStore {
                         write_scope: serde_json::from_str(&write_scope_raw).unwrap_or_default(),
                         capability,
                         target_model,
+                        verify_cmd,
+                        max_retries: max_retries.max(0) as u32,
+                        retry_count: retry_count.max(0) as u32,
                         window_agent_id: r.get(6)?,
                         window_session_id: r.get(7)?,
                         started_at: started_s.as_deref().map(parse_ts),
@@ -1280,6 +1321,54 @@ impl BoardStore {
             .optional()
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(row)
+    }
+
+    /// Re-queue a failed or running DAG node for automatic retry when `retry_count < max_retries`.
+    /// Increments `retry_count`, resets status to `Ready`, clears bound window fields, and records
+    /// `error_summary` so the retry prompt sees the exact previous failure diagnostic.
+    pub fn retry_dag_node(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        error_summary: &str,
+    ) -> Result<Option<DagNode>, DomainError> {
+        let now_s = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("board sqlite mutex poisoned");
+        let Some(dag) = get_dag_locked(&conn, dag_id)? else {
+            return Ok(None);
+        };
+        if dag.status != DagStatus::Active {
+            return Ok(None);
+        }
+        let Some(node) = dag.nodes.iter().find(|n| n.id == node_id) else {
+            return Ok(None);
+        };
+        if node.retry_count >= node.max_retries {
+            return Ok(None);
+        }
+        let next_retry = (node.retry_count + 1) as i64;
+        conn.execute(
+            "UPDATE dag_nodes
+             SET status = 'ready',
+                 retry_count = ?3,
+                 window_agent_id = '',
+                 window_session_id = '',
+                 started_at = NULL,
+                 finished_at = NULL,
+                 result_summary = ?4,
+                 updated_at = ?5
+             WHERE dag_id = ?1 AND id = ?2",
+            params![dag_id, node_id, next_retry, error_summary.trim(), now_s],
+        )
+        .map_err(|e| DomainError::Storage(format!("retry dag_node: {e}")))?;
+        conn.execute(
+            "UPDATE dags SET updated_at = ?2 WHERE id = ?1",
+            params![dag_id, now_s],
+        )
+        .map_err(|e| DomainError::Storage(format!("touch dag on retry: {e}")))?;
+        let refreshed = get_dag_locked(&conn, dag_id)?
+            .and_then(|d| d.nodes.into_iter().find(|n| n.id == node_id));
+        Ok(refreshed)
     }
 
     /// Start executing a DAG node and bind it to the executing window `(window_agent_id, window_session_id)`.
@@ -1687,7 +1776,8 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
             "SELECT dag_id, id, title, detail, depends_on_json, status,
                     window_agent_id, window_session_id, started_at, finished_at,
                     result_summary, created_at, updated_at,
-                    exec_mode, write_scope_json, capability, target_model
+                    exec_mode, write_scope_json, capability, target_model,
+                    verify_cmd, max_retries, retry_count
              FROM dag_nodes
              WHERE dag_id = ?1
              ORDER BY ord ASC, created_at ASC",
@@ -1705,6 +1795,9 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
             let write_scope_raw: String = r.get(14)?;
             let capability: String = r.get(15)?;
             let target_model: String = r.get(16)?;
+            let verify_cmd: String = r.get(17)?;
+            let max_retries: i64 = r.get(18)?;
+            let retry_count: i64 = r.get(19)?;
             Ok(DagNode {
                 dag_id: r.get(0)?,
                 id: r.get(1)?,
@@ -1716,6 +1809,9 @@ fn get_dag_locked(conn: &Connection, dag_id: &str) -> Result<Option<BoardDag>, D
                 write_scope: serde_json::from_str(&write_scope_raw).unwrap_or_default(),
                 capability,
                 target_model,
+                verify_cmd,
+                max_retries: max_retries.max(0) as u32,
+                retry_count: retry_count.max(0) as u32,
                 window_agent_id: r.get(6)?,
                 window_session_id: r.get(7)?,
                 started_at: started_s.as_deref().map(parse_ts),

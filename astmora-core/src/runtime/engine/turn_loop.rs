@@ -416,10 +416,16 @@ impl Runtime {
                         }
                     }
                 }
-                let hint_xml = decision.hint_xml(
+                let mut hint_xml = decision.hint_xml(
                     router_cfg.plan_auto_execute,
                     router_cfg.plan_max_parallel_windows,
                 );
+                if decision.route == crate::runtime::decision_router::IntentRoute::PlanMode {
+                    let ws_snap =
+                        crate::runtime::wave_scheduler::build_workspace_snapshot_xml(&base_cwd);
+                    hint_xml.push('\n');
+                    hint_xml.push_str(&ws_snap);
+                }
                 turn_board_notes = self.append_session_turn_note(
                     &agent.id,
                     &session.id,
@@ -574,7 +580,23 @@ impl Runtime {
                 &effective_model,
                 effective_reasoning_effort.as_deref(),
             );
-            let max_tool_rounds = resolve_max_tool_rounds(session.kind, agent.is_hub);
+            let mut max_tool_rounds = resolve_max_tool_rounds(session.kind, agent.is_hub);
+            // Tighten round budgets on Plan Mode Wave forks to prevent straggler loops (e.g. 20-round
+            // exploration drift) while leaving clean headroom for implementation, check, and 1 fix.
+            if session.kind == SessionKind::Fork {
+                if let Ok(Some(wave_node)) = self
+                    .board
+                    .find_running_dag_node_by_window(&agent.id, &session.id)
+                {
+                    let wave_cap = match wave_node.exec_mode {
+                        crate::domain::DagNodeExecMode::WorktreeWrite
+                        | crate::domain::DagNodeExecMode::ReadOnly => 10,
+                        crate::domain::DagNodeExecMode::QaVerify => 14,
+                        crate::domain::DagNodeExecMode::MainWrite => 16,
+                    };
+                    max_tool_rounds = max_tool_rounds.min(wave_cap);
+                }
+            }
             let override_turn_tokens = self.max_turn_tokens_override.load(Ordering::Relaxed);
             let max_turn_tokens = if override_turn_tokens > 0 {
                 Some(override_turn_tokens)
