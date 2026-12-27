@@ -315,7 +315,7 @@ test('open front promenade sightline remains unobstructed in both demo and 19-ag
   assert.ok(demoHub?.isHub)
   assert.equal(demoHub.x, 0)
   assert.equal(demoHub.z, 0)
-  assert.ok(demo.workers.some((w) => w.isHubCommander && w.badge === '傻妞'))
+  assert.ok(demo.workers.some((w) => w.isHubCommander && (w.badge === '中枢' || w.badge === '傻妞')))
   assertNoOverlaps(demo)
 
   const liveAgents = [

@@ -1,3 +1,4 @@
+import { normalizeAppsSection, type AppsLaunchpadSection } from './apps-sections.ts'
 import { parseSettingsTab, type SettingsTab } from './settings-tabs.ts'
 
 export type PluginWorkspaceTab = 'plugins' | 'market' | 'blueprints' | 'mcp'
@@ -34,6 +35,10 @@ export type FilesRouteSearch = {
 export type AppsRouteSearch = {
   launch?: string
   group?: string
+  section?: AppsLaunchpadSection
+  view?: 'launchpad' | 'store'
+  app?: string
+  create?: 'app'
 }
 
 export type ExtRouteSearch = {
@@ -172,6 +177,21 @@ export function validateFilesSearch(search: Record<string, unknown>): FilesRoute
 }
 
 export function validateAppsSearch(search: Record<string, unknown>): AppsRouteSearch {
+  const rawSection = typeof search.section === 'string' ? search.section.trim() : ''
+  const section =
+    rawSection === 'all' ||
+    rawSection === 'workbench' ||
+    rawSection === 'web' ||
+    rawSection === 'local' ||
+    rawSection === 'workspace'
+      ? normalizeAppsSection(rawSection)
+      : undefined
+  const view = search.view === 'store' || search.view === 'launchpad' ? search.view : undefined
+  const app =
+    typeof search.app === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(search.app.trim())
+      ? search.app.trim()
+      : undefined
+  const create = search.create === 'app' ? 'app' : undefined
   return {
     ...(typeof search.launch === 'string' && search.launch.trim()
       ? { launch: search.launch.trim() }
@@ -179,6 +199,10 @@ export function validateAppsSearch(search: Record<string, unknown>): AppsRouteSe
     ...(typeof search.group === 'string' && search.group.trim()
       ? { group: search.group.trim() }
       : {}),
+    ...(section ? { section } : {}),
+    ...(view ? { view } : {}),
+    ...(app ? { app } : {}),
+    ...(create ? { create } : {}),
   }
 }
 
@@ -191,7 +215,14 @@ export function resolveKeepAliveRouteKey(pathname: string): KeepAliveRouteKey | 
   if (trimmed === '/contacts' || trimmed.startsWith('/contacts/')) return '/contacts'
   if (trimmed === '/credentials' || trimmed.startsWith('/credentials/')) return '/credentials'
   if (trimmed === '/triggers' || trimmed.startsWith('/triggers/')) return '/triggers'
-  if (trimmed === '/plugins' || trimmed.startsWith('/plugins/')) return '/plugins'
+  if (
+    trimmed === '/plugins' ||
+    trimmed.startsWith('/plugins/') ||
+    trimmed === '/capabilities' ||
+    trimmed.startsWith('/capabilities/')
+  ) {
+    return '/plugins'
+  }
   if (trimmed === '/library' || trimmed.startsWith('/library/')) return '/library'
   if (trimmed === '/world' || trimmed.startsWith('/world/')) return '/world'
   if (trimmed === '/remote-control' || trimmed.startsWith('/remote-control/')) return '/remote-control'

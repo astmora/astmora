@@ -584,6 +584,101 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_macos_app_icon_data_url(app_path: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let contents = app_path.join("Contents");
+    let resources = contents.join("Resources");
+    let plist = contents.join("Info.plist");
+
+    let mut icns_path: Option<PathBuf> = None;
+    if plist.is_file() {
+        for key in ["CFBundleIconFile", "CFBundleIconName"] {
+            if let Ok(out) = Command::new("plutil")
+                .args(["-extract", key, "raw", "-o", "-"])
+                .arg(&plist)
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !raw.is_empty() {
+                        let direct = resources.join(&raw);
+                        let with_ext = resources.join(format!("{raw}.icns"));
+                        if direct.is_file() {
+                            icns_path = Some(direct);
+                            break;
+                        }
+                        if with_ext.is_file() {
+                            icns_path = Some(with_ext);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if icns_path.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&resources) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+                {
+                    icns_path = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(icns) = icns_path else {
+        return String::new();
+    };
+
+    let mtime = std::fs::metadata(&icns)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hasher = DefaultHasher::new();
+    icns.to_string_lossy().hash(&mut hasher);
+    mtime.hash(&mut hasher);
+    let cache_dir = std::env::temp_dir().join("astmora-app-icons");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_png = cache_dir.join(format!("{:016x}.png", hasher.finish()));
+
+    if !cache_png.is_file() {
+        let ok = Command::new("sips")
+            .args(["-s", "format", "png", "-z", "64", "64"])
+            .arg(&icns)
+            .arg("--out")
+            .arg(&cache_png)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&cache_png);
+            return String::new();
+        }
+    }
+
+    let Ok(bytes) = std::fs::read(&cache_png) else {
+        return String::new();
+    };
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return String::new();
+    }
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
     let mut roots = vec![
         PathBuf::from("/Applications"),
@@ -610,13 +705,14 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
             if !seen.insert(key.clone()) {
                 continue;
             }
+            let icon_data_url = resolve_macos_app_icon_data_url(&path);
             apps.push(DiscoveredLocalApp {
                 id: key,
                 name: stem.to_owned(),
                 subtitle: path.display().to_string(),
                 target: path.display().to_string(),
                 category: "macOS 应用".to_owned(),
-                icon_data_url: String::new(),
+                icon_data_url,
                 os: "macos".to_owned(),
             });
         }

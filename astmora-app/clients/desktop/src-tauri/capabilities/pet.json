@@ -7,5 +7,11 @@
     "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
   },
   "webviews": ["main", "pet"],
-  "permissions": ["allow-desktop-pet-control"]
+  "permissions": [
+    "allow-desktop-pet-control",
+    "allow-desktop-capture-screenshot-region",
+    "allow-get-desktop-connection-state",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
 }

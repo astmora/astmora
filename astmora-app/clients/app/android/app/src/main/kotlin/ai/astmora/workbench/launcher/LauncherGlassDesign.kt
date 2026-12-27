@@ -18,7 +18,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +57,13 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -198,7 +204,7 @@ internal fun SpringPressableBox(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
         animationSpec = spring(dampingRatio = 0.62f, stiffness = 520f),
         label = "springPressScale",
@@ -206,8 +212,9 @@ internal fun SpringPressableBox(
     Box(
         modifier = modifier
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
             }
             .clickable(
                 interactionSource = interactionSource,
@@ -349,6 +356,13 @@ internal fun GlassActionPill(
     }
 }
 
+private val AppIconShape = RoundedCornerShape(percent = 24)
+private val FloatingIconLabelShadow = Shadow(
+    color = Color(0x96000000),
+    offset = Offset(0f, 1.5f),
+    blurRadius = 8f,
+)
+
 @Composable
 internal fun HomeAppIconTile(
     context: Context,
@@ -357,45 +371,27 @@ internal fun HomeAppIconTile(
     iconSize: Dp = 54.dp,
     floatingOnWallpaper: Boolean = false,
     badgeCount: Int = 0,
-    onIconBoundsChanged: ((Rect) -> Unit)? = null,
+    badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
     modifier: Modifier = Modifier,
 ) {
-    var icon by remember(entry.packageName) { mutableStateOf<ImageBitmap?>(null) }
+    var icon by remember(entry.packageName) {
+        mutableStateOf(LauncherAppRepository.getCachedAppIcon(entry.packageName))
+    }
     LaunchedEffect(entry.packageName) {
-        icon = LauncherAppRepository.loadAppIcon(context, entry.packageName)
+        if (icon == null) {
+            icon = LauncherAppRepository.loadAppIcon(context, entry.packageName)
+        }
     }
 
-    val shape = RoundedCornerShape(percent = 24)
-    val labelShadow = if (floatingOnWallpaper) {
-        Shadow(color = Color(0x96000000), offset = Offset(0f, 1.5f), blurRadius = 8f)
-    } else {
-        null
-    }
+    val shape = AppIconShape
+    val labelShadow = if (floatingOnWallpaper) FloatingIconLabelShadow else null
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier,
     ) {
-        Box(
-            modifier = Modifier
-                .size(iconSize)
-                .onGloballyPositioned { coords ->
-                    if (onIconBoundsChanged != null) {
-                        val b = coords.boundsInRoot()
-                        if (b.width > 0f && b.height > 0f) {
-                            onIconBoundsChanged(
-                                Rect(
-                                    b.left.roundToInt(),
-                                    b.top.roundToInt(),
-                                    b.right.roundToInt(),
-                                    b.bottom.roundToInt(),
-                                ),
-                            )
-                        }
-                    }
-                },
-        ) {
+        Box(modifier = Modifier.size(iconSize)) {
             val bmp = icon
             if (bmp != null) {
                 Image(
@@ -429,26 +425,38 @@ internal fun HomeAppIconTile(
                     )
                 }
             }
-            if (badgeCount > 0) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 4.dp, y = (-4).dp)
-                        .height(17.dp)
-                        .widthIn(min = 17.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFEF4444))
-                        .border(1.2.dp, Color(0xCC0A0F18), CircleShape)
-                        .padding(horizontal = 4.dp),
-                ) {
-                    Text(
-                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
-                        color = Color.White,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = 10.sp,
+            if (badgeCount > 0 && badgeStyle != LauncherBadgeStyle.Hidden) {
+                if (badgeStyle == LauncherBadgeStyle.Dot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444))
+                            .border(1.2.dp, Color(0xCC0A0F18), CircleShape),
                     )
+                } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-4).dp)
+                            .height(17.dp)
+                            .widthIn(min = 17.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444))
+                            .border(1.2.dp, Color(0xCC0A0F18), CircleShape)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 10.sp,
+                        )
+                    }
                 }
             }
         }
@@ -477,50 +485,216 @@ internal fun InteractiveAppIconTile(
     iconSize: Dp = 54.dp,
     floatingOnWallpaper: Boolean = false,
     badgeCount: Int = 0,
+    badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
+    isBeingDragged: Boolean = false,
+    isDropTargetHighlighted: Boolean = false,
+    isMergeTargetHighlighted: Boolean = false,
+    dragEnabled: Boolean = false,
     modifier: Modifier = Modifier,
     onLaunch: (LauncherAppEntry, View, Rect?) -> Unit,
     onLongPress: (LauncherAppEntry) -> Unit,
+    onDragStart: ((LauncherAppEntry) -> Unit)? = null,
+    onDragMove: (() -> Unit)? = null,
+    onDragEnd: (() -> Unit)? = null,
+    onDragCancel: (() -> Unit)? = null,
 ) {
     val rootView = LocalView.current
     val haptics = LocalHapticFeedback.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
+    val dragStartSlopPx = with(LocalDensity.current) { 10.dp.toPx() }
+    var pressed by remember { mutableStateOf(false) }
+    var longPressArmed by remember { mutableStateOf(false) }
 
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.86f else 1f,
+    val currentEntry by rememberUpdatedState(entry)
+    val currentOnLaunch by rememberUpdatedState(onLaunch)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragMove by rememberUpdatedState(onDragMove)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+
+    val targetScale = when {
+        isBeingDragged -> 0.90f
+        isMergeTargetHighlighted -> 1.12f
+        isDropTargetHighlighted -> 1.07f
+        longPressArmed -> 1.07f
+        pressed -> 0.87f
+        else -> 1f
+    }
+    val targetAlpha = when {
+        isBeingDragged -> 0.24f
+        pressed -> 0.88f
+        else -> 1f
+    }
+    val scaleState = animateFloatAsState(
+        targetValue = targetScale,
         animationSpec = spring(
-            dampingRatio = 0.58f,
+            dampingRatio = 0.60f,
             stiffness = 500f,
         ),
         label = "iconPressScale",
     )
-    val pressAlpha by animateFloatAsState(
-        targetValue = if (pressed) 0.86f else 1f,
+    val pressAlphaState = animateFloatAsState(
+        targetValue = targetAlpha,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "iconPressAlpha",
     )
-    var exactIconBounds by remember(entry.packageName) { mutableStateOf<Rect?>(null) }
+    // Store ONLY the LayoutCoordinates reference (non-State): ZERO boundsInRoot() matrix walks
+    // during 120Hz scrolling/swiping! Bounds are computed lazily ONLY at tap time to launch the app.
+    val latestCoordsRef = remember(entry.packageName) { arrayOfNulls<LayoutCoordinates>(1) }
 
+    val highlightShape = remember { RoundedCornerShape(18.dp) }
+    val mergeFolderShape = remember { RoundedCornerShape(20.dp) }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-                alpha = pressAlpha
+            .onGloballyPositioned { coords ->
+                latestCoordsRef[0] = coords
             }
-            .combinedClickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onLaunch(entry, rootView, exactIconBounds)
+            .then(
+                when {
+                    isMergeTargetHighlighted -> Modifier
+                        .clip(mergeFolderShape)
+                        .background(Color(0x52102846))
+                        .border(1.6.dp, Color(0xEE7DD3FC), mergeFolderShape)
+                    isDropTargetHighlighted -> Modifier
+                        .clip(highlightShape)
+                        .background(Color(0x2E38BDF8))
+                        .border(1.1.dp, Color(0xAA7DD3FC), highlightShape)
+                    else -> Modifier
                 },
-                onLongClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPress(entry)
-                },
-            ),
+            )
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+                alpha = pressAlphaState.value
+            }
+            .pointerInput(entry.packageName, dragEnabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+                    pressed = true
+                    longPressArmed = false
+                    var dragStarted = false
+                    try {
+                        // Phase 1: Distinguish quick tap vs parent scroll vs 300ms long-press
+                        var phase1Ended = false
+                        var tapCompleted = false
+                        val longPressReached = withTimeoutOrNull(300L) {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (ch.isConsumed) {
+                                    phase1Ended = true
+                                    break
+                                }
+                                if (!ch.pressed) {
+                                    ch.consume()
+                                    tapCompleted = true
+                                    phase1Ended = true
+                                    break
+                                }
+                                if ((ch.position - downPos).getDistance() > touchSlop) {
+                                    // Yield immediately without consuming so Pager/Grid scrolls smoothly
+                                    phase1Ended = true
+                                    break
+                                }
+                            }
+                            Unit
+                        } == null
+
+                        if (tapCompleted) {
+                            pressed = false
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val boundsSnapshot = latestCoordsRef[0]
+                                ?.takeIf { it.isAttached }
+                                ?.boundsInRoot()
+                                ?.takeIf { it.width > 0f && it.height > 0f }
+                                ?.let {
+                                    Rect(
+                                        it.left.roundToInt(),
+                                        it.top.roundToInt(),
+                                        it.right.roundToInt(),
+                                        it.bottom.roundToInt(),
+                                    )
+                                }
+                            currentOnLaunch(currentEntry, rootView, boundsSnapshot)
+                            return@awaitEachGesture
+                        }
+                        if (phase1Ended || !longPressReached) {
+                            pressed = false
+                            return@awaitEachGesture
+                        }
+
+                        // Phase 2: Long-press reached -> haptic pop!
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (!dragEnabled || currentOnDragStart == null) {
+                            pressed = false
+                            currentOnLongPress(currentEntry)
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                ch.consume()
+                                if (!ch.pressed) break
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        longPressArmed = true
+                        var anchorAfterHold: Offset? = null
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                            ch.consume()
+                            if (!ch.pressed) {
+                                pressed = false
+                                longPressArmed = false
+                                currentOnLongPress(currentEntry)
+                                return@awaitEachGesture
+                            }
+                            val anchor = anchorAfterHold ?: ch.position.also { anchorAfterHold = it }
+                            if ((ch.position - anchor).getDistance() >= dragStartSlopPx ||
+                                (ch.position - downPos).getDistance() >= dragStartSlopPx
+                            ) {
+                                pressed = false
+                                longPressArmed = false
+                                dragStarted = true
+                                currentOnDragStart?.invoke(currentEntry)
+                                break
+                            }
+                        }
+
+                        if (!dragStarted) {
+                            return@awaitEachGesture
+                        }
+
+                        // Phase 3: Active 1:1 floating drag loop
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                            ch.consume()
+                            if (!ch.pressed) {
+                                dragStarted = false
+                                currentOnDragEnd?.invoke()
+                                break
+                            }
+                            currentOnDragMove?.invoke()
+                        }
+                        if (dragStarted) {
+                            dragStarted = false
+                            currentOnDragCancel?.invoke()
+                        }
+                    } finally {
+                        pressed = false
+                        longPressArmed = false
+                        if (dragStarted) {
+                            currentOnDragCancel?.invoke()
+                        }
+                    }
+                }
+            },
     ) {
         HomeAppIconTile(
             context = context,
@@ -529,7 +703,7 @@ internal fun InteractiveAppIconTile(
             iconSize = iconSize,
             floatingOnWallpaper = floatingOnWallpaper,
             badgeCount = badgeCount,
-            onIconBoundsChanged = { exactIconBounds = it },
+            badgeStyle = badgeStyle,
         )
     }
 }

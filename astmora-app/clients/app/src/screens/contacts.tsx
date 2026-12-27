@@ -405,7 +405,19 @@ function ContactList() {
             </div>
           )}
           {agents.isLoading && <p className="px-1 text-sm text-muted-foreground">正在读取…</p>}
-          {agents.isError && <p className="px-1 text-sm text-destructive">名单没有读到</p>}
+          {agents.isError && (
+            <div className="flex items-center gap-2 px-1 text-sm text-destructive">
+              <span>名单没有读到</span>
+              <button
+                type="button"
+                onClick={() => void agents.refetch()}
+                className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card px-2 text-xs text-foreground transition-colors hover:bg-muted"
+              >
+                <RefreshCw size={11} className={agents.isFetching ? 'animate-spin' : ''} />
+                <span>重试</span>
+              </button>
+            </div>
+          )}
           {agents.data?.length === 0 && (
             <p className="px-1 text-sm text-muted-foreground">还没有智能体。</p>
           )}
@@ -699,7 +711,7 @@ function ContactList() {
                   onClick={() => void navigate({ to: '/plugins', search: { tab: 'blueprints' } })}
                   className="text-xs text-muted-foreground transition-colors hover:text-foreground"
                 >
-                  前往插件与能力中心 →
+                  前往能力中心 →
                 </button>
               </div>
               {spawnError && (
@@ -2368,7 +2380,7 @@ function EmpowerPanel({ agentId, listed }: { agentId: string; listed: Agent | nu
               to="/plugins"
               className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline"
             >
-              前往插件与能力中心配置能力 →
+              前往能力中心配置技能与扩展 →
             </Link>
             <button
               type="button"

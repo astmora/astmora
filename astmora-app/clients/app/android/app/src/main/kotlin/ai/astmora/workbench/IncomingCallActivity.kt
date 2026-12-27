@@ -177,12 +177,25 @@ private fun IncomingCallScreen(
         label = "answer-pulse",
     )
 
-    val accent = if (call.isUrgent) Color(0xFFF97316) else Color(0xFF10B981)
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
+    val isGirl = robotProfile.isGirl
+    val callerDisplayName = if (call.isGroupCall) {
+        call.agentName
+    } else if (call.agentName.isBlank() || call.agentName == "傻妞" || call.agentName == "智能中枢") {
+        robotProfile.persona.shortBadge
+    } else {
+        call.agentName
+    }
+    val accent = when {
+        call.isUrgent -> Color(0xFFF97316)
+        isGirl -> Color(0xFFFB7185)
+        else -> Color(0xFF38BDF8)
+    }
     val bgBrush = Brush.verticalGradient(
         colors = listOf(
-            Color(0xFF071311),
-            Color(0xFF0A1B18),
-            Color(0xFF050A0A),
+            Color(0xFF070C18),
+            Color(0xFF0B1324),
+            Color(0xFF050811),
         ),
     )
 
@@ -216,49 +229,30 @@ private fun IncomingCallScreen(
 
         Spacer(modifier = Modifier.height(48.dp))
 
-        // Pulsing caller orb
+        // Pulsing Living Hoodie Robot caller stage (unified with Desktop & Launcher!)
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(164.dp),
+            modifier = Modifier.size(204.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(124.dp)
+                    .size(144.dp)
                     .scale(outerScale)
                     .clip(CircleShape)
-                    .background(accent.copy(alpha = outerAlpha)),
+                    .background(accent.copy(alpha = outerAlpha * 0.55f)),
             )
-            Box(
-                modifier = Modifier
-                    .size(116.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.18f))
-                    .border(1.5.dp, accent.copy(alpha = 0.45f), CircleShape),
+            AstmoraCoreAvatar(
+                mood = if (call.isUrgent) AstmoraCoreMood.Confirm else AstmoraCoreMood.Speaking,
+                rms = 0.65f,
+                animate = true,
+                modifier = Modifier.size(width = 160.dp, height = 196.dp),
             )
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(88.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(accent, Color(0xFF0F766E)),
-                        ),
-                    ),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_lucide_audio_lines),
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(38.dp),
-                )
-            }
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = call.agentName,
+            text = callerDisplayName,
             color = Color.White,
             fontSize = 28.sp,
             fontWeight = FontWeight.Bold,

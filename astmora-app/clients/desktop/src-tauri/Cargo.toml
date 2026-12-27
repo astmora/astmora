@@ -37,7 +37,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tauri = { version = "2", features = ["unstable", "tray-icon", "image-png"] }
+tauri = { version = "2", features = ["unstable", "tray-icon", "image-png", "macos-private-api"] }
 tauri-runtime = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.24"
@@ -52,6 +52,9 @@ glib = "0.18"
 gtk = "0.18"
 webkit2gtk = "2"
 wl-clipboard-rs = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+astmora-server = { path = "../../../server" }
 
 [dev-dependencies]
 tempfile = "3"

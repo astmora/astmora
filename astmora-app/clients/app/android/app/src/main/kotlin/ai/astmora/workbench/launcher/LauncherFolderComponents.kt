@@ -8,8 +8,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,8 +56,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -67,7 +75,7 @@ import ai.astmora.workbench.R
 
 /**
  * Flagship iOS 18 / OriginOS 5 style Frosted Glass 2×2 Mini-Grid Folder Tile
- * with aggregated unread badge count and spring press feel.
+ * with aggregated unread badge count, spring press feel, and free long-press drag-to-reorder/dissolve.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -76,38 +84,178 @@ internal fun HomeFolderIconTile(
     folder: LauncherFolderEntry,
     appsByPackage: Map<String, LauncherAppEntry>,
     badgeCounts: Map<String, Int>,
+    badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
+    showLabel: Boolean = true,
     iconSize: Dp = 55.dp,
+    isBeingDragged: Boolean = false,
+    isDropTargetHighlighted: Boolean = false,
+    dragEnabled: Boolean = false,
     modifier: Modifier = Modifier,
     onOpen: (LauncherFolderEntry) -> Unit,
     onLongPress: (LauncherFolderEntry) -> Unit,
+    onDragStart: ((LauncherFolderEntry) -> Unit)? = null,
+    onDragMove: (() -> Unit)? = null,
+    onDragEnd: (() -> Unit)? = null,
+    onDragCancel: (() -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
+    val dragStartSlopPx = with(LocalDensity.current) { 10.dp.toPx() }
     val previewApps = remember(folder.packages, appsByPackage) {
         folder.packages.mapNotNull { appsByPackage[it] }.take(4)
     }
     val totalBadges = remember(folder.packages, badgeCounts) {
         folder.packages.sumOf { badgeCounts[it] ?: 0 }
     }
-    val tileShape = RoundedCornerShape(percent = 24)
+    val tileShape = remember { RoundedCornerShape(percent = 24) }
     val labelShadow = remember { Shadow(color = Color(0x96000000), offset = Offset(0f, 1.5f), blurRadius = 8f) }
+
+    var pressed by remember { mutableStateOf(false) }
+    var longPressArmed by remember { mutableStateOf(false) }
+    val currentFolder by rememberUpdatedState(folder)
+    val currentOnOpen by rememberUpdatedState(onOpen)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragMove by rememberUpdatedState(onDragMove)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+
+    val scaleState = animateFloatAsState(
+        targetValue = when {
+            isBeingDragged -> 0.90f
+            isDropTargetHighlighted -> 1.09f
+            longPressArmed -> 1.07f
+            pressed -> 0.88f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 500f),
+        label = "folderScale",
+    )
+    val alphaState = animateFloatAsState(
+        targetValue = if (isBeingDragged) 0.24f else 1f,
+        animationSpec = spring(stiffness = 460f),
+        label = "folderAlpha",
+    )
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .combinedClickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onOpen(folder)
-                },
-                onLongClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPress(folder)
-                },
-            ),
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+                alpha = alphaState.value
+            }
+            .pointerInput(folder.id, dragEnabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+                    pressed = true
+                    longPressArmed = false
+                    var dragStarted = false
+                    try {
+                        var phase1Ended = false
+                        var tapCompleted = false
+                        val longPressReached = withTimeoutOrNull(300L) {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (ch.isConsumed) {
+                                    phase1Ended = true
+                                    break
+                                }
+                                if (!ch.pressed) {
+                                    ch.consume()
+                                    tapCompleted = true
+                                    phase1Ended = true
+                                    break
+                                }
+                                if ((ch.position - downPos).getDistance() > touchSlop) {
+                                    phase1Ended = true
+                                    break
+                                }
+                            }
+                            Unit
+                        } == null
+
+                        if (tapCompleted) {
+                            pressed = false
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentOnOpen(currentFolder)
+                            return@awaitEachGesture
+                        }
+                        if (phase1Ended || !longPressReached) {
+                            pressed = false
+                            return@awaitEachGesture
+                        }
+
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (!dragEnabled || currentOnDragStart == null) {
+                            pressed = false
+                            currentOnLongPress(currentFolder)
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                ch.consume()
+                                if (!ch.pressed) break
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        longPressArmed = true
+                        var anchorAfterHold: Offset? = null
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                            ch.consume()
+                            if (!ch.pressed) {
+                                pressed = false
+                                longPressArmed = false
+                                currentOnLongPress(currentFolder)
+                                return@awaitEachGesture
+                            }
+                            val anchor = anchorAfterHold ?: ch.position.also { anchorAfterHold = it }
+                            if ((ch.position - anchor).getDistance() >= dragStartSlopPx ||
+                                (ch.position - downPos).getDistance() >= dragStartSlopPx
+                            ) {
+                                pressed = false
+                                longPressArmed = false
+                                dragStarted = true
+                                currentOnDragStart?.invoke(currentFolder)
+                                break
+                            }
+                        }
+
+                        if (!dragStarted) return@awaitEachGesture
+
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                            ch.consume()
+                            if (!ch.pressed) {
+                                dragStarted = false
+                                currentOnDragEnd?.invoke()
+                                break
+                            }
+                            currentOnDragMove?.invoke()
+                        }
+                        if (dragStarted) {
+                            dragStarted = false
+                            currentOnDragCancel?.invoke()
+                        }
+                    } finally {
+                        pressed = false
+                        longPressArmed = false
+                        if (dragStarted) {
+                            currentOnDragCancel?.invoke()
+                        }
+                    }
+                }
+            },
     ) {
+        val miniSize = if (iconSize <= 50.dp) 16.dp else 19.dp
         Box(modifier = Modifier.size(iconSize)) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
@@ -115,10 +263,14 @@ internal fun HomeFolderIconTile(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(tileShape)
-                    .background(Color(0x52121826))
+                    .background(if (isDropTargetHighlighted) Color(0x68173652) else Color(0x52121826))
                     .border(
-                        0.7.dp,
-                        Brush.verticalGradient(listOf(Color(0x4AFFFFFF), Color(0x18FFFFFF))),
+                        if (isDropTargetHighlighted) 1.5.dp else 0.7.dp,
+                        if (isDropTargetHighlighted) {
+                            Brush.verticalGradient(listOf(Color(0xFF7DD3FC), Color(0xCC38BDF8)))
+                        } else {
+                            Brush.verticalGradient(listOf(Color(0x4AFFFFFF), Color(0x18FFFFFF)))
+                        },
                         tileShape,
                     )
                     .padding(6.dp),
@@ -132,50 +284,64 @@ internal fun HomeFolderIconTile(
                             val idx = row * 2 + col
                             val app = previewApps.getOrNull(idx)
                             if (app != null) {
-                                FolderMiniIcon(context = context, entry = app, size = 19.dp)
+                                FolderMiniIcon(context = context, entry = app, size = miniSize)
                             } else {
-                                Spacer(modifier = Modifier.size(19.dp))
+                                Spacer(modifier = Modifier.size(miniSize))
                             }
                         }
                     }
                 }
             }
 
-            if (totalBadges > 0) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 4.dp, y = (-4).dp)
-                        .height(17.dp)
-                        .widthIn(min = 17.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFEF4444))
-                        .border(1.2.dp, Color(0xCC0A0F18), CircleShape)
-                        .padding(horizontal = 4.dp),
-                ) {
-                    Text(
-                        text = if (totalBadges > 99) "99+" else totalBadges.toString(),
-                        color = Color.White,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = 10.sp,
+            if (totalBadges > 0 && badgeStyle != LauncherBadgeStyle.Hidden) {
+                if (badgeStyle == LauncherBadgeStyle.Dot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444))
+                            .border(1.2.dp, Color(0xCC0A0F18), CircleShape),
                     )
+                } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-4).dp)
+                            .height(17.dp)
+                            .widthIn(min = 17.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444))
+                            .border(1.2.dp, Color(0xCC0A0F18), CircleShape)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        Text(
+                            text = if (totalBadges > 99) "99+" else totalBadges.toString(),
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 10.sp,
+                        )
+                    }
                 }
             }
         }
 
-        Text(
-            text = folder.name,
-            color = Color(0xF5FFFFFF),
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            letterSpacing = (-0.15).sp,
-            style = TextStyle(shadow = labelShadow),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
+        if (showLabel) {
+            Text(
+                text = folder.name,
+                color = Color(0xF5FFFFFF),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = (-0.15).sp,
+                style = TextStyle(shadow = labelShadow),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 
@@ -185,9 +351,13 @@ private fun FolderMiniIcon(
     entry: LauncherAppEntry,
     size: Dp,
 ) {
-    var icon by remember(entry.packageName) { mutableStateOf<ImageBitmap?>(null) }
+    var icon by remember(entry.packageName) {
+        mutableStateOf(LauncherAppRepository.getCachedAppIcon(entry.packageName))
+    }
     LaunchedEffect(entry.packageName) {
-        icon = LauncherAppRepository.loadAppIcon(context, entry.packageName)
+        if (icon == null) {
+            icon = LauncherAppRepository.loadAppIcon(context, entry.packageName)
+        }
     }
     val shape = RoundedCornerShape(percent = 24)
     val bmp = icon

@@ -73,14 +73,18 @@ class WebGlFramePresenter {
 
   static tryCreate(canvas: HTMLCanvasElement, sharpen: boolean | number): WebGlFramePresenter | null {
     try {
+      const linuxWebKit = isLinuxWebKitGtk()
       const baseAttrs: WebGLContextAttributes = {
         alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
-        desynchronized: true,
+        // On Linux WebKitGTK (XWayland + RadeonSI), `desynchronized: true` with
+        // `preserveDrawingBuffer: false` races compositor swaps and flashes blank on odd VSync
+        // ticks whenever the stream FPS (e.g. 30fps / VFR) is lower than the monitor refresh rate.
+        desynchronized: !linuxWebKit,
         powerPreference: 'high-performance',
-        preserveDrawingBuffer: false,
+        preserveDrawingBuffer: linuxWebKit,
       }
       const gl =
         canvas.getContext('webgl2', baseAttrs) ||
@@ -178,16 +182,27 @@ class WebGlFramePresenter {
     this.sharpenAmount = resolveSharpenAmount(enabled)
   }
 
-  private renderBoundTexture(fw: number, fh: number): void {
+  private renderBoundTexture(
+    srcW: number,
+    srcH: number,
+    outW: number,
+    outH: number,
+  ): void {
     const gl = this.gl
-    gl.viewport(0, 0, fw, fh)
+    gl.viewport(0, 0, outW, outH)
     gl.useProgram(this.program)
-    if (this.uTexelSize) gl.uniform2f(this.uTexelSize, 1 / Math.max(1, fw), 1 / Math.max(1, fh))
+    if (this.uTexelSize) gl.uniform2f(this.uTexelSize, 1 / Math.max(1, srcW), 1 / Math.max(1, srcH))
     if (this.uSharp) gl.uniform1f(this.uSharp, this.sharpenAmount)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
-  draw(source: TexImageSource, fw: number, fh: number): boolean {
+  draw(
+    source: TexImageSource,
+    fw: number,
+    fh: number,
+    outW = fw,
+    outH = fh,
+  ): boolean {
     const gl = this.gl
     if (gl.isContextLost()) return false
     try {
@@ -202,7 +217,7 @@ class WebGlFramePresenter {
       } else {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
       }
-      this.renderBoundTexture(fw, fh)
+      this.renderBoundTexture(fw, fh, outW, outH)
       this.lastWidth = fw
       this.lastHeight = fh
       this.hasTexture = true
@@ -212,14 +227,14 @@ class WebGlFramePresenter {
     }
   }
 
-  redrawLastFrame(): boolean {
+  redrawLastFrame(outW = this.lastWidth, outH = this.lastHeight): boolean {
     if (!this.hasTexture || this.lastWidth <= 0 || this.lastHeight <= 0) return false
     const gl = this.gl
     if (gl.isContextLost()) return false
     try {
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, this.tex)
-      this.renderBoundTexture(this.lastWidth, this.lastHeight)
+      this.renderBoundTexture(this.lastWidth, this.lastHeight, outW, outH)
       return true
     } catch {
       return false
@@ -269,16 +284,173 @@ export function isMseH264Available(): boolean {
   return true
 }
 
+/**
+ * WebKitGTK on Linux (Tauri desktop shell) decodes WebCodecs `VideoFrame` via GStreamer VA-API
+ * into `GstGLMemory`, where `gl.texSubImage2D(..., VideoFrame)` triggers a synchronous main-thread
+ * CPU download + `videoconvert` + `/dev/udmabuf` re-upload (~12ms/frame, 60-85% main-thread CPU).
+ * Its `<video>` MSE pipeline renders VA-API frames directly through `webkitvideosink` + GL
+ * TextureMapper without main-thread readback, so `'auto'` prefers MSE on Linux WebKitGTK.
+ */
+export function isLinuxWebKitGtk(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return (
+    /Linux/i.test(ua) &&
+    /AppleWebKit\//i.test(ua) &&
+    !/(Chrome|Chromium|Edg|Android|OPR|Brave)/i.test(ua)
+  )
+}
+
+export function resolvePreferredH264Backend(
+  preference: H264DecoderPreference,
+  canWebCodecs: boolean,
+  canMse: boolean,
+  linuxWebKitGtk = isLinuxWebKitGtk(),
+): H264DecoderBackend {
+  if (preference === 'mse') {
+    return canMse ? 'mse' : canWebCodecs ? 'webcodecs' : 'none'
+  }
+  if (preference === 'webcodecs') {
+    return canWebCodecs ? 'webcodecs' : canMse ? 'mse' : 'none'
+  }
+  if (linuxWebKitGtk && canMse) {
+    return 'mse'
+  }
+  return canWebCodecs ? 'webcodecs' : canMse ? 'mse' : 'none'
+}
+
+export interface MseRenderWatchdogInput {
+  paused: boolean
+  hidden: boolean
+  appendedFrames: number
+  elapsedSinceFirstAppendMs: number
+  rvfcFrames: number
+  lastRvfcFrames: number
+  videoWidth: number
+  qualityTotalFrames: number | null
+  lastQualityFrames: number
+  appendedAtLastProgress: number
+  elapsedSinceProgressMs: number
+}
+
+/**
+ * Pure watchdog helper that detects an MSE `<video>` decoder stuck on a blank/black screen
+ * (e.g. missing codec plugin or broken cross-GPU DMA-BUF path) while frames are actively being
+ * appended and playback is unpaused & visible. Returns a human-readable reason when MSE should
+ * fail over to WebCodecs, or `null` when playback is healthy (including static 1fps screens and
+ * engines like WebKitGTK whose `getVideoPlaybackQuality().totalVideoFrames` lags behind `rVFC`).
+ */
+export function evaluateMseRenderWatchdog(input: MseRenderWatchdogInput): string | null {
+  if (input.paused || input.hidden) {
+    return null
+  }
+  const hasQuality =
+    typeof input.qualityTotalFrames === 'number' && Number.isFinite(input.qualityTotalFrames)
+  const qualityTotal = hasQuality ? input.qualityTotalFrames! : 0
+
+  // Case 1: active segments appended for >= 3s, yet zero frames were decoded/presented at all.
+  if (
+    input.appendedFrames >= 8 &&
+    input.elapsedSinceFirstAppendMs >= 3000 &&
+    input.rvfcFrames === 0 &&
+    qualityTotal === 0 &&
+    input.videoWidth === 0
+  ) {
+    return 'MSE 解码无画面输出，已自动切换 WebCodecs'
+  }
+  // Case 2: video dimensions parsed, yet playback never presented a single frame in 3.5s.
+  if (
+    input.appendedFrames >= 12 &&
+    input.elapsedSinceFirstAppendMs >= 3500 &&
+    input.rvfcFrames === 0 &&
+    qualityTotal === 0
+  ) {
+    return 'MSE 无渲染帧输出，已自动切换 WebCodecs'
+  }
+  // Case 3: high-rate stream (>=60 new frames over >=5s) where BOTH rVFC and playback quality
+  // completely stopped advancing (checked after caller already updates progress on any rVFC,
+  // qualityTotal, or currentTime advancement).
+  const hadPriorProgress = input.lastRvfcFrames > 0 || input.lastQualityFrames > 0
+  const noRvfcAdvance = input.rvfcFrames <= input.lastRvfcFrames
+  const noQualityAdvance = !hasQuality || qualityTotal <= input.lastQualityFrames
+  if (
+    hadPriorProgress &&
+    noRvfcAdvance &&
+    noQualityAdvance &&
+    input.appendedFrames - input.appendedAtLastProgress >= 60 &&
+    input.elapsedSinceProgressMs >= 5000
+  ) {
+    return 'MSE 画面渲染卡死，已自动切换 WebCodecs'
+  }
+  return null
+}
+
+/**
+ * Computes a safe upper bound for `SourceBuffer.remove(start, end)` so eviction NEVER cuts
+ * inside the currently playing GOP (which per W3C MSE / GStreamer removes the entire coded frame
+ * group up to the next IDR and empties `buffered` on long-GOP encoders like Intel QSV).
+ */
+export function computeSafeMseEvictEnd(
+  bufferedStart: number,
+  currentTime: number,
+  lastIdrTimeSec: number | null,
+): { removeEnd: number | null; shouldRequestIdr: boolean } {
+  const span = currentTime - bufferedStart
+  if (span <= 10.0) {
+    return { removeEnd: null, shouldRequestIdr: false }
+  }
+  if (lastIdrTimeSec === null || lastIdrTimeSec <= bufferedStart + 0.5) {
+    // No newer IDR inside the buffer yet; ask encoder for an IDR before trimming history.
+    return { removeEnd: null, shouldRequestIdr: span > 12.0 }
+  }
+  const safeEnd = Math.min(currentTime - 2.0, lastIdrTimeSec - 0.05)
+  if (safeEnd - bufferedStart < 2.0) {
+    return { removeEnd: null, shouldRequestIdr: span > 14.0 }
+  }
+  return { removeEnd: safeEnd, shouldRequestIdr: false }
+}
+
+/**
+ * Computes the fMP4 sample duration (`durTicks` in 90 kHz timescale) for the next MSE segment.
+ *
+ * - Preserves actual VFR inter-frame intervals up to 100ms (`dtUs <= 100_000`) so interactive
+ *   20–45 FPS mouse hover / typing / menu drags never under-feed the MSE timeline and trigger
+ *   repeated GStreamer `readyState=2 (WAITING)` rebuffering stalls.
+ * - On Linux WebKitGTK, NEVER alter `video.playbackRate` (which calls `flushCurrentBuffer()` and
+ *   flashes the video blank); instead, when live-edge lag exceeds 42ms (safely above GStreamer's
+ *   ~32ms pipeline floor), gently compress `durTicks` by 8–22% for flush-free low-latency catch-up.
+ */
+export function computeMseSegmentDurationTicks(
+  nominalTicks: number,
+  dtUs: number | null,
+  liveLagSec: number,
+  compressForCatchup: boolean,
+): number {
+  const maxVfrTicks = Math.max(Math.round(nominalTicks * 1.5), Math.round(0.1 * MSE_TIMESCALE))
+  let durTicks = nominalTicks
+  if (dtUs !== null && dtUs >= 4_000 && dtUs <= 100_000) {
+    durTicks = Math.min(maxVfrTicks, Math.round((dtUs * MSE_TIMESCALE) / 1_000_000))
+  }
+  if (compressForCatchup && liveLagSec > 0.042) {
+    const factor = liveLagSec > 0.16 ? 0.78 : liveLagSec > 0.08 ? 0.86 : 0.92
+    durTicks = Math.max(600, Math.round(durTicks * factor))
+  }
+  return durTicks
+}
+
 export class WebH264Player {
   private canvas: HTMLCanvasElement
   private glPresenter: WebGlFramePresenter | null = null
   private ctx: CanvasRenderingContext2D | null = null
+  private canvasPresenterInitialized = false
+  private sharpenOpt: boolean | number = true
   private video: HTMLVideoElement
   private callbacks: WebH264PlayerCallbacks
   private preferredBackend: H264DecoderPreference = 'auto'
 
   private backend: H264DecoderBackend = 'none'
   private webcodecsFailed = false
+  private mseFailed = false
   private destroyed = false
 
   private sps: Uint8Array | null = null
@@ -300,9 +472,10 @@ export class WebH264Player {
   private wcWaitingKey = true
   private wcPendingFrame: VideoFrame | null = null
   private wcRafId = 0
-  private wcLastPresentAt = 0
   private wcLastInputPtsUs = 0
   private wcLastFps = 60
+  private wcLastSourceW = 0
+  private wcLastSourceH = 0
   private lastIdrReqMs = 0
   private wcAccelMode: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
   private wcNormalizedCodecTried = false
@@ -329,6 +502,20 @@ export class WebH264Player {
   private mseLastFps = 30
   private mseRvfcId = 0
   private mseUsingRvfc = false
+  private mseFirstMediaAt = 0
+  private mseAppendedMediaCount = 0
+  private msePresentedFrames = 0
+  private mseLastRvfcFrames = 0
+  private mseLastQualityFrames = 0
+  private mseLastVideoTimeSec = 0
+  private mseAppendedAtLastProgress = 0
+  private mseLastProgressAt = 0
+  private mseLastIdrTimeSec: number | null = null
+  private mseLastSeekAt = 0
+  private mseLastRateChangeAt = 0
+  private mseRetriedPlayAfterData = false
+  private mseLastWatchdogCheckAt = 0
+  private readonly mseAvoidPlaybackRateControl = isLinuxWebKitGtk()
   private avccScratch = { buf: new Uint8Array(65536) }
 
   constructor(
@@ -338,38 +525,70 @@ export class WebH264Player {
   ) {
     this.canvas = canvas
     this.preferredBackend = callbacks.preferredBackend ?? 'auto'
-    const sharpen = callbacks.sharpen ?? true
-    this.glPresenter = WebGlFramePresenter.tryCreate(canvas, sharpen)
-    if (!this.glPresenter) {
-      // Fallback to Canvas2D when WebGL2 is unavailable.
-      this.ctx = canvas.getContext('2d', { alpha: false, colorSpace: 'srgb' })
-      if (this.ctx) {
-        this.ctx.imageSmoothingEnabled = true
-        this.ctx.imageSmoothingQuality = 'high'
-      }
-    }
+    this.sharpenOpt = callbacks.sharpen ?? true
     this.video = video
     this.callbacks = callbacks
     this.selectBackend()
   }
 
+  private ensureCanvasPresenter(): void {
+    if (this.canvasPresenterInitialized || this.destroyed) return
+    this.canvasPresenterInitialized = true
+    this.glPresenter = WebGlFramePresenter.tryCreate(this.canvas, this.sharpenOpt)
+    if (!this.glPresenter) {
+      // Fallback to Canvas2D when WebGL2 is unavailable.
+      this.ctx = this.canvas.getContext('2d', { alpha: false, colorSpace: 'srgb' })
+      if (this.ctx) {
+        this.ctx.imageSmoothingEnabled = true
+        this.ctx.imageSmoothingQuality = 'high'
+      }
+    }
+  }
+
   setSharpen(enabled: boolean | number): void {
+    this.sharpenOpt = enabled
     this.glPresenter?.setSharpen(enabled)
+  }
+
+  private computeCanvasBackingSize(fw: number, fh: number): [number, number] {
+    if (!this.glPresenter || typeof window === 'undefined') {
+      return [fw, fh]
+    }
+    const rect = this.canvas.getBoundingClientRect()
+    const dpr =
+      Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1
+    const dispW = Math.round(rect.width * dpr)
+    const dispH = Math.round(rect.height * dpr)
+    if (dispW <= fw || dispH <= fh) {
+      return [fw, fh]
+    }
+    // Render WebGL CAS pass directly at the displayed physical resolution (preserving exact
+    // source aspect ratio, capped at 2x source / 4K) so 1080p-on-4K avoids sharpening at 1080p
+    // followed by a blurry CSS bilinear stretch.
+    const scale = Math.min(dispW / fw, dispH / fh, 2.0, 3840 / fw, 2160 / fh)
+    if (!Number.isFinite(scale) || scale <= 1.05) {
+      return [fw, fh]
+    }
+    return [Math.max(fw, Math.round(fw * scale)), Math.max(fh, Math.round(fh * scale))]
   }
 
   drawBitmap(bitmap: ImageBitmap): boolean {
     if (this.destroyed) return false
+    this.ensureCanvasPresenter()
     const fw = bitmap.width
     const fh = bitmap.height
-    if (fw > 0 && fh > 0 && (this.canvas.width !== fw || this.canvas.height !== fh)) {
-      this.canvas.width = fw
-      this.canvas.height = fh
+    const [outW, outH] = this.computeCanvasBackingSize(fw, fh)
+    if (outW > 0 && outH > 0 && (this.canvas.width !== outW || this.canvas.height !== outH)) {
+      this.canvas.width = outW
+      this.canvas.height = outH
     }
-    if (this.glPresenter && this.glPresenter.draw(bitmap, fw, fh)) {
+    if (this.glPresenter && this.glPresenter.draw(bitmap, fw, fh, outW, outH)) {
       return true
     }
     if (this.ctx) {
-      this.ctx.drawImage(bitmap, 0, 0, fw, fh)
+      this.ctx.drawImage(bitmap, 0, 0, this.canvas.width, this.canvas.height)
       return true
     }
     return false
@@ -396,7 +615,7 @@ export class WebH264Player {
       return Promise.resolve(null)
     }
     // Redraw last GPU texture synchronously right before capture since preserveDrawingBuffer=false.
-    this.glPresenter?.redrawLastFrame()
+    this.glPresenter?.redrawLastFrame(this.canvas.width, this.canvas.height)
     return new Promise((resolve) => {
       this.canvas.toBlob((blob) => resolve(blob), 'image/png')
     })
@@ -407,16 +626,9 @@ export class WebH264Player {
     this.teardownMse()
 
     const canWc = isWebCodecsH264Available() && !this.webcodecsFailed
-    const canMse = isMseH264Available()
+    const canMse = isMseH264Available() && !this.mseFailed
 
-    let next: H264DecoderBackend = 'none'
-    if (this.preferredBackend === 'mse') {
-      next = canMse ? 'mse' : canWc ? 'webcodecs' : 'none'
-    } else if (this.preferredBackend === 'webcodecs') {
-      next = canWc ? 'webcodecs' : canMse ? 'mse' : 'none'
-    } else {
-      next = canWc ? 'webcodecs' : canMse ? 'mse' : 'none'
-    }
+    const next = resolvePreferredH264Backend(this.preferredBackend, canWc, canMse)
     this.backend = next
     this.callbacks.onBackendChange?.(next)
     if (next === 'none') {
@@ -490,16 +702,25 @@ export class WebH264Player {
   private presentWebCodecsFrame(frame: VideoFrame): void {
     try {
       if (this.destroyed) return
+      this.ensureCanvasPresenter()
       const fw = frame.displayWidth || frame.codedWidth
       const fh = frame.displayHeight || frame.codedHeight
-      if (fw > 0 && fh > 0 && (this.canvas.width !== fw || this.canvas.height !== fh)) {
-        this.canvas.width = fw
-        this.canvas.height = fh
+      const [outW, outH] = this.computeCanvasBackingSize(fw, fh)
+      const sourceResChanged = fw !== this.wcLastSourceW || fh !== this.wcLastSourceH
+      const backingDelta =
+        Math.abs(outW - this.canvas.width) > 4 || Math.abs(outH - this.canvas.height) > 4
+      if (outW > 0 && outH > 0 && (sourceResChanged || backingDelta)) {
+        this.canvas.width = outW
+        this.canvas.height = outH
+        this.wcLastSourceW = fw
+        this.wcLastSourceH = fh
       }
-      if (!this.glPresenter || !this.glPresenter.draw(frame, fw, fh)) {
-        this.ctx?.drawImage(frame, 0, 0)
+      if (
+        !this.glPresenter ||
+        !this.glPresenter.draw(frame, fw, fh, this.canvas.width, this.canvas.height)
+      ) {
+        this.ctx?.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height)
       }
-      this.wcLastPresentAt = performance.now()
       this.wcDecodedAnyFrame = true
       this.callbacks.onFrameDecoded?.(fw, fh, 1)
       const ackPts =
@@ -565,12 +786,9 @@ export class WebH264Player {
               frame.close()
               return
             }
-            // Immediate present after idle gap (>=6ms) for minimal display/click latency;
-            // coalesce rapid intra-VSync decode bursts into single-slot rAF mailbox.
-            if (!this.wcRafId && !this.wcPendingFrame && performance.now() - this.wcLastPresentAt >= 6) {
-              this.presentWebCodecsFrame(frame)
-              return
-            }
+            // Always present on requestAnimationFrame VSync via a single-slot mailbox so WebGL2
+            // never races compositor swaps outside VSync (eliminating 30fps/VFR flicker on
+            // WebKitGTK/XWayland while adding <=1 VSync interval of latency).
             if (this.wcPendingFrame) {
               this.wcPendingFrame.close()
             }
@@ -698,6 +916,26 @@ export class WebH264Player {
     }
   }
 
+  private fallbackFromMse(reason: string): void {
+    if (this.destroyed) return
+    this.mseFailed = true
+    this.teardownMse()
+    if (isWebCodecsH264Available() && !this.webcodecsFailed) {
+      this.backend = 'webcodecs'
+      this.callbacks.onBackendChange?.('webcodecs')
+      if (this.lastIdrAu) {
+        const snap = this.lastIdrAu
+        this.pushAu(snap.data, snap.width, snap.height, snap.ptsUs, true, snap.fps)
+      } else {
+        this.callbacks.onRequestIdr?.()
+      }
+    } else {
+      this.backend = 'none'
+      this.callbacks.onBackendChange?.('none')
+      this.callbacks.onError?.(reason)
+    }
+  }
+
   private ensureMseOpened(codecStr: string): void {
     if (this.mediaSource && this.mseCodec === codecStr) {
       return
@@ -732,6 +970,19 @@ export class WebH264Player {
     this.mseQueue = []
     this.mseQueuedFrames = 0
     this.mseAppendingFrames = 0
+    this.mseFirstMediaAt = 0
+    this.mseAppendedMediaCount = 0
+    this.msePresentedFrames = 0
+    this.mseLastRvfcFrames = 0
+    this.mseLastQualityFrames = 0
+    this.mseLastVideoTimeSec = 0
+    this.mseAppendedAtLastProgress = 0
+    this.mseLastProgressAt = 0
+    this.mseLastIdrTimeSec = null
+    this.mseLastSeekAt = 0
+    this.mseLastRateChangeAt = 0
+    this.mseRetriedPlayAfterData = false
+    this.mseLastWatchdogCheckAt = 0
 
     ms.addEventListener('sourceopen', () => {
       if (this.destroyed || this.mediaSource !== ms) return
@@ -744,7 +995,7 @@ export class WebH264Player {
         sb.addEventListener('error', () => {
           this.mseConsecutiveErrors += 1
           if (this.mseConsecutiveErrors >= 3) {
-            this.callbacks.onError?.('浏览器 MSE H.264 解码失败')
+            this.fallbackFromMse('浏览器 MSE H.264 解码失败')
             return
           }
           this.mseCodec = ''
@@ -756,7 +1007,7 @@ export class WebH264Player {
         }
         this.pumpMseQueue()
       } catch (e) {
-        this.callbacks.onError?.(
+        this.fallbackFromMse(
           `MSE SourceBuffer 初始化失败: ${e instanceof Error ? e.message : String(e)}`,
         )
       }
@@ -809,6 +1060,7 @@ export class WebH264Player {
     const tick = () => {
       this.mseRvfcId = 0
       if (this.destroyed || this.backend !== 'mse') return
+      this.msePresentedFrames += 1
       this.callbacks.onFrameDecoded?.(
         this.video.videoWidth || this.width,
         this.video.videoHeight || this.height,
@@ -865,7 +1117,7 @@ export class WebH264Player {
       }
     }
 
-    if (this.mseQueue.length > 2) {
+    if (this.mseQueue.length > 4) {
       this.mseQueue = []
       this.mseQueuedFrames = 0
       this.mseWaitingKey = true
@@ -882,19 +1134,22 @@ export class WebH264Player {
       375,
       Math.round(MSE_TIMESCALE / Math.max(15, Math.min(240, fps))),
     )
-    const maxInteractiveTicks = Math.round(nominalTicks * 1.35)
-    let durTicks = nominalTicks
-    if (this.mseLastPtsUs !== null && ptsUs > this.mseLastPtsUs) {
-      const dtUs = ptsUs - this.mseLastPtsUs
-      if (dtUs >= 4_000 && dtUs <= 50_000) {
-        durTicks = Math.min(
-          maxInteractiveTicks,
-          Math.round((dtUs * MSE_TIMESCALE) / 1_000_000),
-        )
-      }
-    }
+    const dtUs =
+      this.mseLastPtsUs !== null && ptsUs > this.mseLastPtsUs ? ptsUs - this.mseLastPtsUs : null
+    const liveLagSec =
+      this.video.buffered.length > 0 && !this.video.paused
+        ? this.video.buffered.end(this.video.buffered.length - 1) - this.video.currentTime
+        : 0
+    const durTicks = computeMseSegmentDurationTicks(
+      nominalTicks,
+      dtUs,
+      liveLagSec,
+      this.mseAvoidPlaybackRateControl,
+    )
     this.mseLastPtsUs = ptsUs
+    const segStartSec = Number(this.mseDecodeTime) / MSE_TIMESCALE
     if (isIdr) {
+      this.mseLastIdrTimeSec = segStartSec
       this.msePendingIdrSeek = true
     }
 
@@ -921,10 +1176,18 @@ export class WebH264Player {
     if (now - this.mseLastEvictMs > 4000 && sb.buffered.length > 0) {
       const start = sb.buffered.start(0)
       const cur = this.video.currentTime
-      if (cur - start > 6.0) {
+      const { removeEnd, shouldRequestIdr } = computeSafeMseEvictEnd(
+        start,
+        cur,
+        this.mseLastIdrTimeSec,
+      )
+      if (shouldRequestIdr) {
+        this.requestIdrThrottled()
+      }
+      if (removeEnd !== null) {
         this.mseLastEvictMs = now
         try {
-          sb.remove(start, cur - 2.0)
+          sb.remove(start, removeEnd)
           return
         } catch {
           // Ignore eviction errors.
@@ -960,7 +1223,7 @@ export class WebH264Player {
       if (err instanceof Error && err.name !== 'InvalidStateError') {
         this.mseConsecutiveErrors += 1
         if (this.mseConsecutiveErrors >= 3) {
-          this.callbacks.onError?.(`MSE 追加视频帧失败: ${err.message || err.name}`)
+          this.fallbackFromMse(`MSE 追加视频帧失败: ${err.message || err.name}`)
           return
         }
         this.mseCodec = ''
@@ -978,6 +1241,30 @@ export class WebH264Player {
     const appendedPtsUs = this.mseAppendingPtsUs
     this.mseAppendingFrames = 0
     this.mseAppendingPtsUs = 0
+    if (appendedFrames > 0) {
+      const now = performance.now()
+      if (this.mseFirstMediaAt === 0) {
+        this.mseFirstMediaAt = now
+        this.mseLastProgressAt = now
+      }
+      this.mseAppendedMediaCount += appendedFrames
+      // Retry play() once after the first decoded data arrives in case the initial play() before
+      // sourceopen was rejected prematurely before media metadata was available.
+      if (this.mseAutoplayBlocked && !this.mseRetriedPlayAfterData && this.video.readyState >= 2) {
+        this.mseRetriedPlayAfterData = true
+        this.video
+          .play()
+          .then(() => {
+            if (!this.destroyed && this.mseAutoplayBlocked) {
+              this.mseAutoplayBlocked = false
+              this.callbacks.onAutoplayBlocked?.(false)
+            }
+          })
+          .catch(() => {
+            // Keep autoplayBlocked overlay visible until user clicks.
+          })
+      }
+    }
     if (!this.mseUsingRvfc && appendedFrames > 0) {
       this.callbacks.onFrameDecoded?.(
         this.video.videoWidth || this.width,
@@ -998,6 +1285,7 @@ export class WebH264Player {
     if (this.backend !== 'mse') return
     const v = this.video
     if (v.buffered.length === 0) return
+    const start = v.buffered.start(0)
     const end = v.buffered.end(v.buffered.length - 1)
     const lag = end - v.currentTime
     if (v.paused && !this.mseAutoplayBlocked) {
@@ -1015,32 +1303,96 @@ export class WebH264Player {
           }
         })
     }
-    const seekMargin = Math.max(0.005, 0.35 / this.mseLastFps)
-    if (lag < -0.05 || (justAppendedIdr && lag > 0.02)) {
-      try {
-        v.currentTime = Math.max(0, end - seekMargin)
-        v.playbackRate = 1.0
-      } catch {
-        // Ignore seek errors.
+    // Keep a >=42ms cushion when performing a hard seek so GStreamer/WebKitGTK stays above its
+    // ~32ms pipeline floor without underrunning into `waiting`, while cutting live latency.
+    // On Linux WebKitGTK, NEVER alter `video.playbackRate` because `MediaPlayerPrivateGStreamer::
+    // updatePlaybackRate()` calls `flushCurrentBuffer()`, visibly flashing the video blank on
+    // every rate change; live-edge catch-up is handled flush-free via `computeMseSegmentDurationTicks()`.
+    const now = performance.now()
+    const canHardSeek = !v.seeking && now - this.mseLastSeekAt >= 1800
+    const seekCushion = Math.max(0.042, 2.5 / this.mseLastFps)
+    const seekTarget = Math.max(start, end - seekCushion)
+    if (v.currentTime < start - 0.05 || lag < -0.1) {
+      if (!v.seeking) {
+        this.mseLastSeekAt = now
+        try {
+          v.currentTime = seekTarget
+          if (!this.mseAvoidPlaybackRateControl && v.playbackRate !== 1.0) {
+            v.playbackRate = 1.0
+          }
+        } catch {
+          // Ignore seek errors.
+        }
       }
-    } else if (lag > 0.14) {
-      if (lag > 0.45) {
+    } else if (lag > 0.38 || (justAppendedIdr && lag > 0.28)) {
+      if (lag > 0.8) {
         this.requestIdrThrottled()
       }
-      try {
-        v.currentTime = Math.max(0, end - seekMargin)
-        v.playbackRate = 1.0
-      } catch {
-        // Ignore seek errors.
+      if (canHardSeek) {
+        this.mseLastSeekAt = now
+        try {
+          v.currentTime = seekTarget
+          if (!this.mseAvoidPlaybackRateControl && v.playbackRate !== 1.0) {
+            v.playbackRate = 1.0
+          }
+        } catch {
+          // Ignore seek errors.
+        }
       }
-    } else if (lag > 0.08) {
-      v.playbackRate = 1.35
-    } else if (lag > 0.04) {
-      v.playbackRate = 1.15
-    } else if (lag > 0.02) {
-      v.playbackRate = 1.05
-    } else if (v.playbackRate !== 1.0) {
-      v.playbackRate = 1.0
+    } else if (!this.mseAvoidPlaybackRateControl) {
+      const desiredRate =
+        lag > 0.26 ? 1.35 : lag > 0.16 ? 1.2 : lag > 0.09 ? 1.1 : lag > 0.045 ? 1.04 : 1.0
+      if (
+        Math.abs(v.playbackRate - desiredRate) > 0.001 &&
+        (desiredRate === 1.0 || now - this.mseLastRateChangeAt >= 500)
+      ) {
+        this.mseLastRateChangeAt = now
+        v.playbackRate = desiredRate
+      }
+    }
+  }
+
+  private checkMseRenderWatchdog(): void {
+    if (this.destroyed || this.backend !== 'mse' || this.mseFirstMediaAt === 0) return
+    const now = performance.now()
+    if (now - this.mseLastWatchdogCheckAt < 500) return
+    this.mseLastWatchdogCheckAt = now
+
+    const v = this.video
+    const qualityFn = (
+      v as HTMLVideoElement & {
+        getVideoPlaybackQuality?: () => { totalVideoFrames?: number }
+      }
+    ).getVideoPlaybackQuality
+    const qualityTotal =
+      typeof qualityFn === 'function' ? Number(qualityFn.call(v)?.totalVideoFrames ?? 0) : null
+
+    const rvfcAdvanced = this.msePresentedFrames > this.mseLastRvfcFrames
+    const qualityAdvanced = qualityTotal !== null && qualityTotal > this.mseLastQualityFrames
+    const timeAdvanced = v.currentTime > this.mseLastVideoTimeSec + 0.04
+    if (rvfcAdvanced || qualityAdvanced || timeAdvanced) {
+      if (rvfcAdvanced) this.mseLastRvfcFrames = this.msePresentedFrames
+      if (qualityAdvanced && qualityTotal !== null) this.mseLastQualityFrames = qualityTotal
+      if (timeAdvanced) this.mseLastVideoTimeSec = v.currentTime
+      this.mseAppendedAtLastProgress = this.mseAppendedMediaCount
+      this.mseLastProgressAt = now
+    }
+
+    const reason = evaluateMseRenderWatchdog({
+      paused: v.paused,
+      hidden: typeof document !== 'undefined' ? document.hidden : false,
+      appendedFrames: this.mseAppendedMediaCount,
+      elapsedSinceFirstAppendMs: now - this.mseFirstMediaAt,
+      rvfcFrames: this.msePresentedFrames,
+      lastRvfcFrames: this.mseLastRvfcFrames,
+      videoWidth: v.videoWidth || 0,
+      qualityTotalFrames: qualityTotal,
+      lastQualityFrames: this.mseLastQualityFrames,
+      appendedAtLastProgress: this.mseAppendedAtLastProgress,
+      elapsedSinceProgressMs: now - this.mseLastProgressAt,
+    })
+    if (reason) {
+      this.fallbackFromMse(reason)
     }
   }
 
@@ -1049,6 +1401,7 @@ export class WebH264Player {
     this.mseSyncTimer = window.setInterval(() => {
       if (this.destroyed || this.backend !== 'mse' || document.hidden) return
       this.syncMseLiveEdge(false)
+      this.checkMseRenderWatchdog()
     }, 16)
   }
 
@@ -1105,6 +1458,19 @@ export class WebH264Player {
       this.mseRvfcId = 0
     }
     this.mseUsingRvfc = false
+    this.mseFirstMediaAt = 0
+    this.mseAppendedMediaCount = 0
+    this.msePresentedFrames = 0
+    this.mseLastRvfcFrames = 0
+    this.mseLastQualityFrames = 0
+    this.mseLastVideoTimeSec = 0
+    this.mseAppendedAtLastProgress = 0
+    this.mseLastProgressAt = 0
+    this.mseLastIdrTimeSec = null
+    this.mseLastSeekAt = 0
+    this.mseLastRateChangeAt = 0
+    this.mseRetriedPlayAfterData = false
+    this.mseLastWatchdogCheckAt = 0
     this.mseQueue = []
     this.mseQueuedFrames = 0
     this.mseAppendingFrames = 0

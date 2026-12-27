@@ -194,7 +194,7 @@ test('virtual screen workbench tab, persistence, shell PiP, and Tauri overlay sa
   assert.equal(OPEN_WORKBENCH_VIRTUAL_SCREEN_EVENT, 'astmora:open-workbench-virtual-screen')
 
   assert.match(rightWorkbenchSource, /'screen'/)
-  assert.match(rightWorkbenchSource, /label:\s*'虚拟屏'/)
+  assert.match(rightWorkbenchSource, /label:\s*'(?:虚拟屏|隔离屏)'/)
   assert.match(rightWorkbenchSource, /<WorkbenchVirtualScreenPane/)
 
   assert.match(messagesSource, /raw === 'screen'/)
@@ -209,8 +209,8 @@ test('virtual screen workbench tab, persistence, shell PiP, and Tauri overlay sa
   // Docked pane must yield stream when PiP is open and wait for explicit start
   assert.match(paneSource, /if \(state\.pipOpen\)/)
   assert.match(paneSource, /active=\{visible && !state\.pipOpen && state\.streamEnabled\}/)
-  assert.match(paneSource, /虚拟屏未开启/)
-  assert.match(paneSource, /开启虚拟屏/)
+  assert.match(paneSource, /(?:虚拟屏|隔离屏)未开启/)
+  assert.match(paneSource, /开启(?:虚拟屏|隔离屏)/)
 })
 
 test('virtual screen stream stays disabled until explicitly started and handles PiP transitions', () => {
@@ -429,8 +429,8 @@ test('Web PiP orientation auto-healing, independent desktop/phone sizes, and ful
   const buffered2 = new Uint8Array(parseAnnexBAu(smallDelta, scratch).avccSample)
   assert.deepEqual(buffered2, parseAnnexBAu(smallDelta).avccSample)
 
-  // Low-latency player invariants: tight WebCodecs queue (<= 2), redrawLastFrame & capturePngBlob
-  assert.match(playerSource, /decodeQueueSize > 2/)
+  // Low-latency player invariants: bounded WebCodecs decodeQueueSize, redrawLastFrame & capturePngBlob
+  assert.match(playerSource, /decodeQueueSize > (?:2|maxDeltaQueue)/)
   assert.match(playerSource, /redrawLastFrame\(/)
   assert.match(playerSource, /capturePngBlob\(/)
 })

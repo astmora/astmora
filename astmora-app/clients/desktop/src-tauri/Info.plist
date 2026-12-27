@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Astmora Live 语音交互与音视频协作需要访问您的麦克风。</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Astmora 音视频协作需要访问您的摄像头。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Astmora 区域截图、桌面远程协助与群聊屏幕共享需要屏幕录制权限。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Astmora 需要发送系统事件以支持桌面通知与启动本地应用。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Astmora 需要访问本地网络以连接局域网工作台与 Mesh 节点。</string>
+</dict>
+</plist>

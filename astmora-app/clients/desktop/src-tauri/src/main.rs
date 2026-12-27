@@ -1,9 +1,55 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--internal-serve") {
+            let quiet = args.iter().any(|a| a == "--quiet");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime for embedded macOS server");
+            let res = rt.block_on(astmora_server::run_server(astmora_server::ServerOptions {
+                quiet_logs: quiet,
+                ..Default::default()
+            }));
+            if let Err(err) = res {
+                eprintln!("astmora embedded server error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
-        if std::env::args().any(|arg| arg == "--native-pet-helper") {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--native-screenshot-overlay") {
+            let Some(out_path) = args.get(pos + 1) else {
+                eprintln!("--native-screenshot-overlay requires an output PNG path");
+                std::process::exit(2);
+            };
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                // Ensure zwlr_layer_shell_v1 runs natively on Wayland even when main Tauri uses XWayland.
+                // SAFETY: called at process start before any threads are spawned.
+                unsafe {
+                    std::env::set_var("GDK_BACKEND", "wayland");
+                    std::env::remove_var("GDK_SCALE");
+                    std::env::remove_var("GDK_DPI_SCALE");
+                }
+            }
+            let code = astmora_desktop_tauri_lib::native_screenshot::run_overlay_cli(
+                std::path::Path::new(out_path),
+            );
+            std::process::exit(code);
+        }
+
+        if args.iter().any(|a| a == "--screenshot" || a == "--screenshot-region") {
+            std::process::exit(astmora_desktop_tauri_lib::run_cli_screenshot_trigger());
+        }
+
+        if args.iter().any(|arg| arg == "--native-pet-helper") {
             // The native robot pet uses `zwlr_layer_shell_v1` (gtk-layer-shell), which requires a
             // native Wayland GDK display even when the main Tauri workbench switches to XWayland
             // for crisp 1:1 physical rendering on niri fractional scaling.

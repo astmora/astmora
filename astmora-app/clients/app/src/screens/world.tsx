@@ -1225,7 +1225,7 @@ export function WorldScreen() {
             className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${pillButtonClass}`}
           >
             <Crown size={12} className={isLight ? 'text-amber-600' : 'text-amber-400'} />
-            <span>{hubCommander?.name?.split(' · ')[0] || '傻妞'}</span>
+            <span>{hubCommander?.name?.split(' · ')[0] || 'Astmora'}</span>
           </button>
 
           <button

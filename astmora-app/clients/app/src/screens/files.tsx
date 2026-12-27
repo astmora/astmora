@@ -10,6 +10,8 @@ import {
   ChevronDown as WbChevronDown,
   Clock as WbClock,
   Columns3 as WbColumns3,
+  Eye as WbEye,
+  EyeOff as WbEyeOff,
   FolderPlus as WbFolderPlus,
   Globe as WbGlobe,
   LayoutGrid as WbLayoutGrid,
@@ -1063,6 +1065,28 @@ function FileBody({
   )
 }
 
+const SYSTEM_HIDDEN_FILE_NAMES = new Set([
+  '_ai',
+  '_templates',
+  'vault.yaml',
+  '__pycache__',
+  'node_modules',
+])
+
+const SHOW_SYSTEM_FILES_KEY = 'astmora.files.showSystemFiles'
+
+function readShowSystemFiles(): boolean {
+  try {
+    return localStorage.getItem(SHOW_SYSTEM_FILES_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function isSystemHiddenFileName(name: string): boolean {
+  return name.startsWith('.') || SYSTEM_HIDDEN_FILE_NAMES.has(name)
+}
+
 function TreeLevel({
   client,
   path,
@@ -1071,6 +1095,7 @@ function TreeLevel({
   contextTargetPath,
   cutPath,
   needle,
+  showSystemFiles,
   manual,
   onToggle,
   onChoose,
@@ -1083,6 +1108,7 @@ function TreeLevel({
   contextTargetPath: string
   cutPath: string
   needle: string
+  showSystemFiles: boolean
   manual: Record<string, boolean>
   onToggle: (dir: string) => void
   onChoose: (entry: FileEntry) => void
@@ -1098,7 +1124,10 @@ function TreeLevel({
   const stamp = listing.dataUpdatedAt
   const extra = more?.stamp === stamp ? more.items : []
   const nextOffset = more?.stamp === stamp ? more.nextOffset : (listing.data?.nextOffset ?? null)
-  const items = [...(listing.data?.items ?? []), ...extra].filter((item) => !needle || item.name.toLowerCase().includes(needle))
+  const items = [...(listing.data?.items ?? []), ...extra].filter((item) => {
+    if (!needle && !showSystemFiles && isSystemHiddenFileName(item.name)) return false
+    return !needle || item.name.toLowerCase().includes(needle)
+  })
 
   const loadMore = async () => {
     if (nextOffset == null || loadingMore) return
@@ -1196,6 +1225,7 @@ function TreeLevel({
                 contextTargetPath={contextTargetPath}
                 cutPath={cutPath}
                 needle={needle}
+                showSystemFiles={showSystemFiles}
                 manual={manual}
                 onToggle={onToggle}
                 onChoose={onChoose}
@@ -1424,6 +1454,18 @@ export function Files() {
   const [newMenuOpen, setNewMenuOpen] = useState(false)
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false)
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
+  const [showSystemFiles, setShowSystemFiles] = useState<boolean>(readShowSystemFiles)
+  const toggleShowSystemFiles = () => {
+    setShowSystemFiles((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem(SHOW_SYSTEM_FILES_KEY, next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
   const [editingCrumb, setEditingCrumb] = useState(false)
   const [crumbDraft, setCrumbDraft] = useState('')
   const [batchMoveOpen, setBatchMoveOpen] = useState(false)
@@ -1519,10 +1561,14 @@ export function Files() {
       return needle ? mapped.filter((it) => it.name.toLowerCase().includes(needle)) : mapped
     }
     const base = dirListing.data?.items ?? []
+    const visible =
+      !needle && !showSystemFiles
+        ? base.filter((it) => !isSystemHiddenFileName(it.name))
+        : base
     return needle && !workspaceSearch
-      ? base.filter((it) => it.name.toLowerCase().includes(needle))
-      : base
-  }, [client, dirListing.data?.items, needle, virtualListing.data?.items, virtualMode, workspaceSearch])
+      ? visible.filter((it) => it.name.toLowerCase().includes(needle))
+      : visible
+  }, [client, dirListing.data?.items, needle, showSystemFiles, virtualListing.data?.items, virtualMode, workspaceSearch])
 
   useEffect(() => {
     setManual({})
@@ -2846,6 +2892,7 @@ export function Files() {
               contextTargetPath={contextTargetPath}
               cutPath={cutPath}
               needle={needle}
+              showSystemFiles={showSystemFiles}
               manual={manual}
               onToggle={toggle}
               onChoose={choose}
@@ -3121,6 +3168,21 @@ export function Files() {
                     <WbColumns3 size={13} />
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  title={showSystemFiles ? '隐藏系统与点文件（.git / _ai 等）' : '显示隐藏与系统文件'}
+                  aria-label={showSystemFiles ? '隐藏系统文件' : '显示隐藏文件'}
+                  aria-pressed={showSystemFiles}
+                  onClick={toggleShowSystemFiles}
+                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 transition-colors ${
+                    showSystemFiles
+                      ? 'border-brand/40 bg-brand/10 text-brand dark:text-brand-bright'
+                      : 'border-border text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }`}
+                >
+                  {showSystemFiles ? <WbEye size={13} /> : <WbEyeOff size={13} />}
+                </button>
 
                 <div className="relative">
                   <button

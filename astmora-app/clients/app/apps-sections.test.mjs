@@ -30,7 +30,7 @@ function createMemoryStorage(initial = {}) {
   }
 }
 
-test('itemMatchesAppsSection and countItemsByAppsSection separate web, local, and workspace items', () => {
+test('itemMatchesAppsSection and countItemsByAppsSection separate workbench, web, local, and workspace items', () => {
   const items = [
     { kind: 'web' },
     { kind: 'web' },
@@ -38,13 +38,15 @@ test('itemMatchesAppsSection and countItemsByAppsSection separate web, local, an
     { kind: 'route' },
     { kind: 'agent' },
   ]
-  assert.deepEqual(countItemsByAppsSection(items), {
+  assert.deepEqual(countItemsByAppsSection(items, 3), {
+    workbench: 3,
     web: 2,
     local: 1,
     workspace: 2,
-    all: 5,
+    all: 8,
   })
 
+  assert.equal(itemMatchesAppsSection('web', 'workbench'), false)
   assert.equal(itemMatchesAppsSection('web', 'web'), true)
   assert.equal(itemMatchesAppsSection('local', 'web'), false)
   assert.equal(itemMatchesAppsSection('local', 'local'), true)
@@ -86,22 +88,28 @@ test('filterGroupsForAppsSection hides groups with no items in active section', 
   )
 })
 
-test('readStoredAppsSection defaults to web and persists user selection', () => {
+test('readStoredAppsSection defaults to all and persists user selection', () => {
   const storage = createMemoryStorage()
-  assert.equal(readStoredAppsSection(storage), 'web')
+  assert.equal(readStoredAppsSection(storage), 'all')
+
+  writeStoredAppsSection('workbench', storage)
+  assert.equal(storage.getItem(APPS_SECTION_STORAGE_KEY), 'workbench')
+  assert.equal(readStoredAppsSection(storage), 'workbench')
 
   writeStoredAppsSection('local', storage)
   assert.equal(storage.getItem(APPS_SECTION_STORAGE_KEY), 'local')
   assert.equal(readStoredAppsSection(storage), 'local')
 
-  assert.equal(readStoredAppsSection(createMemoryStorage({ [APPS_SECTION_STORAGE_KEY]: 'bogus' })), 'web')
+  assert.equal(readStoredAppsSection(createMemoryStorage({ [APPS_SECTION_STORAGE_KEY]: 'bogus' })), 'all')
   assert.equal(defaultKindForAppsSection('local'), 'local')
   assert.equal(defaultKindForAppsSection('web'), 'web')
+  assert.equal(defaultKindForAppsSection('workbench'), 'web')
   assert.equal(defaultKindForAppsSection('workspace'), 'route')
 })
 
 test('AppsScreen and AppItemModal wire section switcher and defaultKind cleanly', () => {
   assert.match(appsScreenSource, /aria-label="应用大类切换"/)
+  assert.match(appsScreenSource, /工作台应用/)
   assert.match(appsScreenSource, /网页书签/)
   assert.match(appsScreenSource, /本地应用/)
   assert.match(appsScreenSource, /defaultKind=\{defaultKindForAppsSection\(activeSection\)\}/)

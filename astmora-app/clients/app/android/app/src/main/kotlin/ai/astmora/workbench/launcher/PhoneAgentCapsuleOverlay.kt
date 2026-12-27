@@ -14,8 +14,11 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import ai.astmora.workbench.AstmoraRobotProfileStore
+import ai.astmora.workbench.R
 
 /**
  * System-wide Top Dynamic Execution Capsule (inspired by Honor YOYO / iOS Dynamic Island / Super XiaoAi).
@@ -183,10 +186,19 @@ internal object PhoneAgentCapsuleOverlay {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val robotBadge = ImageView(ctx).apply {
+            val isGirl = AstmoraRobotProfileStore.current.isGirl
+            setImageResource(if (isGirl) R.drawable.astmora_girl_living_robot else R.drawable.astmora_living_robot)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(32)).apply {
+                marginEnd = dp(8)
+            }
+        }
+
         val dot = View(ctx).apply {
             background = circleDrawable(0xFF22D3EE.toInt())
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(9)
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                marginEnd = dp(7)
             }
         }
 
@@ -245,6 +257,7 @@ internal object PhoneAgentCapsuleOverlay {
 
         textCol.addView(title)
         textCol.addView(detail)
+        topRow.addView(robotBadge)
         topRow.addView(dot)
         topRow.addView(textCol)
         topRow.addView(fgBtn)

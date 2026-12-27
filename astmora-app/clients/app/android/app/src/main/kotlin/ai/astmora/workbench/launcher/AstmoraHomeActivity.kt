@@ -47,6 +47,7 @@ open class AstmoraHomeActivity : ComponentActivity() {
     private var widgetRevision by mutableIntStateOf(0)
     private var previewMode by mutableStateOf(false)
     private var isResumedState by mutableStateOf(false)
+    private var hasWindowFocusState by mutableStateOf(true)
     private var batteryPercent by mutableIntStateOf(-1)
     private var isCharging by mutableStateOf(false)
     private var wallpaperAccentArgb by mutableStateOf<Int?>(null)
@@ -56,6 +57,9 @@ open class AstmoraHomeActivity : ComponentActivity() {
     private var pendingWidgetProvider: AppWidgetProviderInfo? = null
     private var batteryReceiverRegistered = false
     private var wallpaperListenerRegistered = false
+    private var lastAppliedBlurPx: Int = -1
+    private var lastKeepScreenOn: Boolean? = null
+    private var lastWallpaperOffsetX: Float = -1f
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -141,6 +145,7 @@ open class AstmoraHomeActivity : ComponentActivity() {
                     previewMode = previewMode,
                     homeSignalVersion = homeSignalVersion,
                     isResumed = isResumedState,
+                    hasWindowFocus = hasWindowFocusState,
                     batteryPercent = batteryPercent,
                     isCharging = isCharging,
                     wallpaperAccentArgb = wallpaperAccentArgb,
@@ -150,6 +155,7 @@ open class AstmoraHomeActivity : ComponentActivity() {
                     onRequestAddWidget = { provider -> beginAddWidget(provider) },
                     onLauncherConfigChanged = { syncKeepScreenOnFlag() },
                     onBackdropBlurRequested = { blurPx -> applyHardwareWallpaperBlur(blurPx) },
+                    onWallpaperOffsetChanged = { offsetX -> applyWallpaperParallaxOffset(offsetX) },
                     onExitPreview = { finish() },
                 )
             }
@@ -180,6 +186,11 @@ open class AstmoraHomeActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        hasWindowFocusState = hasFocus
+    }
+
     override fun onStop() {
         widgetManager.stopListening()
         super.onStop()
@@ -199,14 +210,18 @@ open class AstmoraHomeActivity : ComponentActivity() {
     }
 
     private fun maybeApplyBuiltInWallpaperFromIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(AstmoraLauncherController.EXTRA_APPLY_BUILTIN_WALLPAPER, false) != true) return
-        intent.removeExtra(AstmoraLauncherController.EXTRA_APPLY_BUILTIN_WALLPAPER)
+        val presetId = intent?.getStringExtra(AstmoraLauncherController.EXTRA_APPLY_WALLPAPER_PRESET)
+        val applyFlag = intent?.getBooleanExtra(AstmoraLauncherController.EXTRA_APPLY_BUILTIN_WALLPAPER, false) == true
+        if (!applyFlag && presetId.isNullOrBlank()) return
+        intent?.removeExtra(AstmoraLauncherController.EXTRA_APPLY_BUILTIN_WALLPAPER)
+        intent?.removeExtra(AstmoraLauncherController.EXTRA_APPLY_WALLPAPER_PRESET)
+        val preset = BuiltInWallpaperPreset.fromId(presetId)
         Thread {
-            val ok = AstmoraLauncherController.applyBuiltInObsidianWallpaper(this)
+            val ok = AstmoraLauncherController.applyBuiltInWallpaper(this, preset)
             mainHandler.post {
                 if (ok) {
                     readWallpaperColors()
-                    Toast.makeText(this, "已应用 Astmora 黑曜石液态玻璃壁纸", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "已应用 Astmora「${preset.title}」旗舰壁纸", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "应用壁纸失败，请在系统壁纸设置中手动选择", Toast.LENGTH_SHORT).show()
                 }
@@ -232,9 +247,23 @@ open class AstmoraHomeActivity : ComponentActivity() {
         }
     }
 
+    private fun applyWallpaperParallaxOffset(offsetX: Float) {
+        val clamped = offsetX.coerceIn(0f, 1f)
+        if (kotlin.math.abs(clamped - lastWallpaperOffsetX) < 0.008f) return
+        val token = window?.decorView?.windowToken ?: return
+        lastWallpaperOffsetX = clamped
+        runCatching {
+            val wm = WallpaperManager.getInstance(this)
+            wm.setWallpaperOffsetSteps(0.5f, 1f)
+            wm.setWallpaperOffsets(token, clamped, 0.5f)
+        }
+    }
+
     private fun applyHardwareWallpaperBlur(blurRadiusPx: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val clamped = blurRadiusPx.coerceIn(0, 88)
+        if (clamped == lastAppliedBlurPx) return
+        lastAppliedBlurPx = clamped
         runCatching {
             val attrs = window.attributes
             if (clamped > 0) {
@@ -394,6 +423,8 @@ open class AstmoraHomeActivity : ComponentActivity() {
     private fun syncKeepScreenOnFlag() {
         val cfg = AstmoraLauncherPreferences.read(this)
         val keepOn = cfg.keepScreenOnCharging && isCharging
+        if (keepOn == lastKeepScreenOn) return
+        lastKeepScreenOn = keepOn
         if (keepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {

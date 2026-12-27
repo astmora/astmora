@@ -10,6 +10,7 @@
     "build": "npm run build:web && tauri build --features custom-protocol",
     "build:linux": "npm run build:web && NO_STRIP=1 tauri build --bundles appimage --features custom-protocol",
     "build:win": "npm run build:web && tauri build --bundles nsis --features custom-protocol",
+    "build:macos": "npm run build:web && tauri build --bundles app,dmg --features custom-protocol",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {

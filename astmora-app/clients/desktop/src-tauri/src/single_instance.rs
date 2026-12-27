@@ -88,6 +88,21 @@ mod unix_impl {
             }
         }
 
+        pub fn send_screenshot_trigger() -> bool {
+            let path = socket_path();
+            if !path.exists() {
+                return false;
+            }
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                if stream.write_all(b"screenshot\n").is_ok() {
+                    let _ = stream.flush();
+                    return true;
+                }
+            }
+            false
+        }
+
         pub fn start_listener(&mut self, app: AppHandle) {
             let Some(listener) = self.listener.take() else {
                 return;
@@ -101,7 +116,9 @@ mod unix_impl {
                         let mut buf = [0u8; 64];
                         let n = s.read(&mut buf).unwrap_or(0);
                         let msg = String::from_utf8_lossy(&buf[..n]);
-                        if msg.trim().is_empty() || msg.contains("focus") {
+                        if msg.contains("screenshot") {
+                            crate::spawn_pet_region_screenshot(app.clone());
+                        } else if msg.trim().is_empty() || msg.contains("focus") {
                             let handle = app.clone();
                             let _ = app.run_on_main_thread(move || {
                                 if let Some(win) = handle.get_webview_window("main") {

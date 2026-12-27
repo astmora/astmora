@@ -124,9 +124,9 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     id: 'plugins',
     cmd: '/plugins',
-    aliases: ['/blueprints'],
-    title: '打开插件与能力中心',
-    description: '管理插件、角色模板、官方市场与 MCP 服务',
+    aliases: ['/capabilities', '/skills', '/blueprints'],
+    title: '打开能力中心',
+    description: '管理智能体技能、系统扩展、角色模板、能力市场与 MCP 服务',
     category: 'workspace',
   },
   {

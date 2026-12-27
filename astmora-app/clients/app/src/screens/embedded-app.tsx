@@ -231,8 +231,8 @@ export function EmbeddedAppScreen() {
     (item: SidebarPluginNavItem) => {
       if (item.source === 'plugin') {
         void navigate({
-          to: '/plugins',
-          search: { tab: 'plugins', plugin: item.sourceId },
+          to: '/apps',
+          search: { section: 'workbench', app: item.sourceId },
         })
       } else {
         void navigate({ to: '/apps', search: {} })
@@ -271,10 +271,10 @@ export function EmbeddedAppScreen() {
       <div className="flex min-h-0 flex-1 flex-col bg-background">
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-[var(--panel)]/90 px-3">
           <SidebarTrigger className="size-7 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
-          <span className="text-sm font-medium text-muted-foreground">正在加载导航应用…</span>
+          <span className="text-sm font-medium text-muted-foreground">正在加载工作台应用…</span>
         </div>
         <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
-          正在读取插件与应用配置…
+          正在读取应用配置…
         </div>
       </div>
     )
@@ -286,7 +286,7 @@ export function EmbeddedAppScreen() {
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-[var(--panel)]/90 px-3">
           <SidebarTrigger className="size-7 text-muted-foreground hover:bg-accent hover:text-foreground md:hidden" />
           <AppWindow size={15} className="text-muted-foreground" />
-          <span className="text-sm font-medium text-foreground">导航应用</span>
+          <span className="text-sm font-medium text-foreground">工作台应用</span>
         </div>
         <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
           <div className="flex max-w-md flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-8 py-9">
@@ -295,12 +295,12 @@ export function EmbeddedAppScreen() {
             </span>
             <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">
-                {entryKey ? '该导航应用已停用或不存在' : '尚未选择导航应用'}
+                {entryKey ? '该应用已停用或不存在' : '尚未选择工作台应用'}
               </p>
               <p className="text-xs leading-5 text-muted-foreground">
                 {parsedKey?.source === 'plugin'
-                  ? `插件「${parsedKey.sourceId}」可能已停用、被卸载或尚未配置有效的外部链接。`
-                  : '你可以在「插件与能力」中新建导航应用插件，或在「应用」中将常用网页固定到左侧导航栏。'}
+                  ? `工作台应用「${parsedKey.sourceId}」可能已停用、被卸载或尚未配置有效入口。`
+                  : '你可以在「应用中心」安装工作台应用、自建交互应用，或将常用网页固定到左侧导航栏。'}
               </p>
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
@@ -308,17 +308,17 @@ export function EmbeddedAppScreen() {
                 type="button"
                 onClick={() =>
                   void navigate({
-                    to: '/plugins',
+                    to: '/apps',
                     search:
                       parsedKey?.source === 'plugin'
-                        ? { tab: 'plugins', plugin: parsedKey.sourceId }
-                        : { tab: 'plugins', create: 'nav' },
+                        ? { section: 'workbench', app: parsedKey.sourceId }
+                        : { view: 'store' },
                   })
                 }
                 className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-3.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
               >
                 <Puzzle size={13} />
-                <span>{parsedKey?.source === 'plugin' ? '前往插件配置' : '新建导航插件'}</span>
+                <span>{parsedKey?.source === 'plugin' ? '前往应用配置' : '逛应用商店'}</span>
               </button>
               <button
                 type="button"
@@ -326,7 +326,7 @@ export function EmbeddedAppScreen() {
                 className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3.5 text-xs text-foreground transition-colors hover:bg-muted"
               >
                 <LayoutGrid size={13} />
-                <span>打开应用启动台</span>
+                <span>打开应用中心</span>
               </button>
             </div>
           </div>

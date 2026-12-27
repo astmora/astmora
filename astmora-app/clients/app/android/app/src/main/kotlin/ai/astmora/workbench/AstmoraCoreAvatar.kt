@@ -1,11 +1,15 @@
 package ai.astmora.workbench
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import androidx.compose.animation.core.LinearEasing
@@ -18,11 +22,15 @@ import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import ai.astmora.workbench.launcher.PhoneAgentRunState
 import kotlin.math.PI
@@ -105,6 +113,169 @@ internal object AstmoraCoreCanvasDrawer {
     }
 
     private val scratchLocal = ThreadLocal.withInitial { DrawScratch() }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val spriteLock = Any()
+    @Volatile
+    private var boyLivingBitmap: Bitmap? = null
+    @Volatile
+    private var girlLivingBitmap: Bitmap? = null
+
+    private fun loadLivingSprite(context: Context, isGirl: Boolean): Bitmap? {
+        val cached = if (isGirl) girlLivingBitmap else boyLivingBitmap
+        if (cached != null && !cached.isRecycled) return cached
+        synchronized(spriteLock) {
+            val again = if (isGirl) girlLivingBitmap else boyLivingBitmap
+            if (again != null && !again.isRecycled) return again
+            val resId = if (isGirl) R.drawable.astmora_girl_living_robot else R.drawable.astmora_living_robot
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = runCatching {
+                BitmapFactory.decodeResource(context.applicationContext.resources, resId, opts)
+            }.getOrNull() ?: return null
+            // Downscale to crisp 256px max height for ultra-fast 60fps Canvas drawing with tiny RAM footprint
+            val maxH = 320
+            val finalBmp = if (decoded.height > maxH) {
+                val scale = maxH.toFloat() / decoded.height.toFloat()
+                val tw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(decoded, tw, maxH, true)
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            } else {
+                decoded
+            }
+            if (isGirl) girlLivingBitmap = finalBmp else boyLivingBitmap = finalBmp
+            return finalBmp
+        }
+    }
+
+    /**
+     * Renders the unified miniature 3D Living Hoodie Robot ("小墨" Boy / "小柠" Girl Cat-Ear)
+     * with grounded sneaker contact shadow, active-only mood aura, and pixel-locked live OLED visor.
+     * Used by the Android global floating overlay (`FloatingOrbView`), top badges, and compact hubs.
+     */
+    @JvmStatic
+    fun drawMiniLivingRobot(
+        context: Context?,
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        density: Float,
+        mood: AstmoraCoreMood,
+        phase: Float,
+        blink: Boolean,
+        rms: Float,
+        pressed: Boolean,
+        unread: Boolean,
+    ) {
+        if (width <= 2f || height <= 2f) return
+        val appCtx = context?.applicationContext
+        val isGirl = AstmoraRobotProfileStore.current.isGirl
+        val bmp = if (appCtx != null) loadLivingSprite(appCtx, isGirl) else null
+        if (bmp == null || bmp.isRecycled) {
+            draw(canvas, width, height, density, mood, phase, blink, rms, pressed, unread)
+            return
+        }
+
+        val s = scratchLocal.get() ?: return
+        val clampedRms = rms.coerceIn(0f, 1f)
+        val isVoiceActive = mood == AstmoraCoreMood.Listening || mood == AstmoraCoreMood.Speaking
+        val isActive = isVoiceActive || mood == AstmoraCoreMood.Thinking || mood == AstmoraCoreMood.Confirm || mood == AstmoraCoreMood.Stopped
+        val bob = sin(phase.toDouble()).toFloat()
+        val scale = (if (pressed) 0.90f else 1f) * (1f + if (isVoiceActive) clampedRms * 0.035f else 0f)
+        val accent = if (isGirl && (mood == AstmoraCoreMood.Standby || mood == AstmoraCoreMood.Drive || mood == AstmoraCoreMood.Listening)) {
+            0xFFFB7185.toInt()
+        } else {
+            mood.accentArgb
+        }
+
+        // Preserve exact 4:5 sprite aspect ratio centered cleanly inside the view
+        val aspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+        val availW = width * 0.94f
+        val availH = height * 0.92f
+        val drawH = min(availH, availW / aspect)
+        val drawW = drawH * aspect
+        val cx = width * 0.5f
+        val cy = height * 0.49f
+
+        canvas.save()
+        canvas.translate(cx, cy + bob * 0.016f * drawH)
+        canvas.scale(scale, scale)
+
+        // 1. Subtle active-only mood ambient glow (zero clipped halo while idle!)
+        if (isActive) {
+            val auraR = (drawH * 0.48f + clampedRms * drawH * 0.07f).coerceAtLeast(1f)
+            s.glow.shader = RadialGradient(
+                0f,
+                -drawH * 0.08f,
+                auraR,
+                intArrayOf(
+                    Color.argb(if (isVoiceActive) 92 else 68, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.argb(24, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0.18f, 0.65f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawCircle(0f, -drawH * 0.08f, auraR, s.glow)
+        }
+
+        // 2. Grounded sneaker contact shadow
+        val shadowY = drawH * 0.475f
+        val shadowRx = drawW * 0.34f
+        val shadowRy = (drawH * 0.048f).coerceAtLeast(1.8f * density)
+        s.fill.color = Color.argb(82, 2, 6, 18)
+        s.rect.set(-shadowRx, shadowY - shadowRy, shadowRx, shadowY + shadowRy)
+        canvas.drawOval(s.rect, s.fill)
+
+        // 3. Crisp 3D Living Hoodie Robot sprite
+        val left = -drawW * 0.5f
+        val top = -drawH * 0.5f
+        s.rect.set(left, top, left + drawW, top + drawH)
+        val srcRect = Rect(0, 0, bmp.width, bmp.height)
+        canvas.drawBitmap(bmp, srcRect, s.rect, bitmapPaint)
+
+        // 4. Pixel-locked live OLED visor eyes / voice bars / scanner
+        val vCxF = if (isGirl) 0.5078f else 0.5065f
+        val vCyF = if (isGirl) 0.2700f else 0.2680f
+        val vWF = if (isGirl) 0.3854f else 0.3776f
+        val vHF = if (isGirl) 0.1875f else 0.1833f
+        val visorCx = left + drawW * vCxF
+        val visorCy = top + drawH * vCyF
+        val visorRx = drawW * vWF * 0.5f
+        val visorRy = drawH * vHF * 0.5f
+
+        canvas.save()
+        canvas.translate(visorCx, visorCy)
+        drawVisorDisplay(
+            canvas = canvas,
+            s = s,
+            size = drawW * 0.72f,
+            density = density,
+            visorRx = visorRx,
+            visorRy = visorRy,
+            visorCy = 0f,
+            mood = mood,
+            phase = phase,
+            blink = blink,
+            rms = clampedRms,
+        )
+        canvas.restore()
+
+        // 5. Unread / notification badge dot cleanly anchored at top-right of hood
+        if (unread) {
+            val dotR = (drawW * 0.095f).coerceAtLeast(3.8f * density)
+            val dx = drawW * 0.33f
+            val dy = -drawH * 0.37f
+            s.fill.color = if (isGirl) Color.rgb(251, 113, 133) else Color.rgb(56, 189, 248)
+            canvas.drawCircle(dx, dy, dotR, s.fill)
+            s.stroke.strokeWidth = (1.3f * density).coerceAtLeast(1f)
+            s.stroke.color = Color.WHITE
+            canvas.drawCircle(dx, dy, dotR, s.stroke)
+        }
+
+        canvas.restore()
+    }
 
     @JvmStatic
     fun draw(
@@ -129,7 +300,12 @@ internal object AstmoraCoreCanvasDrawer {
         val isVoiceActive = mood == AstmoraCoreMood.Listening || mood == AstmoraCoreMood.Speaking
         val pulseBoost = if (isVoiceActive) clampedRms * 0.08f * size else bob * 0.014f * size
         val scale = (if (pressed) 0.91f else 1f) * (1f + if (isVoiceActive) clampedRms * 0.03f else 0f)
-        val accent = mood.accentArgb
+        val isGirl = AstmoraRobotProfileStore.current.isGirl
+        val accent = if (isGirl && (mood == AstmoraCoreMood.Standby || mood == AstmoraCoreMood.Drive || mood == AstmoraCoreMood.Listening)) {
+            0xFFFB7185.toInt()
+        } else {
+            mood.accentArgb
+        }
 
         canvas.save()
         canvas.translate(cx, cy + bob * 0.018f * size)
@@ -168,12 +344,50 @@ internal object AstmoraCoreCanvasDrawer {
             canvas.drawArc(s.rect, sweepStart + 180f, 52f, false, s.stroke)
         }
 
-        // 3. Glowing precision side ear rings (left & right titanium-aurora pods)
+        // 3. Boy micro-antenna OR Girl cute sculpted cat ears + glowing side ear pods
         val headRx = size * 0.345f
-        val headRy = size * 0.315f
+        val headRy = size * 0.305f
         val earW = size * 0.072f
         val earH = size * 0.19f
         val earOffsetX = headRx + size * 0.012f
+
+        if (isGirl) {
+            // Girl persona signature: twin sculpted ceramic-white cat ears with soft sakura-pink inner recesses
+            for (dir in intArrayOf(-1, 1)) {
+                val baseInnerX = dir * headRx * 0.34f
+                val baseOuterX = dir * headRx * 0.84f
+                val tipX = dir * headRx * 0.72f
+                val baseY = -headRy * 0.76f
+                val tipY = -headRy * 1.24f
+
+                s.path.reset()
+                s.path.moveTo(baseInnerX, baseY)
+                s.path.quadTo(tipX, tipY, baseOuterX, baseY + headRy * 0.18f)
+                s.path.close()
+                s.fill.color = Color.rgb(245, 246, 250)
+                canvas.drawPath(s.path, s.fill)
+
+                s.path.reset()
+                s.path.moveTo(dir * headRx * 0.44f, baseY + headRy * 0.03f)
+                s.path.quadTo(dir * headRx * 0.70f, tipY + headRy * 0.16f, dir * headRx * 0.74f, baseY + headRy * 0.14f)
+                s.path.close()
+                s.fill.color = Color.rgb(251, 182, 206)
+                canvas.drawPath(s.path, s.fill)
+            }
+        } else {
+            // Boy persona signature: sleek angled titanium micro-antenna on upper-right ear pod
+            val antBaseX = earOffsetX - size * 0.015f
+            val antBaseY = -earH * 0.42f
+            val antTipX = earOffsetX + size * 0.042f
+            val antTipY = -headRy - size * 0.115f
+            s.stroke.strokeWidth = (size * 0.026f).coerceAtLeast(1.1f * density)
+            s.stroke.color = Color.rgb(186, 198, 214)
+            canvas.drawLine(antBaseX, antBaseY, antTipX, antTipY, s.stroke)
+            s.fill.color = Color.rgb(226, 232, 240)
+            canvas.drawCircle(antTipX, antTipY, (size * 0.032f).coerceAtLeast(1.5f * density), s.fill)
+            s.fill.color = accent
+            canvas.drawCircle(antTipX, antTipY, (size * 0.016f).coerceAtLeast(0.8f * density), s.fill)
+        }
 
         for (dir in intArrayOf(-1, 1)) {
             val ex = dir * earOffsetX
@@ -292,7 +506,12 @@ internal object AstmoraCoreCanvasDrawer {
         blink: Boolean,
         rms: Float,
     ) {
-        val accent = mood.accentArgb
+        val isGirl = AstmoraRobotProfileStore.current.isGirl
+        val accent = if (isGirl && (mood == AstmoraCoreMood.Standby || mood == AstmoraCoreMood.Drive || mood == AstmoraCoreMood.Listening)) {
+            0xFFFB7185.toInt()
+        } else {
+            mood.accentArgb
+        }
         val strokeW = (size * 0.044f).coerceAtLeast(1.5f * density)
         s.eyePaint.strokeWidth = strokeW
 
@@ -349,19 +568,19 @@ internal object AstmoraCoreCanvasDrawer {
             }
 
             AstmoraCoreMood.Standby, AstmoraCoreMood.Drive -> {
-                // Iconic glowing aurora crescent eyes (`^ ^` subtle intelligent warmth from Image 3)
+                val isGirl = AstmoraRobotProfileStore.current.isGirl
                 val eyeOffsetX = visorRx * 0.38f
                 val eyeW = visorRx * 0.27f
                 val eyeH = visorRy * 0.26f
-                val eyeColor = if (mood == AstmoraCoreMood.Drive) {
-                    Color.rgb(52, 211, 153)
-                } else {
-                    Color.rgb(103, 232, 249)
+                val eyeColor = when {
+                    isGirl -> Color.rgb(253, 164, 175)
+                    mood == AstmoraCoreMood.Drive -> Color.rgb(52, 211, 153)
+                    else -> Color.rgb(103, 232, 249)
                 }
-                val glowColor = if (mood == AstmoraCoreMood.Drive) {
-                    Color.argb(95, 16, 185, 129)
-                } else {
-                    Color.argb(105, 129, 140, 248)
+                val glowColor = when {
+                    isGirl -> Color.argb(115, 251, 113, 133)
+                    mood == AstmoraCoreMood.Drive -> Color.argb(95, 16, 185, 129)
+                    else -> Color.argb(105, 129, 140, 248)
                 }
 
                 for (dir in intArrayOf(-1, 1)) {
@@ -400,10 +619,11 @@ internal fun AstmoraCoreAvatar(
     onClick: (() -> Unit)? = null,
 ) {
     // Only run the continuous phase clock when the avatar is actually active (or has unread/audio),
-    // so an idle home screen or standby card settles to 0 FPS and 0% GPU/CPU usage.
-    val phase: Float = if (animate) {
+    // and keep it as State<Float> read inside Canvas so active mode causes 0 recompositions/sec.
+    val zeroPhaseState = remember { mutableFloatStateOf(0f) }
+    val phaseState: State<Float> = if (animate) {
         val transition = rememberInfiniteTransition(label = "astmora_core_avatar")
-        val animated by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
@@ -412,12 +632,12 @@ internal fun AstmoraCoreAvatar(
             ),
             label = "core_phase",
         )
-        animated
     } else {
-        0f
+        zeroPhaseState
     }
     val density = LocalDensity.current.density
-    val blink = animate && phase >= 5.88f && phase <= 6.12f
+    val context = LocalContext.current
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
     val clickModifier = if (onClick != null) {
         val interaction = remember { MutableInteractionSource() }
         modifier.clickable(
@@ -430,8 +650,13 @@ internal fun AstmoraCoreAvatar(
     }
 
     ComposeCanvas(modifier = clickModifier) {
+        // Read persona & phase state inside draw scope so Compose never recomposes at 120Hz
+        val _personaKey = robotProfile.persona.key
+        val phase = phaseState.value
+        val blink = animate && phase >= 5.88f && phase <= 6.12f
         drawIntoCanvas { canvas ->
-            AstmoraCoreCanvasDrawer.draw(
+            AstmoraCoreCanvasDrawer.drawMiniLivingRobot(
+                context = context,
                 canvas = canvas.nativeCanvas,
                 width = size.width,
                 height = size.height,
@@ -444,5 +669,6 @@ internal fun AstmoraCoreAvatar(
                 unread = unread,
             )
         }
+        if (_personaKey.isEmpty()) Unit
     }
 }

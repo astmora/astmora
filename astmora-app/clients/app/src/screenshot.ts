@@ -2,7 +2,7 @@ import { domToCanvas } from 'modern-screenshot'
 
 import { apiUrl, isTauriDesktop } from './server-base'
 
-type DesktopImagePayload = {
+export type DesktopImagePayload = {
   mime_type?: string
   file_name?: string
   data_base64?: string
@@ -21,7 +21,7 @@ function getTauriInvoke(): TauriInvoke | null {
   return typeof fn === 'function' ? fn : null
 }
 
-function desktopPayloadToFile(payload: DesktopImagePayload, fallbackName: string): File {
+export function desktopPayloadToFile(payload: DesktopImagePayload, fallbackName: string): File {
   const b64 = (payload.data_base64 ?? '').trim()
   if (!b64) throw new Error('没有截到画面')
   const binary = atob(b64)

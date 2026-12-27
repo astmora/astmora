@@ -105,12 +105,12 @@ function pad2(n: number) {
 function getGreetingInfo(now: Date) {
   const h = now.getHours()
   if (h >= 5 && h < 12) {
-    return { en: 'Good Morning.', zh: '早安', phase: '上午时段', icon: 'morning' as const }
+    return { en: '早安，开启高效一天', zh: '早安', phase: '上午时段', icon: 'morning' as const }
   }
   if (h >= 12 && h < 18) {
-    return { en: 'Good Afternoon.', zh: '午安', phase: '午后时段', icon: 'afternoon' as const }
+    return { en: '午安，工作进行中', zh: '午安', phase: '午后时段', icon: 'afternoon' as const }
   }
-  return { en: 'Good Evening.', zh: '晚安', phase: '夜间时段', icon: 'evening' as const }
+  return { en: '晚安，注意休息', zh: '晚安', phase: '夜间时段', icon: 'evening' as const }
 }
 
 function formatScheduleTime(iso: string): string {
@@ -660,7 +660,11 @@ export function Home() {
                   <button
                     type="button"
                     onClick={() => setGatekeeperOpen(true)}
-                    title="配置智能中枢平衡守护与决策台账"
+                    title={
+                      (gatekeeperQuery.data?.recent_auto_count ?? 0) > 0
+                        ? `配置智能守护策略（近期自动处理 ${gatekeeperQuery.data?.recent_auto_count} 次）`
+                        : '配置智能守护与自动审批策略'
+                    }
                     className="home-frosted-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-foreground transition hover:border-link/45"
                   >
                     <ShieldCheck
@@ -672,14 +676,9 @@ export function Home() {
                       }
                     />
                     <span>
-                      中枢守护
+                      智能守护
                       {gatekeeperQuery.data?.policy.enabled ? ' · 平衡' : ' · 关闭'}
                     </span>
-                    {(gatekeeperQuery.data?.recent_auto_count ?? 0) > 0 && (
-                      <span className="tabular-nums text-[10px] text-muted-foreground">
-                        {gatekeeperQuery.data?.recent_auto_count}
-                      </span>
-                    )}
                   </button>
                 </div>
               </div>
@@ -768,9 +767,8 @@ export function Home() {
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-baseline gap-2.5">
                 <h2 className="text-sm font-medium tracking-tight text-foreground">
-                  Today&apos;s Highlight
+                  今日工作台态势
                 </h2>
-                <span className="text-[11px] text-muted-foreground">今日工作台态势</span>
               </div>
               <button
                 type="button"
@@ -904,7 +902,7 @@ export function Home() {
                 className="home-sub-card flex items-center justify-between gap-3 px-4 py-3 text-left"
               >
                 <div className="min-w-0">
-                  <div className="text-[11.5px] text-muted-foreground">插件与能力</div>
+                  <div className="text-[11.5px] text-muted-foreground">能力中心</div>
                   <div className="mt-0.5 text-[24px] font-light leading-tight text-foreground tabular-nums">
                     {pad2(pluginsEnabled)}
                   </div>
@@ -1090,7 +1088,6 @@ export function Home() {
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-medium text-foreground">随手便签</span>
-                    <span className="text-[10.5px] text-muted-foreground">Quick Note</span>
                   </div>
                   <button
                     type="button"
@@ -1124,7 +1121,7 @@ export function Home() {
                   {canvasMode === 'deck' ? '主脑中枢' : '设备与智能体星图'}
                 </h2>
                 <span className="text-[11px] text-muted-foreground">
-                  {canvasMode === 'deck' ? 'Command Deck & Quick Access' : 'Live Ambient Topology'}
+                  {canvasMode === 'deck' ? '快捷派活与近期会话' : '实时在线拓扑'}
                 </span>
               </div>
 
@@ -1294,7 +1291,7 @@ export function Home() {
                   {/* Floating Frosted Quick Access Pills */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>快捷启动 · Quick Access</span>
+                      <span>快捷启动</span>
                       <div className="flex items-center gap-3">
                         <button
                           type="button"
@@ -1478,7 +1475,7 @@ export function Home() {
                     <option value="/files">文件管理 (/files)</option>
                     <option value="/kanban">全局看板 (/kanban)</option>
                     <option value="/projects">项目管理 (/projects)</option>
-                    <option value="/plugins">插件与能力 (/plugins)</option>
+                    <option value="/plugins">能力中心 (/plugins)</option>
                     <option value="/settings?tab=devices">设备管理 (设置)</option>
                     <option value="/settings">系统设置 (/settings)</option></Select>
                   )}

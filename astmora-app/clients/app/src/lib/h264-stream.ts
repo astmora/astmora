@@ -1,12 +1,29 @@
 export const WS_BIN_H264_MAGIC = 0x02
 export const VIDEO_FLAG_KEYFRAME = 0x01
+export const VIDEO_FLAG_KEEPALIVE = 0x02
 export const H264_HEADER_BYTES = 14
+
+export const WS_BIN_REFINE_MAGIC = 0x04
+export const REFINE_FLAG_FULL_PNG = 0x00
+export const REFINE_FLAG_TILE_PATCH = 0x01
+export const REFINE_HEADER_BYTES = 14
+export const REFINE_TILE_RECT_BYTES = 8
 
 export type H264WsPacket = {
   keyframe: boolean
+  keepalive: boolean
   width: number
   height: number
   ptsUs: number
+  data: Uint8Array
+}
+
+export type RefineWsPacket = {
+  flags: number
+  width: number
+  height: number
+  ptsUs: number
+  rect?: { x: number; y: number; width: number; height: number }
   data: Uint8Array
 }
 
@@ -20,13 +37,42 @@ export function parseH264WsPacket(buffer: ArrayBuffer): H264WsPacket | null {
   const view = new DataView(buffer)
   const flags = view.getUint8(1)
   const keyframe = (flags & VIDEO_FLAG_KEYFRAME) !== 0
+  const keepalive = (flags & VIDEO_FLAG_KEEPALIVE) !== 0
   const width = view.getUint16(2, false)
   const height = view.getUint16(4, false)
   const hi = view.getUint32(6, false)
   const lo = view.getUint32(10, false)
   const ptsUs = hi * 4294967296 + lo
   const data = new Uint8Array(buffer, H264_HEADER_BYTES)
-  return { keyframe, width, height, ptsUs, data }
+  return { keyframe, keepalive, width, height, ptsUs, data }
+}
+
+export function isRefineWsPacket(buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength <= REFINE_HEADER_BYTES) return false
+  return new Uint8Array(buffer, 0, 1)[0] === WS_BIN_REFINE_MAGIC
+}
+
+export function parseRefineWsPacket(buffer: ArrayBuffer): RefineWsPacket | null {
+  if (!isRefineWsPacket(buffer)) return null
+  const view = new DataView(buffer)
+  const flags = view.getUint8(1)
+  const width = view.getUint16(2, false)
+  const height = view.getUint16(4, false)
+  const hi = view.getUint32(6, false)
+  const lo = view.getUint32(10, false)
+  const ptsUs = hi * 4294967296 + lo
+  if (flags === REFINE_FLAG_TILE_PATCH) {
+    if (buffer.byteLength <= REFINE_HEADER_BYTES + REFINE_TILE_RECT_BYTES) return null
+    const rx = view.getUint16(REFINE_HEADER_BYTES, false)
+    const ry = view.getUint16(REFINE_HEADER_BYTES + 2, false)
+    const rw = view.getUint16(REFINE_HEADER_BYTES + 4, false)
+    const rh = view.getUint16(REFINE_HEADER_BYTES + 6, false)
+    if (rw === 0 || rh === 0) return null
+    const data = new Uint8Array(buffer, REFINE_HEADER_BYTES + REFINE_TILE_RECT_BYTES)
+    return { flags, width, height, ptsUs, rect: { x: rx, y: ry, width: rw, height: rh }, data }
+  }
+  const data = new Uint8Array(buffer, REFINE_HEADER_BYTES)
+  return { flags, width, height, ptsUs, data }
 }
 
 function hex2(value: number): string {

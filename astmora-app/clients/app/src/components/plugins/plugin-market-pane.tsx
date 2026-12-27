@@ -4,15 +4,21 @@ import {
   Blocks,
   Check,
   Download,
+  ExternalLink,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
+  Upload,
   UserRound,
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
+import { AppTileIcon } from '@/components/apps/app-icon'
+import { Select } from '@/components/ui/select'
+import { PublishPluginModal } from '@/components/plugins/publish-plugin-modal'
 import {
   addMarketSource,
   fetchPluginMarket,
@@ -30,8 +36,39 @@ import {
 } from '@/components/plugins/api'
 import { DomainIconBadge } from '@/components/plugins/plugin-visuals'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
+import {
+  isCapabilityPlugin,
+  isWorkbenchAppPlugin,
+  pluginKindShortLabel,
+  resolvePluginKind,
+} from '@/lib/plugin-kind'
+import { inferPluginIconSpec } from '@/lib/sidebar-nav'
 
 export type MarketSubTab = 'plugins' | 'blueprints'
+export type MarketKindFilter = 'all' | 'app' | 'capability'
+
+function MarketEntryGlyph({ entry }: { entry: MarketPluginEntry }) {
+  if (isWorkbenchAppPlugin(entry) && entry.icon) {
+    const spec = inferPluginIconSpec(entry.icon)
+    if (spec.iconKind !== 'auto') {
+      return (
+        <AppTileIcon
+          size="sm"
+          item={{
+            title: entry.name,
+            kind: 'web',
+            target: '',
+            lan_url: '',
+            icon_kind: spec.iconKind,
+            icon_value: spec.iconValue,
+            accent_color: '',
+          }}
+        />
+      )
+    }
+  }
+  return <DomainIconBadge category={entry.category} />
+}
 
 export function PluginMarketPane({
   subTab,
@@ -43,6 +80,8 @@ export function PluginMarketPane({
   addingSource,
   onToggleAddingSource,
   onJumpToInstalled,
+  kindFilter = 'all',
+  crossLink,
 }: {
   subTab: MarketSubTab
   onSubTabChange: (tab: MarketSubTab) => void
@@ -53,6 +92,8 @@ export function PluginMarketPane({
   addingSource: boolean
   onToggleAddingSource: (open: boolean) => void
   onJumpToInstalled?: (kind: 'plugins' | 'blueprints', id: string) => void
+  kindFilter?: MarketKindFilter
+  crossLink?: { label: string; onClick: () => void }
 }) {
   const queryClient = useQueryClient()
   const [srcId, setSrcId] = useState('')
@@ -64,6 +105,8 @@ export function PluginMarketPane({
   const [errorIsSync, setErrorIsSync] = useState(false)
   const [installingKey, setInstallingKey] = useState('')
   const [selectedId, setSelectedId] = useState<string>('')
+  const [sourceFilter, setSourceFilter] = useState<string>('all')
+  const [publishingOpen, setPublishingOpen] = useState(false)
 
   useEffect(() => {
     setSelectedId('')
@@ -129,6 +172,10 @@ export function PluginMarketPane({
     },
   })
 
+  const isAppStore = kindFilter === 'app'
+  const isCapabilityMarket = kindFilter === 'capability'
+  const itemNoun = isAppStore ? '工作台应用' : isCapabilityMarket ? '能力' : '插件'
+
   const installPluginMutation = useMutation({
     mutationFn: (entry: MarketPluginEntry) => {
       setInstallingKey(`plugin:${entry.id}`)
@@ -137,7 +184,7 @@ export function PluginMarketPane({
     onSuccess: async (plugin) => {
       setInstallingKey('')
       setError('')
-      setBanner(`已通过零信任校验并安装插件「${plugin.manifest.name}」`)
+      setBanner(`已通过零信任校验并安装${itemNoun}「${plugin.manifest.name}」`)
       await refreshMarketRelated()
     },
     onError: (err: Error) => {
@@ -170,7 +217,12 @@ export function PluginMarketPane({
 
   const data = marketQuery.data
   const sources = data?.sources ?? []
-  const plugins = data?.plugins ?? []
+  const rawPlugins = data?.plugins ?? []
+  const plugins = useMemo(() => {
+    if (kindFilter === 'app') return rawPlugins.filter((p) => isWorkbenchAppPlugin(p))
+    if (kindFilter === 'capability') return rawPlugins.filter((p) => isCapabilityPlugin(p))
+    return rawPlugins
+  }, [kindFilter, rawPlugins])
   const blueprints = data?.blueprints ?? []
 
   const needle = search.trim().toLowerCase()
@@ -178,6 +230,7 @@ export function PluginMarketPane({
   const filteredPlugins = useMemo(
     () =>
       plugins.filter((p) => {
+        if (sourceFilter !== 'all' && p.source_id !== sourceFilter) return false
         if (categoryFilter !== 'all' && normalizeCategorySlug(p.category) !== categoryFilter) {
           return false
         }
@@ -189,12 +242,13 @@ export function PluginMarketPane({
           p.tags.some((t) => t.toLowerCase().includes(needle))
         )
       }),
-    [plugins, categoryFilter, needle],
+    [plugins, sourceFilter, categoryFilter, needle],
   )
 
   const filteredBlueprints = useMemo(
     () =>
       blueprints.filter((b) => {
+        if (sourceFilter !== 'all' && b.source_id !== sourceFilter) return false
         if (categoryFilter !== 'all' && normalizeCategorySlug(b.category) !== categoryFilter) {
           return false
         }
@@ -205,7 +259,7 @@ export function PluginMarketPane({
           b.description.toLowerCase().includes(needle)
         )
       }),
-    [blueprints, categoryFilter, needle],
+    [blueprints, sourceFilter, categoryFilter, needle],
   )
 
   const categoryStats = useMemo(() => {
@@ -230,10 +284,20 @@ export function PluginMarketPane({
 
   const subTitle =
     subTab === 'plugins'
-      ? `原子插件 · ${filteredPlugins.length}`
+      ? isAppStore
+        ? `应用商店 · ${filteredPlugins.length}`
+        : isCapabilityMarket
+          ? `技能与扩展 · ${filteredPlugins.length}`
+          : `生态包 · ${filteredPlugins.length}`
       : `角色模板 · ${filteredBlueprints.length}`
 
-  const marketIsEmpty = plugins.length === 0 && blueprints.length === 0
+  const searchPlaceholder = isAppStore
+    ? '搜索工作台应用或关键词…'
+    : isCapabilityMarket
+      ? '搜索智能体技能、扩展或关键词…'
+      : '搜索应用、技能或关键词…'
+
+  const marketIsEmpty = rawPlugins.length === 0 && blueprints.length === 0
   const failedSources = failedMarketSources(marketQuery.data)
   const pendingSources = sources.filter((s) => Boolean(s.last_error) && isNotSyncedSource(s))
 
@@ -251,10 +315,28 @@ export function PluginMarketPane({
             <input
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜索插件、SOP 或关键词…"
+              placeholder={searchPlaceholder}
               className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
           </label>
+          {crossLink && (
+            <button
+              type="button"
+              onClick={crossLink.onClick}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-card/60 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <span>{crossLink.label}</span>
+              <ExternalLink size={11} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setPublishingOpen(true)}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+          >
+            <Upload size={12} className="text-brand dark:text-brand-bright" />
+            <span>{isAppStore ? '发布本地应用' : '发布本地能力'}</span>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -280,39 +362,45 @@ export function PluginMarketPane({
 
       {/* Mobile controls (< md) */}
       <div className="space-y-2 border-b border-border px-3 py-2.5 md:hidden">
-        <div className="flex items-center gap-1">
-          {(
-            [
-              { key: 'plugins', label: `插件 (${plugins.length})`, icon: Blocks },
-              { key: 'blueprints', label: `模板 (${blueprints.length})`, icon: UserRound },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon
-            const active = subTab === item.key
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => onSubTabChange(item.key)}
-                className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs ${
-                  active
-                    ? 'bg-foreground text-background'
-                    : 'border border-border bg-card text-muted-foreground'
-                }`}
-              >
-                <Icon size={11} />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
-        </div>
+        {!isAppStore && (
+          <div className="flex items-center gap-1">
+            {(
+              [
+                {
+                  key: 'plugins',
+                  label: `${isCapabilityMarket ? '技能与扩展' : '生态包'} (${plugins.length})`,
+                  icon: Blocks,
+                },
+                { key: 'blueprints', label: `角色模板 (${blueprints.length})`, icon: UserRound },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon
+              const active = subTab === item.key
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => onSubTabChange(item.key)}
+                  className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs ${
+                    active
+                      ? 'bg-foreground text-background'
+                      : 'border border-border bg-card text-muted-foreground'
+                  }`}
+                >
+                  <Icon size={11} />
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <label className="flex h-8 min-w-0 flex-1 items-center rounded-lg border border-border bg-card px-2.5">
             <Search size={13} className="me-1.5 shrink-0 text-muted-foreground" />
             <input
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜索插件、SOP 或关键词…"
+              placeholder={searchPlaceholder}
               className="w-full bg-transparent text-xs outline-none"
             />
           </label>
@@ -370,44 +458,62 @@ export function PluginMarketPane({
           } min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5`}
         >
           <div className="space-y-4">
-            {/* Desktop Horizontal Domain Filter Pills */}
-            <div
-              className="hidden flex-wrap items-center gap-1.5 md:flex"
-              role="group"
-              aria-label="按领域筛选市场条目"
-            >
-              <button
-                type="button"
-                onClick={() => onCategoryFilterChange('all')}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
-                  categoryFilter === 'all'
-                    ? 'border-foreground bg-foreground font-medium text-background'
-                    : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
-                }`}
+            {/* Desktop Horizontal Domain + Source Filter Bar */}
+            <div className="hidden flex-wrap items-center justify-between gap-2 md:flex">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="按领域筛选市场条目"
               >
-                <span>全部领域</span>
-                <span className="tabular-nums opacity-75">{categoryStats.total}</span>
-              </button>
-              {CANONICAL_CATEGORIES.map((cat) => {
-                const count = categoryStats.counts.get(cat.slug) ?? 0
-                if (count === 0) return null
-                const active = categoryFilter === cat.slug
-                return (
-                  <button
-                    key={cat.slug}
-                    type="button"
-                    onClick={() => onCategoryFilterChange(active ? 'all' : cat.slug)}
-                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
-                      active
-                        ? 'border-foreground bg-foreground font-medium text-background'
-                        : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
-                    }`}
-                  >
-                    <span>{cat.label}</span>
-                    <span className="tabular-nums opacity-75">{count}</span>
-                  </button>
-                )
-              })}
+                <button
+                  type="button"
+                  onClick={() => onCategoryFilterChange('all')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
+                    categoryFilter === 'all'
+                      ? 'border-foreground bg-foreground font-medium text-background'
+                      : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
+                  }`}
+                >
+                  <span>全部领域</span>
+                  <span className="tabular-nums opacity-75">{categoryStats.total}</span>
+                </button>
+                {CANONICAL_CATEGORIES.map((cat) => {
+                  const count = categoryStats.counts.get(cat.slug) ?? 0
+                  if (count === 0) return null
+                  const active = categoryFilter === cat.slug
+                  return (
+                    <button
+                      key={cat.slug}
+                      type="button"
+                      onClick={() => onCategoryFilterChange(active ? 'all' : cat.slug)}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
+                        active
+                          ? 'border-foreground bg-foreground font-medium text-background'
+                          : 'border-border bg-card text-muted-foreground hover:border-border-accent hover:text-foreground'
+                      }`}
+                    >
+                      <span>{cat.label}</span>
+                      <span className="tabular-nums opacity-75">{count}</span>
+                    </button>
+                  )
+                })}
+              </div>
+              {sources.length > 1 && (
+                <Select
+                  aria-label="按市场源筛选"
+                  value={sourceFilter}
+                  onChange={(e) => setSourceFilter(e.target.value)}
+                  className="h-7 shrink-0 rounded-md border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-border-accent"
+                >
+                  <option value="all">全部市场源 ({sources.length})</option>
+                  {sources.map((src) => (
+                    <option key={src.id} value={src.id}>
+                      {src.name}
+                      {src.writable ? ' · 可发布' : ''}
+                    </option>
+                  ))}
+                </Select>
+              )}
             </div>
             {addingSource && (
               <form
@@ -434,7 +540,7 @@ export function PluginMarketPane({
                   required
                   value={srcLocation}
                   onChange={(e) => setSrcLocation(e.target.value)}
-                  placeholder="Git URL 或本地仓库路径"
+                  placeholder="Git URL 或本机目录路径（本机目录支持一键发布）"
                   className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-border-accent"
                 />
                 <div className="flex items-center gap-1.5">
@@ -523,7 +629,9 @@ export function PluginMarketPane({
             )}
 
             {marketQuery.isLoading ? (
-              <p className="text-sm text-muted-foreground">正在读取插件市场清单…</p>
+              <p className="text-sm text-muted-foreground">
+                {isAppStore ? '正在读取应用商店清单…' : '正在读取市场清单…'}
+              </p>
             ) : (
               <>
                 {subTab === 'plugins' && (
@@ -537,6 +645,11 @@ export function PluginMarketPane({
                     {filteredPlugins.map((entry) => {
                       const busy = installingKey === `plugin:${entry.id}`
                       const isSelected = selectedId === entry.id
+                      const entryKind = resolvePluginKind(entry)
+                      const hasAgentExtras =
+                        entryKind === 'app' &&
+                        (entry.capabilities.includes('tools') ||
+                          entry.capabilities.includes('prompt'))
                       return (
                         <div
                           key={`${entry.source_id}:${entry.id}`}
@@ -550,13 +663,21 @@ export function PluginMarketPane({
                           }`}
                         >
                           <div className="flex items-start gap-3">
-                            <DomainIconBadge category={entry.category} />
+                            <MarketEntryGlyph entry={entry} />
                             <div className="min-w-0 flex-1">
-                              <h4 className="truncate text-[13.5px] font-semibold leading-5 text-foreground">
-                                {entry.name}
-                              </h4>
+                              <div className="flex items-center gap-1.5">
+                                <h4 className="truncate text-[13.5px] font-semibold leading-5 text-foreground">
+                                  {entry.name}
+                                </h4>
+                                {entryKind === 'extension' && (
+                                  <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                    {pluginKindShortLabel(entryKind)}
+                                  </span>
+                                )}
+                              </div>
                               <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
                                 {categoryLabel(entry.category)} · v{entry.version}
+                                {sources.length > 1 ? ` · ${entry.source_name}` : ''}
                               </p>
                             </div>
                             {entry.installed ? (
@@ -611,8 +732,16 @@ export function PluginMarketPane({
                             {entry.description}
                           </p>
 
-                          {(entry.trained_target_count > 0 || entry.has_config_schema) && (
+                          {(entry.trained_target_count > 0 ||
+                            entry.has_config_schema ||
+                            hasAgentExtras) && (
                             <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5 text-[11px] text-muted-foreground">
+                              {hasAgentExtras && (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-brand/10 px-2 py-0.5 text-brand dark:text-brand-bright">
+                                  <Sparkles size={10.5} />
+                                  <span>含智能体工具</span>
+                                </span>
+                              )}
                               {entry.trained_target_count > 0 && (
                                 <span className="rounded-md bg-muted/70 px-2 py-0.5 text-foreground/85">
                                   已训练模型 ×{entry.trained_target_count}
@@ -630,7 +759,13 @@ export function PluginMarketPane({
                     })}
                     {filteredPlugins.length === 0 && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm text-muted-foreground">没有匹配的原子插件。</p>
+                        <p className="text-sm text-muted-foreground">
+                          {isAppStore
+                            ? '暂无匹配的工作台应用。'
+                            : isCapabilityMarket
+                              ? '没有匹配的技能或扩展。'
+                              : '没有匹配的生态包。'}
+                        </p>
                         {marketIsEmpty && (
                           <button
                             type="button"
@@ -678,6 +813,7 @@ export function PluginMarketPane({
                               </h4>
                               <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
                                 {categoryLabel(entry.category)} · v{entry.version}
+                                {sources.length > 1 ? ` · ${entry.source_name}` : ''}
                               </p>
                             </div>
                             {entry.installed ? (
@@ -762,7 +898,7 @@ export function PluginMarketPane({
               {selectedPlugin && (
                 <div className="space-y-4">
                   <div className="flex items-start gap-3">
-                    <DomainIconBadge category={selectedPlugin.category} />
+                    <MarketEntryGlyph entry={selectedPlugin} />
                     <div className="min-w-0">
                       <h4 className="text-sm font-semibold text-foreground">
                         {selectedPlugin.name}
@@ -828,7 +964,7 @@ export function PluginMarketPane({
                         onClick={() => onJumpToInstalled?.('plugins', selectedPlugin.id)}
                         className="h-9 w-full rounded-lg border border-border bg-card text-xs font-medium text-foreground hover:bg-muted"
                       >
-                        在已安装插件中管理
+                        {isAppStore ? '在应用中心管理' : '在能力中心管理'}
                       </button>
                     ) : (
                       <button
@@ -841,7 +977,9 @@ export function PluginMarketPane({
                         <span>
                           {installingKey === `plugin:${selectedPlugin.id}`
                             ? '校验安装中…'
-                            : '安装插件'}
+                            : isAppStore
+                              ? '安装应用'
+                              : '安装能力'}
                         </span>
                       </button>
                     )}
@@ -870,7 +1008,7 @@ export function PluginMarketPane({
                   {selectedBlueprint.requires_plugins.length > 0 && (
                     <div className="space-y-1.5">
                       <p className="text-[11px] font-medium text-muted-foreground">
-                        依赖原子插件（{selectedBlueprint.requires_plugins.length}）
+                        依赖技能与扩展（{selectedBlueprint.requires_plugins.length}）
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {selectedBlueprint.requires_plugins.map((pid) => (
@@ -916,6 +1054,17 @@ export function PluginMarketPane({
           </aside>
         )}
       </div>
+
+      <PublishPluginModal
+        open={publishingOpen}
+        kindScope={kindFilter}
+        onClose={() => setPublishingOpen(false)}
+        onAddSource={() => onToggleAddingSource(true)}
+        onPublished={(res) => {
+          setError('')
+          setBanner(`已发布「${res.name}」v${res.version} 到市场源「${res.source_name}」`)
+        }}
+      />
     </div>
   )
 }

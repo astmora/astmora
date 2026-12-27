@@ -12,6 +12,8 @@ mod hosts_store;
 mod live_overlay;
 #[cfg(target_os = "linux")]
 pub mod native_pet;
+#[cfg(target_os = "linux")]
+pub mod native_screenshot;
 mod node_bridge;
 mod panel_browser;
 mod pet;
@@ -19,10 +21,13 @@ mod platform;
 mod remote_window;
 mod screen_share;
 mod screenshot;
+mod screenshot_engine;
 mod single_instance;
 mod tray;
 mod updater;
 mod web_access;
+#[cfg(target_os = "windows")]
+mod windows_screenshot;
 
 const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_BACKEND_BASE_URL: &str = "http://127.0.0.1:8000";
@@ -110,6 +115,183 @@ fn query_niri_fractional_scale() -> Option<f64> {
     None
 }
 
+/// On multi-GPU Linux hosts (e.g. dual discrete GPUs or iGPU + dGPU), WebKit2GTK often defaults
+/// to `/dev/dri/renderD128` even when all active monitors are physically attached to another card
+/// (e.g. `card2` -> `/dev/dri/renderD129`), forcing cross-GPU DMA-BUF copies and heavy XWayland/CPU
+/// load during 60fps remote desktop streaming. Worse, pinning `WEBKIT_WEB_RENDER_DEVICE_FILE`
+/// alone leaves GStreamer's `va` plugin (`vah264dec`, rank 257 > `varenderD129h264dec`, rank 256)
+/// decoding onto `renderD128`, creating a cross-GPU DMA-BUF mismatch that renders `<video>` MSE
+/// playback completely blank. Always pin both WebKitGTK and GStreamer VA-API to the same
+/// display-connected GPU render node.
+#[cfg(target_os = "linux")]
+fn list_drm_render_nodes_sorted(drm_root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(drm_root) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let num = name.strip_prefix("renderD")?.parse::<u32>().ok()?;
+            Some((num, name))
+        })
+        .collect();
+    nodes.sort_by_key(|(num, _)| *num);
+    nodes.into_iter().map(|(_, name)| name).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn pick_connected_drm_render_node(drm_root: &Path) -> Option<PathBuf> {
+    if list_drm_render_nodes_sorted(drm_root).len() < 2 {
+        return None;
+    }
+    let entries = std::fs::read_dir(drm_root).ok()?;
+    let mut cards: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("card")
+            && !name.contains('-')
+            && name[4..].chars().all(|c| c.is_ascii_digit())
+            && !name[4..].is_empty()
+        {
+            cards.push((name, entry.path()));
+        }
+    }
+    cards.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (card_name, card_path) in cards {
+        let has_connected = std::fs::read_dir(&card_path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|sub| {
+                let sub_name = sub.file_name().to_string_lossy().into_owned();
+                if !sub_name.starts_with(&format!("{card_name}-")) {
+                    return false;
+                }
+                std::fs::read_to_string(sub.path().join("status"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("connected"))
+                    .unwrap_or(false)
+            });
+        if !has_connected {
+            continue;
+        }
+        let dev_drm_dir = card_path.join("device").join("drm");
+        let render_name = std::fs::read_dir(&dev_drm_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("renderD"));
+        if let Some(rn) = render_name {
+            return Some(PathBuf::from("/dev/dri").join(rn));
+        }
+    }
+    None
+}
+
+/// Builds a `GST_PLUGIN_FEATURE_RANK` string aligning GStreamer's `va` hardware decoders with
+/// `target_render_node` on multi-GPU Linux systems. GStreamer's `va` plugin registers the lowest
+/// DRM render node as unprefixed `va<codec>dec` (rank PRIMARY+1) and all subsequent render nodes
+/// as `varenderD<N><codec>dec` (rank PRIMARY).
+#[cfg(target_os = "linux")]
+fn build_gst_va_rank_for_render_node(drm_root: &Path, target_render_node: &Path) -> Option<String> {
+    let nodes = list_drm_render_nodes_sorted(drm_root);
+    if nodes.len() < 2 {
+        return None;
+    }
+    let target_name = target_render_node.file_name()?.to_str()?;
+    if !target_name.starts_with("renderD") || !nodes.iter().any(|n| n == target_name) {
+        return None;
+    }
+    const CODECS: [&str; 4] = ["h264", "h265", "vp9", "av1"];
+    let primary_name = &nodes[0];
+    let mut rules: Vec<String> = Vec::new();
+
+    if target_name == primary_name {
+        for codec in CODECS {
+            rules.push(format!("va{codec}dec:MAX"));
+        }
+        for node in &nodes[1..] {
+            for codec in CODECS {
+                rules.push(format!("va{node}{codec}dec:NONE"));
+            }
+        }
+    } else {
+        for codec in CODECS {
+            rules.push(format!("va{target_name}{codec}dec:MAX"));
+        }
+        for codec in CODECS {
+            rules.push(format!("va{codec}dec:NONE"));
+        }
+        for node in &nodes[1..] {
+            if node != target_name {
+                for codec in CODECS {
+                    rules.push(format!("va{node}{codec}dec:NONE"));
+                }
+            }
+        }
+        // Prevent GStreamer Vulkan decoders (which may follow MESA_VK_DEVICE_SELECT onto another
+        // GPU) from outranking our display-aligned VA-API decoder.
+        rules.push("vulkanh264dec:NONE".to_string());
+        rules.push("vulkanh265dec:NONE".to_string());
+    }
+    Some(rules.join(","))
+}
+
+/// # Safety
+/// Must be called on the main thread at process startup before any threads or GTK are initialized.
+#[cfg(target_os = "linux")]
+pub unsafe fn configure_linux_webkit_render_device() {
+    // WebKit2GTK's raw DMA-BUF NV12 video sink bypasses proper BT.709 limited-range [16..235]
+    // expansion on Mesa RadeonSI / AMD GPUs, rendering `<video>` ~7-8% darker than sRGB `<canvas>`
+    // overlays (producing stark rectangular dark patches when tiled RGB 4:4:4 refinement clears a
+    // moving region). Disabling the raw DMA-BUF sink routes VA-API DMA-BUF buffers through
+    // GStreamer's zero-copy `glupload` (`DirectDmabufExternal` -> `GLMemory RGBA`) with accurate
+    // BT.709 colorimetry and identical GPU efficiency.
+    if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() {
+        unsafe {
+            std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
+        }
+    }
+
+    let drm_root = Path::new("/sys/class/drm");
+    let render_node = match std::env::var_os("WEBKIT_WEB_RENDER_DEVICE_FILE") {
+        Some(existing) => PathBuf::from(existing),
+        None => {
+            let Some(picked) = pick_connected_drm_render_node(drm_root) else {
+                return;
+            };
+            if !picked.exists() {
+                return;
+            }
+            unsafe {
+                std::env::set_var("WEBKIT_WEB_RENDER_DEVICE_FILE", &picked);
+            }
+            eprintln!(
+                "astmora desktop: pinning WebKitGTK render device to display-connected GPU ({})",
+                picked.display()
+            );
+            picked
+        }
+    };
+
+    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+        if let Some(gst_rank) = build_gst_va_rank_for_render_node(drm_root, &render_node) {
+            unsafe {
+                std::env::set_var("GST_PLUGIN_FEATURE_RANK", &gst_rank);
+            }
+            eprintln!(
+                "astmora desktop: aligning GStreamer VA-API decoders with {} (GST_PLUGIN_FEATURE_RANK={})",
+                render_node.display(),
+                gst_rank
+            );
+        }
+    }
+}
+
 /// On Linux niri with fractional output scaling (e.g. 1.5x on 4K displays), GTK3 + WebKit2GTK 4.1
 /// lacks `wp-fractional-scale-v1`, causing GTK3 to render at integer 2x and niri to bilinearly
 /// downscale 2.0 -> 1.5 (visibly blurry). When `xwayland-satellite` (`DISPLAY`) is live, running
@@ -120,6 +302,9 @@ fn query_niri_fractional_scale() -> Option<f64> {
 /// Must be called on the main thread at process startup before any threads or GTK are initialized.
 #[cfg(target_os = "linux")]
 pub unsafe fn configure_linux_display_backend() {
+    unsafe {
+        configure_linux_webkit_render_device();
+    }
     if std::env::var_os("GDK_BACKEND").is_some() {
         return;
     }
@@ -463,20 +648,110 @@ async fn upload_local_attachment(
     })
 }
 
-#[tauri::command]
-async fn desktop_capture_screenshot_region(
-    webview: tauri::Webview,
-) -> Result<Option<DesktopImagePayload>, String> {
-    use base64::Engine as _;
-
-    let caller = webview.url().map_err(|error| error.to_string())?;
-    if !panel_browser::workbench_caller(webview.label(), &caller) {
-        return Err("桌面截图命令来源不匹配".into());
+#[cfg(target_os = "linux")]
+pub fn run_cli_screenshot_trigger() -> i32 {
+    if single_instance::SingleInstanceGuard::send_screenshot_trigger() {
+        return 0;
     }
-    let path = tauri::async_runtime::spawn_blocking(platform::capture_region_interactive)
+    match platform::capture_region_interactive_detailed() {
+        Ok(Some(meta)) => {
+            if let Some(ref p) = meta.path {
+                let _ = std::fs::remove_file(p);
+            }
+            0
+        }
+        Ok(None) => 1,
+        Err(err) => {
+            eprintln!("[astmora-screenshot] {err}");
+            2
+        }
+    }
+}
+
+pub(crate) fn spawn_pet_region_screenshot(app: tauri::AppHandle) {
+    #[cfg(target_os = "linux")]
+    if native_pet::is_visible() {
+        native_pet::trigger_screenshot(&app);
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let _ = capture_region_with_window_hiding(&app, true, false).await;
+    });
+}
+
+async fn capture_region_with_window_hiding(
+    app: &tauri::AppHandle,
+    from_pet: bool,
+    emit_captured: bool,
+) -> Result<Option<DesktopImagePayload>, String> {
+    use crate::screenshot_engine::OverlayOutcomeAction;
+    use base64::Engine as _;
+    use tauri::Manager;
+
+    // Temporarily hide floating pet (and on Windows, hide main window when triggered from main)
+    // so the instant frozen snapshot cleanly captures the desktop without Astmora blocking it.
+    let pet_win = app.get_webview_window("pet");
+    let pet_was_visible = pet_win
+        .as_ref()
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if pet_was_visible && let Some(ref w) = pet_win {
+        let _ = w.hide();
+    }
+
+    #[cfg(target_os = "linux")]
+    let native_pet_was_visible = native_pet::is_visible();
+    #[cfg(target_os = "linux")]
+    if native_pet_was_visible {
+        native_pet::hide(app);
+    }
+
+    let main_win = app.get_window("main");
+    let hide_main = cfg!(target_os = "windows")
+        && !from_pet
+        && main_win
+            .as_ref()
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if hide_main && let Some(ref w) = main_win {
+        let _ = w.hide();
+    }
+
+    #[cfg(target_os = "windows")]
+    if pet_was_visible || hide_main {
+        windows_screenshot::flush_dwm_frame();
+        if hide_main {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if pet_was_visible || native_pet_was_visible {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let capture_res = tauri::async_runtime::spawn_blocking(platform::capture_region_interactive_detailed)
         .await
-        .map_err(|error| format!("截图任务失败：{error}"))??;
-    let Some(path) = path else {
+        .map_err(|error| format!("截图任务失败：{error}"));
+
+    if pet_was_visible && let Some(ref w) = pet_win {
+        let _ = w.show();
+    }
+    #[cfg(target_os = "linux")]
+    if native_pet_was_visible {
+        native_pet::show(app);
+    }
+    if hide_main && let Some(ref w) = main_win {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+
+    let outcome = capture_res??;
+    let Some(meta) = outcome else {
+        return Ok(None);
+    };
+    if meta.action == OverlayOutcomeAction::ColorPicked {
+        return Ok(None);
+    }
+    let Some(path) = meta.path else {
         return Ok(None);
     };
     let bytes = tokio::fs::read(&path)
@@ -495,11 +770,33 @@ async fn desktop_capture_screenshot_region(
         .filter(|name| !name.is_empty())
         .unwrap_or("screenshot.png")
         .to_string();
-    Ok(Some(DesktopImagePayload {
+    let payload = DesktopImagePayload {
         mime_type: "image/png".to_string(),
         file_name,
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-    }))
+    };
+    let should_send_to_ai = meta.action == OverlayOutcomeAction::SendToAi;
+    if should_send_to_ai {
+        tray::show_main_window(app);
+        let _ = app.emit("desktop://screenshot-captured", &payload);
+    } else if emit_captured {
+        let _ = app.emit("desktop://screenshot-captured", &payload);
+    }
+    Ok(Some(payload))
+}
+
+#[tauri::command]
+async fn desktop_capture_screenshot_region(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<Option<DesktopImagePayload>, String> {
+    let caller = webview.url().map_err(|error| error.to_string())?;
+    let is_main = panel_browser::workbench_caller(webview.label(), &caller);
+    let is_pet = pet::is_trusted_pet_caller(webview.label(), &caller);
+    if !is_main && !is_pet {
+        return Err("桌面截图命令来源不匹配".into());
+    }
+    capture_region_with_window_hiding(&app, is_pet, false).await
 }
 
 #[tauri::command]
@@ -608,8 +905,79 @@ fn configure_main_webview_media_permissions(app: &tauri::AppHandle) {
 #[cfg(not(target_os = "linux"))]
 fn configure_main_webview_media_permissions(_app: &tauri::AppHandle) {}
 
+#[cfg(target_os = "macos")]
+fn install_macos_menu(app: &tauri::AppHandle) {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+
+    let result: tauri::Result<()> = (|| {
+        let app_submenu = SubmenuBuilder::new(app, "Astmora")
+            .about(None)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .quit()
+            .build()?;
+
+        let edit_submenu = SubmenuBuilder::new(app, "编辑")
+            .undo()
+            .redo()
+            .separator()
+            .cut()
+            .copy()
+            .paste()
+            .select_all()
+            .build()?;
+
+        let window_submenu = SubmenuBuilder::new(app, "窗口")
+            .minimize()
+            .close_window()
+            .build()?;
+
+        let menu = MenuBuilder::new(app)
+            .items(&[&app_submenu, &edit_submenu, &window_submenu])
+            .build()?;
+        app.set_menu(menu)?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        eprintln!("Astmora macOS menu initialization skipped: {error}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_macos_menu(_app: &tauri::AppHandle) {}
+
+fn install_desktop_panic_logger(tag: &'static str) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = directories::BaseDirs::new().map(|d| d.data_local_dir().join("astmora")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join(format!("{tag}-panic.log"));
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "[{ts}] [{tag}] PANIC: {info}");
+            }
+        }
+        prev(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_desktop_panic_logger("desktop");
     let Some(mut single_guard) = single_instance::SingleInstanceGuard::acquire() else {
         return;
     };
@@ -625,6 +993,7 @@ pub fn run() {
         .setup(move |app| {
             use tauri::Manager;
             configure_main_webview_media_permissions(app.handle());
+            install_macos_menu(app.handle());
             single_guard.start_listener(app.handle().clone());
             // Keep guard alive for the entire process lifetime so the socket is removed on drop.
             app.manage(single_guard);
@@ -650,18 +1019,28 @@ pub fn run() {
                         .state::<node_bridge::DesktopNodeBridge>()
                         .active_base_url()
                 });
-                app_for_web
-                    .state::<web_access::DesktopWebAccess>()
-                    .apply_on_startup(app_for_web.clone(), backend_url.clone())
-                    .await;
+                let app_for_local = app_for_web.clone();
+                let local_url = std::sync::Arc::new(move || {
+                    app_for_local
+                        .state::<node_bridge::DesktopNodeBridge>()
+                        .local_base_url()
+                });
+                if web_access::fetch_server_web_access(&local_url()).await.is_none() {
+                    app_for_web
+                        .state::<web_access::DesktopWebAccess>()
+                        .apply_on_startup(app_for_web.clone(), backend_url.clone())
+                        .await;
+                }
 
                 // Single frontend source of truth: when the local `astmora` server
                 // is serving Web Access, attach the main desktop window directly to its live URL so
                 // server/frontend updates take effect immediately without recompiling Tauri.
+                // Always probe `local_url` (never a remote Mesh loopback tunnel) so Join Mode
+                // never reads a remote peer's `/api/web-access` port/token by mistake.
                 // Falls back seamlessly to Tauri's embedded `frontendDist` if unavailable.
                 for attempt in 0..20u8 {
-                    let base = backend_url();
-                    if let Some(live_url) = web_access::resolve_live_workbench_url(&base).await {
+                    let local_base = local_url();
+                    if let Some(live_url) = web_access::resolve_live_workbench_url(&local_base).await {
                         if let Some(main_win) = app_for_web.get_webview_window("main") {
                             let on_bundled = main_win
                                 .url()
@@ -699,10 +1078,10 @@ pub fn run() {
             let live_handle = app.handle().clone();
             if let Err(error) = hotkey::install_desktop_shortcuts(
                 move || {
-                    let _ = handle.emit("desktop://screenshot-requested", ());
+                    spawn_pet_region_screenshot(handle.clone());
                 },
                 move || {
-                    live_overlay::toggle_live_hud_sync(&live_handle);
+                    pet::toggle_pet_text_input_sync(&live_handle);
                 },
             ) {
                 eprintln!("{error}");
@@ -784,8 +1163,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build Astmora desktop shell");
 
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::Exit => {
             use tauri::Manager;
             #[cfg(target_os = "linux")]
             native_pet::shutdown();
@@ -799,6 +1178,16 @@ pub fn run() {
                 .state::<node_bridge::DesktopNodeBridge>()
                 .shutdown();
         }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                tray::show_main_window(app_handle);
+            }
+        }
+        _ => {}
     });
 }
 
@@ -877,5 +1266,42 @@ mod tests {
             Some(PathBuf::from("/tmp/.X11-unix/X1"))
         );
         assert_eq!(parse_x11_display_unix_socket("127.0.0.1:0"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn picks_render_node_of_display_connected_gpu_on_multi_gpu_hosts() {
+        let dir = tempfile::tempdir().expect("temp drm root");
+        let root = dir.path();
+
+        // Single GPU -> returns None (no override needed)
+        std::fs::create_dir_all(root.join("renderD128")).unwrap();
+        std::fs::create_dir_all(root.join("card0/card0-DP-1")).unwrap();
+        std::fs::create_dir_all(root.join("card0/device/drm/renderD128")).unwrap();
+        std::fs::write(root.join("card0/card0-DP-1/status"), "connected\n").unwrap();
+        assert_eq!(pick_connected_drm_render_node(root), None);
+
+        // Multi-GPU: card0 disconnected (renderD128), card1 connected (renderD129), card2 iGPU (renderD130)
+        std::fs::write(root.join("card0/card0-DP-1/status"), "disconnected\n").unwrap();
+        std::fs::create_dir_all(root.join("renderD129")).unwrap();
+        std::fs::create_dir_all(root.join("renderD130")).unwrap();
+        std::fs::create_dir_all(root.join("card1/card1-DP-3")).unwrap();
+        std::fs::create_dir_all(root.join("card1/device/drm/renderD129")).unwrap();
+        std::fs::write(root.join("card1/card1-DP-3/status"), "connected\n").unwrap();
+        let picked = pick_connected_drm_render_node(root);
+        assert_eq!(picked, Some(PathBuf::from("/dev/dri/renderD129")));
+
+        let rank_secondary = build_gst_va_rank_for_render_node(root, Path::new("/dev/dri/renderD129"))
+            .expect("secondary renderD129 rank");
+        assert!(rank_secondary.contains("varenderD129h264dec:MAX"));
+        assert!(rank_secondary.contains("vah264dec:NONE"));
+        assert!(rank_secondary.contains("varenderD130h264dec:NONE"));
+        assert!(rank_secondary.contains("vulkanh264dec:NONE"));
+
+        let rank_primary = build_gst_va_rank_for_render_node(root, Path::new("/dev/dri/renderD128"))
+            .expect("primary renderD128 rank");
+        assert!(rank_primary.contains("vah264dec:MAX"));
+        assert!(rank_primary.contains("varenderD129h264dec:NONE"));
+        assert!(rank_primary.contains("varenderD130h264dec:NONE"));
     }
 }

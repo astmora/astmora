@@ -37,6 +37,7 @@ import {
 import { useEffect, useState } from 'react'
 
 import { appFaviconUrl, type AppItem } from '@/components/apps/api'
+import { apiUrl, appendActiveDeviceToken } from '@/server-base'
 
 export const LUCIDE_ICON_MAP: Record<string, LucideIcon> = {
   'message-circle': MessageCircle,
@@ -133,7 +134,8 @@ export function AppTileIcon({
 
   const imageSrc = (() => {
     if (item.icon_kind === 'image' && item.icon_value.trim()) {
-      return item.icon_value.trim()
+      const raw = item.icon_value.trim()
+      return raw.startsWith('/api/') ? appendActiveDeviceToken(apiUrl(raw)) : raw
     }
     if (
       (item.icon_kind === 'auto' || item.icon_kind === 'favicon') &&
@@ -158,9 +160,29 @@ export function AppTileIcon({
 
   const iconPx = size === 'sm' ? 14 : size === 'lg' ? 22 : 18
 
-  // 1. Direct data URL / image or proxied favicon
+  // 1. Direct data URL / image or proxied favicon / bundled app SVG icon
   if (imageSrc && !imgFailed) {
+    const isFullBleedAppIcon =
+      imageSrc.includes('/api/apps/store/icon/') ||
+      imageSrc.includes('/api/apps/workbench/') ||
+      imageSrc.startsWith('data:image/svg+xml')
     const isDataImg = imageSrc.startsWith('data:image/')
+    if (isFullBleedAppIcon) {
+      return (
+        <div
+          className={`relative flex shrink-0 items-center justify-center overflow-hidden shadow-xs ring-1 ring-black/10 dark:ring-white/12 ${boxClass}`}
+        >
+          <img
+            src={imageSrc}
+            alt=""
+            loading="lazy"
+            draggable={false}
+            onError={() => setImgFailed(true)}
+            className="size-full object-cover"
+          />
+        </div>
+      )
+    }
     return (
       <div
         className={`relative flex shrink-0 items-center justify-center overflow-hidden border shadow-xs ${boxClass} ${
@@ -223,14 +245,13 @@ export function AppTileIcon({
   if (LucideComp) {
     return (
       <div
-        className={`flex shrink-0 items-center justify-center border ${boxClass}`}
+        className={`flex shrink-0 items-center justify-center shadow-xs ring-1 ring-black/10 dark:ring-white/12 ${boxClass}`}
         style={{
-          backgroundColor: `${accent}1a`,
-          borderColor: `${accent}36`,
-          color: accent,
+          background: `linear-gradient(135deg, ${accent}, color-mix(in srgb, ${accent} 72%, #000000))`,
+          color: '#ffffff',
         }}
       >
-        <LucideComp size={iconPx} strokeWidth={1.75} />
+        <LucideComp size={iconPx} strokeWidth={2} />
       </div>
     )
   }
@@ -239,11 +260,10 @@ export function AppTileIcon({
   const initial = (item.title.trim() || 'A').slice(0, 1).toUpperCase()
   return (
     <div
-      className={`flex shrink-0 items-center justify-center border font-semibold select-none ${boxClass}`}
+      className={`flex shrink-0 items-center justify-center font-semibold shadow-xs ring-1 ring-black/10 select-none dark:ring-white/12 ${boxClass}`}
       style={{
-        backgroundColor: `${accent}1c`,
-        borderColor: `${accent}38`,
-        color: accent,
+        background: `linear-gradient(135deg, ${accent}, color-mix(in srgb, ${accent} 72%, #000000))`,
+        color: '#ffffff',
       }}
     >
       {initial}

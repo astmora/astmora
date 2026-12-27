@@ -18,7 +18,9 @@ import {
   Monitor,
   MonitorPlay,
   Moon,
+  MoreHorizontal,
   Pencil,
+  Pin,
   Plus,
   Power,
   Puzzle,
@@ -27,9 +29,11 @@ import {
   Settings,
   Settings2,
   SquarePlus,
+  Store,
   Sun,
   Trash2,
   Users,
+  Zap,
 } from 'lucide-react'
 import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 
@@ -37,6 +41,7 @@ import { computeGroupUnreadSummary, listAgents, listGroups, listServiceNotices }
 import {
   appFaviconUrl,
   APPS_QUERY_KEY,
+  createAppItem,
   DEFAULT_APP_PREFS,
   fetchAppsState,
   getTauriInvoke,
@@ -64,6 +69,7 @@ import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import { Sidebar, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
+import { splitPluginsByKind } from '@/lib/plugin-kind'
 import {
   activateSidebarEmbedInstance,
   applySidebarNavOrder,
@@ -81,6 +87,7 @@ import {
 } from '@/lib/sidebar-nav'
 import { createWorkspaceTab } from '@/lib/workspace-tabs-store'
 import {
+  apiUrl,
   fetchAccountAuthStatus,
   logoutMeshHub,
   SPACE_SWITCHED_EVENT,
@@ -191,6 +198,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     | { kind: 'rail'; x: number; y: number }
 
   const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null)
+  const [moreToolsPoint, setMoreToolsPoint] = useState<{ x: number; y: number } | null>(null)
   const [confirmingRemoveId, setConfirmingRemoveId] = useState('')
   const [navModalOpen, setNavModalOpen] = useState(false)
   const [editingNavPlugin, setEditingNavPlugin] = useState<PluginRecord | null>(null)
@@ -383,8 +391,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         return
       }
       void navigate({
-        to: '/plugins',
-        search: { tab: 'plugins', plugin: item.sourceId },
+        to: '/apps',
+        search: { section: 'workbench', app: item.sourceId },
       })
       return
     }
@@ -404,7 +412,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
         await updateUnifiedPluginConfig(item.sourceId, {
           values: { nav_show_in_sidebar: false },
         })
-        await queryClient.invalidateQueries({ queryKey: ['plugins'] })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+          queryClient.invalidateQueries({ queryKey: ['workbench-apps'] }),
+        ])
       } else {
         await updateAppItem(item.sourceId, { pin_to_sidebar: false })
         await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
@@ -420,7 +431,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     try {
       await updateUnifiedPluginConfig(item.sourceId, { enabled: false, values: {} })
       dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
-      await queryClient.invalidateQueries({ queryKey: ['plugins'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+        queryClient.invalidateQueries({ queryKey: ['workbench-apps'] }),
+      ])
     } catch {
       // Ignore transient failure
     }
@@ -434,6 +448,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       dropSidebarEmbedInstance(item.entryKey, closeNativeTabById)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+        queryClient.invalidateQueries({ queryKey: ['workbench-apps'] }),
+        queryClient.invalidateQueries({ queryKey: ['app-store'] }),
         queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
       ])
       if (activeExtId === item.entryKey) {
@@ -445,8 +461,11 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }
 
   const handleSaveEditedApp = async (input: UpsertAppItemInput, editingId?: string) => {
-    if (!editingId) return
-    await updateAppItem(editingId, input)
+    if (editingId) {
+      await updateAppItem(editingId, input)
+    } else {
+      await createAppItem(input)
+    }
     await queryClient.invalidateQueries({ queryKey: APPS_QUERY_KEY })
   }
 
@@ -467,11 +486,26 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const pluginsActive = path.startsWith('/plugins')
   const settingsActive = path.startsWith('/settings') || path.startsWith('/devices')
 
-  const pluginsSummary = pluginsSummaryQuery.data?.summary
-  const pluginsOnline = (pluginsSummary?.online ?? 0) > 0
-  const pluginsLabel = pluginsSummary
-    ? `插件与能力（${pluginsSummary.enabled}/${pluginsSummary.total} 已启用）`
-    : '插件与能力'
+  const capabilityList = useMemo(
+    () => splitPluginsByKind(pluginsSummaryQuery.data?.plugins ?? []).capabilities,
+    [pluginsSummaryQuery.data?.plugins],
+  )
+  const capabilityEnabledCount = useMemo(
+    () => capabilityList.filter((p) => p.status.enabled).length,
+    [capabilityList],
+  )
+  const capabilityAttentionTotal = useMemo(
+    () => capabilityList.reduce((acc, p) => acc + (p.status.attention_count ?? 0), 0),
+    [capabilityList],
+  )
+  const pluginsOnline = useMemo(
+    () => capabilityList.some((p) => p.status.enabled && p.status.tone === 'online'),
+    [capabilityList],
+  )
+  const pluginsLabel =
+    pluginsSummaryQuery.data !== undefined
+      ? `能力中心（${capabilityEnabledCount}/${capabilityList.length} 项能力已启用）`
+      : '能力中心'
 
   const ThemeIcon = isLightTheme(theme) ? Sun : theme === 'system' ? Monitor : Moon
   const themeTooltip = themeLabel(theme)
@@ -510,6 +544,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
           if (!open) setEditingAppItem(null)
         }}
         groups={appsStateQuery.data?.groups ?? []}
+        defaultPinToSidebar={!editingAppItem}
         editingItem={editingAppItem}
         onSubmit={handleSaveEditedApp}
       />
@@ -631,8 +666,8 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             search={{}}
             active={pluginsActive}
             icon={Puzzle}
-            label="插件与能力"
-            badge={pluginsSummary?.attention_total}
+            label="能力中心"
+            badge={capabilityAttentionTotal}
             onClick={() => setOpenMobile(false)}
           />
           <MobileNavRow
@@ -646,18 +681,18 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
 
           <div className="my-1.5 h-px bg-sidebar-border/70" aria-hidden />
           <div className="flex items-center justify-between px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
-            <span>导航应用</span>
+            <span>已固定应用</span>
             <button
               type="button"
               onClick={() => {
                 setOpenMobile(false)
-                setEditingNavPlugin(null)
-                setNavModalOpen(true)
+                setEditingAppItem(null)
+                setAppModalOpen(true)
               }}
               className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
             >
               <Plus size={11} />
-              <span>新增</span>
+              <span>固定应用</span>
             </button>
           </div>
           {sidebarNavItems.map((item) => {
@@ -821,7 +856,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             search={{}}
             active={appsActive}
             icon={LayoutGrid}
-            label="应用 · 常用软件与网页"
+            label="应用 · 工作台应用、软件与网页"
             onContextMenu={(e) =>
               openBuiltinContextMenu(e, { label: '应用', to: '/apps', search: {} })
             }
@@ -898,9 +933,9 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             icon={Puzzle}
             label={pluginsLabel}
             dot={pluginsOnline ? 'online' : undefined}
-            badge={pluginsSummary?.attention_total}
+            badge={capabilityAttentionTotal}
             onContextMenu={(e) =>
-              openBuiltinContextMenu(e, { label: '插件与能力', to: '/plugins' })
+              openBuiltinContextMenu(e, { label: '能力中心', to: '/plugins' })
             }
           />
           {!hiddenBuiltinSet.has('credentials') && (
@@ -918,20 +953,129 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               }
             />
           )}
+          {hiddenBuiltinSet.size > 0 && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="更多工具"
+                  aria-expanded={moreToolsPoint !== null}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    setMoreToolsPoint((prev) =>
+                      prev ? null : { x: rect.right + 8, y: rect.top },
+                    )
+                  }}
+                  className={`inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                    moreToolsPoint || worldActive || credentialsActive || path.startsWith('/triggers')
+                      ? 'bg-sidebar-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground'
+                  }`}
+                >
+                  <MoreHorizontal size={18} strokeWidth={1.5} />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right" sideOffset={8}>
+                更多工具（{hiddenBuiltinSet.size} 项已收纳）
+              </TooltipContent>
+            </Tooltip>
+          )}
         </nav>
 
-        {/* Extensible Navigation Plugin / Pinned Apps Slot */}
+        {moreToolsPoint && (
+          <ContextMenuSurface
+            point={moreToolsPoint}
+            ariaLabel="更多工作台工具"
+            onClose={() => setMoreToolsPoint(null)}
+            className="min-w-48"
+          >
+            <div className="px-2.5 py-1 text-[10.5px] font-medium text-muted-foreground">
+              更多工作台工具
+            </div>
+            {HIDEABLE_BUILTIN_NAV_META.filter((m) => hiddenBuiltinSet.has(m.id)).map((meta) => {
+              const Icon =
+                meta.id === 'contacts'
+                  ? Users
+                  : meta.id === 'files'
+                    ? Folder
+                    : meta.id === 'world'
+                      ? Globe
+                      : meta.id === 'library'
+                        ? BookOpen
+                        : meta.id === 'triggers'
+                          ? Zap
+                          : KeyRound
+              const goTarget = () => {
+                setMoreToolsPoint(null)
+                if (meta.id === 'contacts') {
+                  void navigate({ to: '/contacts', search: { agent: '' } })
+                } else if (meta.id === 'files') {
+                  void navigate({ to: '/files', search: { path: '', client: fileClient } })
+                } else if (meta.id === 'world') {
+                  void navigate({ to: '/world' })
+                } else if (meta.id === 'library') {
+                  void navigate({ to: '/library' })
+                } else if (meta.id === 'triggers') {
+                  void navigate({ to: '/triggers' })
+                } else if (meta.id === 'credentials') {
+                  void navigate({ to: '/credentials' })
+                }
+              }
+              return (
+                <div
+                  key={meta.id}
+                  className="flex items-center justify-between gap-1 rounded-lg px-1 py-0.5 hover:bg-menu-hover"
+                >
+                  <button
+                    type="button"
+                    onClick={goTarget}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-foreground"
+                  >
+                    <Icon size={13.5} className="shrink-0 text-muted-foreground" />
+                    <span className="truncate">{meta.label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    title={`固定「${meta.label}」到左侧导航栏`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      toggleSidebarBuiltinHidden(meta.id)
+                    }}
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground"
+                  >
+                    <Pin size={12} />
+                  </button>
+                </div>
+              )
+            })}
+            <div className="mt-1 border-t border-border/70 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  restoreAllSidebarBuiltins()
+                  setMoreToolsPoint(null)
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-menu-hover hover:text-foreground"
+              >
+                <RotateCcw size={12} />
+                <span>全部展开到侧边栏</span>
+              </button>
+            </div>
+          </ContextMenuSurface>
+        )}
+
+        {/* Pinned Workbench & Web Apps Slot */}
         <div className="my-1.5 h-px w-5 shrink-0 bg-sidebar-border/80" aria-hidden />
         <div
-          aria-label="导航插件与应用扩展"
+          aria-label="已固定应用"
           className="no-scrollbar flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-0.5"
         >
           {sidebarNavItems.map((item, idx) => {
             const active = activeExtId === item.entryKey
             const tooltipText =
               item.source === 'plugin'
-                ? `${item.title} · 导航插件（右键可编辑/管理）`
-                : `${item.title} · 固定应用（右键可编辑/管理）`
+                ? `${item.title} · 工作台应用（右键可管理）`
+                : `${item.title} · 固定应用（右键可管理）`
             return (
               <Tooltip key={item.entryKey}>
                 <TooltipTrigger asChild>
@@ -979,10 +1123,10 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             <TooltipTrigger asChild>
               <button
                 type="button"
-                aria-label="添加导航插件"
+                aria-label="固定应用到侧栏"
                 onClick={() => {
-                  setEditingNavPlugin(null)
-                  setNavModalOpen(true)
+                  setEditingAppItem(null)
+                  setAppModalOpen(true)
                 }}
                 onContextMenu={openRailContextMenu}
                 className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-sidebar-border/80 text-muted-foreground/75 transition-colors hover:border-sidebar-border hover:bg-sidebar-accent/60 hover:text-foreground"
@@ -991,7 +1135,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               </button>
             </TooltipTrigger>
             <TooltipContent side="right" sideOffset={8}>
-              新建导航插件（右键导航栏空白处可自定义导航）
+              固定网页 / 软件到侧栏（右键可逛应用商店或自定义导航）
             </TooltipContent>
           </Tooltip>
         </div>
@@ -1193,25 +1337,25 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
               <span>
                 {item.source === 'plugin'
                   ? pluginRec?.manifest.origin === 'custom'
-                    ? '编辑导航插件…'
-                    : '配置插件参数…'
+                    ? '编辑应用…'
+                    : '应用配置与详情'
                   : '编辑应用…'}
               </span>
             </button>
-            {item.source === 'plugin' && (
+            {item.source === 'plugin' && pluginRec?.manifest.origin === 'custom' && (
               <button
                 type="button"
                 onClick={() => {
                   setContextMenu(null)
                   void navigate({
-                    to: '/plugins',
-                    search: { tab: 'plugins', plugin: item.sourceId },
+                    to: '/apps',
+                    search: { section: 'workbench', app: item.sourceId },
                   })
                 }}
                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
               >
                 <Settings2 size={13} className="text-muted-foreground" />
-                <span>查看插件详情</span>
+                <span>应用配置与详情</span>
               </button>
             )}
 
@@ -1261,7 +1405,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
               >
                 <Power size={13} />
-                <span>停用此插件</span>
+                <span>停用此应用</span>
               </button>
             )}
             {canRemove &&
@@ -1281,7 +1425,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-destructive hover:bg-destructive/12"
                 >
                   <Trash2 size={13} />
-                  <span>卸载插件</span>
+                  <span>卸载应用</span>
                 </button>
               ))}
           </ContextMenuSurface>
@@ -1332,13 +1476,13 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             role="menuitem"
             onClick={() => {
               setContextMenu(null)
-              setEditingNavPlugin(null)
-              setNavModalOpen(true)
+              setEditingAppItem(null)
+              setAppModalOpen(true)
             }}
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
           >
             <Plus size={13} className="text-muted-foreground" />
-            <span>新建导航插件…</span>
+            <span>固定应用到侧栏…</span>
           </button>
           {sidebarPrefs.hiddenBuiltins.length > 0 && (
             <button
@@ -1372,24 +1516,36 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             type="button"
             onClick={() => {
               setContextMenu(null)
-              setEditingNavPlugin(null)
-              setNavModalOpen(true)
+              setEditingAppItem(null)
+              setAppModalOpen(true)
             }}
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left font-medium hover:bg-accent"
           >
             <Plus size={13} className="text-muted-foreground" />
-            <span>新建导航插件…</span>
+            <span>固定网页 / 软件到侧栏…</span>
           </button>
           <button
             type="button"
             onClick={() => {
               setContextMenu(null)
-              void navigate({ to: '/apps', search: {} })
+              void navigate({ to: '/apps', search: { view: 'store' } })
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <Store size={13} className="text-muted-foreground" />
+            <span>逛应用商店安装工作台应用</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              setEditingNavPlugin(null)
+              setNavModalOpen(true)
             }}
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
           >
             <LayoutGrid size={13} className="text-muted-foreground" />
-            <span>从「应用」固定外部链接</span>
+            <span>新建自定义交互应用 (HTML)…</span>
           </button>
           <button
             type="button"
@@ -1400,7 +1556,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
           >
             <Puzzle size={13} className="text-muted-foreground" />
-            <span>管理插件与能力</span>
+            <span>管理能力中心</span>
           </button>
 
           <div className="my-1 h-px bg-border" />
@@ -1463,7 +1619,8 @@ function SidebarNavItemGlyph({
   const [imgFailed, setImgFailed] = useState(false)
   const imageSrc = (() => {
     if (item.iconKind === 'image' && item.iconValue.trim()) {
-      return item.iconValue.trim()
+      const raw = item.iconValue.trim()
+      return raw.startsWith('/api/') ? apiUrl(raw) : raw
     }
     if ((item.iconKind === 'auto' || item.iconKind === 'favicon') && item.url) {
       return appFaviconUrl(item.url || item.lanUrl)
@@ -1484,7 +1641,7 @@ function SidebarNavItemGlyph({
         draggable={false}
         onError={() => setImgFailed(true)}
         style={{ width: size, height: size }}
-        className="shrink-0 rounded-[4px] object-contain"
+        className="shrink-0 rounded-[5px] object-cover"
       />
     )
   }

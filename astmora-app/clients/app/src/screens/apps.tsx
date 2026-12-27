@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   AppWindow,
+  Blocks,
   Bookmark,
   Bot,
   Check,
@@ -20,8 +21,12 @@ import {
   Pin,
   PinOff,
   Plus,
+  Power,
   Rows3,
   Search,
+  Settings2,
+  Sparkles,
+  Store,
   Trash2,
   Wifi,
   X,
@@ -93,10 +98,22 @@ import { isPanelActionFailure, panelFailureHint } from '@/lib/panel-action'
 import { apiUrl } from '@/server-base'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { AppItemModal } from '@/components/apps/app-item-modal'
+import { AppStorePane } from '@/components/apps/app-store-pane'
 import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { AppWebviewPane, type OpenWebAppTab } from '@/components/apps/app-webview-pane'
 import { BookmarkImportModal } from '@/components/apps/bookmark-import-modal'
 import { LocalAppsModal } from '@/components/apps/local-apps-modal'
+import {
+  APP_STORE_QUERY_KEY,
+  WORKBENCH_APPS_QUERY_KEY,
+  fetchAppStore,
+  fetchWorkbenchApps,
+  updateWorkbenchAppConfig,
+} from '@/components/apps/workbench-api'
+import type { PluginRecord } from '@/components/plugins/api'
+import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
+import { PluginDetailPane } from '@/components/plugins/plugin-detail-pane'
+import { DomainIconBadge, statusDotClass } from '@/components/plugins/plugin-visuals'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -108,7 +125,10 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { SidebarTrigger } from '@/components/ui/sidebar'
+import { categoryLabel } from '@/lib/categories'
+import { appProvidesAgentCapabilities } from '@/lib/plugin-kind'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
+import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
 
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
@@ -157,15 +177,48 @@ export function AppsScreen() {
     queryFn: fetchAppsState,
     staleTime: 15_000,
   })
+  const workbenchAppsQuery = useQuery({
+    queryKey: WORKBENCH_APPS_QUERY_KEY,
+    queryFn: fetchWorkbenchApps,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const appStoreQuery = useQuery({
+    queryKey: APP_STORE_QUERY_KEY,
+    queryFn: fetchAppStore,
+    staleTime: 15_000,
+    retry: false,
+  })
 
   const groups = useMemo(() => stateQuery.data?.groups ?? [], [stateQuery.data?.groups])
   const items = useMemo(() => stateQuery.data?.items ?? [], [stateQuery.data?.items])
   const prefs: AppPrefs = stateQuery.data?.prefs ?? DEFAULT_APP_PREFS
+  const workbenchApps = useMemo(
+    () => workbenchAppsQuery.data?.apps ?? [],
+    [workbenchAppsQuery.data?.apps],
+  )
+  const storeAppCount = useMemo(
+    () => appStoreQuery.data?.apps?.length ?? 0,
+    [appStoreQuery.data?.apps],
+  )
 
   const [now, setNow] = useState(() => new Date())
   const [search, setSearch] = useState('')
+  const [activeView, setActiveView] = useState<'launchpad' | 'store'>(() =>
+    routeSearch?.view === 'store' ? 'store' : 'launchpad',
+  )
+  const [storeCategoryFilter, setStoreCategoryFilter] = useState('all')
+  const [storeSearch, setStoreSearch] = useState('')
+  const [storeAddingSource, setStoreAddingSource] = useState(false)
+  const [inspectingAppId, setInspectingAppId] = useState<string>(() => routeSearch?.app ?? '')
+  const [customAppModalOpen, setCustomAppModalOpen] = useState(false)
+  const [workbenchContextMenu, setWorkbenchContextMenu] = useState<{
+    record: PluginRecord
+    x: number
+    y: number
+  } | null>(null)
   const [activeSection, setActiveSectionState] = useState<AppsLaunchpadSection>(() =>
-    readStoredAppsSection(),
+    routeSearch?.section ?? readStoredAppsSection(),
   )
   const { openTabs, activeTabId, selectedGroupId } = useAppsTabsState()
   const setActiveTabId = setAppsActiveTabId
@@ -237,12 +290,17 @@ export function AppsScreen() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setContextMenu(null)
+        setWorkbenchContextMenu(null)
         setAppearanceOpen(false)
+        setInspectingAppId('')
         return
       }
       if (
         e.key === '/' &&
         activeTabId === 'launchpad' &&
+        activeView === 'launchpad' &&
+        !inspectingAppId &&
+        !customAppModalOpen &&
         !itemModalOpen &&
         !localModalOpen &&
         !bookmarkModalOpen &&
@@ -468,6 +526,113 @@ export function AppsScreen() {
     [navigate, openWebTab, prefs.network_mode, showToast],
   )
 
+  // Sync route search intents (`view=store`, `section=...`, `app=<id>`, `create=app`)
+  useEffect(() => {
+    let consumed = false
+    if (routeSearch?.view === 'store') {
+      setActiveTabId('launchpad')
+      setActiveView('store')
+      consumed = true
+    } else if (routeSearch?.view === 'launchpad') {
+      setActiveTabId('launchpad')
+      setActiveView('launchpad')
+      consumed = true
+    }
+    if (routeSearch?.section) {
+      setActiveTabId('launchpad')
+      setActiveView('launchpad')
+      selectSection(routeSearch.section)
+      consumed = true
+    }
+    if (routeSearch?.app) {
+      setActiveTabId('launchpad')
+      setActiveView('launchpad')
+      setInspectingAppId(routeSearch.app)
+      consumed = true
+    }
+    if (routeSearch?.create === 'app') {
+      setActiveTabId('launchpad')
+      setActiveView('launchpad')
+      setCustomAppModalOpen(true)
+      consumed = true
+    }
+    if (consumed) {
+      void navigate({ to: '/apps', search: {}, replace: true })
+    }
+  }, [
+    navigate,
+    routeSearch?.app,
+    routeSearch?.create,
+    routeSearch?.section,
+    routeSearch?.view,
+    selectSection,
+    setActiveTabId,
+  ])
+
+  const openWorkbenchApp = useCallback(
+    (rec: PluginRecord) => {
+      const nav = rec.status.nav_entry
+      if (!rec.status.enabled || !nav) {
+        setInspectingAppId(rec.manifest.id)
+        return
+      }
+      if (nav.open_mode === 'external' && nav.url) {
+        void openExternalUrl(nav.url).catch((err) => {
+          showToast(err instanceof Error ? err.message : '打开外部应用失败', true)
+        })
+        return
+      }
+      void navigate({
+        to: '/ext',
+        search: { id: makeSidebarEntryKey('plugin', rec.manifest.id) },
+      })
+    },
+    [navigate, showToast],
+  )
+
+  const handleToggleWorkbenchSidebarPin = useCallback(
+    async (rec: PluginRecord) => {
+      const nav = rec.status.nav_entry
+      if (!nav) return
+      const next = !nav.show_in_sidebar
+      try {
+        await updateWorkbenchAppConfig(rec.manifest.id, {
+          values: { nav_show_in_sidebar: next },
+        })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+        ])
+        showToast(
+          next
+            ? `已将「${rec.manifest.name}」固定到左侧导航栏`
+            : `已从左侧导航栏隐藏「${rec.manifest.name}」`,
+        )
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '操作失败', true)
+      }
+    },
+    [queryClient, showToast],
+  )
+
+  const handleToggleWorkbenchEnabled = useCallback(
+    async (rec: PluginRecord) => {
+      const next = !rec.status.enabled
+      try {
+        await updateWorkbenchAppConfig(rec.manifest.id, { enabled: next, values: {} })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+          queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
+        ])
+        showToast(next ? `已启用「${rec.manifest.name}」` : `已停用「${rec.manifest.name}」`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '切换应用状态失败', true)
+      }
+    },
+    [queryClient, showToast],
+  )
+
   // Auto-launch when navigated via /apps?launch=<id> (e.g. from Ctrl+K Command Menu or /home)
   useEffect(() => {
     const launchId = routeSearch?.launch?.trim()
@@ -649,7 +814,29 @@ export function AppsScreen() {
 
   // Filtered lists
   const searchNorm = search.trim().toLowerCase()
-  const sectionCounts = useMemo(() => countItemsByAppsSection(items), [items])
+  const sectionCounts = useMemo(
+    () => countItemsByAppsSection(items, workbenchApps.length),
+    [items, workbenchApps.length],
+  )
+
+  const filteredWorkbenchApps = useMemo(() => {
+    if (!searchNorm) return workbenchApps
+    return workbenchApps.filter(
+      (rec) =>
+        rec.manifest.id.toLowerCase().includes(searchNorm) ||
+        rec.manifest.name.toLowerCase().includes(searchNorm) ||
+        rec.manifest.description.toLowerCase().includes(searchNorm) ||
+        (rec.status.nav_entry?.title ?? '').toLowerCase().includes(searchNorm),
+    )
+  }, [searchNorm, workbenchApps])
+
+  const inspectedWorkbenchApp = useMemo(
+    () =>
+      inspectingAppId
+        ? workbenchApps.find((p) => p.manifest.id === inspectingAppId) ?? null
+        : null,
+    [inspectingAppId, workbenchApps],
+  )
 
   const sectionItems = useMemo(
     () => items.filter((it) => itemMatchesAppsSection(it.kind, activeSection)),
@@ -684,7 +871,9 @@ export function AppsScreen() {
 
   const crossSectionMatchCount = useMemo(() => {
     if (!searchNorm || activeSection === 'all') return 0
-    return items.filter(
+    const appMatches =
+      activeSection !== 'workbench' ? filteredWorkbenchApps.length : 0
+    const itemMatches = items.filter(
       (it) =>
         !itemMatchesAppsSection(it.kind, activeSection) &&
         (it.title.toLowerCase().includes(searchNorm) ||
@@ -692,7 +881,8 @@ export function AppsScreen() {
           it.target.toLowerCase().includes(searchNorm) ||
           it.lan_url.toLowerCase().includes(searchNorm)),
     ).length
-  }, [activeSection, items, searchNorm])
+    return appMatches + itemMatches
+  }, [activeSection, filteredWorkbenchApps.length, items, searchNorm])
 
   const pinnedItems = useMemo(
     () =>
@@ -722,7 +912,10 @@ export function AppsScreen() {
     bookmarkModalOpen ||
     groupModal.open ||
     appearanceOpen ||
-    contextMenu !== null
+    customAppModalOpen ||
+    Boolean(inspectedWorkbenchApp) ||
+    contextMenu !== null ||
+    workbenchContextMenu !== null
 
   const canScanLocal = isLocalBrowserContext()
   const activeWallpaperPreset = WALLPAPER_PRESETS.find((w) => w.id === prefs.wallpaper)
@@ -747,18 +940,42 @@ export function AppsScreen() {
 
           <button
             type="button"
-            onClick={() => setActiveTabId('launchpad')}
+            onClick={() => {
+              setActiveTabId('launchpad')
+              setActiveView('launchpad')
+            }}
             className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors ${
-              activeTabId === 'launchpad'
+              activeTabId === 'launchpad' && activeView === 'launchpad'
                 ? 'bg-accent text-foreground'
                 : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
             }`}
           >
             <LayoutGrid size={14} strokeWidth={1.75} />
             <span>应用</span>
-            {items.length > 0 && activeTabId === 'launchpad' && (
+            {sectionCounts.all > 0 && activeTabId === 'launchpad' && activeView === 'launchpad' && (
               <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
-                {items.length}
+                {sectionCounts.all}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTabId('launchpad')
+              setActiveView('store')
+            }}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors ${
+              activeTabId === 'launchpad' && activeView === 'store'
+                ? 'bg-accent text-foreground'
+                : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+            }`}
+          >
+            <Store size={13.5} strokeWidth={1.75} />
+            <span>应用商店</span>
+            {storeAppCount > 0 && (
+              <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                {storeAppCount}
               </span>
             )}
           </button>
@@ -808,7 +1025,7 @@ export function AppsScreen() {
 
         {/* Right: Launchpad controls */}
         <div className="flex shrink-0 items-center gap-1.5">
-          {activeTabId === 'launchpad' && (
+          {activeTabId === 'launchpad' && activeView === 'launchpad' && (
             <>
               <div className="relative hidden w-44 sm:block lg:w-56">
                 <Search
@@ -1008,7 +1225,7 @@ export function AppsScreen() {
             </>
           )}
 
-          {canScanLocal && (
+          {activeView === 'launchpad' && canScanLocal && (
             <button
               type="button"
               onClick={() => setLocalModalOpen(true)}
@@ -1019,19 +1236,25 @@ export function AppsScreen() {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setBookmarkModalOpen(true)}
-            title="一键导入 Chrome / Chromium / Edge 书签或 HTML/JSON 文件"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/80 bg-background/75 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            <Bookmark size={13} />
-            <span className="hidden lg:inline">导入书签</span>
-          </button>
+          {activeView === 'launchpad' && (
+            <button
+              type="button"
+              onClick={() => setBookmarkModalOpen(true)}
+              title="一键导入 Chrome / Chromium / Edge 书签或 HTML/JSON 文件"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/80 bg-background/75 px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <Bookmark size={13} />
+              <span className="hidden lg:inline">导入书签</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => {
+              if (activeView === 'store' || activeSection === 'workbench') {
+                setCustomAppModalOpen(true)
+                return
+              }
               setEditingItem(null)
               setModalDefaultGroupId(
                 selectedGroupId !== 'all'
@@ -1043,12 +1266,12 @@ export function AppsScreen() {
             className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-2.5 text-[12px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90"
           >
             <Plus size={13} strokeWidth={2} />
-            <span>添加</span>
+            <span>{activeView === 'store' || activeSection === 'workbench' ? '新建应用' : '添加'}</span>
           </button>
         </div>
       </header>
 
-      {/* Main Content Area: either Launchpad or Active Embedded Web App */}
+      {/* Main Content Area: Active Web App Tab | App Store | Launchpad */}
       {activeWebTab ? (
         <AppWebviewPane
           tab={activeWebTab}
@@ -1056,6 +1279,23 @@ export function AppsScreen() {
           onUpdateTab={updateWebTab}
           onOpenNewTab={handleOpenNewTabFromWebview}
           onCloseTab={closeWebTab}
+        />
+      ) : activeView === 'store' ? (
+        <AppStorePane
+          categoryFilter={storeCategoryFilter}
+          onCategoryFilterChange={setStoreCategoryFilter}
+          search={storeSearch}
+          onSearchChange={setStoreSearch}
+          addingSource={storeAddingSource}
+          onToggleAddingSource={setStoreAddingSource}
+          crossLink={{
+            label: '技能与扩展市场',
+            onClick: () => void navigate({ to: '/plugins', search: { tab: 'market' } }),
+          }}
+          onJumpToInstalled={(id) => {
+            setActiveView('launchpad')
+            setInspectingAppId(id)
+          }}
         />
       ) : (
         <div className="relative min-h-0 flex-1 overflow-y-auto">
@@ -1113,7 +1353,7 @@ export function AppsScreen() {
                   </div>
                   <div className="space-y-0.5">
                     <div className="text-[13px] font-medium text-foreground/90">
-                      {greetingLabel(now.getHours())} · 应用启动台
+                      {greetingLabel(now.getHours())} · 应用中心
                     </div>
                     <div className="text-[12px] text-muted-foreground">
                       {now.getFullYear()}年{now.getMonth() + 1}月{now.getDate()}日 {WEEKDAYS[now.getDay()]}
@@ -1122,6 +1362,18 @@ export function AppsScreen() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+                  <button
+                    type="button"
+                    onClick={() => selectSection('workbench')}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${
+                      activeSection === 'workbench'
+                        ? 'border-brand/50 bg-brand/12 text-foreground'
+                        : 'border-border/75 bg-card/65 hover:border-border-accent hover:text-foreground'
+                    }`}
+                  >
+                    <Blocks size={12} className="text-brand dark:text-brand-bright" />
+                    <span className="tabular-nums">{sectionCounts.workbench} 个工作台应用</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => selectSection('local')}
@@ -1160,13 +1412,48 @@ export function AppsScreen() {
               </div>
             )}
 
-            {/* Top-level Category Switcher: Web & Bookmarks vs Local Apps vs Workbench */}
-            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+            {/* Top-level Category Switcher: All | Workbench Apps | Web Bookmarks | Local Apps | Workspace */}
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div
                 role="tablist"
                 aria-label="应用大类切换"
                 className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-border/80 bg-card/70 p-1"
               >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSection === 'all'}
+                  onClick={() => selectSection('all')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                    activeSection === 'all'
+                      ? 'bg-brand font-medium text-on-brand shadow-xs'
+                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  }`}
+                >
+                  <Compass size={13} />
+                  <span>全部</span>
+                  <span className="text-[11px] opacity-75 tabular-nums">{sectionCounts.all}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSection === 'workbench'}
+                  onClick={() => selectSection('workbench')}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
+                    activeSection === 'workbench'
+                      ? 'bg-brand font-medium text-on-brand shadow-xs'
+                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  }`}
+                >
+                  <Blocks
+                    size={13}
+                    className={activeSection === 'workbench' ? '' : 'text-brand dark:text-brand-bright'}
+                  />
+                  <span>工作台应用</span>
+                  <span className="text-[11px] opacity-75 tabular-nums">
+                    {sectionCounts.workbench}
+                  </span>
+                </button>
                 <button
                   type="button"
                   role="tab"
@@ -1216,26 +1503,246 @@ export function AppsScreen() {
                     </span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeSection === 'all'}
-                  onClick={() => selectSection('all')}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12.5px] transition-colors ${
-                    activeSection === 'all'
-                      ? 'bg-brand font-medium text-on-brand shadow-xs'
-                      : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
-                  }`}
-                >
-                  <Compass size={13} />
-                  <span>全部</span>
-                  <span className="text-[11px] opacity-75 tabular-nums">{sectionCounts.all}</span>
-                </button>
               </div>
             </div>
 
+            {/* Native AI-Enabled Workbench Apps Section (`kind === 'app'`) */}
+            {(activeSection === 'workbench' ||
+              (activeSection === 'all' &&
+                selectedGroupId === 'all' &&
+                (filteredWorkbenchApps.length > 0 || !searchNorm))) && (
+              <section className="mb-7">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-[13.5px] font-medium tracking-tight text-foreground">
+                      工作台应用
+                    </h2>
+                    <span className="text-[11.5px] text-muted-foreground tabular-nums">
+                      {filteredWorkbenchApps.length}
+                    </span>
+                    <span className="hidden rounded-md bg-brand/10 px-1.5 py-0.5 text-[10.5px] text-brand sm:inline dark:text-brand-bright">
+                      原生界面 · 人机共用
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveView('store')}
+                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-border/80 bg-card/75 px-2 text-[11.5px] text-muted-foreground transition-colors hover:border-border-accent hover:bg-accent hover:text-foreground"
+                    >
+                      <Store size={12} />
+                      <span>应用商店{storeAppCount > 0 ? ` (${storeAppCount})` : ''}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomAppModalOpen(true)}
+                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-border/80 bg-card/75 px-2 text-[11.5px] text-muted-foreground transition-colors hover:border-border-accent hover:bg-accent hover:text-foreground"
+                    >
+                      <Plus size={12} />
+                      <span>自建交互应用</span>
+                    </button>
+                  </div>
+                </div>
+
+                {filteredWorkbenchApps.length === 0 ? (
+                  <div className="flex flex-col items-center justify-between gap-3 rounded-xl border border-dashed border-border bg-card/40 px-5 py-6 text-center sm:flex-row sm:text-left">
+                    <div className="space-y-1">
+                      <p className="text-[13px] font-medium text-foreground">
+                        {searchNorm ? '没有匹配的工作台应用' : '暂未安装原生工作台应用'}
+                      </p>
+                      <p className="text-[12px] text-muted-foreground">
+                        {searchNorm
+                          ? '可以尝试其他关键词，或打开应用商店探索新应用。'
+                          : '从应用商店一键安装项目管理 Studio、运维工作台、米家智能家居等全栈微应用，人可直接使用、智能体也能协同操作。'}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Button type="button" size="sm" onClick={() => setActiveView('store')}>
+                        <Store size={13} className="mr-1.5" />
+                        逛应用商店
+                      </Button>
+                    </div>
+                  </div>
+                ) : prefs.view_mode === 'icon' ? (
+                  <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8">
+                    {filteredWorkbenchApps.map((rec) => {
+                      const nav = rec.status.nav_entry
+                      const iconSpec = inferPluginIconSpec(
+                        rec.manifest.icon_url || nav?.icon || rec.manifest.icon,
+                      )
+                      return (
+                        <div
+                          key={rec.manifest.id}
+                          onClick={() => openWorkbenchApp(rec)}
+                          onContextMenu={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setWorkbenchContextMenu({ record: rec, x: e.clientX, y: e.clientY })
+                          }}
+                          style={cardSurfaceStyle}
+                          className={`group relative flex cursor-pointer flex-col items-center gap-2 rounded-xl border border-transparent bg-card/55 p-3 text-center transition-all hover:-translate-y-0.5 hover:border-border-accent hover:bg-card ${
+                            rec.status.enabled ? '' : 'opacity-65'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            aria-label="应用配置"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setInspectingAppId(rec.manifest.id)
+                            }}
+                            className="absolute top-1.5 right-1.5 inline-flex size-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                          >
+                            <Settings2 size={12} />
+                          </button>
+                          {iconSpec.iconKind !== 'auto' ? (
+                            <AppTileIcon
+                              size="lg"
+                              item={{
+                                title: nav?.title || rec.manifest.name,
+                                kind: 'web',
+                                target: nav?.url || '',
+                                lan_url: nav?.lan_url || '',
+                                icon_kind: iconSpec.iconKind,
+                                icon_value: iconSpec.iconValue,
+                                accent_color: nav?.accent_color || '#20744a',
+                              }}
+                            />
+                          ) : (
+                            <DomainIconBadge
+                              category={rec.manifest.category}
+                              origin={rec.manifest.origin}
+                            />
+                          )}
+                          <span className="line-clamp-1 w-full text-[12px] font-medium text-foreground/95">
+                            {nav?.title || rec.manifest.name}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    {filteredWorkbenchApps.map((rec) => {
+                      const nav = rec.status.nav_entry
+                      const iconSpec = inferPluginIconSpec(
+                        rec.manifest.icon_url || nav?.icon || rec.manifest.icon,
+                      )
+                      const providesAgentCaps = appProvidesAgentCapabilities(rec)
+                      return (
+                        <div
+                          key={rec.manifest.id}
+                          onClick={() => openWorkbenchApp(rec)}
+                          onContextMenu={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setWorkbenchContextMenu({ record: rec, x: e.clientX, y: e.clientY })
+                          }}
+                          style={cardSurfaceStyle}
+                          className={`group relative flex cursor-pointer items-center gap-3 rounded-xl border border-border/80 bg-card/90 px-3.5 py-3 transition-all hover:-translate-y-0.5 hover:border-border-accent hover:bg-card hover:shadow-sm ${
+                            rec.status.enabled ? '' : 'opacity-65'
+                          }`}
+                        >
+                          {iconSpec.iconKind !== 'auto' ? (
+                            <AppTileIcon
+                              size="md"
+                              item={{
+                                title: nav?.title || rec.manifest.name,
+                                kind: 'web',
+                                target: nav?.url || '',
+                                lan_url: nav?.lan_url || '',
+                                icon_kind: iconSpec.iconKind,
+                                icon_value: iconSpec.iconValue,
+                                accent_color: nav?.accent_color || '#20744a',
+                              }}
+                            />
+                          ) : (
+                            <DomainIconBadge
+                              category={rec.manifest.category}
+                              origin={rec.manifest.origin}
+                            />
+                          )}
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`size-1.5 shrink-0 rounded-full ${statusDotClass(rec.status.tone)}`}
+                              />
+                              <span className="truncate text-[13.5px] font-medium text-foreground">
+                                {nav?.title || rec.manifest.name}
+                              </span>
+                              {!rec.status.enabled ? (
+                                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted-foreground">
+                                  已停用
+                                </span>
+                              ) : providesAgentCaps ? (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-brand/10 px-1.5 py-0.5 text-[10px] leading-none font-medium text-brand dark:text-brand-bright">
+                                  <Sparkles size={9} />
+                                  <span>AI</span>
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                              {rec.manifest.description || categoryLabel(rec.manifest.category)}
+                            </div>
+                          </div>
+
+                          <div className="pointer-events-none absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-0.5 rounded-lg bg-card/95 pl-1 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                            {nav && rec.status.enabled && (
+                              <button
+                                type="button"
+                                title={nav.show_in_sidebar ? '从左侧导航隐藏' : '固定到左侧导航栏'}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void handleToggleWorkbenchSidebarPin(rec)
+                                }}
+                                className={`inline-flex size-7 items-center justify-center rounded-md transition-colors hover:bg-accent ${
+                                  nav.show_in_sidebar
+                                    ? 'text-brand dark:text-brand-bright'
+                                    : 'text-muted-foreground hover:text-foreground'
+                                }`}
+                              >
+                                <PanelLeft size={13} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              title="应用配置与详情"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setInspectingAppId(rec.manifest.id)
+                              }}
+                              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            >
+                              <Settings2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              title="更多操作"
+                              onClick={(e) => {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                setWorkbenchContextMenu({
+                                  record: rec,
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                })
+                              }}
+                              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            >
+                              <MoreHorizontal size={14} />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Pinned Quick Dock */}
-            {pinnedItems.length > 0 && !searchNorm && selectedGroupId === 'all' && (
+            {activeSection !== 'workbench' && pinnedItems.length > 0 && !searchNorm && selectedGroupId === 'all' && (
               <section className="mb-6">
                 <div className="mb-2.5 flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
                   <Pin size={12} />
@@ -1272,8 +1779,10 @@ export function AppsScreen() {
               </section>
             )}
 
-            {/* Group Filter Tabs + New Group */}
-            <div className="mb-5 flex flex-wrap items-center gap-1.5">
+            {/* Group Filter Tabs + New Group (for Web / Local / Workspace items) */}
+            {activeSection !== 'workbench' && (
+              <>
+                <div className="mb-5 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setSelectedGroupId('all')}
@@ -1343,6 +1852,7 @@ export function AppsScreen() {
                 </Button>
               </div>
             ) : visibleGroups.length === 0 ? (
+              activeSection === 'all' && filteredWorkbenchApps.length > 0 && !searchNorm ? null : (
               <div className="rounded-xl border border-dashed border-border bg-card/40 py-14 text-center">
                 <p className="text-[13.5px] font-medium text-foreground">
                   {searchNorm
@@ -1398,6 +1908,7 @@ export function AppsScreen() {
                   )}
                 </div>
               </div>
+              )
             ) : (
               <div className="space-y-7 pb-10">
                 {visibleGroups.map((group) => {
@@ -1610,9 +2121,139 @@ export function AppsScreen() {
                 })}
               </div>
             )}
+              </>
+            )}
           </div>
         </div>
       )}
+
+      {/* Workbench App Context Menu */}
+      {workbenchContextMenu && (
+        <ContextMenuSurface
+          point={{ x: workbenchContextMenu.x, y: workbenchContextMenu.y }}
+          ariaLabel={`${workbenchContextMenu.record.manifest.name} 操作菜单`}
+          onClose={() => setWorkbenchContextMenu(null)}
+          className="w-48 text-[12.5px]"
+        >
+          {workbenchContextMenu.record.status.enabled && workbenchContextMenu.record.status.nav_entry && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = workbenchContextMenu.record
+                setWorkbenchContextMenu(null)
+                openWorkbenchApp(target)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+            >
+              <AppWindow size={13} className="text-muted-foreground" />
+              <span>打开应用</span>
+            </button>
+          )}
+          {workbenchContextMenu.record.status.nav_entry && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = workbenchContextMenu.record
+                setWorkbenchContextMenu(null)
+                void handleToggleWorkbenchSidebarPin(target)
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+            >
+              <PanelLeft size={13} className="text-muted-foreground" />
+              <span>
+                {workbenchContextMenu.record.status.nav_entry.show_in_sidebar
+                  ? '从左侧导航隐藏'
+                  : '固定到左侧导航栏'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const id = workbenchContextMenu.record.manifest.id
+              setWorkbenchContextMenu(null)
+              setInspectingAppId(id)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
+          >
+            <Settings2 size={13} className="text-muted-foreground" />
+            <span>应用配置与详情</span>
+          </button>
+          <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = workbenchContextMenu.record
+              setWorkbenchContextMenu(null)
+              void handleToggleWorkbenchEnabled(target)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Power size={13} />
+            <span>{workbenchContextMenu.record.status.enabled ? '停用应用' : '启用应用'}</span>
+          </button>
+        </ContextMenuSurface>
+      )}
+
+      {/* Workbench App Detail Inspector Overlay */}
+      {inspectedWorkbenchApp && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] md:p-6"
+          onClick={() => setInspectingAppId('')}
+        >
+          <div
+            className="flex h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-[var(--panel)]/85 px-4">
+              <span className="text-xs font-medium text-muted-foreground">
+                工作台应用管理 · {inspectedWorkbenchApp.manifest.name}
+              </span>
+              <button
+                type="button"
+                aria-label="关闭应用详情"
+                onClick={() => setInspectingAppId('')}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <PluginDetailPane
+                record={inspectedWorkbenchApp}
+                onDeleted={() => {
+                  setInspectingAppId('')
+                  showToast('工作台应用已卸载')
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create Custom Interactive HTML Workbench App Modal */}
+      <NavPluginModal
+        open={customAppModalOpen}
+        defaultMode="html"
+        onClose={() => setCustomAppModalOpen(false)}
+        onCreated={(plugin) => {
+          setCustomAppModalOpen(false)
+          showToast(`已创建工作台应用「${plugin.manifest.name}」`)
+          if (
+            plugin.status.nav_entry?.open_mode === 'embed' &&
+            plugin.status.nav_entry?.show_in_sidebar
+          ) {
+            void navigate({
+              to: '/ext',
+              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
+            })
+          }
+        }}
+      />
 
       {/* Context Menu */}
       {contextMenu && (

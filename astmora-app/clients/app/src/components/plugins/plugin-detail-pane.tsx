@@ -7,7 +7,9 @@ import {
   ArrowDownToLine,
   ArrowUpCircle,
   BookOpen,
+  Check,
   ChevronLeft,
+  Copy,
   ExternalLink,
   FileCode2,
   History,
@@ -15,13 +17,26 @@ import {
   Pencil,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   Trash2,
+  Upload,
   Wrench,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
 import { openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
+import { PublishAppModal } from '@/components/apps/publish-app-modal'
+import {
+  APP_STORE_QUERY_KEY,
+  WORKBENCH_APPS_QUERY_KEY,
+  fetchAppStore,
+  installAppStoreItem,
+  removeWorkbenchApp,
+  restartWorkbenchAppRuntime,
+  uninstallAppStoreItem,
+  updateWorkbenchAppConfig,
+} from '@/components/apps/workbench-api'
 import {
   fetchPluginMarket,
   fetchPluginDetail,
@@ -32,7 +47,6 @@ import {
   uninstallMarketPlugin,
   updatePluginRuntimeLocation,
   updateUnifiedPluginConfig,
-  type MarketPluginEntry,
   type PluginConfigField,
   type PluginRecord,
 } from '@/components/plugins/api'
@@ -40,6 +54,7 @@ import { dispatchOpenPluginPanel, dispatchPluginToast } from '@/lib/plugin-contr
 import { executePluginAction } from '@/lib/plugin-runtime-host'
 import { MarkdownDocSection } from '@/components/markdown-doc'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
+import { PublishPluginModal } from '@/components/plugins/publish-plugin-modal'
 import {
   DomainIconBadge,
   originPillClass,
@@ -48,6 +63,7 @@ import {
   ToggleSwitch,
 } from '@/components/plugins/plugin-visuals'
 import { categoryLabel } from '@/lib/categories'
+import { pluginKindLabel, resolvePluginKind } from '@/lib/plugin-kind'
 import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
 
 /** Lenient semver-ish comparison: numeric dot segments, then string tail. */
@@ -88,14 +104,19 @@ export function PluginDetailPane({
   record,
   onBack,
   onDeleted,
+  banner,
 }: {
   record: PluginRecord
   onBack?: () => void
   onDeleted: () => void
+  banner?: ReactNode
 }) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { manifest, status } = record
+  const pkgKind = resolvePluginKind(record)
+  const isApp = pkgKind === 'app'
+  const entityNoun = isApp ? '应用' : pkgKind === 'extension' ? '扩展' : '技能'
   const navEntry = status.nav_entry
   const hasConfig = manifest.config_schema.length > 0
   const unsupported = !status.enabled && !status.quick_enable_supported
@@ -111,23 +132,32 @@ export function PluginDetailPane({
   const [confirmingRemove, setConfirmingRemove] = useState(false)
   const [confirmingUninstall, setConfirmingUninstall] = useState(false)
   const [editingNavModal, setEditingNavModal] = useState(false)
+  const [publishingModal, setPublishingModal] = useState(false)
+  const [copiedCli, setCopiedCli] = useState(false)
 
-  // Market lifecycle data (upgrade / rollback / uninstall) for market plugins.
-  const marketQuery = useQuery({
-    queryKey: ['plugin-market'],
-    queryFn: fetchPluginMarket,
+  // Store/Market lifecycle data (upgrade / rollback / uninstall).
+  // Workbench Apps use the independent App Store (`/api/apps/store`), while Skills/Extensions use `/api/plugins/market`.
+  const appStoreQuery = useQuery({
+    queryKey: APP_STORE_QUERY_KEY,
+    queryFn: fetchAppStore,
+    enabled: isApp,
     staleTime: 15_000,
     retry: false,
   })
-  const marketEntry: MarketPluginEntry | undefined = useMemo(
-    () =>
-      manifest.origin === 'market'
-        ? (marketQuery.data?.plugins ?? []).find(
-            (p) => p.id === manifest.id && p.installed,
-          )
-        : undefined,
-    [marketQuery.data?.plugins, manifest.id, manifest.origin],
-  )
+  const marketQuery = useQuery({
+    queryKey: ['plugin-market'],
+    queryFn: fetchPluginMarket,
+    enabled: !isApp,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const marketEntry = useMemo(() => {
+    if (manifest.origin !== 'market') return undefined
+    if (isApp) {
+      return (appStoreQuery.data?.apps ?? []).find((a) => a.id === manifest.id && a.installed)
+    }
+    return (marketQuery.data?.plugins ?? []).find((p) => p.id === manifest.id && p.installed)
+  }, [appStoreQuery.data?.apps, isApp, manifest.id, manifest.origin, marketQuery.data?.plugins])
   const installedVersion = marketEntry?.installed_version ?? manifest.version
   const latestVersion = marketEntry?.version
   const hasNewer = Boolean(
@@ -150,7 +180,8 @@ export function PluginDetailPane({
   }, [manifest.id, unsupported, status.configured, manifest.config_schema, status.config_values])
 
   const restartRuntimeMutation = useMutation({
-    mutationFn: () => restartPluginRuntime(manifest.id),
+    mutationFn: () =>
+      isApp ? restartWorkbenchAppRuntime(manifest.id) : restartPluginRuntime(manifest.id),
     onSuccess: async () => {
       setError('')
       setNotice('已重启托管后端服务')
@@ -183,6 +214,8 @@ export function PluginDetailPane({
 
   const invalidateAll = async () => {
     await Promise.all([
+      queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY }),
+      queryClient.invalidateQueries({ queryKey: APP_STORE_QUERY_KEY }),
       queryClient.invalidateQueries({ queryKey: ['plugins'] }),
       queryClient.invalidateQueries({ queryKey: ['plugin-detail', manifest.id] }),
       queryClient.invalidateQueries({ queryKey: ['plugin-market'] }),
@@ -194,22 +227,30 @@ export function PluginDetailPane({
   }
 
   const toggleMutation = useMutation({
-    mutationFn: () =>
-      updateUnifiedPluginConfig(manifest.id, {
+    mutationFn: async () => {
+      if (isApp) {
+        const res = await updateWorkbenchAppConfig(manifest.id, {
+          enabled: !status.enabled,
+          values: {},
+        })
+        return res.app
+      }
+      const res = await updateUnifiedPluginConfig(manifest.id, {
         enabled: !status.enabled,
         values: {},
-      }),
-    onSuccess: async (res) => {
+      })
+      return res.plugin
+    },
+    onSuccess: async (updated) => {
       setError('')
-      const isNavOnly = !manifest.has_skill_doc && Boolean(res.plugin.status.nav_entry)
       setNotice(
-        res.plugin.status.enabled
-          ? isNavOnly
-            ? '导航插件已启用，左侧导航栏入口已生效'
-            : '插件已启用，已挂载该插件的智能体即可调用'
-          : isNavOnly
-            ? '导航插件已停用，左侧导航栏入口已隐藏'
-            : '插件已停用，不会注入智能体上下文',
+        updated.status.enabled
+          ? isApp
+            ? '工作台应用已启用，侧边栏与工作台入口已生效'
+            : `${entityNoun}已启用，已挂载该${entityNoun}的智能体即可调用`
+          : isApp
+            ? '工作台应用已停用，侧边栏入口已隐藏'
+            : `${entityNoun}已停用，不会注入智能体上下文`,
       )
       await invalidateAll()
     },
@@ -220,10 +261,18 @@ export function PluginDetailPane({
   })
 
   const toggleSidebarVisibilityMutation = useMutation({
-    mutationFn: (nextShow: boolean) =>
-      updateUnifiedPluginConfig(manifest.id, {
+    mutationFn: async (nextShow: boolean): Promise<PluginRecord> => {
+      if (isApp) {
+        const res = await updateWorkbenchAppConfig(manifest.id, {
+          values: { nav_show_in_sidebar: nextShow },
+        })
+        return res.app
+      }
+      const res = await updateUnifiedPluginConfig(manifest.id, {
         values: { nav_show_in_sidebar: nextShow },
-      }),
+      })
+      return res.plugin
+    },
     onSuccess: async (_res, nextShow) => {
       setError('')
       setNotice(nextShow ? '已固定显示在左侧导航栏' : '已从左侧导航栏隐藏（仍可通过此处打开）')
@@ -248,7 +297,7 @@ export function PluginDetailPane({
   }
 
   const saveConfigMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async (): Promise<PluginRecord> => {
       const values: Record<string, unknown> = {}
       for (const field of manifest.config_schema) {
         const val = formState[field.key]
@@ -262,10 +311,12 @@ export function PluginDetailPane({
           values[field.key] = typeof val === 'string' ? val.trim() : ''
         }
       }
-      return updateUnifiedPluginConfig(manifest.id, {
-        enabled: true,
-        values,
-      })
+      if (isApp) {
+        const res = await updateWorkbenchAppConfig(manifest.id, { enabled: true, values })
+        return res.app
+      }
+      const res = await updateUnifiedPluginConfig(manifest.id, { enabled: true, values })
+      return res.plugin
     },
     onSuccess: async () => {
       setError('')
@@ -293,7 +344,7 @@ export function PluginDetailPane({
   })
 
   const removeMutation = useMutation({
-    mutationFn: () => removePlugin(manifest.id),
+    mutationFn: () => (isApp ? removeWorkbenchApp(manifest.id) : removePlugin(manifest.id)),
     onSuccess: async () => {
       setError('')
       setConfirmingRemove(false)
@@ -307,12 +358,21 @@ export function PluginDetailPane({
   })
 
   const installVersionMutation = useMutation({
-    mutationFn: (wantedVersion: string) =>
-      installMarketPlugin({
+    mutationFn: async (wantedVersion: string) => {
+      if (isApp) {
+        const res = await installAppStoreItem({
+          source_id: marketEntry?.source_id,
+          id: manifest.id,
+          version: wantedVersion,
+        })
+        return res.app
+      }
+      return installMarketPlugin({
         source_id: marketEntry?.source_id,
         id: manifest.id,
         version: wantedVersion,
-      }),
+      })
+    },
     onSuccess: async (plugin, wantedVersion) => {
       setError('')
       setNotice(
@@ -329,7 +389,8 @@ export function PluginDetailPane({
   })
 
   const uninstallMutation = useMutation({
-    mutationFn: () => uninstallMarketPlugin(manifest.id),
+    mutationFn: () =>
+      isApp ? uninstallAppStoreItem(manifest.id) : uninstallMarketPlugin(manifest.id),
     onSuccess: async () => {
       setError('')
       setConfirmingUninstall(false)
@@ -352,7 +413,9 @@ export function PluginDetailPane({
     installVersionMutation.isPending ||
     uninstallMutation.isPending
 
-  const navIconSpec = navEntry ? inferPluginIconSpec(navEntry.icon) : null
+  const navIconSpec = navEntry
+    ? inferPluginIconSpec(manifest.icon_url || navEntry.icon || manifest.icon)
+    : null
   const canVisualEditNav = Boolean(navEntry && manifest.origin === 'custom')
 
   const tools = manifest.tools ?? []
@@ -427,6 +490,18 @@ export function PluginDetailPane({
               <span>编辑</span>
             </button>
           )}
+          {(manifest.origin === 'custom' || manifest.origin === 'market') && (
+            <button
+              type="button"
+              disabled={busy}
+              title={`将此${entityNoun}经零信任扫描后发布到本机市场源`}
+              onClick={() => setPublishingModal(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              <Upload size={11.5} />
+              <span>发布到商店</span>
+            </button>
+          )}
           {hasConfig && !unsupported && (
             <button
               type="button"
@@ -458,7 +533,11 @@ export function PluginDetailPane({
               disabled={busy || unsupported}
               onChange={() => toggleMutation.mutate()}
               label={
-                unsupported ? '当前功能不支持' : status.enabled ? '停用插件' : '启用插件'
+                unsupported
+                  ? '当前功能不支持'
+                  : status.enabled
+                    ? `停用${entityNoun}`
+                    : `启用${entityNoun}`
               }
             />
             <span className="text-[11px] text-muted-foreground">
@@ -488,7 +567,7 @@ export function PluginDetailPane({
               <button
                 type="button"
                 disabled={busy}
-                title="卸载此插件"
+                title={`卸载此${entityNoun}`}
                 onClick={() => setConfirmingRemove(true)}
                 className="inline-flex size-7 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:opacity-50"
               >
@@ -552,7 +631,7 @@ export function PluginDetailPane({
                 <button
                   type="button"
                   disabled={busy}
-                  title="从市场卸载此插件（被 SOP 依赖时将拒绝）"
+                  title={`从市场卸载此${entityNoun}（被工作流依赖时将拒绝）`}
                   onClick={() => setConfirmingUninstall(true)}
                   className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:opacity-50"
                 >
@@ -568,6 +647,7 @@ export function PluginDetailPane({
       {/* Scrollable Inspector Canvas */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-6 md:py-6">
         <div className="w-full max-w-5xl space-y-4">
+          {banner}
           {/* Overview Card */}
           <div className="space-y-3.5 rounded-xl border border-border bg-card p-5">
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -575,12 +655,29 @@ export function PluginDetailPane({
                 <span className={`size-2 rounded-full ${statusDotClass(status.tone)}`} />
                 {status.summary}
               </span>
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                  isApp
+                    ? 'bg-brand/12 text-brand dark:text-brand-bright'
+                    : pkgKind === 'extension'
+                      ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                      : 'bg-muted text-foreground/80'
+                }`}
+              >
+                {pluginKindLabel(pkgKind)}
+              </span>
               <span className={`rounded-md px-1.5 py-0.5 text-[11px] ${originPillClass(manifest.origin)}`}>
                 {pluginOriginLabel(manifest.origin)}
               </span>
               <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                 {categoryLabel(manifest.category)}
               </span>
+              {manifest.manifest_file && (
+                <span className="rounded-md bg-muted/80 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                  {manifest.manifest_file}
+                  {manifest.storage_root ? ` · _ai/${manifest.storage_root}` : ''}
+                </span>
+              )}
           <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
             v{manifest.version}
           </span>
@@ -642,12 +739,52 @@ export function PluginDetailPane({
               </div>
             )}
 
+            {isApp && (manifest.has_cli || manifest.has_rpc) && (
+              <div className="space-y-2 rounded-lg border border-border/80 bg-muted/25 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-medium text-foreground">
+                    <Terminal size={13} className="text-brand dark:text-brand-bright" />
+                    <span>Skill + CLI 智能体协同</span>
+                    <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[10.5px] font-normal text-brand dark:text-brand-bright">
+                      零常驻 MCP 开销
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cmd = `astmora app methods ${manifest.id}`
+                      void navigator.clipboard?.writeText(cmd)
+                      setCopiedCli(true)
+                      window.setTimeout(() => setCopiedCli(false), 1800)
+                    }}
+                    className="inline-flex h-6 items-center gap-1 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    {copiedCli ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+                    <span>{copiedCli ? '已复制' : '复制命令'}</span>
+                  </button>
+                </div>
+                <div className="space-y-1 font-mono text-[11.5px] text-foreground/85">
+                  <div className="truncate rounded bg-background/80 px-2.5 py-1">
+                    astmora app methods {manifest.id}
+                  </div>
+                  <div className="truncate rounded bg-background/80 px-2.5 py-1">
+                    astmora app call {manifest.id} &lt;method&gt; --json &apos;&#123;&#125;&apos;
+                  </div>
+                  {manifest.cli_entry && (
+                    <div className="truncate rounded bg-background/80 px-2.5 py-1">
+                      astmora app run {manifest.id} -- --help
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {navEntry && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/30 px-3 py-2.5 text-xs">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                     <PanelLeft size={13} className="shrink-0 text-muted-foreground" />
-                    <span>导航应用入口</span>
+                    <span>应用入口与侧栏固定</span>
                     {navEntry.ui_module ? (
                       <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
                         原生模块（零 iframe · P2P 自动同步）
@@ -1028,9 +1165,34 @@ export function PluginDetailPane({
         onSaved={() => {
           setEditingNavModal(false)
           setError('')
-          setNotice('导航插件配置已更新并同步至左侧导航栏')
+          setNotice('应用配置已更新并同步至左侧导航栏')
         }}
       />
+      {isApp ? (
+        <PublishAppModal
+          open={publishingModal}
+          initialApp={detailQuery.data ?? record}
+          onClose={() => setPublishingModal(false)}
+          onPublished={(res) => {
+            setError('')
+            setNotice(
+              `已发布应用「${res.name}」v${res.version} 到应用商店源「${res.source_name}」（${res.manifest_file}）`,
+            )
+          }}
+        />
+      ) : (
+        <PublishPluginModal
+          open={publishingModal}
+          initialPlugin={detailQuery.data ?? record}
+          onClose={() => setPublishingModal(false)}
+          onPublished={(res) => {
+            setError('')
+            setNotice(
+              `已发布「${res.name}」v${res.version} 到市场源「${res.source_name}」`,
+            )
+          }}
+        />
+      )}
     </article>
   )
 }

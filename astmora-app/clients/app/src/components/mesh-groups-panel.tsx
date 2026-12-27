@@ -139,6 +139,10 @@ export function MeshGroupsPanel({
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
+  const [expandedNetNodes, setExpandedNetNodes] = useState<Record<string, boolean>>({})
+  const toggleMemberNetDetails = (nodeId: string) => {
+    setExpandedNetNodes((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }))
+  }
 
   const meshReady = meshStatus?.status === 'ready'
   const selfNodeId = meshStatus?.node_id || ''
@@ -1114,53 +1118,71 @@ export function MeshGroupsPanel({
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-                                  {addrSummary.lanIps.length > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        copyText(
-                                          `lan:${member.node_id}`,
-                                          addrSummary.lanIps[0],
-                                        )
-                                      }
-                                      title={`内网地址：${addrSummary.lanIps.join(', ')}（点击复制）`}
-                                      className="inline-flex items-center gap-1 hover:text-foreground"
-                                    >
-                                      <span>内网 {addrSummary.lanIps.slice(0, 2).join(', ')}</span>
-                                      {copiedKey === `lan:${member.node_id}` && (
-                                        <Check size={9.5} className="text-emerald-500" />
-                                      )}
-                                    </button>
-                                  )}
-                                  {addrSummary.wanIps.length > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        copyText(
-                                          `wan:${member.node_id}`,
-                                          addrSummary.wanIps[0],
-                                        )
-                                      }
-                                      title={`公网地址：${addrSummary.wanIps.join(', ')}（点击复制）`}
-                                      className="inline-flex items-center gap-1 hover:text-foreground"
-                                    >
-                                      <span>公网 {addrSummary.wanIps[0]}</span>
-                                      {copiedKey === `wan:${member.node_id}` && (
-                                        <Check size={9.5} className="text-emerald-500" />
-                                      )}
-                                    </button>
-                                  )}
-                                  {addrSummary.relayHost && (
-                                    <span title={member.relay_url || undefined}>
-                                      中继 {addrSummary.relayHost}
-                                    </span>
-                                  )}
-                                  <span className="opacity-75">
-                                    {[member.os, member.arch].filter(Boolean).join('/')} ·{' '}
-                                    {member.node_id.slice(0, 10)}…
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                                  <span>
+                                    {[member.os, member.arch].filter(Boolean).join(' / ') || '在线节点'}
                                   </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleMemberNetDetails(member.node_id)}
+                                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-muted-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
+                                  >
+                                    {expandedNetNodes[member.node_id] ? (
+                                      <ChevronDown size={11} />
+                                    ) : (
+                                      <ChevronRight size={11} />
+                                    )}
+                                    <span>网络详情</span>
+                                  </button>
                                 </div>
+                                {expandedNetNodes[member.node_id] && (
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md bg-muted/40 px-2 py-1 font-mono text-[10.5px] text-muted-foreground">
+                                    {addrSummary.lanIps.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          copyText(
+                                            `lan:${member.node_id}`,
+                                            addrSummary.lanIps[0],
+                                          )
+                                        }
+                                        title={`内网地址：${addrSummary.lanIps.join(', ')}（点击复制）`}
+                                        className="inline-flex items-center gap-1 hover:text-foreground"
+                                      >
+                                        <span>内网 {addrSummary.lanIps.slice(0, 2).join(', ')}</span>
+                                        {copiedKey === `lan:${member.node_id}` && (
+                                          <Check size={9.5} className="text-emerald-500" />
+                                        )}
+                                      </button>
+                                    )}
+                                    {addrSummary.wanIps.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          copyText(
+                                            `wan:${member.node_id}`,
+                                            addrSummary.wanIps[0],
+                                          )
+                                        }
+                                        title={`公网地址：${addrSummary.wanIps.join(', ')}（点击复制）`}
+                                        className="inline-flex items-center gap-1 hover:text-foreground"
+                                      >
+                                        <span>公网 {addrSummary.wanIps[0]}</span>
+                                        {copiedKey === `wan:${member.node_id}` && (
+                                          <Check size={9.5} className="text-emerald-500" />
+                                        )}
+                                      </button>
+                                    )}
+                                    {addrSummary.relayHost && (
+                                      <span title={member.relay_url || undefined}>
+                                        中继 {addrSummary.relayHost}
+                                      </span>
+                                    )}
+                                    <span className="opacity-75">
+                                      ID {member.node_id.slice(0, 10)}…
+                                    </span>
+                                  </div>
+                                )}
                               </div>
                             </div>
 

@@ -120,9 +120,32 @@ pub fn crop_screenshot(
 pub fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        use std::io::Write;
+        use std::process::Stdio;
         use wl_clipboard_rs::copy::{MimeType, Options, Source};
 
         let bytes = std::fs::read(path).map_err(|error| format!("读取截图失败：{error}"))?;
+        // Prefer `wl-copy` when installed because it forks a tiny background Wayland offer
+        // daemon so the clipboard survives even if invoked from a short-lived CLI trigger.
+        if let Ok(mut child) = Command::new("wl-copy")
+            .args(["--type", "image/png"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(&bytes).is_ok()
+            {
+                drop(stdin);
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         if Options::new()
             .copy(
                 Source::Bytes(bytes.into_boxed_slice()),
@@ -152,17 +175,102 @@ pub fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("复制截图失败：{error}"))
 }
 
-pub fn capture_region_interactive() -> Result<Option<PathBuf>, String> {
+pub fn capture_region_interactive_detailed()
+-> Result<Option<crate::screenshot_engine::OverlayResult>, String> {
+    use crate::screenshot_engine::{OverlayOutcomeAction, OverlayResult};
+
     let path = screenshot_path("region")?;
 
     #[cfg(target_os = "windows")]
     {
-        return capture_windows_region(&path);
+        match crate::windows_screenshot::capture_frozen_overlay(&path) {
+            Ok(Some(meta)) => {
+                if meta.action == OverlayOutcomeAction::ColorPicked {
+                    if let Some(ref hex) = meta.color_hex {
+                        let _ = write_clipboard_text(hex.clone());
+                    }
+                } else if let Some(ref img_path) = meta.path {
+                    let _ = copy_png_to_clipboard(img_path);
+                }
+                return Ok(Some(meta));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                eprintln!("[screenshot] native Win32 frozen overlay fallback: {err}");
+                let fallback = capture_windows_region(&path)?;
+                if let Some(ref p) = fallback {
+                    let _ = copy_png_to_clipboard(p);
+                }
+                return Ok(fallback.map(|p| OverlayResult {
+                    action: OverlayOutcomeAction::Complete,
+                    path: Some(p),
+                    saved_path: None,
+                    color_hex: None,
+                }));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        return capture_linux_region(&path);
+        if let Ok(exe) = std::env::current_exe() {
+            match Command::new(&exe)
+                .arg("--native-screenshot-overlay")
+                .arg(&path)
+                .output()
+            {
+                Ok(out) => match out.status.code() {
+                    Some(0) => {
+                        let line = String::from_utf8_lossy(&out.stdout);
+                        let trimmed = line.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        if let Ok(meta) = serde_json::from_str::<OverlayResult>(trimmed) {
+                            if meta.action == OverlayOutcomeAction::ColorPicked {
+                                if let Some(ref hex) = meta.color_hex {
+                                    let _ = write_clipboard_text(hex.clone());
+                                }
+                                return Ok(Some(meta));
+                            }
+                            if let Some(ref img_path) = meta.path
+                                && nonempty_file(img_path)
+                            {
+                                let _ = copy_png_to_clipboard(img_path);
+                                return Ok(Some(meta));
+                            }
+                        }
+                        if nonempty_file(&path) {
+                            let _ = copy_png_to_clipboard(&path);
+                            return Ok(Some(OverlayResult {
+                                action: OverlayOutcomeAction::Complete,
+                                path: Some(path),
+                                saved_path: None,
+                                color_hex: None,
+                            }));
+                        }
+                    }
+                    Some(1) => return Ok(None),
+                    other => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        eprintln!(
+                            "[screenshot] native Linux frozen overlay fallback (exit {other:?}): {}",
+                            err.trim()
+                        );
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[screenshot] failed to spawn native overlay helper: {err}");
+                }
+            }
+        }
+        let fallback = capture_linux_region(&path)?;
+        if let Some(ref p) = fallback {
+            let _ = copy_png_to_clipboard(p);
+        }
+        return Ok(fallback.map(|p| OverlayResult {
+            action: OverlayOutcomeAction::Complete,
+            path: Some(p),
+            saved_path: None,
+            color_hex: None,
+        }));
     }
 
     #[cfg(target_os = "macos")]
@@ -172,11 +280,24 @@ pub fn capture_region_interactive() -> Result<Option<PathBuf>, String> {
             .arg(&path)
             .status()
             .map_err(|error| format!("启动截图工具失败：{error}"))?;
-        return Ok((status.success() && nonempty_file(&path)).then_some(path));
+        if status.success() && nonempty_file(&path) {
+            let _ = copy_png_to_clipboard(&path);
+            return Ok(Some(OverlayResult {
+                action: OverlayOutcomeAction::Complete,
+                path: Some(path),
+                saved_path: None,
+                color_hex: None,
+            }));
+        }
+        return Ok(None);
     }
 
     #[allow(unreachable_code)]
     Err("当前系统暂未接入区域截图".into())
+}
+
+pub fn capture_region_interactive() -> Result<Option<PathBuf>, String> {
+    Ok(capture_region_interactive_detailed()?.and_then(|meta| meta.path))
 }
 
 pub fn read_clipboard() -> Result<ClipboardContent, String> {
@@ -256,7 +377,11 @@ impl LinuxClipboardTextMonitor {
 
         self.x11 = x11;
         self.wayland = wayland;
-        if next.as_ref().is_some_and(|text| !text.trim().is_empty()) {
+        if self.x11.is_none() && self.wayland.is_none() {
+            // Clipboard is empty or currently holds non-text content (e.g. image/png);
+            // do not return stale previously cached text.
+            self.emitted = None;
+        } else if next.as_ref().is_some_and(|text| !text.trim().is_empty()) {
             self.emitted = next;
         }
         self.emitted.clone()
@@ -574,47 +699,95 @@ pub fn read_clipboard_image_bytes() -> Result<Option<ClipboardImageBytes>, Strin
 }
 
 #[cfg(target_os = "windows")]
-fn capture_windows_region(path: &Path) -> Result<Option<PathBuf>, String> {
-    let previous = clipboard_image_fingerprint();
+fn windows_snipping_overlay_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    for image_name in ["ScreenClippingHost.exe", "SnippingTool.exe"] {
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout
+            .lines()
+            .any(|line| line.to_ascii_lowercase().contains(&image_name.to_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_snipping_overlay() -> Result<bool, String> {
+    // Prefer native `ms-screenclip:` URI (Win10 1809+ & Win11) which opens the instant
+    // region-capture overlay directly without launching the full SnippingTool window or
+    // hitting the Win11 System32\SnippingTool.exe UWP alias stub early-exit trap.
+    if Command::new("explorer.exe")
+        .arg("ms-screenclip:")
+        .spawn()
+        .is_ok()
+    {
+        return Ok(true);
+    }
+
     let windows_dir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let snipping_tool = PathBuf::from(windows_dir)
         .join("System32")
         .join("SnippingTool.exe");
+    Command::new(&snipping_tool)
+        .arg("/clip")
+        .spawn()
+        .map_err(|error| format!("启动 Windows 截图工具失败：{error}"))?;
+    Ok(false)
+}
 
-    let mut child = match Command::new(&snipping_tool).arg("/clip").spawn() {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Command::new("explorer.exe")
-                .arg("ms-screenclip:")
-                .spawn()
-                .map_err(|fallback_error| format!("启动截图工具失败：{fallback_error}"))?;
-            for _ in 0..600 {
-                if save_new_clipboard_image(path, previous)? {
-                    return Ok(Some(path.to_path_buf()));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            return Ok(None);
-        }
-        Err(error) => return Err(format!("启动截图工具失败：{error}")),
-    };
+#[cfg(target_os = "windows")]
+fn capture_windows_region(path: &Path) -> Result<Option<PathBuf>, String> {
+    let previous = clipboard_image_fingerprint();
+    let used_screenclip = spawn_windows_snipping_overlay()?;
+    let started = std::time::Instant::now();
+    let mut overlay_seen = false;
+    let mut overlay_gone_since: Option<std::time::Instant> = None;
+    let mut fallback_triggered = !used_screenclip;
+    let mut last_proc_check = started - Duration::from_secs(1);
 
-    for _ in 0..600 {
+    // Wait up to 60s for the user to finish dragging a region or cancel with Esc.
+    while started.elapsed() < Duration::from_secs(60) {
         if save_new_clipboard_image(path, previous)? {
             return Ok(Some(path.to_path_buf()));
         }
-        if child
-            .try_wait()
-            .map_err(|error| format!("读取截图工具状态失败：{error}"))?
-            .is_some()
-        {
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(100));
-                if save_new_clipboard_image(path, previous)? {
-                    return Ok(Some(path.to_path_buf()));
+
+        if last_proc_check.elapsed() >= Duration::from_millis(350) {
+            last_proc_check = std::time::Instant::now();
+            let running = windows_snipping_overlay_running();
+            if running {
+                overlay_seen = true;
+                overlay_gone_since = None;
+            } else if overlay_seen {
+                let gone_at = *overlay_gone_since.get_or_insert_with(std::time::Instant::now);
+                // Grace period after overlay closes so clipboard write finishes cleanly.
+                if gone_at.elapsed() >= Duration::from_millis(1200) {
+                    return Ok(None);
                 }
+            } else if !fallback_triggered && started.elapsed() >= Duration::from_millis(2500) {
+                // `ms-screenclip:` didn't bring up ScreenClippingHost (e.g. stripped LTSC);
+                // fall back once to classic `SnippingTool.exe /clip`.
+                fallback_triggered = true;
+                let windows_dir =
+                    std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+                let snipping_tool = PathBuf::from(windows_dir)
+                    .join("System32")
+                    .join("SnippingTool.exe");
+                let _ = Command::new(&snipping_tool).arg("/clip").spawn();
             }
-            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -625,23 +798,41 @@ fn capture_windows_region(path: &Path) -> Result<Option<PathBuf>, String> {
 fn clipboard_image_fingerprint() -> Option<u64> {
     use std::{collections::hash_map::DefaultHasher, hash::Hash, hash::Hasher};
 
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    let image = clipboard.get_image().ok()?;
-    let mut hasher = DefaultHasher::new();
-    image.width.hash(&mut hasher);
-    image.height.hash(&mut hasher);
-    image.bytes.as_ref().hash(&mut hasher);
-    Some(hasher.finish())
+    for attempt in 0..3 {
+        if let Ok(mut clipboard) = arboard::Clipboard::new()
+            && let Ok(image) = clipboard.get_image()
+        {
+            let mut hasher = DefaultHasher::new();
+            image.width.hash(&mut hasher);
+            image.height.hash(&mut hasher);
+            image.bytes.as_ref().hash(&mut hasher);
+            return Some(hasher.finish());
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
 fn save_new_clipboard_image(path: &Path, previous: Option<u64>) -> Result<bool, String> {
     use std::{collections::hash_map::DefaultHasher, hash::Hash, hash::Hasher};
 
-    let Ok(mut clipboard) = arboard::Clipboard::new() else {
-        return Ok(false);
-    };
-    let Ok(image) = clipboard.get_image() else {
+    // Retry briefly when ScreenClippingHost holds the Win32 clipboard lock mid-write.
+    let mut image_opt = None;
+    for attempt in 0..3 {
+        if let Ok(mut clipboard) = arboard::Clipboard::new()
+            && let Ok(img) = clipboard.get_image()
+        {
+            image_opt = Some(img);
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let Some(image) = image_opt else {
         return Ok(false);
     };
     let mut hasher = DefaultHasher::new();

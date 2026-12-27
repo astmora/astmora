@@ -739,8 +739,8 @@ internal fun CapabilityCenterScreen(
             .background(colors.background),
     ) {
         PhoneBar(
-            title = "插件与能力中心",
-            subtitle = "${pluginsCatalog?.summary?.enabled ?: 0} 启用插件 · ${blueprints.size} 蓝图",
+            title = "能力中心",
+            subtitle = "${pluginsCatalog?.summary?.enabled ?: 0} 启用能力 · ${blueprints.size} 角色模板",
             navigation = {
                         Box(
                             contentAlignment = Alignment.Center,
@@ -1045,7 +1045,7 @@ internal fun CapabilityCenterScreen(
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = "在 capabilities/mcp/*.yaml 中声明 Stdio 或 Streamable HTTP MCP 服务后，原生 API 与 ACP 引擎均可共享调用。",
+                                text = "工作台应用已升级为 Skill + CLI 协同模式（不占用 MCP 列表）；可在桌面端或工作台添加外部 HTTP/SSE 或本地 Stdio MCP 服务。",
                                 color = colors.mutedForeground,
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,

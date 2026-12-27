@@ -52,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.astmora.workbench.AgentSummary
 import ai.astmora.workbench.AstmoraCoreMood
+import ai.astmora.workbench.AstmoraRobotProfileStore
 import ai.astmora.workbench.ControlDeviceItem
 import ai.astmora.workbench.InstalledPluginItem
 import ai.astmora.workbench.MainActivity
@@ -126,6 +128,7 @@ internal fun AstmoraHubPage(
     onSelectAgent: (agentId: String, agentName: String) -> Unit,
     onTapRobot: () -> Unit,
     onToggleVoice: () -> Unit,
+    onStopContinuous: () -> Unit = {},
     onToggleMute: () -> Unit,
     onSendRobotMessage: (String) -> Unit,
     onClearChatHistory: () -> Unit,
@@ -171,12 +174,20 @@ internal fun AstmoraHubPage(
 
     val statusCode = when {
         phoneAgentState.running -> "EXEC ${phoneAgentState.progressPercent}%"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Listening -> "LIVE · 倾听"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Speaking -> "LIVE · 回复"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Thinking -> "LIVE · 思考"
+        robotState.continuousActive -> "LIVE"
         robotState.phase == RobotVoicePhase.Listening -> "LISTEN"
         robotState.phase == RobotVoicePhase.Speaking -> "SPEAK"
         robotState.phase == RobotVoicePhase.Thinking -> "THINK"
         else -> aliveStatus.posture.visorTag
     }
-    val statusDotColor = Color(aliveStatus.posture.accentArgb)
+    val statusDotColor = if (robotState.continuousActive) {
+        Color(0xFF34D399)
+    } else {
+        Color(aliveStatus.posture.accentArgb)
+    }
 
     val lastUserTurn = remember(robotState.turns) { robotState.turns.lastOrNull { it.isUser } }
     val lastAssistantTurn = remember(robotState.turns) { robotState.turns.lastOrNull { !it.isUser } }
@@ -206,6 +217,8 @@ internal fun AstmoraHubPage(
             batteryPercent = batteryPercent,
             isCharging = isCharging,
             enableGazeTracking = true,
+            sfxMuted = robotState.ttsMuted,
+            suppressPhaseSfx = robotState.continuousActive,
             modifier = Modifier.fillMaxSize(),
             onTapRobot = {
                 if (chatExpanded) {
@@ -226,18 +239,54 @@ internal fun AstmoraHubPage(
                 .statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 12.dp),
         ) {
+            val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                HubGlassCircleButton(
-                    iconRes = R.drawable.ic_lucide_layout_grid,
-                    contentDescription = "打开工作台",
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    HubGlassCircleButton(
+                        iconRes = R.drawable.ic_lucide_layout_grid,
+                        contentDescription = "打开工作台",
+                    ) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }
+
+                    // One-tap Boy / Girl Persona Switcher (syncs Phone + Desktop + Web + TTS voice!)
+                    val personaAccent = Color(robotProfile.persona.accentArgb)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0x5A0A101E))
+                            .border(0.65.dp, personaAccent.copy(alpha = 0.50f), CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                AstmoraRobotProfileStore.togglePersona(context, muted = robotState.ttsMuted)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(personaAccent),
+                        )
+                        Text(
+                            text = if (robotProfile.isGirl) "女·小柠" else "男·小墨",
+                            color = Color(0xF5F8FAFC),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -369,11 +418,25 @@ internal fun AstmoraHubPage(
                             ""
                         }
                     }
+                    val hasLiveSubtitle = userLine.isNotBlank() ||
+                        subtitleReply.isNotBlank() ||
+                        robotState.phase == RobotVoicePhase.Thinking
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(
+                                if (hasLiveSubtitle) {
+                                    Modifier
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0xAD060912))
+                                        .border(0.6.dp, Color(0x24FFFFFF), RoundedCornerShape(18.dp))
+                                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                                } else {
+                                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                },
+                            )
                             .pointerInput(robotState.turns.size) {
                                 detectVerticalDragGestures { _, dy ->
                                     if (dy < -18f && (robotState.turns.isNotEmpty() || subtitleReply.isNotBlank())) {
@@ -390,13 +453,12 @@ internal fun AstmoraHubPage(
                                 } else {
                                     onToggleVoice()
                                 }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            },
                     ) {
                         if (userLine.isNotBlank()) {
                             Text(
                                 text = userLine,
-                                color = Color(0x9ECBD5E1),
+                                color = Color(0xC8CBD5E1),
                                 fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -406,7 +468,7 @@ internal fun AstmoraHubPage(
                         if (subtitleReply.isNotBlank()) {
                             Text(
                                 text = subtitleReply,
-                                color = Color(0xF5FFFFFF),
+                                color = Color(0xFAFFFFFF),
                                 fontSize = 15.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 lineHeight = 22.sp,
@@ -414,10 +476,24 @@ internal fun AstmoraHubPage(
                                 overflow = TextOverflow.Ellipsis,
                                 textAlign = TextAlign.Center,
                             )
-                            if (robotState.turns.size >= 2 || subtitleReply.length > 48) {
+                            if (robotState.continuousActive && robotState.phase == RobotVoicePhase.Speaking) {
+                                Text(
+                                    text = "连续对话中 · 开口说话即可打断",
+                                    color = Color(0xCC34D399),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            } else if (robotState.continuousActive && robotState.phase == RobotVoicePhase.Listening) {
+                                Text(
+                                    text = "连续对话中 · 直接说下一句",
+                                    color = Color(0xCC34D399),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            } else if (robotState.turns.size >= 2 || subtitleReply.length > 48) {
                                 Text(
                                     text = "轻点展开完整对话 ↑",
-                                    color = Color(0x667DD3FC),
+                                    color = Color(0xCC7DD3FC),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -425,14 +501,22 @@ internal fun AstmoraHubPage(
                         } else if (robotState.phase == RobotVoicePhase.Thinking) {
                             Text(
                                 text = "正在思考…",
-                                color = Color(0xB893C5FD),
+                                color = Color(0xE093C5FD),
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                             )
+                        } else if (robotState.continuousActive) {
+                            Text(
+                                text = robotState.continuousStatusNote.ifBlank { "连续对话中 · 直接说话，随时可打断" },
+                                color = Color(0xE66EE7B7),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                            )
                         } else if (robotState.phase == RobotVoicePhase.Idle) {
                             Text(
-                                text = "轻点问候，或按下方语音直接对话",
-                                color = Color(0x62CBD5E1),
+                                text = robotState.continuousStatusNote.ifBlank { "轻点问候，或按下方麦克风开启连续对话" },
+                                color = Color(0x80CBD5E1),
                                 fontSize = 12.5.sp,
                                 textAlign = TextAlign.Center,
                             )
@@ -515,7 +599,8 @@ internal fun AstmoraHubPage(
                         }
                     }
                 } else {
-                    val isActiveVoice = robotState.phase == RobotVoicePhase.Listening ||
+                    val isActiveVoice = robotState.continuousActive ||
+                        robotState.phase == RobotVoicePhase.Listening ||
                         robotState.phase == RobotVoicePhase.Speaking
                     val orbBrush = when (robotState.phase) {
                         RobotVoicePhase.Listening -> Brush.linearGradient(
@@ -536,7 +621,13 @@ internal fun AstmoraHubPage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(26.dp),
                     ) {
-                        SpringPressableBox(pressedScale = 0.90f, onClick = { keyboardMode = true }) {
+                        SpringPressableBox(
+                            pressedScale = 0.90f,
+                            onClick = {
+                                if (robotState.continuousActive) onStopContinuous()
+                                keyboardMode = true
+                            },
+                        ) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -586,8 +677,8 @@ internal fun AstmoraHubPage(
                                         painter = painterResource(
                                             if (isActiveVoice) R.drawable.ic_lucide_circle_stop else R.drawable.ic_lucide_mic,
                                         ),
-                                        contentDescription = if (isActiveVoice) "停止" else "语音对话",
-                                        tint = if (robotState.phase == RobotVoicePhase.Idle) Color(0xFF0A0F1C) else Color.White,
+                                        contentDescription = if (isActiveVoice) "结束连续对话" else "开启连续对话",
+                                        tint = if (!isActiveVoice && robotState.phase == RobotVoicePhase.Idle) Color(0xFF0A0F1C) else Color.White,
                                         modifier = Modifier.size(22.dp),
                                     )
                                 }

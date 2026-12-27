@@ -1,15 +1,14 @@
 package ai.astmora.workbench.launcher
 
-import android.graphics.BlurMaskFilter
 import android.graphics.Color as AndroidColor
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -32,38 +31,41 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.IntSize
 import ai.astmora.workbench.AstmoraCoreMood
+import ai.astmora.workbench.AstmoraRobotProfileStore
+import ai.astmora.workbench.AstmoraRobotSfx
+import ai.astmora.workbench.AstmoraRobotSfxKind
 import ai.astmora.workbench.R
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.sin
 
 /**
@@ -89,14 +91,37 @@ internal fun AstmoraLivingRobotStage(
     batteryPercent: Int = -1,
     isCharging: Boolean = false,
     enableGazeTracking: Boolean = true,
+    sfxMuted: Boolean = false,
+    suppressPhaseSfx: Boolean = false,
     modifier: Modifier = Modifier,
     onTapRobot: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current.density
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
+    val isGirl = robotProfile.isGirl
 
-    var happyUntilMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        AstmoraRobotProfileStore.refreshFromServer(context)
+    }
+
+    var prevVoicePhase by remember { mutableStateOf(voicePhase) }
+    LaunchedEffect(voicePhase, robotProfile.sfxEnabled, sfxMuted, suppressPhaseSfx, isGirl) {
+        if (voicePhase != prevVoicePhase) {
+            if (robotProfile.sfxEnabled && !sfxMuted && !suppressPhaseSfx) {
+                when (voicePhase) {
+                    RobotVoicePhase.Listening -> AstmoraRobotSfx.play(AstmoraRobotSfxKind.Listen, isGirl)
+                    RobotVoicePhase.Thinking -> AstmoraRobotSfx.play(AstmoraRobotSfxKind.Thinking, isGirl)
+                    else -> {}
+                }
+            }
+            prevVoicePhase = voicePhase
+        }
+    }
+
+    val happyUntilMsRef = remember { LongArray(1) }
     val touchScale = remember { Animatable(1f) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -112,57 +137,19 @@ internal fun AstmoraLivingRobotStage(
         gazeTargetY = 0f
     }
 
-    val smoothGazeX by animateFloatAsState(
+    // Keep ALL continuous animation states deferred (never unwrap .value in composition!)
+    // so AstmoraLivingRobotStage achieves 0 recompositions/sec during breathing, blinking,
+    // gaze tracking, and voice reactivity — all reads happen strictly in graphicsLayer/Canvas.
+    val smoothGazeXState = animateFloatAsState(
         targetValue = gazeTargetX,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 210f),
         label = "robotGazeX",
     )
-    val smoothGazeY by animateFloatAsState(
+    val smoothGazeYState = animateFloatAsState(
         targetValue = gazeTargetY,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 210f),
         label = "robotGazeY",
     )
-
-    val breathPhase: Float
-    val glancePhase: Float
-    val fastWavePhase: Float
-    if (animate) {
-        val transition = rememberInfiniteTransition(label = "living_robot_life")
-        breathPhase = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(
-                    durationMillis = if (alivePosture == RobotAlivePosture.LateNight) 5400 else 4200,
-                    easing = LinearEasing,
-                ),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "breathPhase",
-        ).value
-        glancePhase = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 8400, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "glancePhase",
-        ).value
-        fastWavePhase = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1500, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "fastWavePhase",
-        ).value
-    } else {
-        breathPhase = 0f
-        glancePhase = 0f
-        fastWavePhase = 0f
-    }
 
     val effectiveMood = when {
         mood == AstmoraCoreMood.Confirm || alivePosture == RobotAlivePosture.ApprovalPending -> AstmoraCoreMood.Confirm
@@ -175,41 +162,104 @@ internal fun AstmoraLivingRobotStage(
         else -> mood
     }
 
+    val needsFastWave = animate && (
+        effectiveMood == AstmoraCoreMood.Confirm ||
+            effectiveMood == AstmoraCoreMood.Thinking ||
+            voicePhase == RobotVoicePhase.Listening ||
+            voicePhase == RobotVoicePhase.Speaking ||
+            voicePhase == RobotVoicePhase.Thinking ||
+            alivePosture == RobotAlivePosture.Charging ||
+            alivePosture == RobotAlivePosture.NoticeAlert ||
+            isCharging
+        )
+
+    val zeroPhaseState = remember { mutableFloatStateOf(0f) }
+    val breathPhaseState: State<Float>
+    val glancePhaseState: State<Float>
+    val fastWavePhaseState: State<Float>
+    if (animate) {
+        val transition = rememberInfiniteTransition(label = "living_robot_life")
+        breathPhaseState = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (alivePosture == RobotAlivePosture.LateNight) 5400 else 4200,
+                    easing = LinearEasing,
+                ),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "breathPhase",
+        )
+        glancePhaseState = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 8400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "glancePhase",
+        )
+        fastWavePhaseState = if (needsFastWave) {
+            transition.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * PI).toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1500, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "fastWavePhase",
+            )
+        } else {
+            zeroPhaseState
+        }
+    } else {
+        breathPhaseState = zeroPhaseState
+        glancePhaseState = zeroPhaseState
+        fastWavePhaseState = zeroPhaseState
+    }
+
     val activeRms = when (voicePhase) {
         RobotVoicePhase.Listening -> micRms.coerceIn(0f, 1f)
         RobotVoicePhase.Speaking -> speakingRms.coerceIn(0f, 1f)
         else -> 0f
     }
-    val smoothRms by animateFloatAsState(
+    val smoothRmsState = animateFloatAsState(
         targetValue = activeRms,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
         label = "smoothVoiceRms",
     )
 
-    val auraTargetArgb = when (effectiveMood) {
-        AstmoraCoreMood.Standby, AstmoraCoreMood.Drive -> alivePosture.accentArgb
+    val auraTargetArgb = when {
+        isGirl && (effectiveMood == AstmoraCoreMood.Standby || effectiveMood == AstmoraCoreMood.Drive || effectiveMood == AstmoraCoreMood.Listening) ->
+            0xFFFB7185.toInt()
+        isGirl && effectiveMood == AstmoraCoreMood.Speaking -> 0xFFFDA4AF.toInt()
+        effectiveMood == AstmoraCoreMood.Standby || effectiveMood == AstmoraCoreMood.Drive -> alivePosture.accentArgb
         else -> effectiveMood.accentArgb
     }
-    val auraColor by animateColorAsState(
+    val auraColorState = animateColorAsState(
         targetValue = Color(auraTargetArgb),
         animationSpec = tween(durationMillis = 520),
         label = "robotAuraColor",
     )
 
-    val stageShiftFrac by animateFloatAsState(
+    val stageShiftState = animateFloatAsState(
         targetValue = if (compactMode) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 340f),
         label = "compactShift",
     )
 
     val calmFactor = if (alivePosture == RobotAlivePosture.LateNight && voicePhase == RobotVoicePhase.Idle) 0.65f else 1f
-    val breathSin = sin(breathPhase.toDouble()).toFloat()
-    val swaySin = sin(glancePhase.toDouble()).toFloat()
-    val floatY = breathSin * 4.8f * calmFactor * density
-    val breathScale = 1f + breathSin * 0.009f * calmFactor + smoothRms * 0.014f
-    val headSwayDeg = swaySin * 0.65f * calmFactor
-
     val scratch = remember(density) { VisorPaintScratch(density) }
+    val edgeScrimBrush = remember {
+        Brush.verticalGradient(
+            0.0f to Color(0xC0060912),
+            0.16f to Color(0x00060912),
+            0.60f to Color(0x00060912),
+            0.78f to Color(0xBA060912),
+            1.0f to Color(0xFA060912),
+        )
+    }
 
     Box(
         modifier = modifier
@@ -239,7 +289,10 @@ internal fun AstmoraLivingRobotStage(
                 indication = null,
             ) {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                happyUntilMs = System.currentTimeMillis() + 2400L
+                if (robotProfile.sfxEnabled && !sfxMuted) {
+                    AstmoraRobotSfx.play(AstmoraRobotSfxKind.Greet, isGirl)
+                }
+                happyUntilMsRef[0] = System.currentTimeMillis() + 2400L
                 scope.launch {
                     touchScale.animateTo(0.972f, spring(dampingRatio = 0.7f, stiffness = 680f))
                     touchScale.animateTo(1.016f, spring(dampingRatio = 0.55f, stiffness = 420f))
@@ -249,39 +302,56 @@ internal fun AstmoraLivingRobotStage(
             },
     ) {
         // Layer 1: Dynamic Atmospheric Aurora Halo behind the Robot's Head & Ear Pods
+        // Zero per-frame allocations via cached unit-radius RadialGradient + canvas matrix scale.
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
+            if (w <= 1f || h <= 1f) return@Canvas
+            val breathSin = sin(breathPhaseState.value.toDouble()).toFloat()
+            val smoothRms = smoothRmsState.value
+            val smoothGazeX = smoothGazeXState.value
+            val smoothGazeY = smoothGazeYState.value
+            val stageShiftFrac = stageShiftState.value
+            val auraArgb = auraColorState.value.toArgb()
             val haloAlphaBase = if (alivePosture == RobotAlivePosture.LateNight && voicePhase == RobotVoicePhase.Idle) {
                 0.15f
             } else {
                 0.24f
             }
-            val center = Offset(
-                w * (0.5f + smoothGazeX * 0.03f),
-                h * (0.40f - stageShiftFrac * 0.16f + smoothGazeY * 0.02f),
-            )
+            val cx = w * (0.5f + smoothGazeX * 0.03f)
+            val cy = h * (0.40f - stageShiftFrac * 0.16f + smoothGazeY * 0.02f)
             val radius = (w * (0.68f + breathSin * 0.03f + smoothRms * 0.16f)).coerceAtLeast(1f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        auraColor.copy(alpha = (haloAlphaBase + smoothRms * 0.22f).coerceAtMost(0.48f)),
-                        auraColor.copy(alpha = 0.08f + smoothRms * 0.08f),
-                        Color.Transparent,
-                    ),
-                    center = center,
+            val peakAlpha = (haloAlphaBase + smoothRms * 0.22f).coerceIn(0f, 0.48f)
+            drawIntoCanvas { canvas ->
+                scratch.drawAuroraHalo(
+                    canvas = canvas.nativeCanvas,
+                    cx = cx,
+                    cy = cy,
                     radius = radius,
-                ),
-                radius = radius,
-                center = center,
-            )
+                    argbColor = auraArgb,
+                    peakAlpha = peakAlpha,
+                )
+            }
         }
 
-        // Layer 2 + 3: Unified Transparent Floating EVE × Atlas Ceramic Robot + Pixel-Locked 60fps Volumetric OLED Visor
+        // Layer 2 + 3: Container-Consistent Multi-Form Stage
+        // - Tall 9:16 Phone Screen: Consistently stays the Full-Body Knit Hoodie Robot across ALL moods
+        //   (standby, listening, thinking, speaking, chat compact) — never swaps outfits mid-chat!
+        // - True Square Screen (aspect >= 0.78, e.g. cover screen / square split): Consistently stays
+        //   the Waist-Up Square Desk Companion (headset mic + fish mug + keyboard).
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
+                    val breathSin = sin(breathPhaseState.value.toDouble()).toFloat()
+                    val swaySin = sin(glancePhaseState.value.toDouble()).toFloat()
+                    val smoothRms = smoothRmsState.value
+                    val stageShiftFrac = stageShiftState.value
+                    val smoothGazeX = smoothGazeXState.value
+                    val smoothGazeY = smoothGazeYState.value
+                    val floatY = breathSin * 4.8f * calmFactor * density
+                    val breathScale = 1f + breathSin * 0.009f * calmFactor + smoothRms * 0.014f
+                    val headSwayDeg = swaySin * 0.65f * calmFactor
                     val s = breathScale * touchScale.value * (1f - stageShiftFrac * 0.22f)
                     scaleX = s
                     scaleY = s
@@ -296,64 +366,111 @@ internal fun AstmoraLivingRobotStage(
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val boxW = constraints.maxWidth.toFloat()
                 val boxH = constraints.maxHeight.toFloat()
-                val drawSizePx = minOf(boxW * 0.88f, boxH * 0.56f).coerceAtLeast(1f)
-                val offX = (boxW - drawSizePx) * 0.5f
-                val offY = (boxH - drawSizePx) * 0.42f
-                val drawSizeDp = with(androidx.compose.ui.platform.LocalDensity.current) { drawSizePx.toDp() }
-                val offXDp = with(androidx.compose.ui.platform.LocalDensity.current) { offX.toDp() }
-                val offYDp = with(androidx.compose.ui.platform.LocalDensity.current) { offY.toDp() }
+                val isSquareContainer = boxH > 1f && (boxW / boxH) >= 0.78f
+                val stageForm = if (isSquareContainer) {
+                    PhoneStageForm.SquareDesk
+                } else {
+                    PhoneStageForm.HoodieStandby
+                }
 
-                Image(
-                    painter = painterResource(R.drawable.astmora_living_robot),
-                    contentDescription = "Astmora 智能中枢机器人",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .offset(x = offXDp, y = offYDp)
-                        .size(drawSizeDp),
-                )
+                Crossfade(
+                    targetState = stageForm,
+                    animationSpec = tween(durationMillis = 320),
+                    label = "robotPhoneFormCrossfade",
+                    modifier = Modifier.fillMaxSize(),
+                ) { form ->
+                    val (drawW, drawH) = when (form) {
+                        PhoneStageForm.HoodieStandby -> {
+                            val h = minOf(boxH * 0.60f, boxW * 0.88f / 0.80f).coerceAtLeast(1f)
+                            (h * 0.80f) to h
+                        }
+                        PhoneStageForm.SquareDesk -> {
+                            val s = minOf(boxW * 0.86f, boxH * 0.84f).coerceAtLeast(1f)
+                            s to s
+                        }
+                    }
+                    val offX = (boxW - drawW) * 0.5f
+                    val offY = (boxH - drawH) * (if (isSquareContainer) 0.50f else 0.44f)
+                    val drawWDp = with(androidx.compose.ui.platform.LocalDensity.current) { drawW.toDp() }
+                    val drawHDp = with(androidx.compose.ui.platform.LocalDensity.current) { drawH.toDp() }
+                    val offXDp = with(androidx.compose.ui.platform.LocalDensity.current) { offX.toDp() }
+                    val offYDp = with(androidx.compose.ui.platform.LocalDensity.current) { offY.toDp() }
 
-                // 60fps Interactive Perspective-Matched Atlas Optical Visor — pixel-locked to 768x768 3/4 Atlas robot
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (boxW <= 1f || boxH <= 1f) return@Canvas
+                    val drawableRes = when (form) {
+                        PhoneStageForm.HoodieStandby ->
+                            if (isGirl) R.drawable.astmora_girl_living_robot else R.drawable.astmora_living_robot
+                        PhoneStageForm.SquareDesk ->
+                            if (isGirl) R.drawable.astmora_girl_hub_robot else R.drawable.astmora_hub_robot
+                    }
 
-                    val visorCx = offX + drawSizePx * 0.4520f
-                    val visorCy = offY + drawSizePx * 0.4680f
-                    val visorW = drawSizePx * 0.3050f
-                    val visorH = drawSizePx * 0.4400f
+                    Image(
+                        painter = painterResource(drawableRes),
+                        contentDescription = "Astmora 智能中枢机器人",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .offset(x = offXDp, y = offYDp)
+                            .size(width = drawWDp, height = drawHDp),
+                    )
 
-                    val blinkAmount = computeBlinkFactor(breathPhase)
-                    val pointerStrength = maxOf(abs(smoothGazeX), abs(smoothGazeY)).coerceIn(0f, 1f)
-                    val idleGlanceX = computeGentleGlance(glancePhase) * visorW * 0.055f
-                    val idleGlanceY = sin((glancePhase * 0.5f).toDouble()).toFloat() * visorH * 0.018f
-                    val pointerGlanceX = smoothGazeX * visorW * 0.095f
-                    val pointerGlanceY = smoothGazeY * visorH * 0.065f
-                    val combinedGlanceX = idleGlanceX * (1f - pointerStrength) + pointerGlanceX
-                    val combinedGlanceY = idleGlanceY * (1f - pointerStrength) + pointerGlanceY
+                    // 60fps/120fps Interactive Volumetric OLED Visor — pixel-locked to each form's blank obsidian face screen
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        if (boxW <= 1f || boxH <= 1f) return@Canvas
 
-                    val isHappy = System.currentTimeMillis() < happyUntilMs
+                        val (vCxF, vCyF, vWF, vHF) = when (form) {
+                            PhoneStageForm.HoodieStandby ->
+                                if (isGirl) floatArrayOf(0.5078f, 0.2700f, 0.3854f, 0.1875f)
+                                else floatArrayOf(0.5065f, 0.2680f, 0.3776f, 0.1833f)
+                            PhoneStageForm.SquareDesk ->
+                                if (isGirl) floatArrayOf(0.4401f, 0.3300f, 0.3906f, 0.2500f)
+                                else floatArrayOf(0.4453f, 0.3250f, 0.3802f, 0.2405f)
+                        }
+                        val visorCx = offX + drawW * vCxF
+                        val visorCy = offY + drawH * vCyF
+                        val visorW = drawW * vWF
+                        val visorH = drawH * vHF
 
-                    drawIntoCanvas { canvas ->
-                        drawLivingVisorHud(
-                            canvas = canvas.nativeCanvas,
-                            s = scratch,
-                            cx = visorCx,
-                            cy = visorCy,
-                            visorW = visorW,
-                            visorH = visorH,
-                            density = density,
-                            mood = effectiveMood,
-                            alivePosture = alivePosture,
-                            voicePhase = voicePhase,
-                            rms = smoothRms,
-                            wavePhase = fastWavePhase,
-                            blinkAmount = blinkAmount,
-                            glanceX = combinedGlanceX,
-                            glanceY = combinedGlanceY,
-                            isHappy = isHappy,
-                            progressPercent = progressPercent,
-                            batteryPercent = batteryPercent,
-                            isCharging = isCharging,
-                        )
+                        val breathPhase = breathPhaseState.value
+                        val glancePhase = glancePhaseState.value
+                        val fastWavePhase = fastWavePhaseState.value
+                        val smoothGazeX = smoothGazeXState.value
+                        val smoothGazeY = smoothGazeYState.value
+                        val smoothRms = smoothRmsState.value
+
+                        val blinkAmount = computeBlinkFactor(breathPhase)
+                        val pointerStrength = maxOf(abs(smoothGazeX), abs(smoothGazeY)).coerceIn(0f, 1f)
+                        val idleGlanceX = computeGentleGlance(glancePhase) * visorW * 0.065f
+                        val idleGlanceY = sin((glancePhase * 0.5f).toDouble()).toFloat() * visorH * 0.024f
+                        val pointerGlanceX = smoothGazeX * visorW * 0.105f
+                        val pointerGlanceY = smoothGazeY * visorH * 0.075f
+                        val combinedGlanceX = idleGlanceX * (1f - pointerStrength) + pointerGlanceX
+                        val combinedGlanceY = idleGlanceY * (1f - pointerStrength) + pointerGlanceY
+
+                        val isHappy = System.currentTimeMillis() < happyUntilMsRef[0]
+
+                        drawIntoCanvas { canvas ->
+                            drawLivingVisorHud(
+                                canvas = canvas.nativeCanvas,
+                                s = scratch,
+                                cx = visorCx,
+                                cy = visorCy,
+                                visorW = visorW,
+                                visorH = visorH,
+                                density = density,
+                                mood = effectiveMood,
+                                alivePosture = alivePosture,
+                                voicePhase = voicePhase,
+                                rms = smoothRms,
+                                wavePhase = fastWavePhase,
+                                blinkAmount = blinkAmount,
+                                glanceX = combinedGlanceX,
+                                glanceY = combinedGlanceY,
+                                isHappy = isHappy,
+                                isGirl = isGirl,
+                                progressPercent = progressPercent,
+                                batteryPercent = batteryPercent,
+                                isCharging = isCharging,
+                            )
+                        }
                     }
                 }
             }
@@ -363,17 +480,14 @@ internal fun AstmoraLivingRobotStage(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0xC0060912),
-                        0.16f to Color(0x00060912),
-                        0.60f to Color(0x00060912),
-                        0.78f to Color(0xBA060912),
-                        1.0f to Color(0xFA060912),
-                    ),
-                ),
+                .background(edgeScrimBrush),
         )
     }
+}
+
+private enum class PhoneStageForm {
+    HoodieStandby,
+    SquareDesk,
 }
 
 private enum class VolumetricEyeStyle {
@@ -386,7 +500,12 @@ private enum class VolumetricEyeStyle {
     Speaking,
 }
 
-private class VisorPaintScratch(density: Float) {
+/**
+ * Zero-BlurMaskFilter, zero-allocation GPU-accelerated Visor Paint scratch buffer.
+ * Replaces offscreen Skia Gaussian blur RenderTargets (which caused 133MB scratch surface churn)
+ * with cached unit-radius Gaussian-falloff RadialGradients & diagonal glass sheen shaders.
+ */
+private class VisorPaintScratch(@Suppress("UNUSED_PARAMETER") density: Float) {
     val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -399,39 +518,35 @@ private class VisorPaintScratch(density: Float) {
     }
     val eyeGradient = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        maskFilter = BlurMaskFilter((0.8f * density).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
     }
-    val bloomWide = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        maskFilter = BlurMaskFilter((15f * density).coerceAtLeast(14f), BlurMaskFilter.Blur.NORMAL)
     }
-    val bloomTight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val auroraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        maskFilter = BlurMaskFilter((5f * density).coerceAtLeast(5f), BlurMaskFilter.Blur.NORMAL)
-    }
-    val lidClear = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-        maskFilter = BlurMaskFilter((1.1f * density).coerceAtLeast(1.2f), BlurMaskFilter.Blur.NORMAL)
-    }
-    val scanline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = (0.85f * density).coerceAtLeast(1f)
-        color = AndroidColor.argb(30, 4, 10, 20)
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
     }
     val glassSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = AndroidColor.argb(15, 255, 255, 255)
-        maskFilter = BlurMaskFilter((10f * density).coerceAtLeast(10f), BlurMaskFilter.Blur.NORMAL)
     }
     val rect = RectF()
-    val layerRect = RectF()
     val path = Path()
 
-    // Cached vertical LinearGradient so we don't allocate a shader on every 60fps frame unless colors/Y move
+    // Cached vertical LinearGradient for OLED phosphor capsule eyes
     private var lastGradKey: Long = 0L
     private var cachedShader: LinearGradient? = null
+
+    // Tiny 4-slot ring cache for unit-radius soft Gaussian RadialGradients keyed by pure RGB
+    private val glowRgbKeys = IntArray(4) { -1 }
+    private val glowShaders = arrayOfNulls<RadialGradient>(4)
+    private var glowNextSlot = 0
+
+    // Cached unit-radius Aurora background RadialGradient keyed by pure RGB
+    private var lastAuroraRgb: Int = -1
+    private var cachedAuroraShader: RadialGradient? = null
+
+    // Cached diagonal glass specular sheen shader
+    private var lastSheenKey: Long = 0L
+    private var cachedSheenShader: LinearGradient? = null
 
     fun eyeShader(y0: Float, y1: Float, topColor: Int, botColor: Int): LinearGradient {
         val q0 = (y0 * 0.5f).toInt().toLong()
@@ -442,6 +557,121 @@ private class VisorPaintScratch(density: Float) {
         val created = LinearGradient(0f, y0, 0f, y1, topColor, botColor, Shader.TileMode.CLAMP)
         cachedShader = created
         lastGradKey = key
+        return created
+    }
+
+    private fun softGlowShader(rgb: Int): RadialGradient {
+        for (i in 0 until 4) {
+            if (glowRgbKeys[i] == rgb) {
+                glowShaders[i]?.let { return it }
+            }
+        }
+        val r = AndroidColor.red(rgb)
+        val g = AndroidColor.green(rgb)
+        val b = AndroidColor.blue(rgb)
+        val created = RadialGradient(
+            0f,
+            0f,
+            1f,
+            intArrayOf(
+                AndroidColor.argb(255, r, g, b),
+                AndroidColor.argb(122, r, g, b),
+                AndroidColor.argb(34, r, g, b),
+                AndroidColor.argb(0, r, g, b),
+            ),
+            floatArrayOf(0f, 0.34f, 0.68f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        val slot = glowNextSlot
+        glowNextSlot = (glowNextSlot + 1) and 3
+        glowRgbKeys[slot] = rgb
+        glowShaders[slot] = created
+        return created
+    }
+
+    /** Single-pass GPU elliptical Gaussian bloom — zero BlurMaskFilter, zero offscreen FBOs. */
+    fun drawSoftGlow(
+        canvas: android.graphics.Canvas,
+        cx: Float,
+        cy: Float,
+        rx: Float,
+        ry: Float,
+        argbColor: Int,
+    ) {
+        val a = AndroidColor.alpha(argbColor)
+        if (a <= 1 || rx <= 0.5f || ry <= 0.5f) return
+        glowPaint.shader = softGlowShader(argbColor and 0x00FFFFFF)
+        glowPaint.alpha = a
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(rx, ry)
+        canvas.drawCircle(0f, 0f, 1f, glowPaint)
+        canvas.restore()
+    }
+
+    /** Zero-allocation atmospheric aurora halo behind the robot bust. */
+    fun drawAuroraHalo(
+        canvas: android.graphics.Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        argbColor: Int,
+        peakAlpha: Float,
+    ) {
+        val a = (peakAlpha * 255f).toInt().coerceIn(0, 255)
+        if (a <= 1 || radius <= 1f) return
+        val rgb = argbColor and 0x00FFFFFF
+        var shader = cachedAuroraShader
+        if (shader == null || rgb != lastAuroraRgb) {
+            val r = AndroidColor.red(rgb)
+            val g = AndroidColor.green(rgb)
+            val b = AndroidColor.blue(rgb)
+            shader = RadialGradient(
+                0f,
+                0f,
+                1f,
+                intArrayOf(
+                    AndroidColor.argb(255, r, g, b),
+                    AndroidColor.argb(92, r, g, b),
+                    AndroidColor.argb(0, r, g, b),
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            cachedAuroraShader = shader
+            lastAuroraRgb = rgb
+        }
+        auroraPaint.shader = shader
+        auroraPaint.alpha = a
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(radius, radius)
+        canvas.drawCircle(0f, 0f, 1f, auroraPaint)
+        canvas.restore()
+    }
+
+    fun sheenShader(x0: Float, y0: Float, x1: Float, y1: Float): LinearGradient {
+        val key = (x0.toInt().toLong() shl 48) xor
+            ((y0.toInt().toLong() and 0xFFFFL) shl 32) xor
+            ((x1.toInt().toLong() and 0xFFFFL) shl 16) xor
+            (y1.toInt().toLong() and 0xFFFFL)
+        val existing = cachedSheenShader
+        if (existing != null && key == lastSheenKey) return existing
+        val created = LinearGradient(
+            x0,
+            y0,
+            x1,
+            y1,
+            intArrayOf(
+                AndroidColor.argb(24, 255, 255, 255),
+                AndroidColor.argb(9, 255, 255, 255),
+                AndroidColor.argb(0, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        cachedSheenShader = created
+        lastSheenKey = key
         return created
     }
 }
@@ -483,20 +713,27 @@ private fun drawLivingVisorHud(
     glanceX: Float,
     glanceY: Float,
     isHappy: Boolean,
+    isGirl: Boolean,
     progressPercent: Int,
     batteryPercent: Int,
     isCharging: Boolean,
 ) {
-    val eyeY = cy - visorH * 0.055f + glanceY
-    val baseStroke = (visorW * 0.044f).coerceAtLeast(2.4f * density)
+    val eyeY = cy + glanceY
+    val baseStroke = (visorW * 0.052f).coerceAtLeast(2.4f * density)
 
     when {
         mood == AstmoraCoreMood.Confirm -> {
             val pulse = 0.88f + 0.12f * sin(wavePhase.toDouble()).toFloat()
             val hBar = visorH * 0.20f * pulse
-            s.bloomWide.color = AndroidColor.argb(120, 245, 158, 11)
+            s.drawSoftGlow(
+                canvas = canvas,
+                cx = cx,
+                cy = cy - hBar * 0.35f,
+                rx = baseStroke * 2.6f,
+                ry = (hBar + visorH * 0.08f) * 1.15f,
+                argbColor = AndroidColor.argb(128, 245, 158, 11),
+            )
             s.rect.set(cx - baseStroke * 0.7f, cy - hBar, cx + baseStroke * 0.7f, cy + visorH * 0.03f)
-            canvas.drawRoundRect(s.rect, baseStroke, baseStroke, s.bloomWide)
             s.fill.color = AndroidColor.rgb(253, 224, 71)
             canvas.drawRoundRect(s.rect, baseStroke, baseStroke, s.fill)
             s.fill.color = AndroidColor.rgb(254, 249, 195)
@@ -511,11 +748,10 @@ private fun drawLivingVisorHud(
             val bx = visorW * 0.12f
             val bh = visorH * 0.16f
             val bw = baseStroke * 0.65f
-            s.bloomTight.color = AndroidColor.argb(130, 244, 63, 94)
             for (dir in intArrayOf(-1, 1)) {
                 val x = cx + dir * bx
+                s.drawSoftGlow(canvas, x, cy, bw * 2.4f, bh * 1.45f, AndroidColor.argb(135, 244, 63, 94))
                 s.rect.set(x - bw, cy - bh, x + bw, cy + bh)
-                canvas.drawRoundRect(s.rect, bw, bw, s.bloomTight)
                 s.fill.color = AndroidColor.rgb(251, 113, 133)
                 canvas.drawRoundRect(s.rect, bw, bw, s.fill)
             }
@@ -523,76 +759,88 @@ private fun drawLivingVisorHud(
 
         voicePhase == RobotVoicePhase.Listening -> {
             canvas.save()
-            canvas.translate(cx + visorW * 0.035f + glanceX * 0.4f, cy + glanceY * 0.4f)
-            canvas.rotate(-4.5f)
+            canvas.translate(cx + glanceX * 0.4f, cy + glanceY * 0.4f)
             drawVoiceWaveBars(
                 canvas = canvas,
                 s = s,
                 cx = 0f,
                 cy = 0f,
-                spanW = visorW * 0.44f,
-                maxHalfH = visorH * 0.155f,
+                spanW = visorW * 0.56f,
+                maxHalfH = visorH * 0.28f,
                 barCount = 5,
-                rms = rms.coerceAtLeast(0.16f),
+                rms = rms.coerceAtLeast(0.18f),
                 wavePhase = wavePhase,
-                primaryColor = AndroidColor.rgb(71, 157, 255),
+                primaryColor = AndroidColor.rgb(56, 189, 248),
                 secondaryColor = AndroidColor.rgb(186, 230, 253),
-                barWidth = (visorW * 0.044f).coerceAtLeast(2.3f * density),
+                barWidth = (visorW * 0.055f).coerceAtLeast(2.6f * density),
             )
             canvas.restore()
         }
 
         voicePhase == RobotVoicePhase.Speaking -> {
             canvas.save()
-            canvas.translate(cx + visorW * 0.035f + glanceX * 0.35f, cy + glanceY * 0.35f)
-            canvas.rotate(-4.5f)
+            canvas.translate(cx + glanceX * 0.35f, cy + glanceY * 0.35f)
             drawVoiceWaveBars(
                 canvas = canvas,
                 s = s,
                 cx = 0f,
                 cy = 0f,
-                spanW = visorW * 0.48f,
-                maxHalfH = visorH * 0.155f,
+                spanW = visorW * 0.62f,
+                maxHalfH = visorH * 0.29f,
                 barCount = 7,
                 rms = rms.coerceAtLeast(0.24f),
                 wavePhase = wavePhase * 1.35f,
                 primaryColor = AndroidColor.rgb(45, 212, 191),
                 secondaryColor = AndroidColor.rgb(207, 250, 254),
-                barWidth = (visorW * 0.036f).coerceAtLeast(2.0f * density),
+                barWidth = (visorW * 0.044f).coerceAtLeast(2.2f * density),
             )
             canvas.restore()
         }
 
         voicePhase == RobotVoicePhase.Thinking || mood == AstmoraCoreMood.Thinking -> {
-            // Iconic Atlas single razor vertical optical scanner sweeping across curved 3/4 obsidian glass
-            val scanOffset = cos((wavePhase * 1.15f).toDouble()).toFloat() * visorW * 0.22f
-            val beamHalfW = (visorW * 0.036f).coerceAtLeast(2.2f * density)
-            val beamHalfH = visorH * 0.135f
+            // Expressive pondering twin eyes (gently glancing upward & side-to-side) + 3 pulsing thinking dots
+            val ponderX = sin((wavePhase * 0.7f).toDouble()).toFloat() * visorW * 0.085f
+            val ponderY = -visorH * 0.095f
+            drawVolumetricOledEyes(
+                canvas = canvas,
+                s = s,
+                cx = cx + ponderX,
+                eyeY = cy + ponderY,
+                visorW = visorW,
+                visorH = visorH * 0.88f,
+                density = density,
+                style = VolumetricEyeStyle.Curious,
+                blinkAmount = blinkAmount * 0.45f,
+                rmsBoost = 0f,
+                topColor = AndroidColor.rgb(224, 231, 255),
+                botColor = AndroidColor.rgb(129, 140, 248),
+                bloomColor = AndroidColor.argb(175, 99, 102, 241),
+            )
 
-            canvas.save()
-            canvas.translate(cx + scanOffset, cy)
-            canvas.rotate(-4.5f)
-            s.rect.set(-beamHalfW * 2.4f, -beamHalfH * 1.15f, beamHalfW * 2.4f, beamHalfH * 1.15f)
-            s.bloomWide.color = AndroidColor.argb(160, 129, 140, 248)
-            canvas.drawRoundRect(s.rect, beamHalfW * 2.4f, beamHalfW * 2.4f, s.bloomWide)
-
-            s.rect.set(-beamHalfW * 1.45f, -beamHalfH * 1.05f, beamHalfW * 1.45f, beamHalfH * 1.05f)
-            s.bloomTight.color = AndroidColor.argb(200, 56, 189, 248)
-            canvas.drawRoundRect(s.rect, beamHalfW * 1.45f, beamHalfW * 1.45f, s.bloomTight)
-
-            s.rect.set(-beamHalfW, -beamHalfH, beamHalfW, beamHalfH)
-            s.fill.color = AndroidColor.rgb(244, 253, 255)
-            canvas.drawRoundRect(s.rect, beamHalfW, beamHalfW, s.fill)
-            canvas.restore()
-
-            val label = when {
-                progressPercent in 1..99 -> "${progressPercent}%"
-                alivePosture == RobotAlivePosture.Executing -> "EXEC"
-                else -> "THINKING"
+            if (progressPercent in 1..99) {
+                s.text.textSize = (visorW * 0.11f).coerceAtLeast(10f * density)
+                s.text.color = AndroidColor.argb(230, 199, 210, 254)
+                canvas.drawText("${progressPercent}%", cx, cy + visorH * 0.34f, s.text)
+            } else {
+                val dotY = cy + visorH * 0.29f
+                val dotGap = visorW * 0.095f
+                val dotR = (visorW * 0.028f).coerceAtLeast(2.2f * density)
+                for (i in 0..2) {
+                    val dx = (i - 1) * dotGap
+                    val pulse = 0.35f + 0.65f * ((sin((wavePhase * 1.8f - i * 0.9f).toDouble()).toFloat() + 1f) * 0.5f)
+                    val a = (255 * pulse).toInt().coerceIn(50, 255)
+                    s.drawSoftGlow(
+                        canvas = canvas,
+                        cx = cx + dx,
+                        cy = dotY,
+                        rx = dotR * 2.8f,
+                        ry = dotR * 2.8f,
+                        argbColor = AndroidColor.argb((a * 0.72f).toInt(), 129, 140, 248),
+                    )
+                    s.fill.color = AndroidColor.argb(a, 224, 242, 254)
+                    canvas.drawCircle(cx + dx, dotY, dotR, s.fill)
+                }
             }
-            s.text.textSize = (visorW * 0.105f).coerceAtLeast(10f * density)
-            s.text.color = AndroidColor.argb(215, 186, 230, 253)
-            canvas.drawText(label, cx, cy + visorH * 0.26f, s.text)
         }
 
         isHappy -> {
@@ -671,14 +919,14 @@ private fun drawLivingVisorHud(
                 style = VolumetricEyeStyle.Curious,
                 blinkAmount = blinkAmount,
                 rmsBoost = 0f,
-                topColor = AndroidColor.rgb(224, 247, 255),
-                botColor = AndroidColor.rgb(56, 189, 248),
-                bloomColor = AndroidColor.argb(175, 56, 189, 248),
+                topColor = if (isGirl) AndroidColor.rgb(255, 241, 244) else AndroidColor.rgb(224, 247, 255),
+                botColor = if (isGirl) AndroidColor.rgb(251, 113, 133) else AndroidColor.rgb(56, 189, 248),
+                bloomColor = if (isGirl) AndroidColor.argb(180, 251, 113, 133) else AndroidColor.argb(175, 56, 189, 248),
             )
             val pingAlpha = (100 + 115 * (0.5f + 0.5f * sin(wavePhase.toDouble()).toFloat())).toInt()
-            s.bloomTight.color = AndroidColor.argb(pingAlpha, 56, 189, 248)
-            canvas.drawCircle(cx, cy + visorH * 0.31f, baseStroke * 0.52f, s.bloomTight)
-            s.fill.color = AndroidColor.argb(pingAlpha, 186, 230, 253)
+            val pingGlow = if (isGirl) AndroidColor.argb(pingAlpha, 251, 113, 133) else AndroidColor.argb(pingAlpha, 56, 189, 248)
+            s.drawSoftGlow(canvas, cx, cy + visorH * 0.31f, baseStroke * 1.25f, baseStroke * 1.25f, pingGlow)
+            s.fill.color = if (isGirl) AndroidColor.argb(pingAlpha, 254, 205, 211) else AndroidColor.argb(pingAlpha, 186, 230, 253)
             canvas.drawCircle(cx, cy + visorH * 0.31f, baseStroke * 0.30f, s.fill)
         }
 
@@ -695,27 +943,44 @@ private fun drawLivingVisorHud(
                 style = VolumetricEyeStyle.Standby,
                 blinkAmount = blinkAmount,
                 rmsBoost = 0f,
-                topColor = if (isDrive) AndroidColor.rgb(209, 250, 229) else AndroidColor.rgb(224, 247, 255),
-                botColor = if (isDrive) AndroidColor.rgb(16, 185, 129) else AndroidColor.rgb(56, 189, 248),
-                bloomColor = if (isDrive) AndroidColor.argb(170, 16, 185, 129) else AndroidColor.argb(170, 56, 189, 248),
+                topColor = when {
+                    isGirl -> AndroidColor.rgb(255, 241, 244)
+                    isDrive -> AndroidColor.rgb(209, 250, 229)
+                    else -> AndroidColor.rgb(224, 247, 255)
+                },
+                botColor = when {
+                    isGirl -> AndroidColor.rgb(251, 113, 133)
+                    isDrive -> AndroidColor.rgb(16, 185, 129)
+                    else -> AndroidColor.rgb(56, 189, 248)
+                },
+                bloomColor = when {
+                    isGirl -> AndroidColor.argb(175, 251, 113, 133)
+                    isDrive -> AndroidColor.argb(170, 16, 185, 129)
+                    else -> AndroidColor.argb(170, 56, 189, 248)
+                },
             )
         }
     }
 
-    // Subtle diagonal curved obsidian glass specular sheen OVER the HUD so OLED graphics sit behind glass
+    // Subtle diagonal curved obsidian glass specular sheen OVER the HUD (cached LinearGradient, zero blur FBO)
+    val sx0 = cx - visorW * 0.45f
+    val sy0 = cy - visorH * 0.44f
+    val sx1 = cx + visorW * 0.04f
+    val sy1 = cy + visorH * 0.14f
     s.path.reset()
-    s.path.moveTo(cx - visorW * 0.45f, cy - visorH * 0.44f)
-    s.path.lineTo(cx + visorW * 0.04f, cy - visorH * 0.44f)
-    s.path.lineTo(cx - visorW * 0.18f, cy + visorH * 0.14f)
-    s.path.lineTo(cx - visorW * 0.45f, cy + visorH * 0.04f)
+    s.path.moveTo(sx0, sy0)
+    s.path.lineTo(sx1, sy0)
+    s.path.lineTo(cx - visorW * 0.18f, sy1)
+    s.path.lineTo(sx0, cy + visorH * 0.04f)
     s.path.close()
+    s.glassSheen.shader = s.sheenShader(sx0, sy0, sx1, sy1)
     canvas.drawPath(s.path, s.glassSheen)
 }
 
 /**
- * Flagship 3/4 Atlas Perspective-Matched Optical Light-Slit Engine:
- * Renders razor-sleek incandescent white-core optical slits with multi-radius Gaussian bloom
- * tilted -4.5° along the curved obsidian glass, with natural 3/4 foreshortening (far slit 0.86x).
+ * Unified Front-Facing Volumetric OLED Capsule Eye Engine:
+ * Renders lush glowing cyan-white capsule eyes, joyous `^ ^` smile arcs, and calm sleeping bars
+ * cleanly centered inside the curved obsidian face screen.
  */
 private fun drawVolumetricOledEyes(
     canvas: android.graphics.Canvas,
@@ -733,29 +998,51 @@ private fun drawVolumetricOledEyes(
     bloomColor: Int,
 ) {
     val blinkClosure = blinkAmount.coerceIn(0f, 0.96f)
-    val baseW = (visorW * 0.072f).coerceAtLeast(3.0f * density)
-    val baseH = (visorH * 0.255f).coerceAtLeast(baseW * 2.6f)
+    val eyeGap = visorW * 0.215f
+    val baseW = (visorW * 0.142f).coerceAtLeast(4.5f * density)
+    val baseH = (visorH * 0.44f).coerceAtLeast(baseW * 1.55f)
 
     canvas.save()
     canvas.translate(cx, eyeY)
-    canvas.rotate(-4.5f)
 
     if (style == VolumetricEyeStyle.Sleepy) {
-        // Ultra-calm single whisper-thin sleeping sapphire optical line
-        val hw = visorW * 0.18f
-        val hh = (baseW * 0.36f).coerceAtLeast(1.8f * density)
-        s.bloomWide.color = AndroidColor.argb(120, AndroidColor.red(bloomColor), AndroidColor.green(bloomColor), AndroidColor.blue(bloomColor))
-        s.rect.set(-hw * 1.15f, -hh * 2.2f, hw * 1.15f, hh * 2.2f)
-        canvas.drawRoundRect(s.rect, hh * 2.2f, hh * 2.2f, s.bloomWide)
+        // Twin calm closed-eyelid breathing bars
+        val hw = visorW * 0.105f
+        val hh = (baseW * 0.24f).coerceAtLeast(1.8f * density)
+        val sleepyGlow = AndroidColor.argb(128, AndroidColor.red(bloomColor), AndroidColor.green(bloomColor), AndroidColor.blue(bloomColor))
         s.fill.color = topColor
-        s.rect.set(-hw, -hh, hw, hh)
-        canvas.drawRoundRect(s.rect, hh, hh, s.fill)
+        for (dir in intArrayOf(-1, 1)) {
+            val ex = dir * eyeGap
+            s.drawSoftGlow(canvas, ex, 0f, hw * 1.9f, hh * 4.2f, sleepyGlow)
+            s.rect.set(ex - hw, -hh, ex + hw, hh)
+            canvas.drawRoundRect(s.rect, hh, hh, s.fill)
+        }
+        canvas.restore()
+        return
+    }
+
+    if (style == VolumetricEyeStyle.Happy) {
+        // Joyous curved `^ ^` smiling OLED eyes
+        val r = (visorW * 0.115f).coerceAtLeast(5.5f * density)
+        val strokeW = (baseW * 0.44f).coerceAtLeast(2.6f * density)
+        for (dir in intArrayOf(-1, 1)) {
+            val ex = dir * eyeGap
+            s.path.reset()
+            s.path.moveTo(ex - r, r * 0.26f)
+            s.path.quadTo(ex, -r * 0.95f, ex + r, r * 0.26f)
+            s.stroke.color = AndroidColor.argb(135, AndroidColor.red(botColor), AndroidColor.green(botColor), AndroidColor.blue(botColor))
+            s.stroke.strokeWidth = strokeW * 2.1f
+            canvas.drawPath(s.path, s.stroke)
+            s.stroke.color = AndroidColor.rgb(245, 253, 255)
+            s.stroke.strokeWidth = strokeW
+            canvas.drawPath(s.path, s.stroke)
+        }
         canvas.restore()
         return
     }
 
     val heightScale = when (style) {
-        VolumetricEyeStyle.Happy, VolumetricEyeStyle.Speaking -> 1.14f
+        VolumetricEyeStyle.Speaking -> 1.12f
         VolumetricEyeStyle.Charging -> 1.04f
         VolumetricEyeStyle.Listening -> 1.08f + rmsBoost * 0.14f
         else -> 1.0f
@@ -763,33 +1050,27 @@ private fun drawVolumetricOledEyes(
     val openFactor = (1f - blinkClosure * 0.88f).coerceAtLeast(0.10f)
     val bloomVis = (1f - blinkClosure * 0.72f).coerceAtLeast(0.24f)
 
-    val wideAlpha = (AndroidColor.alpha(bloomColor) * 0.72f * bloomVis).toInt().coerceIn(0, 255)
+    val wideAlpha = (AndroidColor.alpha(bloomColor) * 0.78f * bloomVis).toInt().coerceIn(0, 255)
     val tightAlpha = (AndroidColor.alpha(bloomColor) * 0.88f * bloomVis).toInt().coerceIn(0, 255)
-    s.bloomWide.color = AndroidColor.argb(wideAlpha, AndroidColor.red(bloomColor), AndroidColor.green(bloomColor), AndroidColor.blue(bloomColor))
-    s.bloomTight.color = AndroidColor.argb(tightAlpha, AndroidColor.red(botColor), AndroidColor.green(botColor), AndroidColor.blue(botColor))
-    s.fill.color = AndroidColor.rgb(245, 253, 255)
+    val wideGlowColor = AndroidColor.argb(wideAlpha, AndroidColor.red(bloomColor), AndroidColor.green(bloomColor), AndroidColor.blue(bloomColor))
+    val tightGlowColor = AndroidColor.argb(tightAlpha, AndroidColor.red(botColor), AndroidColor.green(botColor), AndroidColor.blue(botColor))
+    s.eyeGradient.shader = s.eyeShader(-baseH * 0.5f, baseH * 0.5f, topColor, botColor)
 
-    // Pair of perspective-matched optical light-slits (far left slit foreshortened 0.86x, near right slit 1.0x)
-    val specs = arrayOf(
-        floatArrayOf(-visorW * 0.165f, -visorH * 0.018f, baseW * 0.85f, baseH * 0.88f * heightScale * openFactor),
-        floatArrayOf(visorW * 0.155f, visorH * 0.012f, baseW, baseH * heightScale * openFactor),
-    )
-    for (spec in specs) {
-        val ex = spec[0]
-        val ey = spec[1]
-        val w = spec[2]
-        val h = spec[3].coerceAtLeast(w)
-        val hw = w * 0.5f
+    for (dir in intArrayOf(-1, 1)) {
+        val ex = dir * eyeGap
+        val h = (baseH * heightScale * openFactor).coerceAtLeast(baseW * 0.36f)
+        val hw = baseW * 0.5f
         val hh = h * 0.5f
 
-        s.rect.set(ex - hw * 2.6f, ey - hh * 1.18f, ex + hw * 2.6f, ey + hh * 1.18f)
-        canvas.drawRoundRect(s.rect, hw * 2.6f, hw * 2.6f, s.bloomWide)
+        s.drawSoftGlow(canvas, ex, 0f, hw * 3.15f, hh * 2.15f, wideGlowColor)
+        s.drawSoftGlow(canvas, ex, 0f, hw * 1.85f, hh * 1.42f, tightGlowColor)
 
-        s.rect.set(ex - hw * 1.55f, ey - hh * 1.06f, ex + hw * 1.55f, ey + hh * 1.06f)
-        canvas.drawRoundRect(s.rect, hw * 1.55f, hw * 1.55f, s.bloomTight)
+        s.rect.set(ex - hw, -hh, ex + hw, hh)
+        canvas.drawRoundRect(s.rect, hw, hw, s.eyeGradient)
 
-        s.rect.set(ex - hw, ey - hh, ex + hw, ey + hh)
-        canvas.drawRoundRect(s.rect, hw, hw, s.fill)
+        s.fill.color = AndroidColor.rgb(245, 253, 255)
+        s.rect.set(ex - hw * 0.78f, -hh * 0.84f, ex + hw * 0.78f, hh * 0.84f)
+        canvas.drawRoundRect(s.rect, hw * 0.78f, hw * 0.78f, s.fill)
     }
 
     canvas.restore()
@@ -905,9 +1186,8 @@ private fun drawVoiceWaveBars(
         val halfH = (maxHalfH * amp).coerceAtLeast(barWidth * 0.7f)
         val col = if (i % 2 == 0) primaryColor else secondaryColor
 
-        s.bloomTight.color = AndroidColor.argb(95, AndroidColor.red(col), AndroidColor.green(col), AndroidColor.blue(col))
-        s.rect.set(bx - barWidth * 0.6f, cy - halfH, bx + barWidth * 0.6f, cy + halfH)
-        canvas.drawRoundRect(s.rect, barWidth, barWidth, s.bloomTight)
+        val glowCol = AndroidColor.argb(108, AndroidColor.red(col), AndroidColor.green(col), AndroidColor.blue(col))
+        s.drawSoftGlow(canvas, bx, cy, barWidth * 1.9f, halfH * 1.48f, glowCol)
 
         s.fill.color = col
         s.rect.set(bx - barWidth * 0.5f, cy - halfH, bx + barWidth * 0.5f, cy + halfH)

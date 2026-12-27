@@ -44,7 +44,9 @@ const SILENCE_COMMIT_MS: u64 = 520;
 const MIN_CAPTURE_BEFORE_COMMIT_MS: u64 = 400;
 const MAX_CAPTURE_SECS: u64 = 25;
 const ASR_FINAL_WAIT_SECS: u64 = 5;
-const VOICE_CONTROL_HOTWORDS: &str = "Astmora,阿斯莫拉,莫拉,智能中枢,打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,闭麦,关闭唤醒,关闭主动对话,确认,取消,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation";
+// Keep ASR prompt strictly limited to short brand wake names: long comma-separated command lists
+// cause qwen3-asr-1.7b to regurgitate the entire prompt verbatim during silence/ambient breath.
+const VOICE_CONTROL_HOTWORDS: &str = "Astmora,阿斯莫拉,莫拉,小墨,小柠";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceMode {
@@ -88,7 +90,12 @@ pub enum VoiceCmd {
         text: String,
         listen_idle_timeout_secs: u64,
     },
+    SendTextInput {
+        text: String,
+    },
     StopListening,
+    SetTtsEnabled(bool),
+    SetContinuousMode(bool),
     SpeakText { text: String },
     InterruptPlayback,
     Shutdown,
@@ -111,6 +118,7 @@ pub enum VoiceEvent {
         text: String,
         deferred_to_live: bool,
     },
+    AssistantDelta(String),
     AssistantReply(String),
     ProactiveTimedOut,
     SessionEnded,
@@ -284,26 +292,62 @@ pub fn prepare_tts_summary(raw: &str) -> String {
     out
 }
 
-fn spawn_mic_recorder() -> Result<Child, String> {
+const ECHO_TAIL_GRACE_MS: u64 = 750;
+
+/// Detects whether PipeWire / PulseAudio already exposes an echo-cancelled microphone source
+/// (e.g., `echo-cancel-source`). When present, `parecord` attaches to it directly so full-duplex
+/// hardware/WebRTC AEC works; otherwise we gate raw mic PCM during TTS playback + tail grace.
+fn detect_pulse_echo_cancel_source() -> Option<String> {
+    let out = std::process::Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let _idx = cols.next();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".monitor")
+            && (lower.contains("echo-cancel") || lower.contains("echo_cancel"))
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn spawn_mic_recorder() -> Result<(Child, bool), String> {
     let rate = MIC_RATE_HZ.to_string();
+    let aec_source = detect_pulse_echo_cancel_source();
     let mut parecord = Command::new("parecord");
+    parecord.args([
+        "--raw",
+        "--format=s16le",
+        "--rate",
+        &rate,
+        "--channels=1",
+        "--latency-msec=40",
+        "--client-name=astmora-hub",
+        "--stream-name=astmora-mic",
+    ]);
+    if let Some(ref dev) = aec_source {
+        parecord.arg(format!("--device={dev}"));
+    }
     parecord
-        .args([
-            "--raw",
-            "--format=s16le",
-            "--rate",
-            &rate,
-            "--channels=1",
-            "--latency-msec=40",
-            "--client-name=astmora-hub",
-            "--stream-name=astmora-mic",
-        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Ok(child) = parecord.spawn() {
-        return Ok(child);
+        return Ok((child, aec_source.is_some()));
     }
 
     let mut pw = Command::new("pw-record");
@@ -313,6 +357,7 @@ fn spawn_mic_recorder() -> Result<Child, String> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     pw.spawn()
+        .map(|child| (child, false))
         .map_err(|e| format!("无法启动麦克风录音 (parecord/pw-record): {e}"))
 }
 
@@ -369,6 +414,8 @@ struct VoiceEngineCtx {
     speech_gen: Arc<AtomicU64>,
     one_shot: Option<OneShotPlayback>,
     custom_wake_words: Vec<String>,
+    tts_enabled: bool,
+    continuous_mode: bool,
 }
 
 impl VoiceEngineCtx {
@@ -625,6 +672,8 @@ async fn run_voice_loop(
         speech_gen: Arc::new(AtomicU64::new(0)),
         one_shot: None,
         custom_wake_words,
+        tts_enabled: true,
+        continuous_mode: true,
     };
 
     refresh_audio_status(&http, &base, &ev_tx).await;
@@ -659,6 +708,15 @@ async fn run_voice_loop(
             VoiceCmd::StopListening => {
                 ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
             }
+            VoiceCmd::SetTtsEnabled(enabled) => {
+                ctx.tts_enabled = enabled;
+                if !enabled {
+                    ctx.interrupt_one_shot();
+                }
+            }
+            VoiceCmd::SetContinuousMode(enabled) => {
+                ctx.continuous_mode = enabled;
+            }
             VoiceCmd::StartWakeStandby => {
                 pending_cmd = run_wake_standby(&mut ctx, &mut cmd_rx).await;
             }
@@ -689,6 +747,7 @@ async fn run_voice_loop(
                         initial_user_text: None,
                         initial_idle_timeout_secs: listen_idle_timeout_secs.clamp(8, 120),
                         is_proactive_outreach,
+                        start_mic: true,
                     }),
                 )
                 .await;
@@ -707,6 +766,23 @@ async fn run_voice_loop(
                         initial_user_text: Some(text),
                         initial_idle_timeout_secs: listen_idle_timeout_secs.clamp(12, 120),
                         is_proactive_outreach: false,
+                        start_mic: true,
+                    }),
+                )
+                .await;
+            }
+            VoiceCmd::SendTextInput { text } => {
+                ctx.interrupt_one_shot();
+                pending_cmd = run_full_duplex_session(
+                    &mut ctx,
+                    &mut cmd_rx,
+                    Some(DuplexSessionOpts {
+                        call_id: None,
+                        opening_line: None,
+                        initial_user_text: Some(text),
+                        initial_idle_timeout_secs: 90,
+                        is_proactive_outreach: false,
+                        start_mic: false,
                     }),
                 )
                 .await;
@@ -748,6 +824,15 @@ async fn run_wake_standby(
                                 Some(VoiceCmd::StartWakeStandby) => break,
                                 Some(VoiceCmd::SpeakText { text }) => spawn_one_shot_tts(ctx, &text),
                                 Some(VoiceCmd::InterruptPlayback) => ctx.interrupt_one_shot(),
+                                Some(VoiceCmd::SetTtsEnabled(enabled)) => {
+                                    ctx.tts_enabled = enabled;
+                                    if !enabled {
+                                        ctx.interrupt_one_shot();
+                                    }
+                                }
+                                Some(VoiceCmd::SetContinuousMode(enabled)) => {
+                                    ctx.continuous_mode = enabled;
+                                }
                                 Some(VoiceCmd::RefreshStatus) => {
                                     refresh_audio_status(&ctx.http, &ctx.base, &ctx.ev_tx).await;
                                 }
@@ -760,8 +845,8 @@ async fn run_wake_standby(
             }
         };
 
-        let mut mic_child = match spawn_mic_recorder() {
-            Ok(c) => c,
+        let (mut mic_child, client_has_aec) = match spawn_mic_recorder() {
+            Ok(pair) => pair,
             Err(err) => {
                 ctx.emit(VoiceEvent::Error(err));
                 ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
@@ -779,6 +864,7 @@ async fn run_wake_standby(
 
         let mut pcm_buf = vec![0u8; PCM_CHUNK_BYTES];
         let mut speaking_tts = false;
+        let mut echo_tail_until: Option<Instant> = None;
         let (tts_done_tx, mut tts_done_rx) = tokio_mpsc::unbounded_channel::<u64>();
         let mut deferred_cmd: Option<VoiceCmd> = None;
         let mut exit_standby = false;
@@ -803,8 +889,18 @@ async fn run_wake_standby(
                         Some(VoiceCmd::RefreshStatus) => {
                             refresh_audio_status(&ctx.http, &ctx.base, &ctx.ev_tx).await;
                         }
+                        Some(VoiceCmd::SetTtsEnabled(enabled)) => {
+                            ctx.tts_enabled = enabled;
+                            if !enabled {
+                                ctx.interrupt_one_shot();
+                            }
+                        }
+                        Some(VoiceCmd::SetContinuousMode(enabled)) => {
+                            ctx.continuous_mode = enabled;
+                        }
                         Some(VoiceCmd::InterruptPlayback) => {
                             ctx.interrupt_one_shot();
+                            echo_tail_until = None;
                             if speaking_tts {
                                 speaking_tts = false;
                                 let _ = ws_tx
@@ -815,6 +911,7 @@ async fn run_wake_standby(
                         }
                         Some(VoiceCmd::SpeakText { text }) => {
                             speaking_tts = true;
+                            echo_tail_until = None;
                             let _ = ws_tx
                                 .send(Message::Text(r#"{"type":"assistant_state","speaking":true}"#.into()))
                                 .await;
@@ -836,6 +933,7 @@ async fn run_wake_standby(
                 Some(done_gen) = tts_done_rx.recv() => {
                     if speaking_tts && ctx.speech_gen.load(Ordering::SeqCst) == done_gen {
                         speaking_tts = false;
+                        echo_tail_until = Some(Instant::now() + Duration::from_millis(ECHO_TAIL_GRACE_MS));
                         let _ = ws_tx
                             .send(Message::Text(r#"{"type":"assistant_state","speaking":false}"#.into()))
                             .await;
@@ -846,6 +944,12 @@ async fn run_wake_standby(
                     match read_res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            let echo_blocked = !client_has_aec
+                                && (speaking_tts
+                                    || echo_tail_until.is_some_and(|t| Instant::now() < t));
+                            if echo_blocked {
+                                continue;
+                            }
                             if ws_tx.send(Message::Binary(pcm_buf[..n].to_vec().into())).await.is_err() {
                                 break;
                             }
@@ -915,6 +1019,15 @@ async fn run_wake_standby(
                         return None;
                     }
                     Some(VoiceCmd::StartWakeStandby) => {}
+                    Some(VoiceCmd::SetTtsEnabled(enabled)) => {
+                        ctx.tts_enabled = enabled;
+                        if !enabled {
+                            ctx.interrupt_one_shot();
+                        }
+                    }
+                    Some(VoiceCmd::SetContinuousMode(enabled)) => {
+                        ctx.continuous_mode = enabled;
+                    }
                     Some(other) => return Some(other),
                 }
             }
@@ -943,8 +1056,8 @@ async fn run_live_control_capture(
         }
     };
 
-    let mut mic_child = match spawn_mic_recorder() {
-        Ok(c) => c,
+    let (mut mic_child, client_has_aec) = match spawn_mic_recorder() {
+        Ok(pair) => pair,
         Err(err) => {
             ctx.emit(VoiceEvent::Error(err));
             ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
@@ -968,6 +1081,7 @@ async fn run_live_control_capture(
     let mut server_vad = false;
     let mut noise_floor: f32 = 0.0015;
     let mut speaking_tts = false;
+    let mut echo_tail_until: Option<Instant> = None;
     let mut last_partial = String::new();
     let finalize: bool;
     let mut immediate_final: Option<String> = None;
@@ -1007,7 +1121,8 @@ async fn run_live_control_capture(
                         break;
                     }
                     Some(cmd @ VoiceCmd::StartProactiveDialogue { .. })
-                    | Some(cmd @ VoiceCmd::StartFullDuplexWithUserText { .. }) => {
+                    | Some(cmd @ VoiceCmd::StartFullDuplexWithUserText { .. })
+                    | Some(cmd @ VoiceCmd::SendTextInput { .. }) => {
                         if !heard_speech {
                             ctx.interrupt_one_shot();
                             finalize = false;
@@ -1023,6 +1138,7 @@ async fn run_live_control_capture(
                     }
                     Some(VoiceCmd::InterruptPlayback) => {
                         ctx.interrupt_one_shot();
+                        echo_tail_until = None;
                         if speaking_tts {
                             speaking_tts = false;
                             let _ = ws_tx
@@ -1034,6 +1150,7 @@ async fn run_live_control_capture(
                     Some(VoiceCmd::SpeakText { text }) => {
                         if server_vad {
                             speaking_tts = true;
+                            echo_tail_until = None;
                             let _ = ws_tx
                                 .send(Message::Text(r#"{"type":"assistant_state","speaking":true}"#.into()))
                                 .await;
@@ -1046,11 +1163,21 @@ async fn run_live_control_capture(
                         }
                     }
                     Some(VoiceCmd::RefreshStatus) => {}
+                    Some(VoiceCmd::SetTtsEnabled(enabled)) => {
+                        ctx.tts_enabled = enabled;
+                        if !enabled {
+                            ctx.interrupt_one_shot();
+                        }
+                    }
+                    Some(VoiceCmd::SetContinuousMode(enabled)) => {
+                        ctx.continuous_mode = enabled;
+                    }
                 }
             }
             Some(done_gen) = tts_done_rx.recv() => {
                 if speaking_tts && ctx.speech_gen.load(Ordering::SeqCst) == done_gen {
                     speaking_tts = false;
+                    echo_tail_until = Some(Instant::now() + Duration::from_millis(ECHO_TAIL_GRACE_MS));
                     let _ = ws_tx
                         .send(Message::Text(r#"{"type":"assistant_state","speaking":false}"#.into()))
                         .await;
@@ -1064,6 +1191,16 @@ async fn run_live_control_capture(
                         break;
                     }
                     Ok(n) => {
+                        let echo_blocked = !client_has_aec
+                            && (speaking_tts
+                                || echo_tail_until.is_some_and(|t| Instant::now() < t));
+                        if echo_blocked {
+                            if last_level_emit.elapsed() >= Duration::from_millis(66) {
+                                last_level_emit = Instant::now();
+                                ctx.emit(VoiceEvent::InputLevel(0.0));
+                            }
+                            continue;
+                        }
                         let slice = &pcm_buf[..n];
                         let rms = compute_pcm16_rms(slice);
                         let adaptive_thr = (noise_floor * 3.5).clamp(VAD_RMS_THRESHOLD_MIN, VAD_RMS_THRESHOLD_MAX);
@@ -1232,12 +1369,19 @@ async fn run_live_control_capture(
                         VoiceCmd::StartListening { .. }
                         | VoiceCmd::StartProactiveDialogue { .. }
                         | VoiceCmd::StartFullDuplexWithUserText { .. }
+                        | VoiceCmd::SendTextInput { .. }
                         | VoiceCmd::StartWakeStandby => {
                             deferred_cmd = Some(c);
                             break;
                         }
                         VoiceCmd::SpeakText { .. }
                         | VoiceCmd::RefreshStatus => {}
+                        VoiceCmd::SetTtsEnabled(enabled) => {
+                            ctx.tts_enabled = enabled;
+                        }
+                        VoiceCmd::SetContinuousMode(enabled) => {
+                            ctx.continuous_mode = enabled;
+                        }
                     }
                 } else {
                     return Some(VoiceCmd::Shutdown);
@@ -1320,6 +1464,7 @@ struct DuplexSessionOpts {
     initial_user_text: Option<String>,
     initial_idle_timeout_secs: u64,
     is_proactive_outreach: bool,
+    start_mic: bool,
 }
 
 async fn run_full_duplex_session(
@@ -1328,6 +1473,7 @@ async fn run_full_duplex_session(
     opts: Option<DuplexSessionOpts>,
 ) -> Option<VoiceCmd> {
     ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Connecting));
+    let start_mic = opts.as_ref().map(|p| p.start_mic).unwrap_or(true);
     let initial_idle_timeout_secs = opts
         .as_ref()
         .map(|p| p.initial_idle_timeout_secs)
@@ -1344,7 +1490,8 @@ async fn run_full_duplex_session(
         .as_ref()
         .and_then(|p| p.initial_user_text.clone())
         .filter(|s| !s.trim().is_empty());
-    let ws_url = match opts.as_ref() {
+    let precheck_has_aec = start_mic && detect_pulse_echo_cancel_source().is_some();
+    let mut ws_url = match opts.as_ref() {
         Some(o) if o.opening_line.is_some() || o.call_id.is_some() => {
             build_proactive_voice_session_ws_url(
                 &ctx.base,
@@ -1355,6 +1502,9 @@ async fn run_full_duplex_session(
         }
         _ => build_voice_session_ws_url(&ctx.base, "zh"),
     };
+    if precheck_has_aec {
+        ws_url.push_str("&aec=1");
+    }
 
     let stream = match tokio::time::timeout(Duration::from_secs(8), connect_async(&ws_url)).await {
         Ok(Ok((ws, _))) => ws,
@@ -1373,37 +1523,52 @@ async fn run_full_duplex_session(
     };
 
     let (mut ws_tx, mut ws_rx) = stream.split();
-    if ws_tx
-        .send(Message::Text(r#"{"type":"start_listening"}"#.into()))
-        .await
-        .is_err()
-    {
-        ctx.emit(VoiceEvent::Error("语音会话初始化失败".to_owned()));
-        ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
-        ctx.emit(VoiceEvent::SessionEnded);
-        return None;
+    if !ctx.tts_enabled {
+        let cfg_msg = json!({ "type": "config", "tts_enabled": false }).to_string();
+        let _ = ws_tx.send(Message::Text(cfg_msg.into())).await;
     }
 
-    let mut mic_child = match spawn_mic_recorder() {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = ws_tx
-                .send(Message::Text(r#"{"type":"cancel_listening"}"#.into()))
-                .await;
-            let _ = ws_tx.close().await;
-            ctx.emit(VoiceEvent::Error(err));
+    let (mut mic_child, mut mic_stdout, client_has_aec) = if start_mic {
+        if ws_tx
+            .send(Message::Text(r#"{"type":"start_listening"}"#.into()))
+            .await
+            .is_err()
+        {
+            ctx.emit(VoiceEvent::Error("语音会话初始化失败".to_owned()));
             ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
             ctx.emit(VoiceEvent::SessionEnded);
             return None;
         }
+
+        let (mut child, has_aec) = match spawn_mic_recorder() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = ws_tx
+                    .send(Message::Text(r#"{"type":"cancel_listening"}"#.into()))
+                    .await;
+                let _ = ws_tx.close().await;
+                ctx.emit(VoiceEvent::Error(err));
+                ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
+                ctx.emit(VoiceEvent::SessionEnded);
+                return None;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = ws_tx.close().await;
+            ctx.emit(VoiceEvent::Error("麦克风输出流打开失败".to_owned()));
+            ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
+            ctx.emit(VoiceEvent::SessionEnded);
+            return None;
+        };
+        (Some(child), Some(stdout), has_aec)
+    } else {
+        (None, None, false)
     };
-    let Some(mut mic_stdout) = mic_child.stdout.take() else {
-        let _ = mic_child.kill().await;
-        let _ = ws_tx.close().await;
-        ctx.emit(VoiceEvent::Error("麦克风输出流打开失败".to_owned()));
-        ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Idle));
-        ctx.emit(VoiceEvent::SessionEnded);
-        return None;
+    let rest_phase = if start_mic {
+        VoicePhase::Listening
+    } else {
+        VoicePhase::Idle
     };
 
     let mut pcm_buf = vec![0u8; PCM_CHUNK_BYTES];
@@ -1413,6 +1578,8 @@ async fn run_full_duplex_session(
     let mut drain_wait: Option<JoinHandle<()>> = None;
     let (done_tx, mut done_rx) = tokio_mpsc::unbounded_channel::<()>();
     let mut speaking_announced = false;
+    let mut in_speaking_state = false;
+    let mut echo_tail_until: Option<Instant> = None;
     let mut proactive_opening_pending = false;
     let session_started_at = Instant::now();
     let mut user_turn_count: u32 = 0;
@@ -1423,6 +1590,7 @@ async fn run_full_duplex_session(
 
     if has_opening_line {
         speaking_announced = true;
+        in_speaking_state = true;
         proactive_opening_pending = true;
         let _ = ws_tx
             .send(Message::Text(r#"{"type":"assistant_playback","speaking":true}"#.into()))
@@ -1455,27 +1623,75 @@ async fn run_full_duplex_session(
                         break;
                     }
                     Some(VoiceCmd::StartListening { mode: VoiceMode::FullDuplex }) => {
-                        break;
+                        if !start_mic {
+                            deferred_cmd =
+                                Some(VoiceCmd::StartListening { mode: VoiceMode::FullDuplex });
+                            break;
+                        }
                     }
                     Some(VoiceCmd::StartListening { mode: VoiceMode::LiveControl }) => {
                         deferred_cmd = Some(VoiceCmd::StartListening { mode: VoiceMode::LiveControl });
                         break;
+                    }
+                    Some(VoiceCmd::SendTextInput { text }) => {
+                        let clean = text.trim();
+                        if !clean.is_empty() {
+                            kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
+                            speaking_announced = false;
+                            in_speaking_state = false;
+                            echo_tail_until = None;
+                            proactive_opening_pending = false;
+                            user_turn_count = user_turn_count.saturating_add(1);
+                            thinking_active = true;
+                            waiting_for_reply_since = None;
+                            let payload = json!({ "type": "text_input", "text": clean }).to_string();
+                            if ws_tx.send(Message::Text(payload.into())).await.is_err() {
+                                deferred_cmd = Some(VoiceCmd::SendTextInput {
+                                    text: clean.to_owned(),
+                                });
+                                break;
+                            }
+                            ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Thinking));
+                        }
                     }
                     Some(cmd @ VoiceCmd::StartProactiveDialogue { .. })
                     | Some(cmd @ VoiceCmd::StartFullDuplexWithUserText { .. }) => {
                         deferred_cmd = Some(cmd);
                         break;
                     }
+                    Some(VoiceCmd::SetTtsEnabled(enabled)) => {
+                        ctx.tts_enabled = enabled;
+                        let cfg_msg = json!({ "type": "config", "tts_enabled": enabled }).to_string();
+                        let _ = ws_tx.send(Message::Text(cfg_msg.into())).await;
+                        if !enabled {
+                            kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
+                            if speaking_announced || in_speaking_state {
+                                speaking_announced = false;
+                                in_speaking_state = false;
+                                proactive_opening_pending = false;
+                                waiting_for_reply_since = Some(Instant::now());
+                                let _ = ws_tx
+                                    .send(Message::Text(r#"{"type":"assistant_playback","speaking":false}"#.into()))
+                                    .await;
+                                ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
+                            }
+                        }
+                    }
+                    Some(VoiceCmd::SetContinuousMode(enabled)) => {
+                        ctx.continuous_mode = enabled;
+                    }
                     Some(VoiceCmd::InterruptPlayback) => {
                         kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
                         speaking_announced = false;
+                        in_speaking_state = false;
+                        echo_tail_until = None;
                         proactive_opening_pending = false;
                         waiting_for_reply_since = Some(Instant::now());
                         let _ = ws_tx.send(Message::Text(r#"{"type":"barge_in"}"#.into())).await;
                         let _ = ws_tx
                             .send(Message::Text(r#"{"type":"assistant_playback","speaking":false}"#.into()))
                             .await;
-                        ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                        ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                     }
                     Some(VoiceCmd::SpeakText { text }) => {
                         let clean = prepare_tts_summary(&text);
@@ -1490,14 +1706,20 @@ async fn run_full_duplex_session(
                 }
             }
             Some(()) = done_rx.recv() => {
-                if speaking_announced {
+                let was_opening = proactive_opening_pending;
+                if speaking_announced || in_speaking_state {
                     speaking_announced = false;
+                    in_speaking_state = false;
+                    echo_tail_until = Some(Instant::now() + Duration::from_millis(ECHO_TAIL_GRACE_MS));
                     proactive_opening_pending = false;
                     waiting_for_reply_since = Some(Instant::now());
                     let _ = ws_tx
                         .send(Message::Text(r#"{"type":"assistant_playback","speaking":false}"#.into()))
                         .await;
-                    ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                    if start_mic && !ctx.continuous_mode && !was_opening && user_turn_count > 0 {
+                        break;
+                    }
+                    ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                 }
             }
             _ = idle_tick.tick(), if has_idle_timeout => {
@@ -1511,11 +1733,13 @@ async fn run_full_duplex_session(
                     let _ = ws_tx
                         .send(Message::Text(r#"{"type":"assistant_playback","speaking":false}"#.into()))
                         .await;
-                    ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                    ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                 }
                 if !speaking_announced && !thinking_active {
                     let wait_start = *waiting_for_reply_since.get_or_insert_with(Instant::now);
-                    let limit_secs = if user_turn_count == 0 {
+                    let limit_secs = if !start_mic {
+                        initial_idle_timeout_secs
+                    } else if user_turn_count == 0 {
                         initial_idle_timeout_secs
                     } else {
                         45
@@ -1523,17 +1747,36 @@ async fn run_full_duplex_session(
                     if limit_secs > 0 && wait_start.elapsed() >= Duration::from_secs(limit_secs) {
                         if user_turn_count == 0 && is_proactive_outreach {
                             ctx.emit(VoiceEvent::ProactiveTimedOut);
-                        } else {
+                        } else if start_mic {
                             ctx.emit(VoiceEvent::Notice("已退回待机，随时可语音唤醒".to_owned()));
                         }
                         break;
                     }
                 }
             }
-            read_res = mic_stdout.read(&mut pcm_buf) => {
+            read_res = async {
+                match mic_stdout.as_mut() {
+                    Some(stdout) => stdout.read(&mut pcm_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // Always drain `mic_stdout` so `parecord` never queues stale frames,
+                        // but suppress forwarding to ASR while loudspeaker TTS is playing + room
+                        // echo-tail grace unless a real PipeWire AEC source is attached.
+                        let echo_blocked = !client_has_aec
+                            && (speaking_announced
+                                || in_speaking_state
+                                || echo_tail_until.is_some_and(|t| Instant::now() < t));
+                        if echo_blocked {
+                            if last_level_emit.elapsed() >= Duration::from_millis(66) {
+                                last_level_emit = Instant::now();
+                                ctx.emit(VoiceEvent::InputLevel(0.0));
+                            }
+                            continue;
+                        }
                         let slice = &pcm_buf[..n];
                         let rms = compute_pcm16_rms(slice);
                         if last_level_emit.elapsed() >= Duration::from_millis(66) {
@@ -1557,6 +1800,8 @@ async fn run_full_duplex_session(
                                         "interrupted" => {
                                             kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
                                             speaking_announced = false;
+                                            in_speaking_state = false;
+                                            echo_tail_until = None;
                                             proactive_opening_pending = false;
                                             thinking_active = false;
                                             waiting_for_reply_since = Some(Instant::now());
@@ -1577,6 +1822,7 @@ async fn run_full_duplex_session(
                                         }
                                         "speaking" => {
                                             thinking_active = false;
+                                            in_speaking_state = true;
                                             waiting_for_reply_since = None;
                                             ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Speaking));
                                         }
@@ -1584,14 +1830,15 @@ async fn run_full_duplex_session(
                                             thinking_active = false;
                                             waiting_for_reply_since = Some(Instant::now());
                                             if !speaking_announced {
-                                                ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                                                in_speaking_state = false;
+                                                ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                                             }
                                         }
                                         "idle" => {
                                             thinking_active = false;
-                                            if !speaking_announced {
+                                            if !speaking_announced && !in_speaking_state {
                                                 waiting_for_reply_since = Some(Instant::now());
-                                                ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                                                ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                                             }
                                         }
                                         _ => {}
@@ -1636,19 +1883,37 @@ async fn run_full_duplex_session(
                                         ctx.emit(VoiceEvent::Notice(format!("🔧 {lbl}…")));
                                     }
                                 }
+                                "assistant_delta" => {
+                                    let t = v.get("text").and_then(Value::as_str).unwrap_or("");
+                                    if !t.is_empty() {
+                                        ctx.emit(VoiceEvent::AssistantDelta(t.to_owned()));
+                                    }
+                                }
                                 "assistant_done" => {
                                     thinking_active = false;
                                     let t = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
                                     if !t.is_empty() {
                                         ctx.emit(VoiceEvent::AssistantReply(t.to_owned()));
                                     }
+                                    if !ctx.tts_enabled && duplex_player.is_none() {
+                                        speaking_announced = false;
+                                        in_speaking_state = false;
+                                        waiting_for_reply_since = Some(Instant::now());
+                                        if start_mic && !ctx.continuous_mode && user_turn_count > 0 {
+                                            break;
+                                        }
+                                        ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
+                                    }
                                 }
                                 "tts_chunk_meta" => {
+                                    in_speaking_state = true;
+                                    echo_tail_until = None;
                                     if let Some(sr) = v.get("sample_rate").and_then(Value::as_u64) {
                                         pending_sample_rate = sr.clamp(8_000, 96_000) as u32;
                                     }
                                 }
                                 "tts_done" => {
+                                    let was_opening = proactive_opening_pending;
                                     proactive_opening_pending = false;
                                     if let Some(mut p) = duplex_player.take() {
                                         drop(p.stdin.take());
@@ -1657,16 +1922,28 @@ async fn run_full_duplex_session(
                                             old.abort();
                                         }
                                         drain_wait = Some(tokio::spawn(async move {
-                                            let _ = p.child.wait().await;
+                                            if tokio::time::timeout(
+                                                Duration::from_secs(24),
+                                                p.child.wait(),
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                let _ = p.child.kill().await;
+                                            }
                                             let _ = tx.send(());
                                         }));
-                                    } else if speaking_announced {
+                                    } else {
                                         speaking_announced = false;
+                                        in_speaking_state = false;
                                         waiting_for_reply_since = Some(Instant::now());
                                         let _ = ws_tx
                                             .send(Message::Text(r#"{"type":"assistant_playback","speaking":false}"#.into()))
                                             .await;
-                                        ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Listening));
+                                        if start_mic && !ctx.continuous_mode && !was_opening && user_turn_count > 0 {
+                                            break;
+                                        }
+                                        ctx.emit(VoiceEvent::PhaseChanged(rest_phase));
                                     }
                                 }
                                 "error" => {
@@ -1726,7 +2003,9 @@ async fn run_full_duplex_session(
         }
     }
 
-    let _ = mic_child.kill().await;
+    if let Some(mut child) = mic_child.take() {
+        let _ = child.kill().await;
+    }
     kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
     let _ = ws_tx
         .send(Message::Text(r#"{"type":"cancel_listening"}"#.into()))

@@ -125,7 +125,7 @@ export function defaultRouteDisplayInfo(
   if (pathname.startsWith('/world')) return { title: '数字世界' }
   if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
-  if (pathname.startsWith('/plugins')) return { title: '插件与能力' }
+  if (pathname.startsWith('/plugins') || pathname.startsWith('/capabilities')) return { title: '能力中心' }
   if (pathname.startsWith('/triggers')) return { title: '触发器' }
   if (pathname.startsWith('/credentials')) return { title: '凭证管理' }
   if (pathname.startsWith('/devices')) return { title: '设置 · 设备管理' }

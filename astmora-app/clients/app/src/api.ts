@@ -285,6 +285,8 @@ export type JournalEntry = {
   ok?: boolean
   /** Assistant rows only. True when this message also invoked tool calls (intermediate round, not a closing reply). */
   hasToolCalls?: boolean
+  /** Optional provenance tag for out-of-band entries (`proactive`, `fork_callback`, `voice_fast`). */
+  origin?: string
   /** Set when this row is a window-inbox receipt, so the chat can skip it. */
   stop: string
   deviceId: string
@@ -813,7 +815,7 @@ export async function saveAgentEmpowerment(agentId: string, payload: EmpowerPayl
 }
 
 export async function listAgents(): Promise<Agent[]> {
-  const response = await fetch(apiUrl('/api/agent'), { headers: jsonHeaders })
+  const response = await fetchWithTimeout(apiUrl('/api/agent'), { headers: jsonHeaders }, 12_000)
   if (!response.ok) throw new Error(await readError(response, '名单没有读到'))
   const body: unknown = await response.json()
   const rawList = Array.isArray(body)
@@ -951,6 +953,8 @@ export async function loadJournal(
     const seq = row.seq !== undefined ? String(row.seq) : ''
     const at = typeof row.created_at === 'string' ? row.created_at : ''
     const content = typeof row.content === 'string' ? row.content : ''
+    const origin =
+      typeof row.origin === 'string' && row.origin.trim() ? row.origin.trim() : undefined
     if (role === 'user') {
       entries.push({
         id: seq,
@@ -958,6 +962,7 @@ export async function loadJournal(
         text: content,
         at,
         detail: '',
+        ...(origin ? { origin } : {}),
         stop: '',
         deviceId: '',
         deviceName: '',
@@ -973,6 +978,7 @@ export async function loadJournal(
           at,
           detail: typeof row.thinking === 'string' ? row.thinking : '',
           ...(hasToolCalls ? { hasToolCalls: true } : {}),
+          ...(origin ? { origin } : {}),
           stop: '',
           deviceId: '',
           deviceName: '',
@@ -3842,6 +3848,14 @@ export function watchEvents(
                 }),
               )
             }
+          } else if (row.type === 'robot_profile' && row.profile && typeof row.profile === 'object') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('astmora:robot-profile', {
+                  detail: row.profile,
+                }),
+              )
+            }
           } else if (row.type === 'browser' && typeof row.url === 'string' && row.url.trim()) {
             browserOpen = {
               agentId: typeof row.agent_id === 'string' ? row.agent_id : '',
@@ -4489,7 +4503,11 @@ export type IssueRuntimeDetail = {
 }
 
 export async function fetchRuntimeOverview(): Promise<RuntimeOverview | null> {
-  const response = await fetch(apiUrl('/api/runtime/overview'), { headers: jsonHeaders })
+  const response = await fetchWithTimeout(
+    apiUrl('/api/runtime/overview'),
+    { headers: jsonHeaders },
+    12_000,
+  )
   if (response.status === 404) return null
   if (!response.ok) throw new Error(await readIssueError(response, '运行态势没有读到'))
   return (await response.json()) as RuntimeOverview
@@ -4541,7 +4559,7 @@ export async function pulseAutonomy(forcePlan = false): Promise<{
     plan_deduction_triggered: string[]
   }
 }> {
-  const response = await fetch(apiUrl('/api/runtime/autonomy/pulse'), {
+  const response = await fetch(apiUrl('/api/hub/autonomy/pulse'), {
     method: 'POST',
     headers: { ...jsonHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ force_plan: forcePlan }),
@@ -4574,11 +4592,21 @@ export type CapabilityBlueprint = {
 export type McpServerSummary = {
   id: string
   name: string
+  description: string
   transport: string
   command: string
+  rawCommand: string
+  args: string[]
   url: string
+  envKeys: string[]
+  pluginId: string | null
   enabled: boolean
   capabilities: string[]
+}
+
+export type McpProbeToolSummary = {
+  name: string
+  description: string
 }
 
 export type AgentCapabilitySummary = {
@@ -4630,13 +4658,21 @@ export async function listCapabilityCatalog(): Promise<CapabilityCatalog> {
     .map((m) => {
       const id = typeof m.id === 'string' ? m.id : ''
       const commandArr = Array.isArray(m.args) ? asStringList(m.args) : []
-      const cmd = typeof m.command === 'string' ? [m.command, ...commandArr].join(' ').trim() : ''
+      const rawCommand = typeof m.command === 'string' ? m.command.trim() : ''
+      const cmd = rawCommand ? [rawCommand, ...commandArr].join(' ').trim() : ''
+      const pluginId =
+        typeof m.plugin_id === 'string' && m.plugin_id.trim() ? m.plugin_id.trim() : null
       return {
         id,
         name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : id,
+        description: typeof m.description === 'string' ? m.description.trim() : '',
         transport: typeof m.transport === 'string' ? m.transport : cmd ? 'stdio' : 'http',
         command: cmd,
+        rawCommand,
+        args: commandArr,
         url: typeof m.url === 'string' ? m.url : '',
+        envKeys: Array.isArray(m.env_keys) ? asStringList(m.env_keys) : [],
+        pluginId,
         enabled: m.enabled !== false,
         capabilities: asStringList(m.capabilities),
       }
@@ -4654,7 +4690,64 @@ export async function listCapabilityCatalog(): Promise<CapabilityCatalog> {
   return { blueprints, mcpServers, agents }
 }
 
-export async function probeMcpServer(id: string): Promise<{ ok: boolean; toolsCount: number; error: string }> {
+export async function upsertMcpServer(payload: {
+  id: string
+  transport: 'http' | 'stdio'
+  description?: string
+  url?: string
+  command?: string
+  args?: string[]
+  env_keys?: string[]
+  enabled?: boolean
+}): Promise<void> {
+  const response = await fetch(apiUrl('/api/capabilities/mcp'), {
+    method: 'POST',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) {
+    throw new Error(await readIssueError(response, '保存 MCP 服务失败'))
+  }
+}
+
+export async function patchMcpServer(
+  id: string,
+  payload: {
+    enabled?: boolean
+    description?: string
+    url?: string
+    command?: string
+    args?: string[]
+    env_keys?: string[]
+  },
+): Promise<void> {
+  const response = await fetch(apiUrl(`/api/capabilities/mcp/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    headers: { ...jsonHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) {
+    throw new Error(await readIssueError(response, '更新 MCP 服务失败'))
+  }
+}
+
+export async function deleteMcpServer(id: string): Promise<void> {
+  const response = await fetch(apiUrl(`/api/capabilities/mcp/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+    headers: jsonHeaders,
+  })
+  if (!response.ok) {
+    throw new Error(await readIssueError(response, '删除 MCP 服务失败'))
+  }
+}
+
+export async function probeMcpServer(id: string): Promise<{
+  ok: boolean
+  toolsCount: number
+  tools: McpProbeToolSummary[]
+  protocolVersion: string
+  error: string
+}> {
   const response = await fetch(apiUrl(`/api/capabilities/mcp/${encodeURIComponent(id)}/probe`), {
     method: 'POST',
     headers: jsonHeaders,
@@ -4664,13 +4757,31 @@ export async function probeMcpServer(id: string): Promise<{ ok: boolean; toolsCo
     return {
       ok: false,
       toolsCount: 0,
+      tools: [],
+      protocolVersion: '',
       error: typeof body.error === 'string' ? body.error : `HTTP ${response.status}`,
     }
   }
-  const tools = Array.isArray(body.tools) ? body.tools.length : typeof body.tool_count === 'number' ? body.tool_count : 0
+  const probeObj = (body.probe && typeof body.probe === 'object' ? body.probe : body) as Row
+  const rawTools = Array.isArray(probeObj.tools) ? (probeObj.tools as Row[]) : []
+  const tools: McpProbeToolSummary[] = rawTools
+    .map((t) => ({
+      name: typeof t.name === 'string' ? t.name : '',
+      description: typeof t.description === 'string' ? t.description : '',
+    }))
+    .filter((t) => Boolean(t.name))
+  const toolsCount =
+    tools.length > 0
+      ? tools.length
+      : typeof probeObj.tool_count === 'number'
+        ? probeObj.tool_count
+        : 0
   return {
     ok: body.ok !== false,
-    toolsCount: tools,
+    toolsCount,
+    tools,
+    protocolVersion:
+      typeof probeObj.protocol_version === 'string' ? probeObj.protocol_version : '',
     error: typeof body.error === 'string' ? body.error : '',
   }
 }

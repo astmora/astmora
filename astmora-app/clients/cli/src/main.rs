@@ -1,3 +1,4 @@
+mod app_ctl;
 mod cli;
 mod control_ctl;
 mod daemon_ctl;
@@ -107,6 +108,14 @@ async fn run_main() {
         cli::Command::Group { home, base, action } => {
             let resolved = daemon_ctl::resolve_home(home.as_deref());
             group_ctl::run_group(&resolved, &base, action).await
+        }
+        cli::Command::App {
+            home,
+            target,
+            action,
+        } => {
+            let resolved = daemon_ctl::resolve_home(home.as_deref());
+            app_ctl::run_app(&resolved, target, action).await
         }
         cli::Command::Control(inv) => control_ctl::run_control_cli(inv).await,
         cli::Command::Skill { action } => skill_ctl::run_skill(action),

@@ -114,6 +114,59 @@ pub struct OverlayShape {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct AiGesture {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub display_id: i32,
+    pub kind: String,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub x2: Option<f64>,
+    #[serde(default)]
+    pub y2: Option<f64>,
+    #[serde(default)]
+    pub normalized: bool,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RobotProfile {
+    #[serde(default = "default_persona")]
+    pub persona: String,
+    #[serde(default = "default_true_flag")]
+    pub sfx_enabled: bool,
+    #[serde(default = "default_voice_style")]
+    pub voice_style: String,
+    #[serde(default)]
+    pub tts_voice: String,
+}
+
+fn default_persona() -> String {
+    "boy".to_owned()
+}
+fn default_true_flag() -> bool {
+    true
+}
+fn default_voice_style() -> String {
+    "cute_robot".to_owned()
+}
+
+impl RobotProfile {
+    pub fn is_girl(&self) -> bool {
+        self.persona.trim().eq_ignore_ascii_case("girl")
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct VoiceCallInvite {
     pub call_id: String,
@@ -143,6 +196,7 @@ pub enum LiveInbound {
     },
     OverlayDraw(OverlayShape),
     OverlaysSync(Vec<OverlayShape>),
+    AiGesture(AiGesture),
     ConfirmRequested(ConfirmRequest),
     ConfirmResolved {
         confirm_id: String,
@@ -151,9 +205,17 @@ pub enum LiveInbound {
         event: String,
         call: VoiceCallInvite,
     },
+    Notice {
+        title: String,
+        detail: String,
+        level: String,
+        attention_level: String,
+        category: String,
+    },
     ExternalVoiceState {
         active: bool,
     },
+    RobotProfileUpdated(RobotProfile),
     PlannerStep {
         text: String,
         ok: bool,
@@ -188,6 +250,10 @@ pub enum LiveOutbound {
     ResumeAgent,
     SwitchDevice(String),
     RefreshDevices,
+    SetRobotProfile {
+        persona: Option<String>,
+        sfx_enabled: Option<bool>,
+    },
 }
 
 pub fn normalize_http_base(raw: &str) -> String {
@@ -600,6 +666,26 @@ async fn run_client_loop(
                                         break;
                                     }
                                 }
+                                LiveOutbound::SetRobotProfile { persona, sfx_enabled } => {
+                                    let http_c = http.clone();
+                                    let url = format!("{base}/api/robot/profile");
+                                    tokio::spawn(async move {
+                                        let mut body = serde_json::Map::new();
+                                        if let Some(p) = persona {
+                                            body.insert("persona".to_owned(), Value::String(p));
+                                            body.insert("sync_voice".to_owned(), Value::Bool(true));
+                                        }
+                                        if let Some(sfx) = sfx_enabled {
+                                            body.insert("sfx_enabled".to_owned(), Value::Bool(sfx));
+                                        }
+                                        let _ = http_c
+                                            .post(&url)
+                                            .timeout(Duration::from_secs(6))
+                                            .json(&Value::Object(body))
+                                            .send()
+                                            .await;
+                                    });
+                                }
                             }
                         }
                         ws_opt = ws_rx.next() => {
@@ -689,10 +775,24 @@ fn handle_server_json(raw: &str, in_tx: &std_mpsc::Sender<LiveInbound>) {
             if let Some(busy) = val.get("externalVoiceBusy").and_then(Value::as_bool) {
                 let _ = in_tx.send(LiveInbound::ExternalVoiceState { active: busy });
             }
+            if let Some(prof) = val
+                .get("robotProfile")
+                .and_then(|v| serde_json::from_value::<RobotProfile>(v.clone()).ok())
+            {
+                let _ = in_tx.send(LiveInbound::RobotProfileUpdated(prof));
+            }
         }
         "external_voice_state" => {
             if let Some(active) = val.get("active").and_then(Value::as_bool) {
                 let _ = in_tx.send(LiveInbound::ExternalVoiceState { active });
+            }
+        }
+        "robot_profile" => {
+            if let Some(prof) = val
+                .get("profile")
+                .and_then(|v| serde_json::from_value::<RobotProfile>(v.clone()).ok())
+            {
+                let _ = in_tx.send(LiveInbound::RobotProfileUpdated(prof));
             }
         }
         "overlay_draw" => {
@@ -701,6 +801,14 @@ fn handle_server_json(raw: &str, in_tx: &std_mpsc::Sender<LiveInbound>) {
                 .and_then(|v| serde_json::from_value::<OverlayShape>(v.clone()).ok())
             {
                 let _ = in_tx.send(LiveInbound::OverlayDraw(ov));
+            }
+        }
+        "ai_gesture" => {
+            if let Some(g) = val
+                .get("gesture")
+                .and_then(|v| serde_json::from_value::<AiGesture>(v.clone()).ok())
+            {
+                let _ = in_tx.send(LiveInbound::AiGesture(g));
             }
         }
         "takeover_changed" => {
@@ -745,6 +853,49 @@ fn handle_server_json(raw: &str, in_tx: &std_mpsc::Sender<LiveInbound>) {
                     .and_then(|v| serde_json::from_value::<VoiceCallInvite>(v.clone()).ok())
                 {
                     let _ = in_tx.send(LiveInbound::VoiceCall { event, call });
+                }
+            }
+        }
+        "notice" => {
+            if let Some(n) = val.get("notice") {
+                let title = n
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if !title.is_empty() {
+                    let detail = n
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let level = n
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .unwrap_or("info")
+                        .trim()
+                        .to_owned();
+                    let attention_level = n
+                        .get("attention_level")
+                        .and_then(Value::as_str)
+                        .unwrap_or("L1")
+                        .trim()
+                        .to_owned();
+                    let category = n
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent")
+                        .trim()
+                        .to_owned();
+                    let _ = in_tx.send(LiveInbound::Notice {
+                        title,
+                        detail,
+                        level,
+                        attention_level,
+                        category,
+                    });
                 }
             }
         }
@@ -990,6 +1141,34 @@ mod tests {
                 assert_eq!(event, "ringing");
                 assert_eq!(call.call_id, "vcall-test123");
                 assert_eq!(call.opening_line, "刚那批测试跑完了，要我帮你看下结果吗？");
+            }
+            other => panic!("unexpected inbound event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_inbound_ai_gesture_ws_frames() {
+        let (tx, rx) = std_mpsc::channel();
+        let raw = json!({
+            "type": "ai_gesture",
+            "gesture": {
+                "device_id": "local",
+                "display_id": 0,
+                "kind": "tap",
+                "x": 640.0,
+                "y": 420.0,
+                "normalized": false,
+                "label": "AI 点击 搜索"
+            }
+        })
+        .to_string();
+        handle_server_json(&raw, &tx);
+        match rx.try_recv().expect("expected AiGesture event") {
+            LiveInbound::AiGesture(g) => {
+                assert_eq!(g.kind, "tap");
+                assert_eq!(g.x, Some(640.0));
+                assert_eq!(g.y, Some(420.0));
+                assert_eq!(g.label, "AI 点击 搜索");
             }
             other => panic!("unexpected inbound event: {other:?}"),
         }

@@ -127,9 +127,9 @@ internal val ANDROID_SLASH_COMMANDS: List<SlashCommandItem> = listOf(
     SlashCommandItem(
         id = "plugins",
         cmd = "/plugins",
-        aliases = listOf("/blueprints"),
-        title = "打开插件与能力中心",
-        description = "管理插件、角色模板、市场与 MCP 服务",
+        aliases = listOf("/capabilities", "/skills", "/blueprints"),
+        title = "打开能力中心",
+        description = "管理智能体技能、角色模板、能力市场与 MCP 服务",
         iconRes = R.drawable.ic_lucide_sparkles,
     ),
     SlashCommandItem(

@@ -184,6 +184,22 @@ public final class OverlayPreferences {
         return pinnedPackages(context).contains(packageName);
     }
 
+    public static void setPinnedPackages(Context context, List<String> packages) {
+        if (context == null) return;
+        List<String> cleaned = new ArrayList<>();
+        if (packages != null) {
+            for (String pkg : packages) {
+                if (pkg == null) continue;
+                String trimmed = pkg.trim();
+                if (!trimmed.isEmpty() && !cleaned.contains(trimmed)) {
+                    cleaned.add(trimmed);
+                    if (cleaned.size() >= 20) break;
+                }
+            }
+        }
+        writeOrderedList(context, KEY_PINNED_APPS, cleaned);
+    }
+
     public static boolean togglePinnedPackage(Context context, String packageName) {
         if (context == null || TextUtils.isEmpty(packageName)) return false;
         List<String> current = new ArrayList<>(pinnedPackages(context));
@@ -193,7 +209,7 @@ public final class OverlayPreferences {
             nowPinned = false;
         } else {
             current.add(0, packageName);
-            while (current.size() > 12) {
+            while (current.size() > 20) {
                 current.remove(current.size() - 1);
             }
             nowPinned = true;

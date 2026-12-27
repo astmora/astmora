@@ -1,12 +1,24 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Url, Webview,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, menu::MenuBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    Size, Url, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
+    menu::MenuBuilder,
 };
 
 const PET_PAGE: &str = "pet.html";
-const WIDTH: f64 = 404.0;
-const HEIGHT: f64 = 388.0;
+const WIDTH_COMPACT: f64 = 232.0;
+const HEIGHT_COMPACT: f64 = 268.0;
+const WIDTH_EXPANDED: f64 = 588.0;
+const HEIGHT_EXPANDED: f64 = 368.0;
+const WING_SHIFT_X: f64 = WIDTH_EXPANDED - WIDTH_COMPACT;
+const WING_SHIFT_Y: f64 = HEIGHT_EXPANDED - HEIGHT_COMPACT;
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+static PET_WING_EXPANDED: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+static PET_WING_LEFT: AtomicBool = AtomicBool::new(true);
 
 pub fn should_autostart() -> bool {
     !matches!(
@@ -50,6 +62,8 @@ pub enum PetAction {
     OpenWorkbench,
     TogglePip,
     ToggleLiveHud,
+    ExpandWing,
+    CollapseWing,
     Screenshot,
     EmergencyStop,
     Menu,
@@ -135,6 +149,10 @@ fn trusted_page(label: &str, url: &Url) -> bool {
         }
 }
 
+pub(crate) fn is_trusted_pet_caller(label: &str, url: &Url) -> bool {
+    label == "pet" && trusted_page(label, url)
+}
+
 fn check_caller(label: &str, url: &Url, action: PetAction) -> Result<(), String> {
     let allowed = match label {
         "main" => matches!(
@@ -177,7 +195,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let window =
         WebviewWindowBuilder::new(app, "pet", WebviewUrl::App(PET_PAGE.into()))
             .title("Astmora 智能中枢")
-            .inner_size(WIDTH, HEIGHT)
+            .inner_size(WIDTH_COMPACT, HEIGHT_COMPACT)
             .decorations(false)
             .transparent(true)
             .shadow(false)
@@ -194,17 +212,133 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 }
             })
             .build()?;
+    PET_WING_EXPANDED.store(false, Ordering::Release);
+    PET_WING_LEFT.store(true, Ordering::Release);
     if let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) {
         let area = monitor.work_area();
-        let size = tauri::LogicalSize::new(WIDTH, HEIGHT).to_physical(monitor.scale_factor());
+        let size = LogicalSize::new(WIDTH_COMPACT, HEIGHT_COMPACT).to_physical(monitor.scale_factor());
         let desired = PhysicalPosition::new(
-            area.position.x + area.size.width as i32 - size.width as i32 - 24,
-            area.position.y + area.size.height as i32 - size.height as i32 - 24,
+            area.position.x + area.size.width as i32 - size.width as i32 - 20,
+            area.position.y + area.size.height as i32 - size.height as i32 - 20,
         );
         window.set_position(clamped_position(desired, size, area.position, area.size))?;
     }
     window.show()?;
     Ok(window)
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn resolve_wing_left_for(window: &Window, expanded: bool, prev_left: bool) -> bool {
+    let Ok(pos) = window.outer_position() else {
+        return prev_left;
+    };
+    let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else {
+        return prev_left;
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor().max(0.5);
+    let robot_offset_logical = if expanded && prev_left {
+        WING_SHIFT_X + WIDTH_COMPACT * 0.5
+    } else {
+        WIDTH_COMPACT * 0.5
+    };
+    let robot_cx = pos.x as f64 + robot_offset_logical * scale;
+    let mid_x = area.position.x as f64 + area.size.width as f64 * 0.5;
+    let hyst = 40.0 * scale;
+    if prev_left {
+        robot_cx >= mid_x - hyst
+    } else {
+        robot_cx > mid_x + hyst
+    }
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn set_pet_wing_expanded(window: &Window, expand: bool) -> tauri::Result<()> {
+    let was_expanded = PET_WING_EXPANDED.load(Ordering::Acquire);
+    let prev_left = PET_WING_LEFT.load(Ordering::Acquire);
+    let wing_left = resolve_wing_left_for(window, was_expanded, prev_left);
+    PET_WING_LEFT.store(wing_left, Ordering::Release);
+    let _ = window.emit("pet-wing-side", if wing_left { "left" } else { "right" });
+
+    if was_expanded == expand {
+        return Ok(());
+    }
+
+    let (target_w, target_h) = if expand {
+        (WIDTH_EXPANDED, HEIGHT_EXPANDED)
+    } else {
+        (WIDTH_COMPACT, HEIGHT_COMPACT)
+    };
+    if let (Ok(pos), Ok(Some(monitor))) = (
+        window.outer_position(),
+        window.current_monitor().or_else(|_| window.primary_monitor()),
+    ) {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor().max(0.5);
+        let shift_x = (WING_SHIFT_X * scale).round() as i32;
+        let shift_y = (WING_SHIFT_Y * scale).round() as i32;
+        let target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
+        let desired_x = if expand {
+            if wing_left {
+                pos.x.saturating_sub(shift_x)
+            } else {
+                pos.x
+            }
+        } else if prev_left {
+            pos.x.saturating_add(shift_x)
+        } else {
+            pos.x
+        };
+        let desired_y = if expand {
+            pos.y.saturating_sub(shift_y)
+        } else {
+            pos.y.saturating_add(shift_y)
+        };
+        let next_pos = clamped_position(
+            PhysicalPosition::new(desired_x, desired_y),
+            target_phys,
+            area.position,
+            area.size,
+        );
+        if expand {
+            let _ = window.set_position(next_pos);
+            let _ = window.set_size(Size::Logical(LogicalSize::new(target_w, target_h)));
+        } else {
+            let _ = window.set_size(Size::Logical(LogicalSize::new(target_w, target_h)));
+            let _ = window.set_position(next_pos);
+        }
+    } else {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(target_w, target_h)));
+    }
+    PET_WING_EXPANDED.store(expand, Ordering::Release);
+    Ok(())
+}
+
+pub fn toggle_pet_text_input_sync(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        crate::native_pet::toggle_text_input(app);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let pet = match handle.get_webview_window("pet") {
+                Some(w) => w,
+                None => match create(&handle) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        eprintln!("desktop pet text input wake failed: {err}");
+                        return;
+                    }
+                },
+            };
+            let _ = pet.unminimize();
+            let _ = pet.show();
+            let _ = pet.set_focus();
+            let _ = pet.emit("pet-toggle-text-input", ());
+        });
+    }
 }
 
 fn open_workbench(app: &AppHandle) -> tauri::Result<()> {
@@ -256,6 +390,7 @@ fn toggle_pip_webview(app: &AppHandle) {
             Some(true),
             Some(false),
             Some(true),
+            Some(false),
         )
         .await;
     });
@@ -266,9 +401,9 @@ fn menu_action(app: &AppHandle, id: &str) -> tauri::Result<()> {
     match id {
         "pet:pip" => toggle_pip_webview(app),
         "pet:screenshot" => {
-            let _ = app.emit("desktop://screenshot-requested", ());
+            crate::spawn_pet_region_screenshot(app.clone());
         }
-        "pet:hud" => crate::live_overlay::toggle_live_hud_sync(app),
+        "pet:hud" => toggle_pet_text_input_sync(app),
         "pet:voice" => {
             if let Some(pet) = app.get_webview_window("pet") {
                 pet.eval("window.dispatchEvent(new CustomEvent('pet-voice-toggle'))")?;
@@ -309,7 +444,7 @@ fn menu_action(app: &AppHandle, id: &str) -> tauri::Result<()> {
 fn popup_menu(pet: &Window) -> tauri::Result<()> {
     let menu = MenuBuilder::new(pet)
         .text("pet:workbench", "打开 Astmora 工作台")
-        .text("pet:hud", "智能指令栏 (Ctrl+Shift+Space)")
+        .text("pet:hud", "侧翼文字对话 (Ctrl+Shift+Space)")
         .text("pet:screenshot", "区域截图")
         .text("pet:pip", "打开 / 收起屏幕小窗")
         .text("pet:voice", "开始 / 停止语音对话")
@@ -468,9 +603,17 @@ fn control(app: &AppHandle, caller: &Webview, action: PetAction) -> tauri::Resul
             #[cfg(not(target_os = "linux"))]
             toggle_pip_webview(app);
         }
-        PetAction::ToggleLiveHud => crate::live_overlay::toggle_live_hud_sync(app),
+        PetAction::ToggleLiveHud => toggle_pet_text_input_sync(app),
+        PetAction::ExpandWing => {
+            #[cfg(not(target_os = "linux"))]
+            set_pet_wing_expanded(&window, true)?;
+        }
+        PetAction::CollapseWing => {
+            #[cfg(not(target_os = "linux"))]
+            set_pet_wing_expanded(&window, false)?;
+        }
         PetAction::Screenshot => {
-            let _ = app.emit("desktop://screenshot-requested", ());
+            crate::spawn_pet_region_screenshot(app.clone());
         }
         PetAction::EmergencyStop => {
             crate::live_overlay::trigger_live_emergency_stop_sync(app);
@@ -493,12 +636,25 @@ fn control(app: &AppHandle, caller: &Webview, action: PetAction) -> tauri::Resul
 }
 
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    #[cfg(not(target_os = "linux"))]
+    if let tauri::WindowEvent::Moved(_) = event {
+        if window.label() == "pet" {
+            let expanded = PET_WING_EXPANDED.load(Ordering::Acquire);
+            let prev_left = PET_WING_LEFT.load(Ordering::Acquire);
+            let next_left = resolve_wing_left_for(window, expanded, prev_left);
+            if next_left != prev_left {
+                PET_WING_LEFT.store(next_left, Ordering::Release);
+                let _ = window.emit("pet-wing-side", if next_left { "left" } else { "right" });
+            }
+        }
+    }
     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
         let app = window.app_handle();
         if window.label() == "main" {
             let tray_active = crate::tray::is_installed(app);
             let pet_visible = is_pet_currently_visible(app);
-            if tray_active || pet_visible {
+            let pet_enabled = should_autostart_for(app);
+            if tray_active || pet_visible || pet_enabled {
                 api.prevent_close();
                 let _ = window.hide();
             } else {
@@ -509,6 +665,13 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         } else if window.label() == "pet" {
             api.prevent_close();
             let _ = hide_pet(app);
+        } else if window.label() == crate::live_overlay::LIVE_HUD_LABEL
+            || window.label() == crate::live_overlay::LIVE_OVERLAY_LABEL
+        {
+            // Keep Live HUD reusable (hide instead of destroying WebKitGTK/WebView2 surface)
+            // so rapid toggling never hits `window already exists` or GTK teardown crashes.
+            api.prevent_close();
+            let _ = window.hide();
         }
     }
 }

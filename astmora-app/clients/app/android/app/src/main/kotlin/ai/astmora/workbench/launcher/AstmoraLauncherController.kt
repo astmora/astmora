@@ -11,9 +11,27 @@ import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import androidx.annotation.DrawableRes
 import ai.astmora.workbench.AstmoraAccessibilityService
 import ai.astmora.workbench.R
 import java.util.Locale
+
+enum class BuiltInWallpaperPreset(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    @DrawableRes val drawableRes: Int,
+) {
+    Aurora("aurora", "深空极光", "液态蓝曜石", R.drawable.astmora_obsidian_wallpaper),
+    Nebula("nebula", "流光星云", "冰蓝玫瑰丝绸", R.drawable.astmora_wallpaper_nebula),
+    AlpineDusk("dusk", "极夜山岚", "青岚静夜山影", R.drawable.astmora_wallpaper_dusk),
+    ;
+
+    companion object {
+        fun fromId(raw: String?): BuiltInWallpaperPreset =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: Aurora
+    }
+}
 
 enum class LauncherHomeState {
     Disabled,
@@ -36,15 +54,19 @@ object AstmoraLauncherController {
     const val HOME_ALIAS_CLASS = HOME_ACTIVITY_CLASS
     const val EXTRA_PREVIEW_MODE = "preview_mode"
     const val EXTRA_APPLY_BUILTIN_WALLPAPER = "apply_builtin_wallpaper"
+    const val EXTRA_APPLY_WALLPAPER_PRESET = "apply_wallpaper_preset"
 
     /**
-     * Applies the bundled Astmora Obsidian Liquid-Glass OLED wallpaper to Home (& Lock screen)
+     * Applies one of the bundled Astmora Flagship OLED wallpapers to Home (& Lock screen)
      * via official Android `WallpaperManager`. Call from a background/IO thread.
      */
-    fun applyBuiltInObsidianWallpaper(context: Context): Boolean {
+    fun applyBuiltInWallpaper(
+        context: Context,
+        preset: BuiltInWallpaperPreset = BuiltInWallpaperPreset.Aurora,
+    ): Boolean {
         val appCtx = context.applicationContext
         val bmp = runCatching {
-            BitmapFactory.decodeResource(appCtx.resources, R.drawable.astmora_obsidian_wallpaper)
+            BitmapFactory.decodeResource(appCtx.resources, preset.drawableRes)
         }.getOrNull() ?: return false
         return try {
             val wm = WallpaperManager.getInstance(appCtx)
@@ -63,6 +85,9 @@ object AstmoraLauncherController {
             runCatching { bmp.recycle() }
         }
     }
+
+    fun applyBuiltInObsidianWallpaper(context: Context): Boolean =
+        applyBuiltInWallpaper(context, BuiltInWallpaperPreset.Aurora)
 
     @Volatile
     private var lastOemRedirectMs: Long = 0L

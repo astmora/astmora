@@ -11,10 +11,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -61,15 +64,22 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +97,17 @@ internal enum class AppDrawerTab(val label: String) {
     Pinned("已固定"),
 }
 
+internal fun buildDrawerLetterIndexMap(apps: List<LauncherAppEntry>): Map<String, Int> {
+    val map = LinkedHashMap<String, Int>(27)
+    apps.forEachIndexed { idx, app ->
+        val letter = ChinesePinyinIndex.sectionLetter(app.label)
+        if (!map.containsKey(letter)) {
+            map[letter] = idx
+        }
+    }
+    return map
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun LauncherAppDrawerOverlay(
@@ -99,20 +120,49 @@ internal fun LauncherAppDrawerOverlay(
     hiddenPackages: Set<String>,
     glass: LauncherGlassPalette,
     query: String,
+    autoFocusSearch: Boolean = false,
+    onAutoFocusConsumed: () -> Unit = {},
+    draggingPackage: String? = null,
     onQueryChange: (String) -> Unit,
     onDragDeltaPx: (Float) -> Unit = {},
     onDragRelease: (Float) -> Unit = {},
     onDismiss: () -> Unit,
     onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
     onLongPressApp: (LauncherAppEntry) -> Unit,
+    onStartDragAppToHome: ((LauncherAppEntry) -> Unit)? = null,
+    onDragMoveAppToHome: (() -> Unit)? = null,
+    onEndDragAppToHome: (() -> Unit)? = null,
+    onCancelDragAppToHome: (() -> Unit)? = null,
     onRunCommand: (String) -> Unit = {},
     onOpenCustomize: () -> Unit,
 ) {
     val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val searchFocusRequester = remember { FocusRequester() }
     var activeTab by remember { mutableStateOf(AppDrawerTab.All) }
+    var scrubbingLetter by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(autoFocusSearch) {
+        if (autoFocusSearch) {
+            runCatching { searchFocusRequester.requestFocus() }
+            onAutoFocusConsumed()
+        }
+    }
 
     val visibleApps = remember(apps, query, activeTab, pinnedDockPackages, pinnedHomePackages, recentPackages, hiddenPackages) {
-        val sorted = LauncherAppRepository.sortAppsWithRecents(apps, recentPackages, pinnedDockPackages)
+        val sorted = if (activeTab == AppDrawerTab.All && query.isBlank()) {
+            // Alphabetical Pinyin section order when browsing All so A–Z scrubber lands predictably!
+            apps.sortedWith(
+                compareBy<LauncherAppEntry> {
+                    val sec = ChinesePinyinIndex.sectionLetter(it.label)
+                    if (sec == "#") "ZZ" else sec
+                }.thenBy { ChinesePinyinIndex.initialsOf(it.label) }
+                    .thenBy { it.label.lowercase() },
+            )
+        } else {
+            LauncherAppRepository.sortAppsWithRecents(apps, recentPackages, pinnedDockPackages)
+        }
         val filtered = LauncherAppRepository.filterApps(sorted, query, hiddenPackages)
         when (activeTab) {
             AppDrawerTab.All -> filtered
@@ -126,6 +176,14 @@ internal fun LauncherAppDrawerOverlay(
             }
         }
     }
+    val letterIndexMap = remember(visibleApps, activeTab, query) {
+        if (activeTab == AppDrawerTab.All && query.isBlank()) {
+            buildDrawerLetterIndexMap(visibleApps)
+        } else {
+            emptyMap()
+        }
+    }
+    val railLetters = remember(letterIndexMap) { letterIndexMap.keys.toList() }
 
     // Real 1:1 finger-tracked pull-down when scrolled to top of App Drawer
     val drawerNestedScroll = remember(gridState) {
@@ -208,59 +266,6 @@ internal fun LauncherAppDrawerOverlay(
             )
         }
 
-        // Clean Full-Width Frosted Spotlight Search Pill (no awkward side button!)
-        val searchShape = CircleShape
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-                .clip(searchShape)
-                .background(Color(0x1EFFFFFF))
-                .border(0.55.dp, Color(0x28FFFFFF), searchShape)
-                .padding(horizontal = 16.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_lucide_search),
-                contentDescription = "搜索",
-                tint = Color(0x99FFFFFF),
-                modifier = Modifier.size(16.dp),
-            )
-            Box(
-                contentAlignment = Alignment.CenterStart,
-                modifier = Modifier.weight(1f),
-            ) {
-                if (query.isEmpty()) {
-                    Text(
-                        text = "搜索应用、技能，或直接对 Astmora 下指令",
-                        color = Color(0x80FFFFFF),
-                        fontSize = 13.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    singleLine = true,
-                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                    cursorBrush = SolidColor(Color.White),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (query.isNotEmpty()) {
-                Text(
-                    text = "✕",
-                    color = Color(0xCCFFFFFF),
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .clickable { onQueryChange("") }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            }
-        }
-
         // Sleek iOS-style Segmented Capsule Track
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -311,7 +316,145 @@ internal fun LauncherAppDrawerOverlay(
             }
         }
 
-        // Unified Spotlight Results: Matched Skills / Actions + 1-Tap Astmora Command
+        if (visibleApps.isEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                Text(
+                    text = if (query.isNotBlank()) "无匹配应用，可直接点下方技能或交由 Astmora 执行" else "暂无应用",
+                    color = Color(0x88FFFFFF),
+                    fontSize = 12.5.sp,
+                )
+            }
+        } else {
+            val showLetterRail = railLetters.size >= 4 && visibleApps.size >= 16 && draggingPackage == null
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                LazyVerticalGrid(
+                    state = gridState,
+                    userScrollEnabled = draggingPackage == null,
+                    columns = GridCells.Fixed(4),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(
+                        top = 6.dp,
+                        bottom = 14.dp,
+                        end = if (showLetterRail) 22.dp else 0.dp,
+                    ),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(drawerNestedScroll),
+                ) {
+                    items(visibleApps, key = { it.packageName }, contentType = { "app" }) { app ->
+                        InteractiveAppIconTile(
+                            context = context,
+                            entry = app,
+                            showLabel = true,
+                            iconSize = 55.dp,
+                            floatingOnWallpaper = true,
+                            isBeingDragged = draggingPackage == app.packageName,
+                            dragEnabled = onStartDragAppToHome != null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            onLaunch = onLaunchApp,
+                            onLongPress = onLongPressApp,
+                            onDragStart = onStartDragAppToHome,
+                            onDragMove = onDragMoveAppToHome,
+                            onDragEnd = onEndDragAppToHome,
+                            onDragCancel = onCancelDragAppToHome,
+                        )
+                    }
+                }
+
+                // Right-edge A–Z Pinyin Fast-Scroll Scrubber Rail
+                if (showLetterRail) {
+                    var railHeightPx by remember { mutableStateOf(1f) }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceEvenly,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(vertical = 10.dp)
+                            .width(20.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x220A0F1A))
+                            .padding(vertical = 6.dp)
+                            .onSizeChanged { if (it.height > 0) railHeightPx = it.height.toFloat() }
+                            .pointerInput(railLetters, letterIndexMap) {
+                                fun jumpAtY(y: Float) {
+                                    if (railLetters.isEmpty()) return
+                                    val frac = (y / railHeightPx).coerceIn(0f, 0.9999f)
+                                    val idx = (frac * railLetters.size).toInt().coerceIn(0, railLetters.lastIndex)
+                                    val letter = railLetters[idx]
+                                    if (letter != scrubbingLetter) {
+                                        scrubbingLetter = letter
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val targetItem = letterIndexMap[letter] ?: return
+                                        scope.launch { gridState.scrollToItem(targetItem) }
+                                    }
+                                }
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    jumpAtY(down.position.y)
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            ch.consume()
+                                            if (!ch.pressed) break
+                                            jumpAtY(ch.position.y)
+                                        }
+                                    } finally {
+                                        scrubbingLetter = null
+                                    }
+                                }
+                            },
+                    ) {
+                        railLetters.forEach { letter ->
+                            val isSelected = scrubbingLetter == letter
+                            Text(
+                                text = letter,
+                                color = if (isSelected) Color(0xFF7DD3FC) else Color(0x88FFFFFF),
+                                fontSize = if (isSelected) 11.sp else 9.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                lineHeight = 12.sp,
+                            )
+                        }
+                    }
+                }
+
+                // Centered Frosted Floating Letter Bubble while scrubbing A–Z rail
+                val activeLetter = scrubbingLetter
+                if (activeLetter != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(68.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Color(0xDD0D1628))
+                            .border(1.dp, Color(0x667DD3FC), RoundedCornerShape(22.dp)),
+                    ) {
+                        Text(
+                            text = activeLetter,
+                            color = Color.White,
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom One-Handed Thumb-Zone Spotlight Suggestions + Search Pill (rides cleanly above IME)
         val trimmedQuery = query.trim()
         if (trimmedQuery.isNotEmpty()) {
             val matchedSkills = remember(skills, trimmedQuery) {
@@ -374,7 +517,7 @@ internal fun LauncherAppDrawerOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x22FFFFFF))
+                        .background(Color(0x24FFFFFF))
                         .border(0.6.dp, Color(0x3838BDF8), RoundedCornerShape(16.dp))
                         .clickable { onRunCommand(trimmedQuery) }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -399,45 +542,59 @@ internal fun LauncherAppDrawerOverlay(
             }
         }
 
-        if (visibleApps.isEmpty()) {
+        // Bottom Frosted Spotlight Search Pill (instant one-handed thumb reach right above nav bar / keyboard!)
+        val searchShape = CircleShape
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 2.dp)
+                .height(46.dp)
+                .clip(searchShape)
+                .background(Color(0x2AFFFFFF))
+                .border(0.65.dp, Color(0x36FFFFFF), searchShape)
+                .padding(horizontal = 16.dp),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_lucide_search),
+                contentDescription = "搜索",
+                tint = Color(0xB8FFFFFF),
+                modifier = Modifier.size(16.dp),
+            )
             Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier.weight(1f),
             ) {
-                Text(
-                    text = if (query.isNotBlank()) "无匹配应用，可直接点上方技能或交由 Astmora 执行" else "暂无应用",
-                    color = Color(0x88FFFFFF),
-                    fontSize = 12.5.sp,
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Fixed(4),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .nestedScroll(drawerNestedScroll),
-            ) {
-                items(visibleApps, key = { it.packageName }) { app ->
-                    InteractiveAppIconTile(
-                        context = context,
-                        entry = app,
-                        showLabel = true,
-                        iconSize = 55.dp,
-                        floatingOnWallpaper = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        onLaunch = onLaunchApp,
-                        onLongPress = onLongPressApp,
+                if (query.isEmpty()) {
+                    Text(
+                        text = "搜索应用、技能，或直接对 Astmora 下指令",
+                        color = Color(0x88FFFFFF),
+                        fontSize = 13.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                    cursorBrush = SolidColor(Color.White),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(searchFocusRequester),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Text(
+                    text = "✕",
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clickable { onQueryChange("") }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
             }
         }
     }
@@ -731,38 +888,103 @@ internal fun LauncherCustomizeSheet(
                 GlassActionPill(label = "完成") { onDismiss() }
             }
 
-            // Quick Actions with Lucide Vector Icons
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                SheetActionButton(
-                    label = "黑曜石专属壁纸",
-                    iconRes = R.drawable.ic_lucide_sparkles,
-                    accent = glass.accent,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    onDismiss()
-                    scope.launch {
-                        val ok = withContext(Dispatchers.IO) {
-                            AstmoraLauncherController.applyBuiltInObsidianWallpaper(context)
-                        }
-                        Toast.makeText(
-                            context,
-                            if (ok) "已应用 Astmora 黑曜石液态玻璃壁纸" else "应用壁纸失败",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
+            // Built-In Astmora Flagship OLED Wallpaper Gallery (1-tap apply to Home & Lock)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Astmora 旗舰壁纸",
+                        color = Color(0xE8FFFFFF),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "系统壁纸 →",
+                        color = Color(0xFF7DD3FC),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                onDismiss()
+                                if (!AstmoraLauncherController.openWallpaperPicker(context)) {
+                                    Toast.makeText(context, "无法打开系统壁纸选择器", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
                 }
-                SheetActionButton(
-                    label = "更换系统壁纸",
-                    iconRes = R.drawable.ic_lucide_palette,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    onDismiss()
-                    if (!AstmoraLauncherController.openWallpaperPicker(context)) {
-                        Toast.makeText(context, "无法打开系统壁纸选择器", Toast.LENGTH_SHORT).show()
+                Row(horizontalArrangement = Arrangement.spacedBy(9.dp), modifier = Modifier.fillMaxWidth()) {
+                    BuiltInWallpaperPreset.entries.forEach { preset ->
+                        val cardShape = RoundedCornerShape(16.dp)
+                        SpringPressableBox(
+                            pressedScale = 0.94f,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                onDismiss()
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        AstmoraLauncherController.applyBuiltInWallpaper(context, preset)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已应用「${preset.title}」旗舰壁纸" else "应用壁纸失败",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(106.dp)
+                                    .clip(cardShape)
+                                    .border(0.75.dp, Color(0x34FFFFFF), cardShape),
+                            ) {
+                                Image(
+                                    painter = painterResource(preset.drawableRes),
+                                    contentDescription = preset.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0.0f to Color.Transparent,
+                                                0.48f to Color(0x18050810),
+                                                1.0f to Color(0xDD050810),
+                                            ),
+                                        ),
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = preset.title,
+                                        color = Color.White,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = preset.subtitle,
+                                        color = Color(0xB8CBD5E1),
+                                        fontSize = 9.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
 
+            // Quick Actions with Lucide Vector Icons
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 SheetActionButton(
                     label = "添加小组件",
@@ -828,6 +1050,159 @@ internal fun LauncherCustomizeSheet(
                         } else {
                             onDismiss()
                             AstmoraLauncherController.openHomeSettings(context)
+                        }
+                    }
+                }
+            }
+
+            // Multi-Page Circular Dock Page Count Selector (1..4 pages = 5..20 apps)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "底栏分页（循环滑动）",
+                        color = Color(0xCCFFFFFF),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "左右滑底栏无限循环",
+                        color = Color(0x88CBD5E1),
+                        fontSize = 11.sp,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(1, 2, 3, 4).forEach { pages ->
+                        val selected = config.dockPageCount == pages
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.72f) else Color(0x20FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setDockPageCount(context, pages)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = "${pages}页·${pages * 5}应用",
+                                color = if (selected) Color.White else Color(0xBDFFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Desktop Grid Columns (4-col spacious vs 5-col high-density for 2K displays)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("主屏网格密度", color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(4 to "4 列 · 疏朗大图标", 5 to "5 列 · 大屏高密度").forEach { (cols, label) ->
+                        val selected = config.gridColumns == cols
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.85f) else Color(0x24FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setGridColumns(context, cols)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) Color.White else Color(0xC8FFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Notification Badge Style Selector
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("未读角标样式", color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    LauncherBadgeStyle.entries.forEach { style ->
+                        val selected = config.badgeStyle == style
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.85f) else Color(0x24FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setBadgeStyle(context, style)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = style.label,
+                                color = if (selected) Color.White else Color(0xC8FFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Desktop Swipe-Down Action Selector (Notifications vs Global Spotlight Search)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("桌面下滑手势", color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    LauncherSwipeDownAction.entries.forEach { action ->
+                        val selected = config.swipeDownAction == action
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.85f) else Color(0x24FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setSwipeDownAction(context, action)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = action.label,
+                                color = if (selected) Color.White else Color(0xC8FFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
                         }
                     }
                 }
@@ -934,12 +1309,22 @@ internal fun LauncherCustomizeSheet(
             }
 
             SheetToggleRow(
-                title = "桌面下滑展开系统通知栏",
-                subtitle = "在主页顶部下滑直接拉下通知中心",
-                checked = config.swipeDownNotifications,
+                title = "显示主屏顶部大时钟",
+                subtitle = "关闭后可搭配自定义时钟/天气小组件，避免时间重复",
+                checked = config.showHomeClock,
                 accentColor = glass.accent,
             ) { next ->
-                AstmoraLauncherPreferences.setSwipeDownNotifications(context, next)
+                AstmoraLauncherPreferences.setShowHomeClock(context, next)
+                onConfigUpdated(AstmoraLauncherPreferences.read(context))
+            }
+
+            SheetToggleRow(
+                title = "主屏显示应用名称",
+                subtitle = "关闭后呈纯图标极简桌面，突出壁纸空间感",
+                checked = config.showHomeLabels,
+                accentColor = glass.accent,
+            ) { next ->
+                AstmoraLauncherPreferences.setShowHomeLabels(context, next)
                 onConfigUpdated(AstmoraLauncherPreferences.read(context))
             }
 
@@ -1096,10 +1481,17 @@ internal fun LauncherWidgetPickerSheet(
                     items = filtered,
                     key = { "${it.provider.provider.flattenToShortString()}:${it.widgetLabel}" },
                 ) { item ->
-                    val cardShape = RoundedCornerShape(18.dp)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    val cardShape = RoundedCornerShape(20.dp)
+                    var previewBmp by remember(item.provider.provider) {
+                        mutableStateOf<ImageBitmap?>(widgetManager.getCachedWidgetPreview(item.provider))
+                    }
+                    LaunchedEffect(item.provider.provider) {
+                        if (previewBmp == null) {
+                            previewBmp = widgetManager.loadWidgetPreview(context, item.provider)
+                        }
+                    }
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .liquidGlassSurface(cardShape, glass.cardBrush, glass.rimBrush)
@@ -1107,40 +1499,75 @@ internal fun LauncherWidgetPickerSheet(
                                 onDismiss()
                                 onPickWidget(item.provider)
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 13.dp, vertical = 11.dp),
                     ) {
-                        HomeAppIconTile(
-                            context = context,
-                            entry = LauncherAppEntry(item.packageName, "", item.appLabel),
-                            showLabel = false,
-                            iconSize = 44.dp,
-                        )
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = item.widgetLabel,
-                                color = Color.White,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            HomeAppIconTile(
+                                context = context,
+                                entry = LauncherAppEntry(item.packageName, "", item.appLabel),
+                                showLabel = false,
+                                iconSize = 34.dp,
                             )
-                            Text(
-                                text = "${item.appLabel} · ${item.sizeHint}",
-                                color = Color(0xA8CBD5E1),
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = item.widgetLabel,
+                                    color = Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${item.appLabel} · ${item.sizeHint}",
+                                    color = Color(0xA8CBD5E1),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(glass.accent.copy(alpha = 0.22f)),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lucide_plus),
+                                    contentDescription = "添加",
+                                    tint = glass.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
                         }
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_plus),
-                            contentDescription = "添加",
-                            tint = glass.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        val preview = previewBmp
+                        if (preview != null) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 76.dp, max = 148.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0x28050811))
+                                    .padding(8.dp),
+                            ) {
+                                Image(
+                                    bitmap = preview,
+                                    contentDescription = item.widgetLabel,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 132.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

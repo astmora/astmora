@@ -1,11 +1,16 @@
 package ai.astmora.workbench.launcher
 
 import android.Manifest
+import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Outline
 import android.graphics.Rect
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -46,6 +51,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,17 +62,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -75,7 +86,10 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -96,12 +110,72 @@ import ai.astmora.workbench.ServerEndpointStore
 import ai.astmora.workbench.resolveAstmoraCoreMood
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.absoluteValue
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+internal const val PAGER_SETTLE_EPSILON = 0.005f
+internal const val PAGER_ALIGNED_FOR_VERTICAL_GESTURE_MAX_OFFSET = 0.06f
+
+/**
+ * Resolves the integer page that [HorizontalPager] should snap back to whenever a gesture is
+ * interrupted mid-transition (e.g., system bottom swipe-up / Recents / ACTION_CANCEL, App Drawer
+ * open, or window focus handoff). Returns `null` if the pager is already cleanly aligned.
+ */
+internal fun resolveSettledPagerPage(
+    currentPage: Int,
+    currentPageOffsetFraction: Float,
+    pageCount: Int,
+): Int? {
+    if (pageCount <= 0) return null
+    val clampedCurrent = currentPage.coerceIn(0, pageCount - 1)
+    if (!currentPageOffsetFraction.isFinite()) return clampedCurrent
+    if (currentPageOffsetFraction.absoluteValue <= PAGER_SETTLE_EPSILON) return null
+    return (clampedCurrent + currentPageOffsetFraction).roundToInt().coerceIn(0, pageCount - 1)
+}
+
+/**
+ * Returns true when the horizontal pager is aligned closely enough to an integer page that
+ * vertical gestures (App Drawer pull-up / Notification pull-down) can engage without fighting
+ * an active horizontal page transition.
+ */
+internal fun isPagerAlignedForVerticalGesture(
+    currentPageOffsetFraction: Float,
+    isPagerScrolling: Boolean,
+): Boolean {
+    if (!currentPageOffsetFraction.isFinite()) return false
+    if (isPagerScrolling && currentPageOffsetFraction.absoluteValue > PAGER_ALIGNED_FOR_VERTICAL_GESTURE_MAX_OFFSET) {
+        return false
+    }
+    return currentPageOffsetFraction.absoluteValue <= PAGER_ALIGNED_FOR_VERTICAL_GESTURE_MAX_OFFSET
+}
+
+internal fun resolveLiveContextPillLabel(
+    phoneAgentState: PhoneAgentRunState,
+    hasVirtualBg: Boolean,
+    topUnreadAppLabel: String?,
+    topUnreadCount: Int,
+    totalUnreadCount: Int,
+    isCharging: Boolean,
+    batteryPercent: Int,
+    hostConnected: Boolean,
+): String = when {
+    phoneAgentState.running && hasVirtualBg -> "后台 ${phoneAgentState.progressPercent}% · ${phoneAgentState.statusText}"
+    phoneAgentState.running -> "${phoneAgentState.progressPercent}% · ${phoneAgentState.statusText}"
+    hasVirtualBg -> "${phoneAgentState.virtualLabel.ifBlank { "后台任务" }}就绪"
+    topUnreadCount > 0 && !topUnreadAppLabel.isNullOrBlank() ->
+        if (totalUnreadCount > topUnreadCount) "$topUnreadAppLabel $topUnreadCount · 共 $totalUnreadCount 条未读"
+        else "$topUnreadAppLabel $topUnreadCount 条未读 · 问 Astmora"
+    isCharging && batteryPercent in 0..100 -> "充电中 $batteryPercent% · 问 Astmora"
+    hostConnected -> "主机在线 · 问 Astmora"
+    else -> "问 Astmora"
+}
 
 private data class SelectedAppMenuState(
     val app: LauncherAppEntry,
@@ -131,6 +205,7 @@ internal fun AstmoraHomeScreen(
     previewMode: Boolean,
     homeSignalVersion: Int,
     isResumed: Boolean,
+    hasWindowFocus: Boolean = true,
     batteryPercent: Int,
     isCharging: Boolean,
     wallpaperAccentArgb: Int?,
@@ -140,6 +215,7 @@ internal fun AstmoraHomeScreen(
     onRequestAddWidget: (AppWidgetProviderInfo) -> Unit,
     onLauncherConfigChanged: () -> Unit,
     onBackdropBlurRequested: (Int) -> Unit,
+    onWallpaperOffsetChanged: (Float) -> Unit = {},
     onExitPreview: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -164,6 +240,7 @@ internal fun AstmoraHomeScreen(
     val drawerProgress = remember { Animatable(0f) }
     var pendingDrawerCollapse by remember { mutableStateOf(false) }
     var drawerQuery by remember { mutableStateOf("") }
+    var drawerAutoFocusSearch by remember { mutableStateOf(false) }
     var aiSheetOpen by remember { mutableStateOf(false) }
     var aiSheetAutoVoice by remember { mutableStateOf(false) }
     var aiSheetOpenConfig by remember { mutableStateOf(false) }
@@ -184,21 +261,46 @@ internal fun AstmoraHomeScreen(
         pageCount = { 3 },
     )
 
-    val drawerOpen = drawerProgress.value > 0.01f
+    val drawerOpen by remember { derivedStateOf { drawerProgress.value > 0.01f } }
+    val drawerVisible by remember { derivedStateOf { drawerProgress.value > 0.005f } }
+    val drawerBlurActive by remember { derivedStateOf { drawerProgress.value > 0.08f } }
     val modalOverlayOpen = aiSheetOpen || customizeSheetOpen || widgetPickerOpen ||
         appMenuState != null || expandedFolderId != null || addToFolderState != null || standByModeOpen
-    val modalRecession by animateFloatAsState(
+    val modalRecessionState = animateFloatAsState(
         targetValue = if (modalOverlayOpen) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 400f),
         label = "modalRecession",
     )
 
-    val targetBlurPx = (maxOf(drawerProgress.value, modalRecession) * 72f).toInt().coerceIn(0, 76)
-    LaunchedEffect(targetBlurPx / 4) {
-        onBackdropBlurRequested(targetBlurPx)
+    // Discrete hardware wallpaper blur toggle: avoids 120Hz WindowManager Binder IPC relayouts
+    // while dragging the App Drawer; the drawer's own translucent scrim handles 1:1 finger fade.
+    val hardwareBlurActive = drawerBlurActive || modalOverlayOpen
+    LaunchedEffect(hardwareBlurActive) {
+        onBackdropBlurRequested(if (hardwareBlurActive) 64 else 0)
     }
 
     val drawerSpring = remember { spring<Float>(dampingRatio = 0.88f, stiffness = 380f) }
+    val pagerSettleSpring = remember { spring<Float>(dampingRatio = 0.86f, stiffness = 460f) }
+
+    suspend fun settlePagerToAlignedPage(animate: Boolean = true) {
+        val target = resolveSettledPagerPage(
+            currentPage = pagerState.currentPage,
+            currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+            pageCount = pagerState.pageCount,
+        ) ?: return
+        if (animate) {
+            runCatching {
+                pagerState.animateScrollToPage(page = target, animationSpec = pagerSettleSpring)
+            }
+            if (!pagerState.isScrollInProgress &&
+                pagerState.currentPageOffsetFraction.absoluteValue > PAGER_SETTLE_EPSILON
+            ) {
+                runCatching { pagerState.scrollToPage(target) }
+            }
+        } else {
+            runCatching { pagerState.scrollToPage(target) }
+        }
+    }
 
     fun openDrawerAnimated(withHaptic: Boolean = true) {
         pinnedPackages = OverlayPreferences.pinnedPackages(context)
@@ -274,11 +376,19 @@ internal fun AstmoraHomeScreen(
         )
     }
 
+    fun buildContinuousVoiceContext(): ContinuousDialogueContext = ContinuousDialogueContext(
+        installedApps = { installedApps },
+        batteryPercent = { batteryPercent },
+        isCharging = { isCharging },
+        hasRemoteServerConnected = { ui.wsConnected },
+        onDelegateToRemoteServer = { cmd -> liveClient.sendCommand(cmd) },
+    )
+
     val robotMicLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            robotVoiceEngine.toggleListening { spoken -> sendToLivingRobot(spoken) }
+            robotVoiceEngine.toggleContinuousDialogue(buildContinuousVoiceContext())
         } else {
             Toast.makeText(context, "需要麦克风权限才能与机器人语音对话", Toast.LENGTH_SHORT).show()
         }
@@ -290,7 +400,7 @@ internal fun AstmoraHomeScreen(
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            robotVoiceEngine.toggleListening { spoken -> sendToLivingRobot(spoken) }
+            robotVoiceEngine.toggleContinuousDialogue(buildContinuousVoiceContext())
         } else {
             robotMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -326,9 +436,15 @@ internal fun AstmoraHomeScreen(
         }
     }
 
-    fun handleSwipeDownNotifications() {
-        if (!launcherConfig.swipeDownNotifications) return
-        AstmoraLauncherController.expandNotifications(context)
+    fun handleSwipeDownGesture() {
+        when (launcherConfig.swipeDownAction) {
+            LauncherSwipeDownAction.Notifications -> AstmoraLauncherController.expandNotifications(context)
+            LauncherSwipeDownAction.Search -> {
+                drawerAutoFocusSearch = true
+                openDrawerAnimated(withHaptic = true)
+            }
+            LauncherSwipeDownAction.Disabled -> Unit
+        }
     }
 
     fun tryDispatchSmartCommand(rawCommand: String): Boolean {
@@ -414,6 +530,15 @@ internal fun AstmoraHomeScreen(
         skills = LauncherSkillsStore.loadSkills(context)
     }
 
+    LaunchedEffect(installedApps) {
+        if (installedApps.isEmpty()) return@LaunchedEffect
+        delay(350L)
+        LauncherAppRepository.preloadAppIcons(
+            context = context,
+            packages = installedApps.take(36).map { it.packageName },
+        )
+    }
+
     LaunchedEffect(widgetRevision) {
         launcherConfig = AstmoraLauncherPreferences.read(context)
     }
@@ -434,8 +559,78 @@ internal fun AstmoraHomeScreen(
             launcherConfig = AstmoraLauncherPreferences.read(context)
             launch { drawerProgress.animateTo(0f, drawerSpring) }
             val targetHomePage = launcherConfig.defaultHomePage.coerceIn(0, 2)
-            if (pagerState.currentPage != targetHomePage) {
-                pagerState.animateScrollToPage(targetHomePage)
+            if (pagerState.currentPage != targetHomePage ||
+                pagerState.currentPageOffsetFraction.absoluteValue > PAGER_SETTLE_EPSILON
+            ) {
+                runCatching {
+                    pagerState.animateScrollToPage(
+                        page = targetHomePage,
+                        animationSpec = pagerSettleSpring,
+                    )
+                }
+                if (!pagerState.isScrollInProgress &&
+                    (pagerState.currentPage != targetHomePage ||
+                        pagerState.currentPageOffsetFraction.absoluteValue > PAGER_SETTLE_EPSILON)
+                ) {
+                    runCatching { pagerState.scrollToPage(targetHomePage) }
+                }
+            }
+        }
+    }
+
+    // Smooth subtle wallpaper parallax across Page 0 <-> Page 1 <-> Page 2 (zero recomposition;
+    // throttled in AstmoraHomeActivity to >= 0.008f delta).
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            ((pagerState.currentPage + pagerState.currentPageOffsetFraction) / 2f).coerceIn(0f, 1f)
+        }.collect { offsetX ->
+            onWallpaperOffsetChanged(offsetX)
+        }
+    }
+
+    // Idle self-healing watchdog: if system bottom swipe-up / Recents / ACTION_CANCEL interrupts
+    // a HorizontalPager drag mid-transition, automatically snap cleanly back to an integer page.
+    // Short-circuits on !isScrollInProgress so currentPageOffsetFraction is NOT observed at 120Hz
+    // during active horizontal swipes (zero per-frame coroutine churn).
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            !pagerState.isScrollInProgress &&
+                pagerState.currentPageOffsetFraction.absoluteValue > PAGER_SETTLE_EPSILON
+        }.collectLatest { needsSettle ->
+            if (needsSettle) {
+                delay(48L)
+                if (!pagerState.isScrollInProgress) {
+                    settlePagerToAlignedPage(animate = true)
+                }
+            }
+        }
+    }
+
+    // Whenever the App Drawer or a modal overlay opens, settle any fractional horizontal offset
+    // so the desktop underneath never freezes halfway between the Negative-One Hub and Home.
+    LaunchedEffect(drawerOpen, modalOverlayOpen) {
+        if (drawerOpen || modalOverlayOpen) {
+            settlePagerToAlignedPage(animate = true)
+        }
+    }
+
+    // Re-align pager & abandoned drawer drags across Recents / system gesture focus handoffs.
+    LaunchedEffect(isResumed, hasWindowFocus) {
+        if (!hasWindowFocus || !isResumed) {
+            delay(60L)
+            // Once the Activity is paused or SystemUI owns the touch stream (Recents / edge nav),
+            // no finger is driving our pager: snap immediately so any stalled fling is cancelled.
+            settlePagerToAlignedPage(animate = false)
+            if (drawerProgress.value in 0.01f..0.99f && !drawerProgress.isRunning) {
+                drawerProgress.snapTo(if (drawerProgress.value >= 0.5f) 1f else 0f)
+            }
+        } else {
+            delay(48L)
+            if (!pagerState.isScrollInProgress) {
+                settlePagerToAlignedPage(animate = true)
+            }
+            if (drawerProgress.value in 0.01f..0.99f && !drawerProgress.isRunning) {
+                settleDrawerAfterDrag(0f)
             }
         }
     }
@@ -512,9 +707,11 @@ internal fun AstmoraHomeScreen(
         }
     }
 
-    LaunchedEffect(pagerState.currentPage, isResumed) {
-        if (pagerState.currentPage != 0 || !isResumed) {
-            if (robotState.phase == RobotVoicePhase.Listening) {
+    LaunchedEffect(pagerState.currentPage, isResumed, standByModeOpen) {
+        if (!isResumed || (pagerState.currentPage != 0 && !standByModeOpen)) {
+            if (robotState.continuousActive) {
+                robotVoiceEngine.stopContinuousDialogue(playExitSfx = false)
+            } else if (robotState.phase == RobotVoicePhase.Listening) {
                 robotVoiceEngine.stopListening()
             }
         }
@@ -539,13 +736,23 @@ internal fun AstmoraHomeScreen(
         }
     }
 
-    val dockApps = remember(installedApps, pinnedPackages, context.packageName) {
+    val effectiveDockPages = maxOf(
+        launcherConfig.dockPageCount.coerceIn(1, 4),
+        ((pinnedPackages.size + LauncherCircularDockMath.DOCK_PAGE_SIZE - 1) / LauncherCircularDockMath.DOCK_PAGE_SIZE)
+            .coerceIn(1, 4),
+    )
+    val maxDockSlots = effectiveDockPages * LauncherCircularDockMath.DOCK_PAGE_SIZE
+    val primaryDockApps = remember(installedApps, pinnedPackages, context.packageName) {
         LauncherAppRepository.resolveDockApps(installedApps, pinnedPackages, context.packageName, 5)
     }
-    val dockPackageSet = remember(dockApps) { dockApps.map { it.packageName }.toSet() }
+    val primaryDockExcludedSet = remember(primaryDockApps, pinnedPackages) {
+        primaryDockApps.map { it.packageName }.toSet() + pinnedPackages.toSet()
+    }
     val page0Widgets = remember(launcherConfig.widgets) { launcherConfig.widgets.take(1) }
     val page1Widgets = remember(launcherConfig.widgets) { launcherConfig.widgets.drop(1) }
-    val page0Cap = if (page0Widgets.isEmpty()) 16 else 12
+    val gridColumns = launcherConfig.gridColumns.coerceIn(4, 5)
+    val homeIconSize = if (gridColumns >= 5) 48.dp else 55.dp
+    val page0Cap = if (page0Widgets.isEmpty()) gridColumns * 4 else gridColumns * 3
 
     val appsByPackage = remember(installedApps) { installedApps.associateBy { it.packageName } }
     val visibleFolders = remember(launcherConfig.folders, appsByPackage) {
@@ -556,17 +763,82 @@ internal fun AstmoraHomeScreen(
     val folderPackageSet = remember(visibleFolders) {
         visibleFolders.flatMap { it.packages }.toSet()
     }
-    val homeGridApps = remember(installedApps, launcherConfig, dockPackageSet, folderPackageSet) {
+    val homeGridApps = remember(installedApps, launcherConfig, primaryDockExcludedSet, folderPackageSet) {
         LauncherAppRepository.resolveHomeGridApps(
             apps = installedApps,
             savedHomePackages = launcherConfig.homeApps,
-            dockPackages = dockPackageSet + folderPackageSet,
+            dockPackages = primaryDockExcludedSet + folderPackageSet,
             hiddenPackages = launcherConfig.hiddenPackages,
             initialized = launcherConfig.homeAppsInitialized,
             defaultSeedLimit = 20,
         ).filterNot { folderPackageSet.contains(it.packageName) }
     }
-    val homeGridPackageSet = remember(homeGridApps) { homeGridApps.map { it.packageName }.toSet() }
+    val homeGridPackageList = remember(homeGridApps) { homeGridApps.map { it.packageName } }
+    val homeGridPackageSet = remember(homeGridPackageList) { homeGridPackageList.toSet() }
+    val dockApps = remember(installedApps, pinnedPackages, context.packageName, maxDockSlots, homeGridPackageSet) {
+        LauncherAppRepository.resolveDockApps(
+            apps = installedApps,
+            pinnedPackages = pinnedPackages,
+            selfPackage = context.packageName,
+            maxCount = maxDockSlots,
+            avoidDefaultFillPackages = homeGridPackageSet,
+        )
+    }
+    val dockPages = remember(dockApps) {
+        LauncherCircularDockMath.chunkDockPages(dockApps, LauncherCircularDockMath.DOCK_PAGE_SIZE)
+    }
+    val dockPageCount = dockPages.size.coerceAtLeast(1)
+    val dockPagerState = rememberPagerState(
+        initialPage = LauncherCircularDockMath.initialVirtualPage(dockPageCount),
+        pageCount = {
+            if (dockPageCount > 1) LauncherCircularDockMath.CIRCULAR_VIRTUAL_PAGES else 1
+        },
+    )
+    LaunchedEffect(dockPageCount) {
+        val targetVirtual = LauncherCircularDockMath.initialVirtualPage(dockPageCount)
+        if (dockPagerState.currentPage != targetVirtual) {
+            runCatching { dockPagerState.scrollToPage(targetVirtual) }
+        }
+    }
+    LaunchedEffect(dockPagerState) {
+        snapshotFlow {
+            !dockPagerState.isScrollInProgress &&
+                dockPagerState.currentPageOffsetFraction.absoluteValue > PAGER_SETTLE_EPSILON
+        }.collectLatest { needsSettle ->
+            if (needsSettle) {
+                delay(48L)
+                if (!dockPagerState.isScrollInProgress) {
+                    val target = resolveSettledPagerPage(
+                        currentPage = dockPagerState.currentPage,
+                        currentPageOffsetFraction = dockPagerState.currentPageOffsetFraction,
+                        pageCount = dockPagerState.pageCount,
+                    ) ?: return@collectLatest
+                    runCatching {
+                        dockPagerState.animateScrollToPage(page = target, animationSpec = pagerSettleSpring)
+                    }
+                }
+            }
+        }
+    }
+    val activeDockLogicalPageState = remember(dockPagerState, dockPageCount) {
+        derivedStateOf {
+            LauncherCircularDockMath.logicalPageIndex(dockPagerState.currentPage, dockPageCount)
+        }
+    }
+    LaunchedEffect(homeSignalVersion) {
+        if (homeSignalVersion > 0 && dockPageCount > 1) {
+            val targetVirtual = LauncherCircularDockMath.shortestVirtualTargetForLogicalPage(
+                currentVirtualPage = dockPagerState.currentPage,
+                targetLogicalPage = 0,
+                realPageCount = dockPageCount,
+            )
+            if (targetVirtual != dockPagerState.currentPage) {
+                runCatching {
+                    dockPagerState.animateScrollToPage(page = targetVirtual, animationSpec = pagerSettleSpring)
+                }
+            }
+        }
+    }
     val page0AppCap = (page0Cap - visibleFolders.size).coerceAtLeast(4)
     val page0Slots = remember(visibleFolders, homeGridApps, page0AppCap) {
         visibleFolders.map { HomeGridSlot.FolderSlot(it) } +
@@ -600,7 +872,7 @@ internal fun AstmoraHomeScreen(
     val homeNestedScrollConnection = remember(
         drawerDragSpanPx,
         swipeDownThresholdPx,
-        launcherConfig.swipeDownNotifications,
+        launcherConfig.swipeDownAction,
         pagerState,
         hubScrollState,
         page0ScrollState,
@@ -625,6 +897,15 @@ internal fun AstmoraHomeScreen(
                     return Offset(0f, available.y)
                 }
 
+                if (!isPagerAlignedForVerticalGesture(
+                        currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                        isPagerScrolling = pagerState.isScrollInProgress,
+                    )
+                ) {
+                    downAccum = 0f
+                    return Offset.Zero
+                }
+
                 if (available.y < -0.5f && atBottom) {
                     downAccum = 0f
                     val next = (drawerProgress.value - available.y / drawerDragSpanPx).coerceIn(0f, 1f)
@@ -634,7 +915,7 @@ internal fun AstmoraHomeScreen(
                     downAccum += available.y
                     if (downAccum >= swipeDownThresholdPx) {
                         downAccum = 0f
-                        handleSwipeDownNotifications()
+                        handleSwipeDownGesture()
                     }
                 }
                 return Offset.Zero
@@ -646,6 +927,15 @@ internal fun AstmoraHomeScreen(
                 source: NestedScrollSource,
             ): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (drawerProgress.value <= 0f &&
+                    !isPagerAlignedForVerticalGesture(
+                        currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                        isPagerScrolling = pagerState.isScrollInProgress,
+                    )
+                ) {
+                    downAccum = 0f
+                    return Offset.Zero
+                }
                 if (available.y < -0.5f) {
                     downAccum = 0f
                     val next = (drawerProgress.value - available.y / drawerDragSpanPx).coerceIn(0f, 1f)
@@ -655,7 +945,7 @@ internal fun AstmoraHomeScreen(
                     downAccum += available.y
                     if (downAccum >= swipeDownThresholdPx) {
                         downAccum = 0f
-                        handleSwipeDownNotifications()
+                        handleSwipeDownGesture()
                     }
                 }
                 return Offset.Zero
@@ -671,19 +961,311 @@ internal fun AstmoraHomeScreen(
         }
     }
 
-    val drawerFrac = drawerProgress.value
-    val combinedDepth = maxOf(drawerFrac, modalRecession * 0.72f)
-    val canvasScale = homeMotionScale.value * (1f - combinedDepth * 0.09f)
-    // Fade Home cleanly all the way to 0f as App Drawer opens -> ZERO double-icon ghosting!
-    val drawerFade = (1f - (drawerFrac * 1.45f)).coerceIn(0f, 1f)
-    val canvasAlpha = (homeMotionAlpha.value * drawerFade * (1f - modalRecession * 0.36f)).coerceIn(0f, 1f)
-    // 1:1 finger-tracked immersion into Full-Screen Living Robot Hub (1f on Page 0, 0f on Page 1 & 2)
-    val hubImmersion = (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction)).coerceIn(0f, 1f)
-    val dockHideOffsetPx = with(density) { 220.dp.toPx() } * hubImmersion
+    val dockHideSpanPx = with(density) { 220.dp.toPx() }
+    val drawerOffsetSpanPx = with(density) { 160.dp.toPx() }
+    val dragMagneticRadiusPx = with(density) { 78.dp.toPx() }
+    val dragEdgeFlipZonePx = with(density) { 42.dp.toPx() }
+    val dragGhostHalfPx = with(density) { 32.dp.toPx() }
+    val dragGhostLiftPx = with(density) { 42.dp.toPx() }
+    val dragController = remember { LauncherDragController() }
+    val isDragActive by remember(dragController) { derivedStateOf { dragController.activeDrag != null } }
+    val isDraggingFromDrawer by remember(dragController) {
+        derivedStateOf { dragController.activeDrag?.source == LauncherDragSource.AppDrawer }
+    }
+    var rootWidthPx by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(homeGridApps.size, visibleFolders) {
+        dragController.pruneHomeSlots(
+            validMaxExclusive = homeGridApps.size,
+            validFolderIds = visibleFolders.map { it.id }.toSet(),
+        )
+    }
+
+    // During active drag:
+    // 1. Hold near screen edge -> auto-flip Circular Dock pages OR Home Page 1 <-> Page 2
+    // 2. Dwell steadily (>= 360ms) over another Home icon's center -> arm MergeIntoNewFolder!
+    LaunchedEffect(isDragActive, dockPageCount) {
+        if (!isDragActive) {
+            dragController.clearRemoveZoneBounds()
+            return@LaunchedEffect
+        }
+        var edgeDir = 0
+        var edgeOnDock = false
+        var edgeDwellMs = 0L
+        var mergeCandidateIdx = -1
+        var mergeDwellMs = 0L
+        while (dragController.activeDrag != null) {
+            delay(80L)
+            val drag = dragController.activeDrag ?: break
+            val w = rootWidthPx
+            if (w <= 1f) continue
+            val fx = dragController.fingerX
+            val hovered = dragController.hoveredTarget
+            val hoveringDock = hovered is LauncherDropTarget.DockSlot && dockPageCount > 1
+            val dir = when {
+                hoveringDock && fx >= w - dragEdgeFlipZonePx -> 1
+                hoveringDock && fx <= dragEdgeFlipZonePx -> -1
+                !hoveringDock && !drag.isFolder && fx >= w - dragEdgeFlipZonePx && pagerState.currentPage == 1 -> 1
+                !hoveringDock && !drag.isFolder && fx <= dragEdgeFlipZonePx && pagerState.currentPage == 2 -> -1
+                else -> 0
+            }
+            if (dir != 0 && dir == edgeDir && hoveringDock == edgeOnDock) {
+                edgeDwellMs += 80L
+                val dwellLimit = if (hoveringDock) 420L else 480L
+                if (edgeDwellMs >= dwellLimit) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (hoveringDock) {
+                        val nextDockVirtual = (dockPagerState.currentPage + dir)
+                            .coerceIn(0, LauncherCircularDockMath.CIRCULAR_VIRTUAL_PAGES - 1)
+                        runCatching {
+                            dockPagerState.animateScrollToPage(nextDockVirtual, animationSpec = pagerSettleSpring)
+                        }
+                    } else {
+                        val targetPage = (pagerState.currentPage + dir).coerceIn(1, 2)
+                        if (targetPage != pagerState.currentPage) {
+                            runCatching { pagerState.animateScrollToPage(targetPage, animationSpec = pagerSettleSpring) }
+                        }
+                    }
+                    edgeDwellMs = 0L
+                }
+            } else {
+                edgeDir = dir
+                edgeOnDock = hoveringDock
+                edgeDwellMs = 0L
+            }
+
+            // Icon-on-Icon dwell to merge into a new smart-named folder
+            val draggedApp = drag.app
+            if (draggedApp != null && hovered is LauncherDropTarget.HomeAppSlot) {
+                val targetApp = homeGridApps.getOrNull(hovered.globalIndex)
+                if (targetApp != null &&
+                    targetApp.packageName != draggedApp.packageName &&
+                    dragController.isFingerInsideHomeSlotCenter(hovered.globalIndex, w)
+                ) {
+                    if (hovered.globalIndex == mergeCandidateIdx) {
+                        mergeDwellMs += 80L
+                        if (mergeDwellMs >= 360L) {
+                            if (dragController.promoteHoverToMerge(targetApp, hovered.globalIndex, hovered.page)) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    } else {
+                        mergeCandidateIdx = hovered.globalIndex
+                        mergeDwellMs = 0L
+                    }
+                } else {
+                    mergeCandidateIdx = -1
+                    mergeDwellMs = 0L
+                }
+            } else if (hovered !is LauncherDropTarget.MergeIntoNewFolder) {
+                mergeCandidateIdx = -1
+                mergeDwellMs = 0L
+            }
+        }
+    }
+
+    fun updateIconDragHover() {
+        val appendIdx = if (pagerState.currentPage == 1) {
+            page0AppCap.coerceAtMost(homeGridApps.size)
+        } else {
+            homeGridApps.size
+        }
+        val changed = dragController.refreshHoverTarget(
+            activePage = pagerState.currentPage,
+            appendIndexForPage = appendIdx,
+            magneticRadiusPx = dragMagneticRadiusPx,
+            rootWidthPx = rootWidthPx,
+        )
+        if (changed) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    fun beginIconDrag(app: LauncherAppEntry, source: LauncherDragSource) {
+        widgetEditMode = false
+        dragController.startDrag(app, source)
+        if (source == LauncherDragSource.AppDrawer) {
+            // Keep drawerQuery untouched until drop/cancel so LazyVerticalGrid never disposes
+            // the actively dragged item mid-gesture when searching in App Drawer.
+            scope.launch { drawerProgress.animateTo(0f, drawerSpring) }
+            if (pagerState.currentPage == 0) {
+                scope.launch { pagerState.animateScrollToPage(1, animationSpec = pagerSettleSpring) }
+            }
+        }
+        updateIconDragHover()
+    }
+
+    fun beginFolderDrag(folder: LauncherFolderEntry) {
+        widgetEditMode = false
+        dragController.startFolderDrag(folder)
+        updateIconDragHover()
+    }
+
+    fun commitIconDrag() {
+        val (drag, target) = dragController.finishDrag() ?: return
+        if (drag.source == LauncherDragSource.AppDrawer) {
+            drawerQuery = ""
+        }
+        val draggedFolder = drag.folder
+        if (draggedFolder != null) {
+            when (target) {
+                is LauncherDropTarget.RemoveFromHome -> {
+                    val restoredPkgs = draggedFolder.packages
+                    AstmoraLauncherPreferences.deleteFolder(context, draggedFolder.id)
+                    var curGrid = homeGridPackageList
+                    restoredPkgs.forEach { pkg ->
+                        curGrid = AstmoraLauncherPreferences.placeHomeAppAt(context, pkg, curGrid.size, curGrid)
+                    }
+                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                    Toast.makeText(context, "已解散文件夹「${draggedFolder.name}」，应用已回到桌面", Toast.LENGTH_SHORT).show()
+                }
+                is LauncherDropTarget.FolderTile -> {
+                    val targetIdx = visibleFolders.indexOfFirst { it.id == target.folderId }
+                    if (targetIdx >= 0 && target.folderId != draggedFolder.id) {
+                        AstmoraLauncherPreferences.reorderFolder(context, draggedFolder.id, targetIdx)
+                        launcherConfig = AstmoraLauncherPreferences.read(context)
+                    }
+                }
+                else -> Unit
+            }
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            return
+        }
+
+        val draggedApp = drag.app ?: return
+        val pkg = draggedApp.packageName
+        when (target) {
+            is LauncherDropTarget.RemoveFromHome -> {
+                when (drag.source) {
+                    LauncherDragSource.HomeGrid -> {
+                        AstmoraLauncherPreferences.removeHomeApp(context, pkg, homeGridPackageList)
+                        launcherConfig = AstmoraLauncherPreferences.read(context)
+                        Toast.makeText(context, "已从主屏移出「${draggedApp.label}」", Toast.LENGTH_SHORT).show()
+                    }
+                    LauncherDragSource.Dock -> {
+                        val updatedDock = dockApps.map { it.packageName }.filterNot { it == pkg }
+                        OverlayPreferences.setPinnedPackages(context, updatedDock)
+                        pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                        Toast.makeText(context, "已从底栏移出「${draggedApp.label}」", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> Unit
+                }
+            }
+            is LauncherDropTarget.MergeIntoNewFolder -> {
+                if (pkg != target.targetApp.packageName) {
+                    val smartName = LauncherCircularDockMath.inferSmartFolderName(target.targetApp, draggedApp)
+                    AstmoraLauncherPreferences.createFolder(
+                        context = context,
+                        name = smartName,
+                        initialPackages = listOf(target.targetApp.packageName, pkg),
+                    )
+                    AstmoraLauncherPreferences.removeHomeApp(context, target.targetApp.packageName, homeGridPackageList)
+                    if (drag.source == LauncherDragSource.HomeGrid) {
+                        AstmoraLauncherPreferences.removeHomeApp(context, pkg, homeGridPackageList)
+                    } else if (drag.source == LauncherDragSource.Dock) {
+                        val updatedDock = dockApps.map { it.packageName }.filterNot { it == pkg }
+                        OverlayPreferences.setPinnedPackages(context, updatedDock)
+                        pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                    }
+                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                    Toast.makeText(context, "已合并创建文件夹「$smartName」", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is LauncherDropTarget.FolderTile -> {
+                AstmoraLauncherPreferences.addAppToFolder(context, target.folderId, pkg)
+                if (drag.source == LauncherDragSource.HomeGrid) {
+                    AstmoraLauncherPreferences.removeHomeApp(context, pkg, homeGridPackageList)
+                } else if (drag.source == LauncherDragSource.Dock) {
+                    val updatedDock = dockApps.map { it.packageName }.filterNot { it == pkg }
+                    OverlayPreferences.setPinnedPackages(context, updatedDock)
+                    pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                }
+                launcherConfig = AstmoraLauncherPreferences.read(context)
+                Toast.makeText(context, "已放入文件夹「${target.folderName}」", Toast.LENGTH_SHORT).show()
+            }
+            is LauncherDropTarget.DockSlot -> {
+                val activeDockPage = activeDockLogicalPageState.value
+                val globalDockIndex = activeDockPage * LauncherCircularDockMath.DOCK_PAGE_SIZE + target.index
+                val res = LauncherDragMath.resolveDockDrop(
+                    currentDockPackages = dockApps.map { it.packageName },
+                    packageName = pkg,
+                    targetIndex = globalDockIndex,
+                    maxDockCount = maxDockSlots,
+                )
+                OverlayPreferences.setPinnedPackages(context, res.updatedDockPackages)
+                pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                if (drag.source == LauncherDragSource.HomeGrid) {
+                    AstmoraLauncherPreferences.removeHomeApp(context, pkg, homeGridPackageList)
+                }
+                val evicted = res.evictedPackage
+                if (evicted != null && evicted != pkg) {
+                    AstmoraLauncherPreferences.placeHomeAppAt(
+                        context = context,
+                        packageName = evicted,
+                        targetIndex = homeGridPackageList.size,
+                        currentVisibleGridPackages = homeGridPackageList,
+                    )
+                }
+                launcherConfig = AstmoraLauncherPreferences.read(context)
+                if (drag.source != LauncherDragSource.Dock) {
+                    val pageHint = if (dockPageCount > 1) "底栏第 ${activeDockPage + 1} 页" else "底栏"
+                    Toast.makeText(context, "已固定「${draggedApp.label}」到$pageHint", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is LauncherDropTarget.HomeAppSlot -> {
+                if (drag.source == LauncherDragSource.Dock) {
+                    val updatedDock = dockApps.map { it.packageName }.filterNot { it == pkg }
+                    OverlayPreferences.setPinnedPackages(context, updatedDock)
+                    pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                }
+                AstmoraLauncherPreferences.placeHomeAppAt(
+                    context = context,
+                    packageName = pkg,
+                    targetIndex = target.globalIndex,
+                    currentVisibleGridPackages = homeGridPackageList,
+                )
+                launcherConfig = AstmoraLauncherPreferences.read(context)
+                if (drag.source == LauncherDragSource.AppDrawer) {
+                    Toast.makeText(context, "已添加「${draggedApp.label}」到桌面", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is LauncherDropTarget.HomePageAppend -> {
+                if (drag.source == LauncherDragSource.Dock) {
+                    val updatedDock = dockApps.map { it.packageName }.filterNot { it == pkg }
+                    OverlayPreferences.setPinnedPackages(context, updatedDock)
+                    pinnedPackages = OverlayPreferences.pinnedPackages(context)
+                }
+                AstmoraLauncherPreferences.placeHomeAppAt(
+                    context = context,
+                    packageName = pkg,
+                    targetIndex = target.appendIndex,
+                    currentVisibleGridPackages = homeGridPackageList,
+                )
+                launcherConfig = AstmoraLauncherPreferences.read(context)
+                if (drag.source == LauncherDragSource.AppDrawer) {
+                    Toast.makeText(context, "已添加「${draggedApp.label}」到桌面", Toast.LENGTH_SHORT).show()
+                }
+            }
+            null -> Unit
+        }
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    val backdropBrush = remember(glass.backdropColors) {
+        Brush.verticalGradient(colors = glass.backdropColors)
+    }
+    val dockVisible by remember(pagerState) {
+        derivedStateOf {
+            pagerState.currentPage > 0 || pagerState.currentPageOffsetFraction > 0.04f
+        }
+    }
+    val hubSettledActive by remember(pagerState) {
+        derivedStateOf { pagerState.settledPage == 0 }
+    }
 
     val phoneUnreadTotal = remember(badgeCounts) { badgeCounts.values.sum() }
     val liveUserTurns = remember(robotState.turns) { robotState.turns.count { it.isUser } }
-    val hubVisibleForDuty = isResumed && (hubImmersion > 0.01f || standByModeOpen)
+    val hubVisibleForDuty = isResumed && (hubSettledActive || standByModeOpen)
 
     // Rising-edge auto-StandBy on charging plug-in (fires once per plug-in; dismiss stays dismissed until replugged)
     var lastChargingObserved by remember { mutableStateOf(isCharging) }
@@ -732,36 +1314,55 @@ internal fun AstmoraHomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(colors = glass.backdropColors)),
+            .background(backdropBrush)
+            .onSizeChanged { rootWidthPx = it.width.toFloat() }
+            .pointerInput(dragController) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val pt = ev.changes.firstOrNull()?.position
+                        if (pt != null) {
+                            dragController.recordRootPointer(pt.x, pt.y)
+                        }
+                    }
+                }
+            },
     ) {
         // 1. Main Home & Full-Screen Living Robot Canvas
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = canvasScale
-                    scaleY = canvasScale
-                    alpha = canvasAlpha
+                    val drawerFrac = drawerProgress.value
+                    val modalRec = modalRecessionState.value
+                    val combinedDepth = maxOf(drawerFrac, modalRec * 0.72f)
+                    val s = homeMotionScale.value * (1f - combinedDepth * 0.09f)
+                    // Fade Home cleanly all the way to 0f as App Drawer opens -> ZERO double-icon ghosting!
+                    val drawerFade = (1f - (drawerFrac * 1.45f)).coerceIn(0f, 1f)
+                    scaleX = s
+                    scaleY = s
+                    alpha = (homeMotionAlpha.value * drawerFade * (1f - modalRec * 0.36f)).coerceIn(0f, 1f)
                     translationY = -drawerFrac * 30f
                 },
         ) {
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = !drawerOpen && !modalOverlayOpen && !isDragActive,
                 beyondViewportPageCount = 1,
                 pageSpacing = 0.dp,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
-                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
-                val pageScale = if (page == 0) 1f else (1f - (pageOffset.coerceIn(0f, 1f) * 0.045f))
-                val pageAlpha = 1f - (pageOffset.coerceIn(0f, 1f) * 0.25f)
-
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
+                            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                .absoluteValue
+                                .coerceIn(0f, 1f)
+                            val pageScale = if (page == 0) 1f else (1f - (pageOffset * 0.045f))
                             scaleX = pageScale
                             scaleY = pageScale
-                            alpha = pageAlpha
+                            alpha = 1f - (pageOffset * 0.25f)
                         },
                 ) {
                     if (page == 0) {
@@ -778,7 +1379,7 @@ internal fun AstmoraHomeScreen(
                             skills = skills,
                             batteryPercent = batteryPercent,
                             isCharging = isCharging,
-                            isActivePage = isResumed && hubImmersion > 0.01f,
+                            isActivePage = isResumed && hubSettledActive,
                             onRefreshDuty = refreshDutySnapshot,
                             onClearToolTrace = { robotVoiceEngine.clearToolTrace() },
                             onSkillsChanged = { skills = LauncherSkillsStore.loadSkills(context) },
@@ -787,6 +1388,7 @@ internal fun AstmoraHomeScreen(
                                 robotVoiceEngine.greetOnTouch(batteryPercent, isCharging)
                             },
                             onToggleVoice = { toggleRobotVoice() },
+                            onStopContinuous = { robotVoiceEngine.stopContinuousDialogue(playExitSfx = false) },
                             onToggleMute = { robotVoiceEngine.toggleMuted() },
                             onSendRobotMessage = { msg -> sendToLivingRobot(msg) },
                             onClearChatHistory = { robotVoiceEngine.clearHistory() },
@@ -813,98 +1415,102 @@ internal fun AstmoraHomeScreen(
                                 .combinedClickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                    onClick = {},
+                                    onClick = { if (widgetEditMode) widgetEditMode = false },
                                     onDoubleClick = { handleDoubleTapLock() },
                                     onLongClick = { customizeSheetOpen = true },
                                 ),
                         ) {
-                            // Sculpted Editorial Clock Header (Crisp Light weight, high legibility, refined monochrome glance)
-                            Row(
-                                verticalAlignment = Alignment.Bottom,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 26.dp, start = 4.dp, end = 4.dp),
-                            ) {
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.weight(1f),
+                            // Sculpted Editorial Clock Header (Optionally hidden when user prefers a custom clock widget)
+                            if (launcherConfig.showHomeClock) {
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 26.dp, start = 4.dp, end = 4.dp),
                                 ) {
-                                    Text(
-                                        text = timeText,
-                                        color = Color.White,
-                                        fontSize = 62.sp,
-                                        fontWeight = FontWeight.Light,
-                                        letterSpacing = (-2.2).sp,
-                                        lineHeight = 64.sp,
-                                        style = TextStyle(
-                                            shadow = glass.textShadow,
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                    )
-                                    Text(
-                                        text = dateText,
-                                        color = Color(0xECFFFFFF),
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        letterSpacing = 0.2.sp,
-                                        style = TextStyle(shadow = glass.textShadow),
-                                        modifier = Modifier.padding(start = 2.dp),
-                                    )
-                                }
-
-                                Column(
-                                    horizontalAlignment = Alignment.End,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.padding(bottom = 3.dp),
-                                ) {
-                                    if (previewMode) {
-                                        GlassActionPill(label = "退出预览", accent = Color(0xFFF59E0B)) { onExitPreview() }
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = timeText,
+                                            color = Color.White,
+                                            fontSize = 62.sp,
+                                            fontWeight = FontWeight.Light,
+                                            letterSpacing = (-2.2).sp,
+                                            lineHeight = 64.sp,
+                                            style = TextStyle(
+                                                shadow = glass.textShadow,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                        )
+                                        Text(
+                                            text = dateText,
+                                            color = Color(0xECFFFFFF),
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            letterSpacing = 0.2.sp,
+                                            style = TextStyle(shadow = glass.textShadow),
+                                            modifier = Modifier.padding(start = 2.dp),
+                                        )
                                     }
-                                    if (batteryPercent >= 0) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (isCharging) Color(0x38052E1E) else Color(0x280A0D14),
-                                                )
-                                                .border(
-                                                    0.6.dp,
-                                                    if (isCharging) Color(0x7834D399) else Color(0x2EFFFFFF),
-                                                    CircleShape,
-                                                )
-                                                .clickable { standByModeOpen = true }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                        ) {
-                                            if (isCharging) {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_lucide_zap),
-                                                    contentDescription = "充电中",
-                                                    tint = Color(0xFF6EE7B7),
-                                                    modifier = Modifier.size(11.dp),
-                                                )
-                                            } else {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(6.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color(0xCCFFFFFF)),
+
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(bottom = 3.dp),
+                                    ) {
+                                        if (previewMode) {
+                                            GlassActionPill(label = "退出预览", accent = Color(0xFFF59E0B)) { onExitPreview() }
+                                        }
+                                        if (batteryPercent >= 0) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isCharging) Color(0x38052E1E) else Color(0x280A0D14),
+                                                    )
+                                                    .border(
+                                                        0.6.dp,
+                                                        if (isCharging) Color(0x7834D399) else Color(0x2EFFFFFF),
+                                                        CircleShape,
+                                                    )
+                                                    .clickable { standByModeOpen = true }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                            ) {
+                                                if (isCharging) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.ic_lucide_zap),
+                                                        contentDescription = "充电中",
+                                                        tint = Color(0xFF6EE7B7),
+                                                        modifier = Modifier.size(11.dp),
+                                                    )
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(6.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(0xCCFFFFFF)),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "$batteryPercent%",
+                                                    color = if (isCharging) Color(0xFFA7F3D0) else Color(0xF0FFFFFF),
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    style = TextStyle(fontFeatureSettings = "tnum"),
                                                 )
                                             }
-                                            Text(
-                                                text = "$batteryPercent%",
-                                                color = if (isCharging) Color(0xFFA7F3D0) else Color(0xF0FFFFFF),
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                style = TextStyle(fontFeatureSettings = "tnum"),
-                                            )
                                         }
                                     }
                                 }
+                            } else {
+                                Spacer(modifier = Modifier.height(14.dp))
                             }
 
-                            // Optional Primary System Widget
+                            // Optional Primary System Widget (Frameless flagship presentation; long-press to resize/remove)
                             page0Widgets.forEach { entry ->
                                 key(entry.appWidgetId, entry.size) {
                                     HostedAppWidgetCard(
@@ -913,6 +1519,8 @@ internal fun AstmoraHomeScreen(
                                         widgetManager = widgetManager,
                                         editMode = widgetEditMode,
                                         glass = glass,
+                                        onRequestEditMode = { widgetEditMode = true },
+                                        onDoneEditMode = { widgetEditMode = false },
                                         onCycleSize = {
                                             AstmoraLauncherPreferences.cycleWidgetSize(context, entry.appWidgetId)
                                             launcherConfig = AstmoraLauncherPreferences.read(context)
@@ -926,70 +1534,71 @@ internal fun AstmoraHomeScreen(
                                 }
                             }
 
-                            // Balanced 4x4 Floating Retina App & Folder Grid with Silent Unread Badges
+                            // Balanced Floating Retina App & Folder Grid (4 or 5 columns, merge-to-folder, draggable folders)
                             FloatingHomeSlotGrid(
                                 context = context,
                                 slots = page0Slots,
+                                columns = gridColumns,
+                                iconSize = homeIconSize,
+                                showLabels = launcherConfig.showHomeLabels,
                                 appsByPackage = appsByPackage,
                                 badgeCounts = badgeCounts,
+                                badgeStyle = launcherConfig.badgeStyle,
+                                dragController = dragController,
                                 onLaunchApp = { app, anchorView, bounds ->
                                     launchAppWithChoreography(app, anchorView, bounds, fromDrawer = false)
                                 },
                                 onLongPressApp = { app ->
                                     appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = true)
                                 },
+                                onStartDragApp = { app -> beginIconDrag(app, LauncherDragSource.HomeGrid) },
+                                onStartDragFolder = { folder -> beginFolderDrag(folder) },
+                                onDragMoveApp = { updateIconDragHover() },
+                                onEndDragApp = { commitIconDrag() },
+                                onCancelDragApp = { dragController.cancelDrag() },
                                 onOpenFolder = { folder -> expandedFolderId = folder.id },
                             )
 
                             Spacer(modifier = Modifier.height(6.dp))
                         }
                     } else {
-                        // Page 2: Extended System Widgets & Additional Apps
+                        // Page 2: Clean Frameless Extended Desktop Screen (no permanent Settings-style header!)
                         Column(
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .nestedScroll(homeNestedScrollConnection)
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
-                                .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 166.dp)
+                                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 166.dp)
                                 .verticalScroll(page1ScrollState)
                                 .combinedClickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                    onClick = {},
+                                    onClick = { if (widgetEditMode) widgetEditMode = false },
+                                    onDoubleClick = { handleDoubleTapLock() },
                                     onLongClick = { customizeSheetOpen = true },
                                 ),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 18.dp, start = 2.dp, end = 2.dp),
-                            ) {
-                                Text(
-                                    text = "小组件",
-                                    color = Color(0xF2FFFFFF),
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = TextStyle(shadow = glass.textShadow),
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (launcherConfig.widgets.isNotEmpty()) {
-                                    GlassActionPill(
-                                        label = if (widgetEditMode) "完成" else "编辑",
-                                    ) { widgetEditMode = !widgetEditMode }
+                            if (widgetEditMode) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "小组件编辑中",
+                                        color = Color(0xE8FFFFFF),
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    GlassActionPill(label = "+ 添加小组件", accent = glass.accent) { widgetPickerOpen = true }
+                                    GlassActionPill(label = "完成") { widgetEditMode = false }
                                 }
-                                GlassIconButton(
-                                    iconRes = R.drawable.ic_lucide_plus,
-                                    contentDescription = "添加小组件",
-                                    size = 34.dp,
-                                    iconSize = 16.dp,
-                                ) { widgetPickerOpen = true }
                             }
 
-                            if (page1Widgets.isEmpty() && launcherConfig.widgets.isEmpty()) {
+                            if (page1Widgets.isEmpty() && page1Apps.isEmpty()) {
                                 val shape = RoundedCornerShape(22.dp)
                                 SpringPressableBox(pressedScale = 0.97f, onClick = { widgetPickerOpen = true }) {
                                     Row(
@@ -1015,8 +1624,8 @@ internal fun AstmoraHomeScreen(
                                             )
                                         }
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text("添加系统小组件", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                            Text("天气、日历、音乐或时钟，长按空白处随时定制", color = Color(0xA8E2E8F0), fontSize = 11.5.sp)
+                                            Text("添加系统小组件或拖入应用", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                            Text("长按小组件可切换大小或移除，长按空白处随时定制桌面", color = Color(0xA8E2E8F0), fontSize = 11.5.sp)
                                         }
                                     }
                                 }
@@ -1029,6 +1638,8 @@ internal fun AstmoraHomeScreen(
                                             widgetManager = widgetManager,
                                             editMode = widgetEditMode,
                                             glass = glass,
+                                            onRequestEditMode = { widgetEditMode = true },
+                                            onDoneEditMode = { widgetEditMode = false },
                                             onCycleSize = {
                                                 AstmoraLauncherPreferences.cycleWidgetSize(context, entry.appWidgetId)
                                                 launcherConfig = AstmoraLauncherPreferences.read(context)
@@ -1047,13 +1658,24 @@ internal fun AstmoraHomeScreen(
                                 FloatingAppGrid(
                                     context = context,
                                     apps = page1Apps,
+                                    columns = gridColumns,
+                                    iconSize = homeIconSize,
+                                    showLabels = launcherConfig.showHomeLabels,
+                                    baseGlobalIndex = page0AppCap,
+                                    page = 2,
                                     badgeCounts = badgeCounts,
+                                    badgeStyle = launcherConfig.badgeStyle,
+                                    dragController = dragController,
                                     onLaunch = { app, anchorView, bounds ->
                                         launchAppWithChoreography(app, anchorView, bounds, fromDrawer = false)
                                     },
                                     onLongPress = { app ->
                                         appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = true)
                                     },
+                                    onStartDrag = { app -> beginIconDrag(app, LauncherDragSource.HomeGrid) },
+                                    onDragMove = { updateIconDragHover() },
+                                    onEndDrag = { commitIconDrag() },
+                                    onCancelDrag = { dragController.cancelDrag() },
                                 )
                             }
 
@@ -1064,7 +1686,7 @@ internal fun AstmoraHomeScreen(
             }
 
             // 2. Floating Bottom Architecture (1:1 Finger-Tracked Glide-Out on Page 0 Living Robot Hub!)
-            if (hubImmersion < 0.96f) {
+            if (dockVisible) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1075,20 +1697,37 @@ internal fun AstmoraHomeScreen(
                         .imePadding()
                         .padding(start = 20.dp, end = 20.dp, bottom = 16.dp)
                         .graphicsLayer {
-                            translationY = dockHideOffsetPx
-                            alpha = (1f - hubImmersion * 1.45f).coerceIn(0f, 1f)
+                            val immersion = (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction))
+                                .coerceIn(0f, 1f)
+                            translationY = dockHideSpanPx * immersion
+                            alpha = (1f - immersion * 1.45f).coerceIn(0f, 1f)
                         }
                         .pointerInput(drawerDragSpanPx) {
                             var lastVelocity = 0f
+                            var verticalDragEngaged = false
                             detectVerticalDragGestures(
-                                onDragStart = { lastVelocity = 0f },
+                                onDragStart = {
+                                    lastVelocity = 0f
+                                    verticalDragEngaged = drawerProgress.value > 0.005f ||
+                                        isPagerAlignedForVerticalGesture(
+                                            currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                                            isPagerScrolling = pagerState.isScrollInProgress,
+                                        )
+                                },
                                 onVerticalDrag = { _, dragAmount ->
+                                    if (!verticalDragEngaged) return@detectVerticalDragGestures
                                     lastVelocity = dragAmount * 45f
                                     val next = (drawerProgress.value - dragAmount / drawerDragSpanPx).coerceIn(0f, 1f)
                                     scope.launch { drawerProgress.snapTo(next) }
                                 },
-                                onDragEnd = { settleDrawerAfterDrag(lastVelocity) },
-                                onDragCancel = { settleDrawerAfterDrag(0f) },
+                                onDragEnd = {
+                                    if (verticalDragEngaged) settleDrawerAfterDrag(lastVelocity)
+                                    verticalDragEngaged = false
+                                },
+                                onDragCancel = {
+                                    if (verticalDragEngaged) settleDrawerAfterDrag(0f)
+                                    verticalDragEngaged = false
+                                },
                             )
                         },
                 ) {
@@ -1101,41 +1740,11 @@ internal fun AstmoraHomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { openDrawerAnimated() }
-                            .padding(horizontal = 10.dp, vertical = 2.dp),
-                    ) {
-                        repeat(3) { idx ->
-                            val active = pagerState.currentPage == idx
-                            val dotWidth by animateDpAsState(
-                                targetValue = if (active) 16.dp else 5.dp,
-                                animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
-                                label = "pageDotWidth",
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .height(4.5.dp)
-                                    .width(dotWidth)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            active && idx == 0 -> Color(0xFF7DD3FC)
-                                            active -> Color(0xF0FFFFFF)
-                                            idx == 0 -> Color(0x707DD3FC)
-                                            else -> Color(0x4DFFFFFF)
-                                        },
-                                    )
-                                    .clickable { scope.launch { pagerState.animateScrollToPage(idx) } },
-                            )
-                        }
-                    }
+                    HomePageIndicatorDots(
+                        pagerState = pagerState,
+                        onOpenDrawer = { openDrawerAnimated() },
+                        onSelectPage = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
+                    )
 
                     // Dead-Center Obsidian-Visor Robot Core Jewel Pill
                     SpringPressableBox(
@@ -1162,13 +1771,23 @@ internal fun AstmoraHomeScreen(
                                 animate = isResumed && (mood.isActiveVisual || ui.rmsLevel > 0.01f),
                                 modifier = Modifier.size(26.dp),
                             )
+                            val topUnreadEntry = remember(badgeCounts, appsByPackage) {
+                                badgeCounts.entries
+                                    .filter { it.value > 0 }
+                                    .maxByOrNull { it.value }
+                            }
+                            val livePillText = resolveLiveContextPillLabel(
+                                phoneAgentState = phoneAgentState,
+                                hasVirtualBg = hasVirtualBg,
+                                topUnreadAppLabel = topUnreadEntry?.key?.let { appsByPackage[it]?.label },
+                                topUnreadCount = topUnreadEntry?.value ?: 0,
+                                totalUnreadCount = phoneUnreadTotal,
+                                isCharging = isCharging,
+                                batteryPercent = batteryPercent,
+                                hostConnected = ui.wsConnected,
+                            )
                             Text(
-                                text = when {
-                                    phoneAgentState.running && hasVirtualBg -> "后台 ${phoneAgentState.progressPercent}% · ${phoneAgentState.statusText}"
-                                    phoneAgentState.running -> "${phoneAgentState.progressPercent}% · ${phoneAgentState.statusText}"
-                                    hasVirtualBg -> "${phoneAgentState.virtualLabel.ifBlank { "后台任务" }}就绪"
-                                    else -> "问 Astmora"
-                                },
+                                text = livePillText,
                                 color = Color(0xF2FFFFFF),
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1217,52 +1836,60 @@ internal fun AstmoraHomeScreen(
                     }
                 }
 
-                // Uniform Translucent Floating Dock (Generous Corner Breathing Room!)
-                val dockShape = RoundedCornerShape(28.dp)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidGlassSurface(
-                            shape = dockShape,
-                            brush = glass.dockBrush,
-                            rimBrush = glass.rimBrush,
-                            borderWidth = 0.55.dp,
+                // Isolated Infinite Circular Multi-Page Floating Dock:
+                // Recomposition is strictly scoped inside LauncherCircularDock so swiping Dock pages
+                // or hovering Dock slots NEVER recomposes AstmoraHomeScreen or HostedAppWidgetCard!
+                LauncherCircularDock(
+                    context = context,
+                    dockPagerState = dockPagerState,
+                    dockPages = dockPages,
+                    dockPageCount = dockPageCount,
+                    activeDockLogicalPageState = activeDockLogicalPageState,
+                    showDockLabels = launcherConfig.showDockLabels,
+                    badgeCounts = badgeCounts,
+                    badgeStyle = launcherConfig.badgeStyle,
+                    glass = glass,
+                    dragController = dragController,
+                    onLaunchApp = { entry, anchorView, bounds ->
+                        launchAppWithChoreography(entry, anchorView, bounds, fromDrawer = false)
+                    },
+                    onLongPressApp = { entry ->
+                        appMenuState = SelectedAppMenuState(app = entry, fromHomeGrid = false)
+                    },
+                    onStartDragApp = { entry -> beginIconDrag(entry, LauncherDragSource.Dock) },
+                    onDragMoveApp = { updateIconDragHover() },
+                    onEndDragApp = { commitIconDrag() },
+                    onCancelDragApp = { dragController.cancelDrag() },
+                    onSelectDockPage = { pageIdx ->
+                        val targetVirtual = LauncherCircularDockMath.shortestVirtualTargetForLogicalPage(
+                            currentVirtualPage = dockPagerState.currentPage,
+                            targetLogicalPage = pageIdx,
+                            realPageCount = dockPageCount,
                         )
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                ) {
-                    dockApps.forEach { app ->
-                        InteractiveAppIconTile(
-                            context = context,
-                            entry = app,
-                            showLabel = launcherConfig.showDockLabels,
-                            iconSize = 50.dp,
-                            badgeCount = badgeCounts[app.packageName] ?: 0,
-                            modifier = Modifier.weight(1f),
-                            onLaunch = { entry, anchorView, bounds ->
-                                launchAppWithChoreography(entry, anchorView, bounds, fromDrawer = false)
-                            },
-                            onLongPress = { entry ->
-                                appMenuState = SelectedAppMenuState(app = entry, fromHomeGrid = false)
-                            },
-                        )
-                    }
-                }
+                        scope.launch {
+                            dockPagerState.animateScrollToPage(
+                                page = targetVirtual,
+                                animationSpec = pagerSettleSpring,
+                            )
+                        }
+                    },
+                )
             }
             }
         }
 
         // 3. Real 1:1 Finger-Tracked Frosted App Drawer Overlay (Zero Ghost Bleed!)
-        if (drawerFrac > 0.005f) {
-            val drawerOffsetPx = with(density) { 160.dp.toPx() } * (1f - drawerFrac)
-            val drawerScale = 0.94f + 0.06f * drawerFrac
+        // Kept mounted while an App Drawer icon is being dragged onto Home so its pointer stream
+        // stays uninterrupted even after the drawer fades out to reveal the Home grid underneath.
+        if (drawerVisible || isDraggingFromDrawer) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = (drawerFrac * 1.45f).coerceIn(0f, 1f)
-                        translationY = drawerOffsetPx
+                        val frac = drawerProgress.value
+                        val drawerScale = 0.94f + 0.06f * frac
+                        alpha = (frac * 1.45f).coerceIn(0f, 1f)
+                        translationY = drawerOffsetSpanPx * (1f - frac)
                         scaleX = drawerScale
                         scaleY = drawerScale
                     },
@@ -1272,11 +1899,14 @@ internal fun AstmoraHomeScreen(
                     apps = installedApps,
                     skills = skills,
                     pinnedDockPackages = pinnedPackages,
-                    pinnedHomePackages = homeGridApps.map { it.packageName },
+                    pinnedHomePackages = homeGridPackageList,
                     recentPackages = recentPackages,
                     hiddenPackages = launcherConfig.hiddenPackages,
                     glass = glass,
                     query = drawerQuery,
+                    autoFocusSearch = drawerAutoFocusSearch,
+                    onAutoFocusConsumed = { drawerAutoFocusSearch = false },
+                    draggingPackage = if (isDraggingFromDrawer) dragController.activeDrag?.app?.packageName else null,
                     onQueryChange = { drawerQuery = it },
                     onDragDeltaPx = { dy ->
                         val next = (drawerProgress.value - dy / drawerDragSpanPx).coerceIn(0f, 1f)
@@ -1289,6 +1919,13 @@ internal fun AstmoraHomeScreen(
                     },
                     onLongPressApp = { app ->
                         appMenuState = SelectedAppMenuState(app = app, fromHomeGrid = false)
+                    },
+                    onStartDragAppToHome = { app -> beginIconDrag(app, LauncherDragSource.AppDrawer) },
+                    onDragMoveAppToHome = { updateIconDragHover() },
+                    onEndDragAppToHome = { commitIconDrag() },
+                    onCancelDragAppToHome = {
+                        dragController.cancelDrag()
+                        drawerQuery = ""
                     },
                     onRunCommand = { cmd ->
                         closeDrawerAnimated()
@@ -1468,15 +2105,23 @@ internal fun AstmoraHomeScreen(
                     },
                     onRemoveApp = { pkg ->
                         AstmoraLauncherPreferences.removeAppFromFolder(context, folder.id, pkg)
+                        AstmoraLauncherPreferences.placeHomeAppAt(context, pkg, homeGridPackageList.size, homeGridPackageList)
                         launcherConfig = AstmoraLauncherPreferences.read(context)
+                        val removedLabel = appsByPackage[pkg]?.label ?: pkg
+                        Toast.makeText(context, "已将「$removedLabel」移回桌面", Toast.LENGTH_SHORT).show()
                         if (launcherConfig.folders.none { it.id == folder.id }) {
                             expandedFolderId = null
                         }
                     },
                     onDissolveFolder = {
+                        val restoredPkgs = folder.packages
                         AstmoraLauncherPreferences.deleteFolder(context, folder.id)
+                        var curGrid = homeGridPackageList
+                        restoredPkgs.forEach { pkg ->
+                            curGrid = AstmoraLauncherPreferences.placeHomeAppAt(context, pkg, curGrid.size, curGrid)
+                        }
                         launcherConfig = AstmoraLauncherPreferences.read(context)
-                        Toast.makeText(context, "已解散文件夹「${folder.name}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "已解散文件夹「${folder.name}」，应用已回到桌面", Toast.LENGTH_SHORT).show()
                     },
                 )
             }
@@ -1549,6 +2194,344 @@ internal fun AstmoraHomeScreen(
                 onBringVirtualToFront = { OnDevicePhoneAgent.bringVirtualToForeground(context) },
             )
         }
+        // 11. Isolated Floating Drag-and-Drop HUD (never recomposes AstmoraHomeScreen during drag!)
+        if (isDragActive) {
+            LauncherDragHudOverlay(
+                context = context,
+                dragController = dragController,
+                appsByPackage = appsByPackage,
+                dockPageCount = dockPageCount,
+                activeDockLogicalPageState = activeDockLogicalPageState,
+                dragGhostHalfPx = dragGhostHalfPx,
+                dragGhostLiftPx = dragGhostLiftPx,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomePageIndicatorDots(
+    pagerState: PagerState,
+    onOpenDrawer: () -> Unit,
+    onSelectPage: (Int) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onOpenDrawer() }
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+    ) {
+        repeat(3) { idx ->
+            val active = pagerState.currentPage == idx
+            val dotWidth by animateDpAsState(
+                targetValue = if (active) 16.dp else 5.dp,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
+                label = "pageDotWidth",
+            )
+            Box(
+                modifier = Modifier
+                    .height(4.5.dp)
+                    .width(dotWidth)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            active && idx == 0 -> Color(0xFF7DD3FC)
+                            active -> Color(0xF0FFFFFF)
+                            idx == 0 -> Color(0x707DD3FC)
+                            else -> Color(0x4DFFFFFF)
+                        },
+                    )
+                    .clickable { onSelectPage(idx) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LauncherCircularDock(
+    context: Context,
+    dockPagerState: PagerState,
+    dockPages: List<List<LauncherAppEntry>>,
+    dockPageCount: Int,
+    activeDockLogicalPageState: State<Int>,
+    showDockLabels: Boolean,
+    badgeCounts: Map<String, Int>,
+    badgeStyle: LauncherBadgeStyle,
+    glass: LauncherGlassPalette,
+    dragController: LauncherDragController,
+    onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
+    onLongPressApp: (LauncherAppEntry) -> Unit,
+    onStartDragApp: (LauncherAppEntry) -> Unit,
+    onDragMoveApp: () -> Unit,
+    onEndDragApp: () -> Unit,
+    onCancelDragApp: () -> Unit,
+    onSelectDockPage: (Int) -> Unit,
+) {
+    val dockShape = remember { RoundedCornerShape(28.dp) }
+    val activeDrag = dragController.activeDrag
+    val hoveredTarget = dragController.hoveredTarget
+    val dockHovered = hoveredTarget is LauncherDropTarget.DockSlot
+    val hoveredRim = remember { Brush.verticalGradient(listOf(Color(0xCC7DD3FC), Color(0x8838BDF8))) }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(if (dockPageCount > 1) 6.dp else 0.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                dragController.registerDockContainerCoords(coords)
+            }
+            .liquidGlassSurface(
+                shape = dockShape,
+                brush = glass.dockBrush,
+                rimBrush = if (dockHovered) hoveredRim else glass.rimBrush,
+                borderWidth = if (dockHovered) 1.2.dp else 0.55.dp,
+            )
+            .padding(
+                top = 11.dp,
+                bottom = if (dockPageCount > 1) 7.dp else 12.dp,
+            ),
+    ) {
+        HorizontalPager(
+            state = dockPagerState,
+            userScrollEnabled = dockPageCount > 1 && activeDrag == null,
+            beyondViewportPageCount = if (dockPageCount > 1) 1 else 0,
+            pageSpacing = 0.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) { virtualPage ->
+            val logicalPage = LauncherCircularDockMath.logicalPageIndex(virtualPage, dockPageCount)
+            val pageApps = dockPages.getOrElse(logicalPage) { emptyList() }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .graphicsLayer {
+                        if (dockPageCount > 1) {
+                            val off = ((dockPagerState.currentPage - virtualPage) +
+                                dockPagerState.currentPageOffsetFraction)
+                                .absoluteValue
+                                .coerceIn(0f, 1f)
+                            val s = 1f - off * 0.05f
+                            scaleX = s
+                            scaleY = s
+                            alpha = 1f - off * 0.35f
+                        }
+                    },
+            ) {
+                pageApps.forEachIndexed { slotInPage, app ->
+                    val slotHovered = dockHovered &&
+                        virtualPage == dockPagerState.currentPage &&
+                        (hoveredTarget as? LauncherDropTarget.DockSlot)?.index == slotInPage
+                    InteractiveAppIconTile(
+                        context = context,
+                        entry = app,
+                        showLabel = showDockLabels,
+                        iconSize = 50.dp,
+                        badgeCount = badgeCounts[app.packageName] ?: 0,
+                        badgeStyle = badgeStyle,
+                        isBeingDragged = activeDrag?.source == LauncherDragSource.Dock &&
+                            activeDrag.app?.packageName == app.packageName,
+                        isDropTargetHighlighted = slotHovered,
+                        dragEnabled = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { coords ->
+                                if (virtualPage == dockPagerState.currentPage) {
+                                    dragController.registerDockSlotCoords(slotInPage, coords)
+                                }
+                            },
+                        onLaunch = onLaunchApp,
+                        onLongPress = onLongPressApp,
+                        onDragStart = onStartDragApp,
+                        onDragMove = onDragMoveApp,
+                        onDragEnd = onEndDragApp,
+                        onDragCancel = onCancelDragApp,
+                    )
+                }
+                repeat((LauncherCircularDockMath.DOCK_PAGE_SIZE - pageApps.size).coerceAtLeast(0)) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+
+        if (dockPageCount > 1) {
+            val activeLogical = activeDockLogicalPageState.value
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(dockPageCount) { pageIdx ->
+                    val active = activeLogical == pageIdx
+                    val dotW by animateDpAsState(
+                        targetValue = if (active) 12.dp else 4.dp,
+                        animationSpec = spring(dampingRatio = 0.75f, stiffness = 480f),
+                        label = "dockDotW",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .height(3.5.dp)
+                            .width(dotW)
+                            .clip(CircleShape)
+                            .background(if (active) Color(0xEBFFFFFF) else Color(0x45FFFFFF))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onSelectDockPage(pageIdx) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LauncherDragHudOverlay(
+    context: Context,
+    dragController: LauncherDragController,
+    appsByPackage: Map<String, LauncherAppEntry>,
+    dockPageCount: Int,
+    activeDockLogicalPageState: State<Int>,
+    dragGhostHalfPx: Float,
+    dragGhostLiftPx: Float,
+) {
+    val activeDrag = dragController.activeDrag ?: return
+    val hovered = dragController.hoveredTarget
+    val isOverRemove = hovered is LauncherDropTarget.RemoveFromHome
+    val canRemoveFromHome = activeDrag.source != LauncherDragSource.AppDrawer
+    val removeLabel = if (activeDrag.isFolder) {
+        if (isOverRemove) "松手解散文件夹" else "拖到此处解散文件夹"
+    } else {
+        if (isOverRemove) "松手移出主屏" else "拖到此处移出主屏"
+    }
+    val guideText = when (hovered) {
+        is LauncherDropTarget.RemoveFromHome -> if (activeDrag.isFolder) {
+            "松手解散文件夹「${activeDrag.displayLabel}」并恢复应用"
+        } else {
+            "松手从主屏移出「${activeDrag.displayLabel}」"
+        }
+        is LauncherDropTarget.MergeIntoNewFolder -> "松手与「${hovered.targetApp.label}」合并为新文件夹"
+        is LauncherDropTarget.FolderTile -> if (activeDrag.isFolder) {
+            "松手与「${hovered.folderName}」交换文件夹顺序"
+        } else {
+            "松手放入文件夹「${hovered.folderName}」"
+        }
+        is LauncherDropTarget.DockSlot -> if (dockPageCount > 1) {
+            "松手固定到底栏第 ${activeDockLogicalPageState.value + 1} 页第 ${hovered.index + 1} 位"
+        } else {
+            "松手固定到底栏第 ${hovered.index + 1} 位"
+        }
+        is LauncherDropTarget.HomeAppSlot -> "松手放到桌面第 ${hovered.globalIndex + 1} 位（停顿可合建文件夹）"
+        is LauncherDropTarget.HomePageAppend -> "松手添加到桌面"
+        null -> if (canRemoveFromHome) "拖到顶部可移出，停顿在另一图标上可合并建夹" else "拖动到桌面、文件夹或底栏松手放置"
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 10.dp, start = 20.dp, end = 20.dp),
+        ) {
+            if (canRemoveFromHome) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            dragController.registerRemoveZoneCoords(coords)
+                        }
+                        .clip(CircleShape)
+                        .background(if (isOverRemove) Color(0xE0DC2626) else Color(0xC0121826))
+                        .border(
+                            width = if (isOverRemove) 1.2.dp else 0.7.dp,
+                            color = if (isOverRemove) Color(0xFFFCA5A5) else Color(0x45FFFFFF),
+                            shape = CircleShape,
+                        )
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_trash_2),
+                        contentDescription = removeLabel,
+                        tint = if (isOverRemove) Color.White else Color(0xFFFCA5A5),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = removeLabel,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        if (hovered is LauncherDropTarget.MergeIntoNewFolder) Color(0xD80F2E4E) else Color(0xB80A1020),
+                    )
+                    .border(
+                        width = if (hovered is LauncherDropTarget.MergeIntoNewFolder) 1.dp else 0.6.dp,
+                        color = if (hovered is LauncherDropTarget.MergeIntoNewFolder) Color(0xCC7DD3FC) else Color(0x367DD3FC),
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = guideText,
+                    color = Color(0xF0E0F2FE),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // 120Hz zero-recomposition floating lifted ghost icon or folder tracking fingerX/fingerY in graphicsLayer
+        Box(
+            modifier = Modifier
+                .graphicsLayer {
+                    translationX = dragController.fingerX - dragGhostHalfPx
+                    translationY = dragController.fingerY - dragGhostHalfPx - dragGhostLiftPx
+                    scaleX = 1.15f
+                    scaleY = 1.15f
+                    alpha = 0.96f
+                },
+        ) {
+            val app = activeDrag.app
+            val folder = activeDrag.folder
+            if (app != null) {
+                HomeAppIconTile(
+                    context = context,
+                    entry = app,
+                    showLabel = false,
+                    iconSize = 62.dp,
+                    floatingOnWallpaper = true,
+                    badgeStyle = LauncherBadgeStyle.Hidden,
+                )
+            } else if (folder != null) {
+                HomeFolderIconTile(
+                    context = context,
+                    folder = folder,
+                    appsByPackage = appsByPackage,
+                    badgeCounts = emptyMap(),
+                    badgeStyle = LauncherBadgeStyle.Hidden,
+                    showLabel = false,
+                    iconSize = 62.dp,
+                    onOpen = {},
+                    onLongPress = {},
+                )
+            }
+        }
     }
 }
 
@@ -1556,46 +2539,119 @@ internal fun AstmoraHomeScreen(
 private fun FloatingHomeSlotGrid(
     context: Context,
     slots: List<HomeGridSlot>,
+    columns: Int,
+    iconSize: androidx.compose.ui.unit.Dp,
+    showLabels: Boolean,
     appsByPackage: Map<String, LauncherAppEntry>,
     badgeCounts: Map<String, Int>,
+    badgeStyle: LauncherBadgeStyle,
+    dragController: LauncherDragController,
     onLaunchApp: (LauncherAppEntry, View, Rect?) -> Unit,
     onLongPressApp: (LauncherAppEntry) -> Unit,
+    onStartDragApp: (LauncherAppEntry) -> Unit,
+    onStartDragFolder: (LauncherFolderEntry) -> Unit,
+    onDragMoveApp: () -> Unit,
+    onEndDragApp: () -> Unit,
+    onCancelDragApp: () -> Unit,
     onOpenFolder: (LauncherFolderEntry) -> Unit,
 ) {
     if (slots.isEmpty()) return
-    val rows = remember(slots) { slots.chunked(4) }
-    Column(verticalArrangement = Arrangement.spacedBy(22.dp), modifier = Modifier.fillMaxWidth()) {
+    val cols = columns.coerceIn(4, 5)
+    val indexedSlots = remember(slots) {
+        var appIdx = 0
+        slots.map { slot ->
+            when (slot) {
+                is HomeGridSlot.FolderSlot -> slot to -1
+                is HomeGridSlot.AppSlot -> slot to (appIdx++)
+            }
+        }
+    }
+    val rows = remember(indexedSlots, cols) { indexedSlots.chunked(cols) }
+    val activeDrag = dragController.activeDrag
+    val hovered = dragController.hoveredTarget
+    val rowGap = if (cols >= 5) 18.dp else 22.dp
+    val colGap = if (cols >= 5) 6.dp else 10.dp
+    Column(verticalArrangement = Arrangement.spacedBy(rowGap), modifier = Modifier.fillMaxWidth()) {
         rows.forEach { rowItems ->
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(colGap),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                rowItems.forEach { slot ->
+                rowItems.forEach { (slot, globalAppIdx) ->
                     when (slot) {
-                        is HomeGridSlot.FolderSlot -> HomeFolderIconTile(
-                            context = context,
-                            folder = slot.folder,
-                            appsByPackage = appsByPackage,
-                            badgeCounts = badgeCounts,
-                            iconSize = 55.dp,
-                            modifier = Modifier.weight(1f),
-                            onOpen = onOpenFolder,
-                            onLongPress = onOpenFolder,
-                        )
-                        is HomeGridSlot.AppSlot -> InteractiveAppIconTile(
-                            context = context,
-                            entry = slot.app,
-                            showLabel = true,
-                            iconSize = 55.dp,
-                            floatingOnWallpaper = true,
-                            badgeCount = badgeCounts[slot.app.packageName] ?: 0,
-                            modifier = Modifier.weight(1f),
-                            onLaunch = onLaunchApp,
-                            onLongPress = onLongPressApp,
-                        )
+                        is HomeGridSlot.FolderSlot -> {
+                            val folderHovered = (hovered as? LauncherDropTarget.FolderTile)?.folderId == slot.folder.id
+                            val folderBeingDragged = activeDrag?.source == LauncherDragSource.HomeFolder &&
+                                activeDrag.folder?.id == slot.folder.id
+                            HomeFolderIconTile(
+                                context = context,
+                                folder = slot.folder,
+                                appsByPackage = appsByPackage,
+                                badgeCounts = badgeCounts,
+                                badgeStyle = badgeStyle,
+                                showLabel = showLabels,
+                                iconSize = iconSize,
+                                isBeingDragged = folderBeingDragged,
+                                isDropTargetHighlighted = folderHovered && !folderBeingDragged,
+                                dragEnabled = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onGloballyPositioned { coords ->
+                                        dragController.registerFolderSlotCoords(
+                                            folderId = slot.folder.id,
+                                            folderName = slot.folder.name,
+                                            coords = coords,
+                                        )
+                                    },
+                                onOpen = onOpenFolder,
+                                onLongPress = onOpenFolder,
+                                onDragStart = onStartDragFolder,
+                                onDragMove = onDragMoveApp,
+                                onDragEnd = onEndDragApp,
+                                onDragCancel = onCancelDragApp,
+                            )
+                        }
+                        is HomeGridSlot.AppSlot -> {
+                            val slotHovered = (hovered as? LauncherDropTarget.HomeAppSlot)?.let {
+                                it.page == 1 && it.globalIndex == globalAppIdx
+                            } == true
+                            val mergeHovered = (hovered as? LauncherDropTarget.MergeIntoNewFolder)?.let {
+                                it.page == 1 && it.globalIndex == globalAppIdx
+                            } == true
+                            val beingDragged = activeDrag?.source == LauncherDragSource.HomeGrid &&
+                                activeDrag.app?.packageName == slot.app.packageName
+                            InteractiveAppIconTile(
+                                context = context,
+                                entry = slot.app,
+                                showLabel = showLabels,
+                                iconSize = iconSize,
+                                floatingOnWallpaper = true,
+                                badgeCount = badgeCounts[slot.app.packageName] ?: 0,
+                                badgeStyle = badgeStyle,
+                                isBeingDragged = beingDragged,
+                                isDropTargetHighlighted = slotHovered && !beingDragged,
+                                isMergeTargetHighlighted = mergeHovered && !beingDragged,
+                                dragEnabled = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onGloballyPositioned { coords ->
+                                        dragController.registerHomeSlotCoords(
+                                            globalIndex = globalAppIdx,
+                                            page = 1,
+                                            coords = coords,
+                                        )
+                                    },
+                                onLaunch = onLaunchApp,
+                                onLongPress = onLongPressApp,
+                                onDragStart = onStartDragApp,
+                                onDragMove = onDragMoveApp,
+                                onDragEnd = onEndDragApp,
+                                onDragCancel = onCancelDragApp,
+                            )
+                        }
                     }
                 }
-                repeat(4 - rowItems.size) {
+                repeat(cols - rowItems.size) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -1607,32 +2663,76 @@ private fun FloatingHomeSlotGrid(
 private fun FloatingAppGrid(
     context: Context,
     apps: List<LauncherAppEntry>,
+    columns: Int = 4,
+    iconSize: androidx.compose.ui.unit.Dp = 55.dp,
+    showLabels: Boolean = true,
+    baseGlobalIndex: Int = 0,
+    page: Int = 2,
     badgeCounts: Map<String, Int> = emptyMap(),
+    badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
+    dragController: LauncherDragController,
     onLaunch: (LauncherAppEntry, View, Rect?) -> Unit,
     onLongPress: (LauncherAppEntry) -> Unit,
+    onStartDrag: (LauncherAppEntry) -> Unit,
+    onDragMove: () -> Unit,
+    onEndDrag: () -> Unit,
+    onCancelDrag: () -> Unit,
 ) {
     if (apps.isEmpty()) return
-    val rows = remember(apps) { apps.chunked(4) }
-    Column(verticalArrangement = Arrangement.spacedBy(22.dp), modifier = Modifier.fillMaxWidth()) {
+    val cols = columns.coerceIn(4, 5)
+    val indexed = remember(apps, baseGlobalIndex) {
+        apps.mapIndexed { idx, app -> (baseGlobalIndex + idx) to app }
+    }
+    val rows = remember(indexed, cols) { indexed.chunked(cols) }
+    val activeDrag = dragController.activeDrag
+    val hovered = dragController.hoveredTarget
+    val rowGap = if (cols >= 5) 18.dp else 22.dp
+    val colGap = if (cols >= 5) 6.dp else 10.dp
+    Column(verticalArrangement = Arrangement.spacedBy(rowGap), modifier = Modifier.fillMaxWidth()) {
         rows.forEach { rowItems ->
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(colGap),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                rowItems.forEach { app ->
+                rowItems.forEach { (globalIdx, app) ->
+                    val slotHovered = (hovered as? LauncherDropTarget.HomeAppSlot)?.let {
+                        it.page == page && it.globalIndex == globalIdx
+                    } == true
+                    val mergeHovered = (hovered as? LauncherDropTarget.MergeIntoNewFolder)?.let {
+                        it.page == page && it.globalIndex == globalIdx
+                    } == true
+                    val beingDragged = activeDrag?.source == LauncherDragSource.HomeGrid &&
+                        activeDrag.app?.packageName == app.packageName
                     InteractiveAppIconTile(
                         context = context,
                         entry = app,
-                        showLabel = true,
-                        iconSize = 55.dp,
+                        showLabel = showLabels,
+                        iconSize = iconSize,
                         floatingOnWallpaper = true,
                         badgeCount = badgeCounts[app.packageName] ?: 0,
-                        modifier = Modifier.weight(1f),
+                        badgeStyle = badgeStyle,
+                        isBeingDragged = beingDragged,
+                        isDropTargetHighlighted = slotHovered && !beingDragged,
+                        isMergeTargetHighlighted = mergeHovered && !beingDragged,
+                        dragEnabled = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { coords ->
+                                dragController.registerHomeSlotCoords(
+                                    globalIndex = globalIdx,
+                                    page = page,
+                                    coords = coords,
+                                )
+                            },
                         onLaunch = onLaunch,
                         onLongPress = onLongPress,
+                        onDragStart = onStartDrag,
+                        onDragMove = onDragMove,
+                        onDragEnd = onEndDrag,
+                        onDragCancel = onCancelDrag,
                     )
                 }
-                repeat(4 - rowItems.size) {
+                repeat(cols - rowItems.size) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -1640,6 +2740,76 @@ private fun FloatingAppGrid(
     }
 }
 
+/**
+ * Custom FrameLayout wrapper for native Android AppWidgetHostViews:
+ * - Hardware-clips cleanly to flagship 26dp rounded corners (zero nested frame/double bezel).
+ * - Detects steady long-press (~460ms) without breaking internal widget taps or scrolling,
+ *   letting users enter widget resize/remove mode directly on Home Page 1 or Page 2.
+ */
+private class WidgetLongPressFrameLayout(
+    context: Context,
+    cornerRadiusPx: Float,
+    var onLongPressWidget: () -> Unit,
+) : FrameLayout(context) {
+    var lastAppliedWidthDp: Int = -1
+    var lastAppliedHeightDp: Int = -1
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var downX = 0f
+    private var downY = 0f
+    private var longPressFired = false
+    private val longPressRunnable = Runnable {
+        longPressFired = true
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        onLongPressWidget()
+    }
+
+    init {
+        clipChildren = true
+        clipToPadding = true
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+            }
+        }
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                downY = ev.y
+                longPressFired = false
+                removeCallbacks(longPressRunnable)
+                postDelayed(longPressRunnable, 460L)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > touchSlop) {
+                    removeCallbacks(longPressRunnable)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPressRunnable)
+                if (longPressFired) {
+                    longPressFired = false
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressRunnable)
+        super.onDetachedFromWindow()
+    }
+}
+
+/**
+ * Frameless Flagship System Widget Host:
+ * Renders modern Material You / ColorOS widgets directly onto the OLED wallpaper with ZERO
+ * outer gray box or double-bezel padding. Long-press any widget to cycle height (紧凑/标准/宽大) or remove.
+ */
 @Composable
 private fun HostedAppWidgetCard(
     context: Context,
@@ -1647,49 +2817,72 @@ private fun HostedAppWidgetCard(
     widgetManager: LauncherWidgetManager,
     editMode: Boolean,
     glass: LauncherGlassPalette,
+    onRequestEditMode: () -> Unit,
+    onDoneEditMode: () -> Unit,
     onCycleSize: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(22.dp)
-    val rim = if (editMode) {
-        Brush.verticalGradient(listOf(glass.accent.copy(alpha = 0.85f), glass.accent.copy(alpha = 0.35f)))
-    } else {
-        glass.rimBrush
-    }
+    val density = LocalDensity.current
+    val cornerRadiusDp = 26.dp
+    val cornerRadiusPx = with(density) { cornerRadiusDp.toPx() }
+    val widgetShape = remember { RoundedCornerShape(cornerRadiusDp) }
+
     Column(
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .liquidGlassSurface(shape, glass.cardBrush, rim)
-            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         if (editMode) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .background(Color(0xB80E1525))
+                    .border(0.6.dp, Color(0x38FFFFFF), CircleShape)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
             ) {
                 Text(
-                    text = "高度：${entry.size.label}",
-                    color = Color(0xCCFFFFFF),
+                    text = "尺寸：${entry.size.label}",
+                    color = Color(0xE8FFFFFF),
                     fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f),
                 )
-                GlassActionPill(label = "切换高度", accent = glass.accent) { onCycleSize() }
+                GlassActionPill(label = "切换大小", accent = glass.accent) { onCycleSize() }
                 GlassActionPill(label = "移除", accent = Color(0xFFEF4444)) { onRemove() }
+                GlassActionPill(label = "完成") { onDoneEditMode() }
             }
         }
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(entry.size.heightDp.dp)
-                .clip(RoundedCornerShape(16.dp)),
+                .shadow(
+                    elevation = 10.dp,
+                    shape = widgetShape,
+                    ambientColor = Color(0x52000000),
+                    spotColor = Color(0x6E000000),
+                    clip = false,
+                )
+                .clip(widgetShape)
+                .then(
+                    if (editMode) {
+                        Modifier.border(1.5.dp, glass.accent.copy(alpha = 0.85f), widgetShape)
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             val widthDp = maxWidth.value.toInt().coerceAtLeast(160)
             val heightDp = entry.size.heightDp
             AndroidView(
                 factory = { ctx ->
-                    FrameLayout(ctx).apply {
+                    WidgetLongPressFrameLayout(
+                        context = ctx,
+                        cornerRadiusPx = cornerRadiusPx,
+                        onLongPressWidget = onRequestEditMode,
+                    ).apply {
                         val hostView = widgetManager.createHostView(
                             context = ctx,
                             appWidgetId = entry.appWidgetId,
@@ -1697,6 +2890,8 @@ private fun HostedAppWidgetCard(
                             heightDp = heightDp,
                         )
                         if (hostView != null) {
+                            lastAppliedWidthDp = widthDp
+                            lastAppliedHeightDp = heightDp
                             addView(
                                 hostView,
                                 FrameLayout.LayoutParams(
@@ -1704,6 +2899,18 @@ private fun HostedAppWidgetCard(
                                     FrameLayout.LayoutParams.MATCH_PARENT,
                                 ),
                             )
+                        }
+                    }
+                },
+                update = { container ->
+                    container.onLongPressWidget = onRequestEditMode
+                    if (container.lastAppliedWidthDp != widthDp || container.lastAppliedHeightDp != heightDp) {
+                        val hostView = container.getChildAt(0) as? AppWidgetHostView
+                        if (hostView != null) {
+                            hostView.setPadding(0, 0, 0, 0)
+                            widgetManager.applyWidgetSize(hostView, widthDp, heightDp)
+                            container.lastAppliedWidthDp = widthDp
+                            container.lastAppliedHeightDp = heightDp
                         }
                     }
                 },

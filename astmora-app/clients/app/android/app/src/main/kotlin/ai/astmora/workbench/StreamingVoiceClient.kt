@@ -54,7 +54,7 @@ class StreamingVoiceSession private constructor(
 ) {
     companion object {
         private const val SAMPLE_RATE = 16_000
-        private const val FRAME_BYTES = 3_200 // 100ms @ 16kHz 16-bit mono
+        private const val FRAME_BYTES = 1_280 // 40ms @ 16kHz 16-bit mono for low-latency streaming ASR
         private const val MAX_RECORD_MS = 120_000L
         private const val MIN_RECORD_MS = 250L
         private const val MAX_PCM_BUFFER_BYTES = SAMPLE_RATE * 2 * 125 // ~4 MB safety cap
@@ -282,7 +282,7 @@ class StreamingVoiceSession private constructor(
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) return null
-        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 4)
+        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 6)
         for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
             val rec = runCatching {
                 AudioRecord(

@@ -17,6 +17,10 @@ const DEFAULT_WAKE_WORDS: &[&str] = &[
     "astmora",
     "莫拉莫拉",
     "智能中枢",
+    "小墨小墨",
+    "小柠小柠",
+    "小墨",
+    "小柠",
     "莫拉",
     "中枢",
 ];
@@ -116,9 +120,64 @@ fn is_bare_wake_tail(raw: &str) -> bool {
     )
 }
 
+/// Detects ASR hotword-prompt regurgitation echoes (where qwen3-asr echoes its comma-separated
+/// bias prompt during silence/ambient breath) so they never trigger wake-ups or chat turns.
+pub fn is_asr_prompt_hallucination(raw: &str) -> bool {
+    let trimmed = trim_edge_punct(raw);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SIGNATURES: &[&str] = &[
+        "打开微信,打开浏览器",
+        "打开浏览器,打开百度",
+        "关闭唤醒,关闭主动对话",
+        "libreoffice,workstation",
+        "网易云音乐,飞书",
+        "淘宝,京东,b站",
+        "往下滚,往上滚",
+        "小牛,傻妞",
+        "astmora,阿斯莫拉",
+        "阿斯莫拉,莫拉",
+        "莫拉,小墨",
+        "小墨,小柠",
+    ];
+    if SIGNATURES.iter().any(|sig| lower.contains(sig)) {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed
+        .split([',', '，', '、'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 3 {
+        const VOCAB: &[&str] = &[
+            "astmora", "阿斯莫拉", "莫拉", "小墨", "小柠", "智能中枢", "小牛", "傻妞",
+            "打开微信", "打开浏览器", "打开百度", "搜索", "点击", "往下滚", "往上滚",
+            "刷新", "关闭标签页", "急停", "继续", "恢复", "交还ai", "闭麦", "关闭唤醒",
+            "关闭主动对话", "确认", "取消", "隔离屏", "淘宝", "京东", "b站", "知乎",
+            "抖音", "小红书", "网易云音乐", "飞书", "libreoffice", "workstation",
+        ];
+        let hits = parts
+            .iter()
+            .filter(|p| {
+                let pl = p.to_ascii_lowercase();
+                VOCAB.iter().any(|v| *v == pl)
+            })
+            .count();
+        if hits >= 3 && hits * 2 >= parts.len() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Matches wake words ONLY at the beginning of an utterance (after optional short interjections)
 /// to avoid accidental activations when videos, meetings, or background speech mention "Astmora".
 pub fn match_wake_word_utterance(raw: &str, custom_words: &[String]) -> Option<WakeWordMatch> {
+    if is_asr_prompt_hallucination(raw) {
+        return None;
+    }
     let cleaned = strip_leading_attention_interjections(raw);
     let mut rest = strip_one_wake_prefix(cleaned, custom_words)?;
 
@@ -128,6 +187,9 @@ pub fn match_wake_word_utterance(raw: &str, custom_words: &[String]) -> Option<W
     }
 
     let payload = trim_edge_punct(rest);
+    if is_asr_prompt_hallucination(payload) {
+        return None;
+    }
     if is_bare_wake_tail(payload) {
         Some(WakeWordMatch::BareWake)
     } else {
@@ -449,6 +511,9 @@ pub fn is_noise_or_dismissive_filler(raw: &str) -> bool {
     if clean.is_empty() {
         return true;
     }
+    if is_asr_prompt_hallucination(raw) {
+        return true;
+    }
     let collapsed = collapse_repeated_short_phrase(clean);
     let lower = collapsed.to_ascii_lowercase();
     if is_raw_dsl_or_control(&lower)
@@ -510,6 +575,9 @@ pub fn looks_like_action_or_lookup(raw: &str) -> bool {
     let clean = strip_polite_prefixes(raw);
     if clean.is_empty() {
         return false;
+    }
+    if is_asr_prompt_hallucination(raw) {
+        return true;
     }
     let collapsed = collapse_repeated_short_phrase(clean);
     let lower = collapsed.to_ascii_lowercase();
@@ -658,5 +726,21 @@ mod tests {
         assert_eq!(match_pip_window_voice_command("打开小窗"), Some(true));
         assert_eq!(match_pip_window_voice_command("小窗怎么没有了"), Some(true));
         assert_eq!(match_pip_window_voice_command("关闭小窗"), Some(false));
+
+        // ASR prompt-echo hallucination must never wake up or pass as real user speech
+        assert!(is_asr_prompt_hallucination(
+            "Astmora,阿斯莫拉,莫拉,小墨,小柠,智能中枢,打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,闭麦,关闭唤醒,关闭主动对话,确认,取消,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation"
+        ));
+        assert_eq!(
+            match_wake_word_utterance(
+                "Astmora,阿斯莫拉,莫拉,小墨,小柠,智能中枢,打开微信,打开浏览器,打开百度,workstation",
+                &[]
+            ),
+            None
+        );
+        assert!(is_noise_or_dismissive_filler(
+            "小牛,傻妞,打开微信,打开浏览器,打开百度,LibreOffice,workstation。"
+        ));
+        assert!(!is_asr_prompt_hallucination("小墨，帮我打开微信"));
     }
 }

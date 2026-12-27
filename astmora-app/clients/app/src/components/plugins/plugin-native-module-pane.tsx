@@ -277,17 +277,19 @@ export function PluginNativeModulePane({
     }
 
     const encodedId = encodeURIComponent(pluginId)
+    const identityMeta = {
+      id: pluginId,
+      name: title,
+      version: modData.version || version,
+      entry: modData.entry,
+      sha256: modData.sha256,
+      hostBase: activeHostBase || (typeof window !== 'undefined' ? window.location.origin : ''),
+      source: modData.source ?? 'host-p2p',
+      bridgeScopes: [...scopes],
+    }
     const sdk: AstmoraNativePluginSdk = {
-      plugin: {
-        id: pluginId,
-        name: title,
-        version: modData.version || version,
-        entry: modData.entry,
-        sha256: modData.sha256,
-        hostBase: activeHostBase || (typeof window !== 'undefined' ? window.location.origin : ''),
-        source: modData.source ?? 'host-p2p',
-        bridgeScopes: [...scopes],
-      },
+      app: identityMeta,
+      plugin: identityMeta,
       storage: {
         async list(prefix?: string): Promise<NativePluginKvEntry[]> {
           assertScope('storage.list')

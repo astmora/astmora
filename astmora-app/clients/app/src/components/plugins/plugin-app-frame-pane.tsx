@@ -130,7 +130,8 @@ export function PluginAppFramePane({
       src={frameSrc}
       title={title}
       onLoad={sendThemeToFrame}
-      allow="microphone; camera; display-capture; clipboard-read; clipboard-write"
+      sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads allow-popups"
+      allow="clipboard-read; clipboard-write"
       className="h-full w-full border-0 bg-background"
     />
   )

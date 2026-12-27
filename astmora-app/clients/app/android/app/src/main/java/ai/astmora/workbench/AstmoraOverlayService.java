@@ -155,9 +155,11 @@ public class AstmoraOverlayService extends Service {
         if (ball == null || actionPill != null || arcMenuView != null || ballMoveModeActive) return;
         float targetAlpha;
         if (isEdgeTucked) {
-            targetAlpha = 0.24f;
+            targetAlpha = OverlayPreferences.isCoreRobotEnabled(this) ? 0.56f : 0.24f;
         } else if (OverlayContextAssistant.isFullscreenLandscapeGuardActive(this)) {
-            targetAlpha = 0.22f;
+            targetAlpha = 0.30f;
+        } else if (OverlayPreferences.isCoreRobotEnabled(this)) {
+            targetAlpha = (unreadNotification != null || agentThinking) ? 1.0f : 0.90f;
         } else {
             targetAlpha = (unreadNotification != null || agentThinking) ? 0.72f : 0.38f;
         }
@@ -391,7 +393,7 @@ public class AstmoraOverlayService extends Service {
         if (service == null) return;
         service.main.post(() -> {
             boolean coreEnabled = OverlayPreferences.isCoreRobotEnabled(service);
-            service.ballSize = coreEnabled ? service.dp(54) : service.dp(46);
+            service.ballSize = coreEnabled ? service.dp(64) : service.dp(46);
             if (service.ball != null && service.ballParams != null) {
                 service.ball.refreshCoreStyle();
                 service.ball.setContentDescription(coreEnabled ? "Astmora 智能中枢" : "Astmora 悬浮核心");
@@ -436,7 +438,9 @@ public class AstmoraOverlayService extends Service {
         DisplayMetrics metrics = getResources().getDisplayMetrics();
         screenWidth = Math.max(1, metrics.widthPixels);
         screenHeight = Math.max(1, metrics.heightPixels);
-        ballSize = OverlayPreferences.isCoreRobotEnabled(this) ? dp(54) : dp(46);
+        AstmoraRobotProfileStore.ensureLoaded(this);
+        AstmoraRobotProfileStore.refreshFromServer(this);
+        ballSize = OverlayPreferences.isCoreRobotEnabled(this) ? dp(64) : dp(46);
         pointerSize = dp(44);
         arrowTipInset = pointerSize / 2;
 
@@ -4375,7 +4379,8 @@ public class AstmoraOverlayService extends Service {
                 if (thinking && (effectiveMood == AstmoraCoreMood.Standby || effectiveMood == AstmoraCoreMood.Drive)) {
                     effectiveMood = AstmoraCoreMood.Thinking;
                 }
-                AstmoraCoreCanvasDrawer.draw(
+                AstmoraCoreCanvasDrawer.drawMiniLivingRobot(
+                    getContext(),
                     canvas,
                     w,
                     h,

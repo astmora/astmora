@@ -286,6 +286,11 @@ pub enum Command {
         base: String,
         action: GroupAction,
     },
+    App {
+        home: Option<PathBuf>,
+        target: crate::app_ctl::AppTargetOpts,
+        action: crate::app_ctl::AppAction,
+    },
     Control(crate::control_ctl::ControlCliInvocation),
     Skill {
         action: crate::skill_ctl::SkillAction,
@@ -358,6 +363,8 @@ pub(crate) const HELP: &str = "\
                           多设备 P2P 组网：单机自用无需登录，登录账号后自动开启专属账号分组与多端互联
   astmora group <ls|create|join|requests|approve|reject|members|sync|post|tasks|task-create|task-claim|task-submit|task-review>
                           跨端 Agent 协作群：建群/审批、事件同步与 @ 唤醒、跨端任务认领/产物传输与验收
+  astmora app <list|info|skill|methods|call|run|restart> [参数] [--base URL]
+                          工作台应用 Skill + CLI 统一入口：查看应用、自省 RPC 方法与直接调用应用能力
   astmora control <devices|invoke> [--base URL] [--ai] [--save PATH] [--pretty]
   astmora desktop [设备] <status|screen|ui|input|clipboard|virtual|takeover> [--ai] [--save PATH]
   astmora phone [-d 设备] <devices|status|boost|screen|snapshot|action|steps|virtual|apps|app|url|clipboard|...> [--ai]
@@ -449,6 +456,10 @@ where
             args.next();
             parse_group(&mut args, leading_home)
         }
+        Some("app" | "apps") => {
+            args.next();
+            parse_app(&mut args, leading_home)
+        }
         Some("control") => {
             args.next();
             Ok(Command::Control(crate::control_ctl::ControlCliInvocation {
@@ -524,6 +535,274 @@ where
         Some("-h" | "--help" | "help") => Ok(Command::Help),
         Some(flag) if flag.starts_with('-') => parse_chat(&mut args, leading_home, false),
         Some(other) => Err(format!("未知命令 {other}\n{HELP}")),
+    }
+}
+
+fn parse_app(
+    args: &mut impl Iterator<Item = String>,
+    leading_home: Option<PathBuf>,
+) -> Result<Command, String> {
+    let mut home = leading_home;
+    let mut target = crate::app_ctl::AppTargetOpts::default();
+    let mut raw: Vec<String> = Vec::new();
+    let mut passthrough_after_dash = false;
+    let mut run_passthrough: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        if passthrough_after_dash {
+            run_passthrough.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            passthrough_after_dash = true;
+            continue;
+        }
+        match arg.as_str() {
+            "--home" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--home 缺少目录\n{}", crate::app_ctl::app_help_text()))?;
+                if !value.trim().is_empty() {
+                    home = Some(PathBuf::from(value.trim()));
+                }
+            }
+            "--base" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--base 缺少 URL\n{}", crate::app_ctl::app_help_text()))?;
+                if !value.trim().is_empty() {
+                    target.base = Some(value.trim().to_owned());
+                }
+            }
+            "--host" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--host 缺少主机名\n{}", crate::app_ctl::app_help_text()))?;
+                if !value.trim().is_empty() {
+                    target.host = Some(value.trim().to_owned());
+                }
+            }
+            "--token" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--token 缺少凭证\n{}", crate::app_ctl::app_help_text()))?;
+                if !value.trim().is_empty() {
+                    target.token = Some(value.trim().to_owned());
+                }
+            }
+            "--local" => {
+                target.local = true;
+            }
+            _ => raw.push(arg),
+        }
+    }
+
+    let sub = raw.first().map(String::as_str).unwrap_or("list");
+    let rest = if raw.is_empty() { &[][..] } else { &raw[1..] };
+
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!("{}", crate::app_ctl::app_help_text());
+            std::process::exit(0);
+        }
+        "list" | "ls" => {
+            let mut json = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => {
+                        println!("{}", crate::app_ctl::app_help_text());
+                        std::process::exit(0);
+                    }
+                    other => {
+                        return Err(format!(
+                            "未知参数 `{other}`（用法：astmora app list [--json]）"
+                        ));
+                    }
+                }
+            }
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::List { json },
+            })
+        }
+        "info" | "show" => {
+            let mut app_id: Option<String> = None;
+            let mut json = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "未知参数 `{other}`（用法：astmora app info <app-id> [--json]）"
+                        ));
+                    }
+                    pos => {
+                        if app_id.is_none() {
+                            app_id = Some(pos.to_owned());
+                        }
+                    }
+                }
+            }
+            let app_id = app_id.ok_or_else(|| "用法：astmora app info <app-id> [--json]".to_owned())?;
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Info { app_id, json },
+            })
+        }
+        "skill" | "guide" | "doc" => {
+            let app_id = rest
+                .first()
+                .cloned()
+                .ok_or_else(|| "用法：astmora app skill <app-id>".to_owned())?;
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Skill { app_id },
+            })
+        }
+        "methods" | "schema" => {
+            let mut app_id: Option<String> = None;
+            let mut json = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "未知参数 `{other}`（用法：astmora app methods <app-id> [--json]）"
+                        ));
+                    }
+                    pos => {
+                        if app_id.is_none() {
+                            app_id = Some(pos.to_owned());
+                        }
+                    }
+                }
+            }
+            let app_id = app_id.ok_or_else(|| "用法：astmora app methods <app-id> [--json]".to_owned())?;
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Methods { app_id, json },
+            })
+        }
+        "call" | "rpc" => {
+            if rest.len() < 2 {
+                return Err(format!(
+                    "用法：astmora app call <app-id> <method> [--json '{{...}}' | --key val ...]\n\n{}",
+                    crate::app_ctl::app_help_text()
+                ));
+            }
+            let app_id = rest[0].clone();
+            let method = rest[1].clone();
+            let mut params_json: Option<String> = None;
+            let mut from_stdin = false;
+            let mut pretty = false;
+            let mut kv_args: Vec<(String, String)> = Vec::new();
+            let mut idx = 2usize;
+            while idx < rest.len() {
+                let tok = &rest[idx];
+                match tok.as_str() {
+                    "--json" | "--params" | "-p" => {
+                        let val = rest
+                            .get(idx + 1)
+                            .ok_or_else(|| format!("{tok} 缺少 JSON 对象参数"))?;
+                        params_json = Some(val.clone());
+                        idx += 2;
+                    }
+                    "--stdin" => {
+                        from_stdin = true;
+                        idx += 1;
+                    }
+                    "--pretty" => {
+                        pretty = true;
+                        idx += 1;
+                    }
+                    other if other.starts_with("--") && other.len() > 2 => {
+                        let stripped = &other[2..];
+                        if let Some((k, v)) = stripped.split_once('=') {
+                            kv_args.push((k.to_owned(), v.to_owned()));
+                            idx += 1;
+                        } else if let Some(next_val) = rest.get(idx + 1) {
+                            if next_val.starts_with("--") {
+                                kv_args.push((stripped.to_owned(), "true".to_owned()));
+                                idx += 1;
+                            } else {
+                                kv_args.push((stripped.to_owned(), next_val.clone()));
+                                idx += 2;
+                            }
+                        } else {
+                            kv_args.push((stripped.to_owned(), "true".to_owned()));
+                            idx += 1;
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "无法识别的参数 `{other}`（请使用 --json '{{...}}' 或 --key value 传参）"
+                        ));
+                    }
+                }
+            }
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Call {
+                    app_id,
+                    method,
+                    params_json,
+                    from_stdin,
+                    kv_args,
+                    pretty,
+                },
+            })
+        }
+        "run" => {
+            let app_id = rest
+                .first()
+                .cloned()
+                .ok_or_else(|| "用法：astmora app run <app-id> [-- <args...>]".to_owned())?;
+            let mut cli_args: Vec<String> = rest.iter().skip(1).cloned().collect();
+            cli_args.extend(run_passthrough);
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Run {
+                    app_id,
+                    args: cli_args,
+                },
+            })
+        }
+        "restart" => {
+            let mut app_id: Option<String> = None;
+            let mut json = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "未知参数 `{other}`（用法：astmora app restart <app-id> [--json]）"
+                        ));
+                    }
+                    pos => {
+                        if app_id.is_none() {
+                            app_id = Some(pos.to_owned());
+                        }
+                    }
+                }
+            }
+            let app_id = app_id.ok_or_else(|| "用法：astmora app restart <app-id>".to_owned())?;
+            Ok(Command::App {
+                home,
+                target,
+                action: crate::app_ctl::AppAction::Restart { app_id, json },
+            })
+        }
+        other => Err(format!(
+            "未知 app 子命令 `{other}`\n\n{}",
+            crate::app_ctl::app_help_text()
+        )),
     }
 }
 

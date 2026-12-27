@@ -135,6 +135,8 @@ internal fun AstmoraStandByHubOverlay(
             batteryPercent = batteryPercent,
             isCharging = isCharging,
             enableGazeTracking = true,
+            sfxMuted = robotState.ttsMuted,
+            suppressPhaseSfx = robotState.continuousActive,
             modifier = Modifier.fillMaxSize(),
             onTapRobot = onTapRobot,
         )

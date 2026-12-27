@@ -3,9 +3,9 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bell,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Circle,
   Clipboard,
   ClipboardCopy,
@@ -18,7 +18,6 @@ import {
   GripHorizontal,
   Hand,
   Keyboard,
-  Laptop,
   Loader2,
   Lock,
   Maximize2,
@@ -26,6 +25,7 @@ import {
   Minus,
   Monitor,
   Moon,
+  MoreHorizontal,
   MousePointerClick,
   MoveDiagonal2,
   PanelRight,
@@ -41,6 +41,7 @@ import {
   Settings,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Square,
   Sun,
   Unlock,
@@ -57,6 +58,7 @@ import {
   useState,
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 
 import {
@@ -75,6 +77,15 @@ import {
   fetchControlDevices,
   invokeControlDeviceAction,
 } from '@/components/workbench-virtual-screen-pane'
+import {
+  QUALITY_TIERS,
+  normalizeQualityTierMode,
+  type QualityTierMode,
+} from '@/lib/adaptive-quality'
+import {
+  RemoteClipboardSyncController,
+  type RemoteClipboardSyncDirection,
+} from '@/lib/remote-clipboard-sync'
 import {
   isPhoneAsset,
   type ControlScreenAsset,
@@ -97,7 +108,7 @@ import {
   writeDesktopClipboardText,
 } from '@/server-base'
 
-const REMOTE_PREFS_STORAGE_KEY = 'astmora:remote-studio-prefs:v3'
+const REMOTE_PREFS_STORAGE_KEY = 'astmora:remote-studio-prefs:v4'
 
 type VirtualDisplayMode = 'off' | 'extend' | 'exclusive'
 
@@ -154,6 +165,10 @@ type PersistedRemotePrefs = {
   matchLocalResolution: boolean
   invertScroll: boolean
   fullscreenAutoGrab: boolean
+  fsPillXPercent: number
+  qualityTierMode: QualityTierMode
+  autoClipboardSync: boolean
+  desktopMinimalFloat?: boolean
 }
 
 function loadPersistedRemotePrefs(): PersistedRemotePrefs {
@@ -165,11 +180,14 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
   const defaults: PersistedRemotePrefs = {
     liveFps: 60,
     phoneBitrateMbps: 12,
-    desktopBitrateMbps: 12,
+    desktopBitrateMbps: 20,
     fitMode: 'contain',
     matchLocalResolution: defaultMatchLocal,
     invertScroll: false,
     fullscreenAutoGrab: true,
+    fsPillXPercent: 50,
+    qualityTierMode: 'auto',
+    autoClipboardSync: true,
   }
   if (typeof window === 'undefined') return defaults
   try {
@@ -182,7 +200,7 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
       : 12
     const desktopMbps = [4, 6, 8, 12, 20, 32].includes(Number(parsed.desktopBitrateMbps))
       ? Number(parsed.desktopBitrateMbps)
-      : 12
+      : 20
     const fit: VirtualScreenFitMode =
       parsed.fitMode === 'cover' || parsed.fitMode === 'stretch' || parsed.fitMode === 'contain'
         ? parsed.fitMode
@@ -194,6 +212,14 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
     const invertScroll = typeof parsed.invertScroll === 'boolean' ? parsed.invertScroll : false
     const fullscreenAutoGrab =
       typeof parsed.fullscreenAutoGrab === 'boolean' ? parsed.fullscreenAutoGrab : true
+    const rawPillX = Number(parsed.fsPillXPercent)
+    const fsPillXPercent =
+      Number.isFinite(rawPillX) && rawPillX >= 8 && rawPillX <= 92 ? Math.round(rawPillX * 10) / 10 : 50
+    const qualityTierMode = normalizeQualityTierMode(parsed.qualityTierMode)
+    const autoClipboardSync =
+      typeof parsed.autoClipboardSync === 'boolean' ? parsed.autoClipboardSync : true
+    const desktopMinimalFloat =
+      typeof parsed.desktopMinimalFloat === 'boolean' ? parsed.desktopMinimalFloat : undefined
     return {
       liveFps: fps,
       phoneBitrateMbps: phoneMbps,
@@ -202,6 +228,10 @@ function loadPersistedRemotePrefs(): PersistedRemotePrefs {
       matchLocalResolution,
       invertScroll,
       fullscreenAutoGrab,
+      fsPillXPercent,
+      qualityTierMode,
+      autoClipboardSync,
+      ...(desktopMinimalFloat !== undefined ? { desktopMinimalFloat } : {}),
     }
   } catch {
     return defaults
@@ -277,6 +307,8 @@ type InitialTargetParams = {
   displayId: number
   compact: boolean
   alwaysOnTop: boolean
+  minimal: boolean | null
+  viewer: string
 }
 
 function parseInitialTarget(): InitialTargetParams {
@@ -291,6 +323,8 @@ function parseInitialTarget(): InitialTargetParams {
       displayId: 0,
       compact: false,
       alwaysOnTop: false,
+      minimal: null,
+      viewer: '',
     }
   }
   const sp = new URLSearchParams(window.location.search)
@@ -310,6 +344,14 @@ function parseInitialTarget(): InitialTargetParams {
   const displayId = Number.isFinite(parsedDisplayId) && parsedDisplayId > 0 ? parsedDisplayId : 0
   const compact = !isPhone && (sp.get('compact') === '1' || sp.get('compact') === 'true')
   const alwaysOnTop = sp.get('alwaysOnTop') === '1' || sp.get('alwaysOnTop') === 'true' || compact
+  const rawMinimal = (sp.get('minimal') ?? sp.get('frameless') ?? '').trim().toLowerCase()
+  const minimal =
+    rawMinimal === '1' || rawMinimal === 'true'
+      ? true
+      : rawMinimal === '0' || rawMinimal === 'false'
+        ? false
+        : null
+  const viewer = (sp.get('viewer') || '').trim().toLowerCase()
   return {
     assetId,
     name,
@@ -320,6 +362,8 @@ function parseInitialTarget(): InitialTargetParams {
     displayId,
     compact,
     alwaysOnTop,
+    minimal,
+    viewer,
   }
 }
 
@@ -362,7 +406,7 @@ export function RemoteControlWindowScreen() {
     initialPrefsRef.current.desktopBitrateMbps,
   )
   const [desktopPopover, setDesktopPopover] = useState<
-    'none' | 'clipboard' | 'keys' | 'settings' | 'virtual'
+    'none' | 'clipboard' | 'keys' | 'settings' | 'virtual' | 'telemetry' | 'tools'
   >('none')
   const [selectedScalePercent, setSelectedScalePercent] = useState<number | null>(null)
   const [virtualStatus, setVirtualStatus] = useState<HostVirtualDisplayStatus | null>(null)
@@ -377,7 +421,35 @@ export function RemoteControlWindowScreen() {
   )
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [fsHeaderVisible, setFsHeaderVisible] = useState(false)
-  const [desktopMinimalFloat, setDesktopMinimalFloat] = useState(false)
+  const [fsPillXPercent, setFsPillXPercent] = useState(initialPrefsRef.current.fsPillXPercent)
+  const [fsPillDragging, setFsPillDragging] = useState(false)
+  const [fsPillHoverPreview, setFsPillHoverPreview] = useState(false)
+  const fsHeaderLeaveTimerRef = useRef<number | null>(null)
+  const fsPillHoverTimerRef = useRef<number | null>(null)
+  const fsPillDragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    startPct: number
+    movedHoriz: boolean
+    openedByPull: boolean
+  } | null>(null)
+  const [desktopMinimalFloatPref, setDesktopMinimalFloatPref] = useState<boolean | undefined>(
+    () => initialPrefsRef.current?.desktopMinimalFloat,
+  )
+  const [desktopMinimalFloat, setDesktopMinimalFloat] = useState<boolean>(() => {
+    const init = parseInitialTarget()
+    if (init.minimal !== null) return init.minimal
+    if (typeof initialPrefsRef.current?.desktopMinimalFloat === 'boolean') {
+      return initialPrefsRef.current.desktopMinimalFloat
+    }
+    return init.viewer === 'chromium'
+  })
+  const chromiumMinimalHintShownRef = useRef(false)
+  const isLinuxClientUa = useMemo(
+    () => typeof navigator !== 'undefined' && /Linux/i.test(navigator.userAgent || ''),
+    [],
+  )
   const isDesktopNative = useMemo(() => {
     if (!isTauriBridgePresent()) return false
     const label = desktopWebviewLabel()
@@ -393,12 +465,31 @@ export function RemoteControlWindowScreen() {
   const [textDraft, setTextDraft] = useState('')
   const [clipboardManualDraft, setClipboardManualDraft] = useState('')
   const [clipboardPulledText, setClipboardPulledText] = useState('')
+  const [autoClipboardSync, setAutoClipboardSync] = useState(
+    initialPrefsRef.current.autoClipboardSync,
+  )
+  const [clipboardSyncStatus, setClipboardSyncStatus] = useState<{
+    direction: RemoteClipboardSyncDirection
+    at: number
+  } | null>(null)
+  const clipboardSyncCtrlRef = useRef<RemoteClipboardSyncController>(
+    new RemoteClipboardSyncController(),
+  )
+  const copySyncTimersRef = useRef<number[]>([])
   const [touchRightClickMode, setTouchRightClickMode] = useState(false)
   const [remoteAudioEnabled, setRemoteAudioEnabled] = useState(false)
   const [desktopSharpen, setDesktopSharpen] = useState(true)
-  const [autoBitrate, setAutoBitrate] = useState(true)
+  const [qualityTierMode, setQualityTierMode] = useState<QualityTierMode>(
+    initialPrefsRef.current.qualityTierMode,
+  )
+  const [autoBitrate, setAutoBitrate] = useState(
+    initialPrefsRef.current.qualityTierMode === 'auto',
+  )
   const [decoderPreference, setDecoderPreference] = useState<'auto' | 'webcodecs' | 'mse'>('auto')
-  const [localCursorMode, setLocalCursorMode] = useState(false)
+  // Default to 0ms local synced cursor: DXGI/Wayland hosts hide their remote cursor and report
+  // `cursorHidden: true` + live cursor shapes, while hosts that cannot suppress cursor auto-fall
+  // back to single remote cursor with zero double-cursor risk.
+  const [localCursorMode, setLocalCursorMode] = useState(true)
   const [invertScroll, setInvertScroll] = useState(initialPrefsRef.current.invertScroll)
   const [fullscreenAutoGrab, setFullscreenAutoGrab] = useState(
     initialPrefsRef.current.fullscreenAutoGrab,
@@ -433,20 +524,186 @@ export function RemoteControlWindowScreen() {
         matchLocalResolution,
         invertScroll,
         fullscreenAutoGrab,
+        fsPillXPercent,
+        qualityTierMode,
+        autoClipboardSync,
+        ...(desktopMinimalFloatPref !== undefined
+          ? { desktopMinimalFloat: desktopMinimalFloatPref }
+          : {}),
       }
       window.localStorage.setItem(REMOTE_PREFS_STORAGE_KEY, JSON.stringify(payload))
     } catch {
       // Ignore storage errors.
     }
   }, [
+    autoClipboardSync,
     desktopBitrateMbps,
+    desktopMinimalFloatPref,
     fitMode,
+    fsPillXPercent,
     fullscreenAutoGrab,
     invertScroll,
     liveBitrateMbps,
     liveFps,
     matchLocalResolution,
+    qualityTierMode,
   ])
+
+  const cancelFsHeaderLeaveTimer = useCallback(() => {
+    if (fsHeaderLeaveTimerRef.current !== null) {
+      window.clearTimeout(fsHeaderLeaveTimerRef.current)
+      fsHeaderLeaveTimerRef.current = null
+    }
+  }, [])
+
+  const cancelFsPillHoverTimer = useCallback(() => {
+    if (fsPillHoverTimerRef.current !== null) {
+      window.clearTimeout(fsPillHoverTimerRef.current)
+      fsPillHoverTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(
+    () => () => {
+      cancelFsHeaderLeaveTimer()
+      cancelFsPillHoverTimer()
+    },
+    [cancelFsHeaderLeaveTimer, cancelFsPillHoverTimer],
+  )
+
+  const openFsHeader = useCallback(() => {
+    cancelFsHeaderLeaveTimer()
+    cancelFsPillHoverTimer()
+    setFsPillHoverPreview(false)
+    setFsHeaderVisible(true)
+  }, [cancelFsHeaderLeaveTimer, cancelFsPillHoverTimer])
+
+  const closeFsHeader = useCallback(() => {
+    cancelFsHeaderLeaveTimer()
+    setFsHeaderVisible(false)
+    setDesktopPopover('none')
+    setRdpPopoverOpen(false)
+  }, [cancelFsHeaderLeaveTimer])
+
+  // Global shortcut `Ctrl+Alt+Shift+H` toggles the floating pill dock in fullscreen/minimal mode.
+  useEffect(() => {
+    if (!isFullscreen && !desktopMinimalFloat) return
+    const onShortcut = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.altKey && ev.shiftKey && ev.key.toLowerCase() === 'h') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setFsHeaderVisible((prev) => {
+          const next = !prev
+          if (!next) {
+            setDesktopPopover('none')
+            setRdpPopoverOpen(false)
+          }
+          return next
+        })
+      }
+    }
+    window.addEventListener('keydown', onShortcut, true)
+    return () => window.removeEventListener('keydown', onShortcut, true)
+  }, [desktopMinimalFloat, isFullscreen])
+
+  const handleFsPillMouseEnter = useCallback(() => {
+    cancelFsPillHoverTimer()
+    fsPillHoverTimerRef.current = window.setTimeout(() => {
+      if (!fsPillDragRef.current) {
+        setFsPillHoverPreview(true)
+      }
+    }, 340)
+  }, [cancelFsPillHoverTimer])
+
+  const handleFsPillMouseLeave = useCallback(() => {
+    cancelFsPillHoverTimer()
+    setFsPillHoverPreview(false)
+  }, [cancelFsPillHoverTimer])
+
+  const handleFsPillPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation()
+      if (e.button !== 0) return
+      cancelFsPillHoverTimer()
+      setFsPillHoverPreview(false)
+      if (isFullscreen) {
+        e.preventDefault()
+      }
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore capture failures
+      }
+      fsPillDragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startPct: fsPillXPercent,
+        movedHoriz: false,
+        openedByPull: false,
+      }
+    },
+    [cancelFsPillHoverTimer, fsPillXPercent, isFullscreen],
+  )
+
+  const handleFsPillPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLButtonElement>) => {
+      const drag = fsPillDragRef.current
+      if (!drag || drag.pointerId !== e.pointerId) return
+      e.stopPropagation()
+      const dx = e.clientX - drag.startX
+      const dy = e.clientY - drag.startY
+      // Intentional downward pull (>= 12px) opens the floating toolbar immediately like an iOS pill.
+      if (!drag.movedHoriz && dy >= 12 && dy > Math.abs(dx) * 1.2) {
+        drag.openedByPull = true
+        fsPillDragRef.current = null
+        setFsPillDragging(false)
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        } catch {
+          // ignore
+        }
+        openFsHeader()
+        return
+      }
+      // Horizontal drag in fullscreen or Chromium minimal mode repositions the docked white pill.
+      if ((isFullscreen || !isDesktopNative) && (drag.movedHoriz || Math.abs(dx) >= 6)) {
+        drag.movedHoriz = true
+        setFsPillDragging(true)
+        const vw = Math.max(window.innerWidth, 320)
+        const nextPct = Math.min(90, Math.max(10, drag.startPct + (dx / vw) * 100))
+        setFsPillXPercent(Math.round(nextPct * 10) / 10)
+      }
+    },
+    [isDesktopNative, isFullscreen, openFsHeader],
+  )
+
+  const handleFsPillPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLButtonElement>) => {
+      const drag = fsPillDragRef.current
+      if (!drag || drag.pointerId !== e.pointerId) return
+      e.stopPropagation()
+      fsPillDragRef.current = null
+      setFsPillDragging(false)
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      } catch {
+        // ignore
+      }
+      if (!drag.movedHoriz && !drag.openedByPull) {
+        openFsHeader()
+      }
+    },
+    [openFsHeader],
+  )
+
+  const handleFsPillPointerCancel = useCallback((e: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = fsPillDragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    e.stopPropagation()
+    fsPillDragRef.current = null
+    setFsPillDragging(false)
+  }, [])
 
   // Close desktop header popovers on outside click or Escape.
   useEffect(() => {
@@ -482,6 +739,31 @@ export function RemoteControlWindowScreen() {
     }, 2200)
   }, [])
 
+  const handleSelectQualityTier = useCallback(
+    (mode: QualityTierMode) => {
+      setQualityTierMode(mode)
+      setAutoBitrate(mode === 'auto')
+      if (mode === 'auto') {
+        showToast('已恢复「智能自适应」（按网络与设备逐级调优）')
+      } else {
+        const spec = QUALITY_TIERS[mode]
+        showToast(`已锁定「${spec.code} · ${spec.label}」（不会再自动切换）`)
+      }
+    },
+    [showToast],
+  )
+
+  const handleFsPillDoubleClick = useCallback(
+    (e: ReactMouseEvent<HTMLButtonElement>) => {
+      if (!isFullscreen) return
+      e.stopPropagation()
+      e.preventDefault()
+      setFsPillXPercent(50)
+      showToast('小白条已居中复位')
+    },
+    [isFullscreen, showToast],
+  )
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
@@ -501,7 +783,7 @@ export function RemoteControlWindowScreen() {
       } else if (fullscreenAutoGrab) {
         setKeyboardGrabActive(true)
         setGrabReleasedInFs(false)
-        showToast('全屏已锁定键鼠焦点（支持 Win 快捷键 · 双击 Win 退回本机）')
+        showToast('全屏已锁定键鼠（点顶部小白条展开控制栏 · 双击 Win 退回本机）')
       }
     }
     document.addEventListener('fullscreenchange', onFs)
@@ -619,6 +901,17 @@ export function RemoteControlWindowScreen() {
   const isPhone = resolvedAsset ? isPhoneAsset(resolvedAsset) : target.isPhone
   const isFloatingPhone = isPhone && isDesktopNative
   const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
+  const isIsolatedScreen =
+    (typeof meta?.display === 'string' && meta.display.toUpperCase() === 'ISO-X11') ||
+    target.display.toUpperCase() === 'ISO-X11' ||
+    target.display === '@virtual' ||
+    meta?.source === 'isolated_x11'
+  const isSameHostMainScreen = Boolean(resolvedAsset?.is_local && !isIsolatedScreen)
+  const clipboardDisplayParams = useMemo<Record<string, unknown>>(
+    () => (isIsolatedScreen ? { display: 'ISO-X11' } : {}),
+    [isIsolatedScreen],
+  )
+  const autoClipboardActive = autoClipboardSync && !isSameHostMainScreen
   const displayTitle = target.name || resolvedAsset?.name || target.assetId || '远程控制'
 
   // Reset idle auto-hide timer whenever frames are actively changing or AI updates controlState.
@@ -765,6 +1058,19 @@ export function RemoteControlWindowScreen() {
     document.title = `${displayTitle} · Astmora 远控`
   }, [displayTitle])
 
+  useEffect(() => {
+    if (
+      chromiumMinimalHintShownRef.current ||
+      target.viewer !== 'chromium' ||
+      !desktopMinimalFloat ||
+      streamStatus !== 'live'
+    ) {
+      return
+    }
+    chromiumMinimalHintShownRef.current = true
+    showToast('原画 1:1 硬解窗（WebCodecs）· 点击顶部小白条或 Ctrl+Alt+Shift+H 展开控制栏')
+  }, [desktopMinimalFloat, showToast, streamStatus, target.viewer])
+
   // Measure center stage area so Titanium Phone Chassis matches exact screen aspect ratio.
   useEffect(() => {
     if (!isPhone) return
@@ -889,6 +1195,236 @@ export function RemoteControlWindowScreen() {
     },
     [resolvedAsset],
   )
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // UNIFIED BIDIRECTIONAL CLIPBOARD SYNC (Desktop + ISO-X11 + Android Phone)
+  // Placed before the `if (isPhone)` early return so hooks run unconditionally.
+  // ═══════════════════════════════════════════════════════════════════════════
+  const canSilentlyReadLocalClipboard = useCallback(async (): Promise<boolean> => {
+    if (isDesktopNative) return true
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) return false
+    try {
+      const perms = navigator.permissions
+      if (perms?.query) {
+        const res = await perms.query({ name: 'clipboard-read' as PermissionName })
+        return res.state === 'granted'
+      }
+    } catch {
+      // Browsers without clipboard-read Permissions API fall back to Ctrl+V gesture sync.
+    }
+    return false
+  }, [isDesktopNative])
+
+  const syncLocalClipboardToRemote = useCallback(
+    async (options?: { allowPrompt?: boolean }): Promise<boolean> => {
+      if (!resolvedAsset) return false
+      if (!options?.allowPrompt) {
+        const allowed = await canSilentlyReadLocalClipboard()
+        if (!allowed) return false
+      }
+      try {
+        const pushed = await clipboardSyncCtrlRef.current.syncLocalToRemote(
+          readDesktopClipboardText,
+          async (text) => {
+            await invokeDeviceAction('clipboard.set', { text, ...clipboardDisplayParams })
+          },
+        )
+        if (pushed) {
+          setClipboardSyncStatus({ direction: 'push', at: Date.now() })
+        }
+        return pushed
+      } catch {
+        return false
+      }
+    },
+    [canSilentlyReadLocalClipboard, clipboardDisplayParams, invokeDeviceAction, resolvedAsset],
+  )
+
+  const syncRemoteClipboardToLocal = useCallback(async (): Promise<boolean> => {
+    if (!resolvedAsset) return false
+    try {
+      const pulled = await clipboardSyncCtrlRef.current.syncRemoteToLocal(
+        async () => {
+          const res = await invokeDeviceAction('clipboard.get', clipboardDisplayParams)
+          return typeof res.text === 'string' ? res.text : null
+        },
+        writeDesktopClipboardText,
+      )
+      if (pulled) {
+        setClipboardSyncStatus({ direction: 'pull', at: Date.now() })
+      }
+      return pulled
+    } catch {
+      return false
+    }
+  }, [clipboardDisplayParams, invokeDeviceAction, resolvedAsset])
+
+  const clearCopySyncTimers = useCallback(() => {
+    for (const id of copySyncTimersRef.current) {
+      window.clearTimeout(id)
+    }
+    copySyncTimersRef.current = []
+  }, [])
+
+  const handleBeforeRemotePaste = useCallback(async () => {
+    if (!autoClipboardActive || streamStatus !== 'live') return
+    await syncLocalClipboardToRemote({ allowPrompt: true })
+  }, [autoClipboardActive, streamStatus, syncLocalClipboardToRemote])
+
+  const handleAfterRemoteCopy = useCallback(() => {
+    if (!autoClipboardActive || streamStatus !== 'live') return
+    clearCopySyncTimers()
+    // First pull at 180ms covers fast native apps; 520ms follow-up catches heavier apps
+    // (WeChat/LibreOffice/Electron/Android) while staying a no-op if 180ms already captured the copy.
+    const t1 = window.setTimeout(() => {
+      void syncRemoteClipboardToLocal()
+    }, 180)
+    const t2 = window.setTimeout(() => {
+      void syncRemoteClipboardToLocal()
+    }, 520)
+    copySyncTimersRef.current = [t1, t2]
+  }, [autoClipboardActive, clearCopySyncTimers, streamStatus, syncRemoteClipboardToLocal])
+
+  useEffect(() => {
+    clipboardSyncCtrlRef.current.reset()
+    setClipboardSyncStatus(null)
+    clearCopySyncTimers()
+  }, [autoClipboardActive, clearCopySyncTimers, isIsolatedScreen, resolvedAsset?.id])
+
+  useEffect(() => {
+    if (!autoClipboardActive || streamStatus !== 'live' || !resolvedAsset) return
+    let cancelled = false
+
+    // Seed remote baseline on connect so stale remote clipboard never clobbers local clipboard.
+    void invokeDeviceAction('clipboard.get', clipboardDisplayParams)
+      .then((res) => {
+        if (cancelled) return
+        if (typeof res.text === 'string') {
+          clipboardSyncCtrlRef.current.seedRemote(res.text)
+        }
+      })
+      .catch(() => {})
+
+    const onWindowFocus = () => {
+      if (cancelled) return
+      void syncLocalClipboardToRemote({ allowPrompt: false })
+    }
+    const onWindowBlur = () => {
+      if (cancelled) return
+      void syncRemoteClipboardToLocal()
+    }
+    const pollTimer = window.setInterval(() => {
+      if (cancelled || !document.hasFocus()) return
+      void syncRemoteClipboardToLocal()
+    }, 2000)
+
+    window.addEventListener('focus', onWindowFocus)
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      cancelled = true
+      window.clearInterval(pollTimer)
+      window.removeEventListener('focus', onWindowFocus)
+      window.removeEventListener('blur', onWindowBlur)
+      clearCopySyncTimers()
+    }
+  }, [
+    autoClipboardActive,
+    clearCopySyncTimers,
+    clipboardDisplayParams,
+    invokeDeviceAction,
+    resolvedAsset,
+    streamStatus,
+    syncLocalClipboardToRemote,
+    syncRemoteClipboardToLocal,
+  ])
+
+  const handlePushClipboard = async () => {
+    if (!resolvedAsset) return
+    const text = await readDesktopClipboardText()
+    if (text === null) {
+      setDesktopPopover('clipboard')
+      showToast('当前 HTTP 浏览器限制直接读取剪贴板，请在下方粘贴后发送')
+      return
+    }
+    if (!text) {
+      showToast('本机剪贴板为空')
+      return
+    }
+    try {
+      await invokeDeviceAction('clipboard.set', { text, ...clipboardDisplayParams })
+      clipboardSyncCtrlRef.current.noteManualPush(text)
+      setClipboardSyncStatus({ direction: 'push', at: Date.now() })
+      setDesktopPopover('none')
+      showToast(
+        isPhone
+          ? '已同步到手机剪贴板'
+          : isIsolatedScreen
+            ? '已同步到隔离屏剪贴板'
+            : '已同步到远端剪贴板',
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
+    }
+  }
+
+  const handlePushManualClipboard = async () => {
+    if (!resolvedAsset) return
+    const text = clipboardManualDraft
+    if (!text) {
+      showToast('请先粘贴要发送的文本')
+      return
+    }
+    try {
+      await invokeDeviceAction('clipboard.set', { text, ...clipboardDisplayParams })
+      clipboardSyncCtrlRef.current.noteManualPush(text)
+      setClipboardSyncStatus({ direction: 'push', at: Date.now() })
+      setClipboardManualDraft('')
+      setDesktopPopover('none')
+      showToast(
+        isPhone
+          ? '已推送到手机剪贴板'
+          : isIsolatedScreen
+            ? '已推送到隔离屏剪贴板'
+            : '已推送到远端剪贴板',
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
+    }
+  }
+
+  const handlePullClipboard = async () => {
+    if (!resolvedAsset) return
+    try {
+      const res = await invokeDeviceAction('clipboard.get', clipboardDisplayParams)
+      const text = typeof res.text === 'string' ? res.text : ''
+      if (!text) {
+        showToast(
+          isPhone ? '手机剪贴板为空' : isIsolatedScreen ? '隔离屏剪贴板为空' : '远端剪贴板为空',
+        )
+        return
+      }
+      const ok = await writeDesktopClipboardText(text)
+      clipboardSyncCtrlRef.current.noteManualPull(text, ok)
+      if (ok) {
+        setClipboardSyncStatus({ direction: 'pull', at: Date.now() })
+        setClipboardPulledText('')
+        setDesktopPopover('none')
+        showToast(
+          isPhone
+            ? '已拉取手机剪贴板'
+            : isIsolatedScreen
+              ? '已拉取隔离屏剪贴板'
+              : '已拉取远端剪贴板',
+        )
+      } else {
+        setClipboardPulledText(text)
+        setDesktopPopover('clipboard')
+        showToast('已读取远端内容，请在下方手动复制')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '拉取剪贴板失败')
+    }
+  }
 
   const handleToggleTakeover = useCallback(
     async (reasonLabel: string) => {
@@ -1375,6 +1911,31 @@ export function RemoteControlWindowScreen() {
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
+                data-clipboard-trigger="true"
+                onClick={() => setDesktopPopover((p) => (p === 'clipboard' ? 'none' : 'clipboard'))}
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition ${
+                  desktopPopover === 'clipboard'
+                    ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+                }`}
+                title={
+                  autoClipboardActive
+                    ? '双向剪贴板已开启自动共享（本机 ↔ 手机 Ctrl+C / Ctrl+V 互通）'
+                    : '双向剪贴板同步（本机 ↔ 手机）'
+                }
+              >
+                <Clipboard className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">剪贴板</span>
+                {autoClipboardActive && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)]"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setPhoneWorkbenchOpen((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
                   phoneWorkbenchOpen
@@ -1562,6 +2123,8 @@ export function RemoteControlWindowScreen() {
                       onStatsChange={setStats}
                       onControlChange={(cs) => setControlState(cs)}
                       onNotice={showToast}
+                      onBeforeRemotePaste={handleBeforeRemotePaste}
+                      onAfterRemoteCopy={handleAfterRemoteCopy}
                       onReleaseControl={() => {
                         setInteractive(false)
                         setKeyboardGrabActive(false)
@@ -1651,6 +2214,89 @@ export function RemoteControlWindowScreen() {
                   {toast && (
                     <div className="pointer-events-none absolute bottom-2.5 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full border border-white/15 bg-[#0c1220]/92 px-3 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
                       {toast}
+                    </div>
+                  )}
+
+                  {desktopPopover === 'clipboard' && (
+                    <div
+                      data-tauri-drag-region="false"
+                      data-no-drag="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="absolute top-8 right-2 left-2 z-40 mx-auto max-w-[268px] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2 text-xs text-slate-200 shadow-2xl backdrop-blur-xl"
+                    >
+                      <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-medium text-white">
+                            <span>自动共享剪贴板</span>
+                            <span
+                              className={`rounded px-1 py-0.2 text-[9px] font-medium ${
+                                autoClipboardSync
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-600/30 text-slate-400'
+                              }`}
+                            >
+                              {autoClipboardSync ? '已开启' : '已暂停'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-400">
+                            本机 ↔ 手机 Ctrl+C/V 自动互通
+                          </div>
+                          {clipboardSyncStatus && autoClipboardSync && (
+                            <div className="mt-0.5 text-[9.5px] text-emerald-300/85">
+                              最近自动同步：
+                              {clipboardSyncStatus.direction === 'push'
+                                ? '本机 → 手机'
+                                : '手机 → 本机'}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={autoClipboardSync}
+                          data-auto-clipboard-toggle="true"
+                          onClick={() => {
+                            setAutoClipboardSync((prev) => {
+                              const next = !prev
+                              showToast(
+                                next ? '已开启自动双向剪贴板共享' : '已关闭自动剪贴板共享',
+                              )
+                              return next
+                            })
+                          }}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                            autoClipboardSync ? 'bg-emerald-500/80' : 'bg-white/15'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                              autoClipboardSync ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePushClipboard()}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/10"
+                      >
+                        <ClipboardPaste size={14} className="shrink-0 text-sky-400" />
+                        <div>
+                          <div className="font-medium text-white">立即推送到手机</div>
+                          <div className="text-[10px] text-slate-400">本机 → 手机剪贴板</div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePullClipboard()}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/10"
+                      >
+                        <ClipboardCopy size={14} className="shrink-0 text-emerald-400" />
+                        <div>
+                          <div className="font-medium text-white">立即拉取手机剪贴板</div>
+                          <div className="text-[10px] text-slate-400">手机 → 本机剪贴板</div>
+                        </div>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1825,6 +2471,28 @@ export function RemoteControlWindowScreen() {
                       )}
 
                       {/* Android Navigation Keys */}
+                      <button
+                        type="button"
+                        data-phone-clipboard-rail="true"
+                        onClick={() =>
+                          setDesktopPopover((p) => (p === 'clipboard' ? 'none' : 'clipboard'))
+                        }
+                        className={`${railBtnCls} relative ${
+                          desktopPopover === 'clipboard'
+                            ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                            : 'hover:bg-white/10 hover:text-white'
+                        }`}
+                        title={
+                          autoClipboardActive
+                            ? '双向剪贴板已开启自动共享（本机 ↔ 手机）'
+                            : '双向剪贴板同步（本机 ↔ 手机）'
+                        }
+                      >
+                        <Clipboard className="h-3.5 w-3.5" />
+                        {autoClipboardActive && (
+                          <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_5px_rgba(52,211,153,0.9)]" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={() => sendPhoneControl('back')}
@@ -2028,68 +2696,6 @@ export function RemoteControlWindowScreen() {
   // ═══════════════════════════════════════════════════════════════════════════
   // DESKTOP REMOTE CONTROL WINDOW
   // ═══════════════════════════════════════════════════════════════════════════
-  const handlePushClipboard = async () => {
-    if (!resolvedAsset) return
-    const text = await readDesktopClipboardText()
-    if (text === null) {
-      setDesktopPopover('clipboard')
-      showToast('当前 HTTP 浏览器限制直接读取剪贴板，请在下方粘贴后发送')
-      return
-    }
-    if (!text) {
-      showToast('本机剪贴板为空')
-      return
-    }
-    try {
-      await invokeDeviceAction('clipboard.set', { text })
-      setDesktopPopover('none')
-      showToast('已同步到远端剪贴板')
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
-    }
-  }
-
-  const handlePushManualClipboard = async () => {
-    if (!resolvedAsset) return
-    const text = clipboardManualDraft
-    if (!text) {
-      showToast('请先粘贴要发送的文本')
-      return
-    }
-    try {
-      await invokeDeviceAction('clipboard.set', { text })
-      setClipboardManualDraft('')
-      setDesktopPopover('none')
-      showToast('已推送到远端剪贴板')
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '发送剪贴板失败')
-    }
-  }
-
-  const handlePullClipboard = async () => {
-    if (!resolvedAsset) return
-    try {
-      const res = await invokeDeviceAction('clipboard.get', {})
-      const text = typeof res.text === 'string' ? res.text : ''
-      if (!text) {
-        showToast('远端剪贴板为空')
-        return
-      }
-      const ok = await writeDesktopClipboardText(text)
-      if (ok) {
-        setClipboardPulledText('')
-        setDesktopPopover('none')
-        showToast('已拉取远端剪贴板')
-      } else {
-        setClipboardPulledText(text)
-        setDesktopPopover('clipboard')
-        showToast('已读取远端内容，请在下方手动复制')
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '拉取剪贴板失败')
-    }
-  }
-
   const handleSendDesktopText = (e: FormEvent) => {
     e.preventDefault()
     const text = textDraft.trim()
@@ -2111,12 +2717,22 @@ export function RemoteControlWindowScreen() {
       ? `${meta.screenWidth}×${meta.screenHeight}`
       : ''
   const hideDesktopHeader = isFullscreen || desktopMinimalFloat
-
-  const isIsolatedScreen =
-    (typeof meta?.display === 'string' && meta.display.toUpperCase() === 'ISO-X11') ||
-    target.display.toUpperCase() === 'ISO-X11' ||
-    target.display === '@virtual' ||
-    meta?.source === 'isolated_x11'
+  const isWindowsDirectHost =
+    Boolean(resolvedAsset) &&
+    (resolvedAsset?.host_platform || '').toLowerCase() === 'windows' &&
+    resolvedAsset?.source !== 'control_session'
+  const compactFpsText =
+    stats.fps === 0 && stats.backend !== 'jpeg' && meta?.codec !== 'jpeg'
+      ? '静止'
+      : `${stats.fps} FPS`
+  const pillHealthLevel: 'ok' | 'warn' | 'error' =
+    streamStatus === 'error'
+      ? 'error'
+      : streamStatus === 'connecting' ||
+          stats.path === 'relay' ||
+          (typeof stats.rttMs === 'number' && stats.rttMs > 100)
+        ? 'warn'
+        : 'ok'
 
   const desktopHeaderContent = isCompactPip ? (
     <header
@@ -2252,65 +2868,52 @@ export function RemoteControlWindowScreen() {
     <header
       ref={desktopHeaderRef}
       {...desktopHeaderDragHandlers}
+      data-floating-dock={hideDesktopHeader ? 'true' : undefined}
+      onMouseEnter={() => {
+        cancelFsHeaderLeaveTimer()
+      }}
       onMouseLeave={() => {
-        if (hideDesktopHeader && desktopPopover === 'none') {
-          setFsHeaderVisible(false)
+        if (hideDesktopHeader && desktopPopover === 'none' && !rdpPopoverOpen) {
+          cancelFsHeaderLeaveTimer()
+          fsHeaderLeaveTimerRef.current = window.setTimeout(() => {
+            setFsHeaderVisible(false)
+          }, 450)
         }
       }}
-      className={`z-30 flex h-10 shrink-0 items-center gap-1 border-b border-white/[0.08] bg-[#0b101b]/95 px-2 text-xs text-slate-100 backdrop-blur-xl transition-transform duration-200 sm:gap-1.5 sm:px-3 ${
+      className={`z-30 flex h-10 shrink-0 items-center justify-between gap-2 text-xs text-slate-100 transition-all duration-200 ${
         hideDesktopHeader
-          ? `fixed top-0 right-0 left-0 shadow-2xl ${
-              fsHeaderVisible || desktopPopover !== 'none'
-                ? 'translate-y-0'
-                : '-translate-y-full pointer-events-none'
+          ? `fixed top-2.5 left-1/2 w-max max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-2xl border border-white/14 bg-[#0b101b]/92 px-3 shadow-[0_14px_40px_rgba(0,0,0,0.62)] backdrop-blur-2xl ${
+              fsHeaderVisible || desktopPopover !== 'none' || rdpPopoverOpen
+                ? 'translate-y-0 opacity-100'
+                : '-translate-y-[calc(100%+18px)] opacity-0 pointer-events-none'
             }`
-          : 'relative'
+          : 'relative border-b border-white/[0.08] bg-[#0b101b] px-2.5 sm:px-3'
       }`}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-400/25">
-          <Laptop className="h-3.5 w-3.5" />
-        </span>
-        <span
-          className={`h-2 w-2 shrink-0 rounded-full ${
-            streamStatus === 'live'
-              ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
-              : streamStatus === 'connecting'
-                ? 'bg-amber-400 animate-pulse'
-                : streamStatus === 'error'
-                  ? 'bg-red-500'
-                  : 'bg-slate-500'
-          }`}
-        />
-        <span className="min-w-0 max-w-[150px] truncate font-semibold tracking-tight text-white">
-          {displayTitle}
-        </span>
-
-        {streamStatus === 'live' && (
+      {/* Left Zone: Protected Device Identity + Compact Display Switcher + Minimal Telemetry Pill */}
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden">
           <span
-            title={`编码: ${meta?.source || meta?.codec || 'h264'} · 解码: ${desktopTelemetry.backendLabel}`}
-            className={`hidden shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums sm:inline-flex ${desktopTelemetry.toneClass}`}
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              streamStatus === 'live'
+                ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                : streamStatus === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : streamStatus === 'error'
+                    ? 'bg-red-500'
+                    : 'bg-slate-500'
+            }`}
+          />
+          <span
+            title={displayTitle}
+            className="max-w-[160px] truncate text-[12.5px] font-semibold tracking-tight text-white"
           >
-            {desktopDims && <span className="hidden md:inline">{desktopDims} ·</span>}
-            <span className="font-semibold">{desktopTelemetry.fpsDisplay}</span>
-            {(desktopTelemetry.pathLabel || desktopTelemetry.rttDisplay) && (
-              <span className={`hidden md:inline ${desktopTelemetry.rttToneClass}`}>
-                · {desktopTelemetry.pathLabel}
-                {desktopTelemetry.pathLabel && desktopTelemetry.rttDisplay ? ' ' : ''}
-                {desktopTelemetry.rttDisplay}
-              </span>
-            )}
-            {desktopTelemetry.bitrateDisplay && (
-              <span className="hidden opacity-85 sm:inline">· {desktopTelemetry.bitrateDisplay}</span>
-            )}
-            <span className="hidden rounded bg-white/10 px-1 text-[9px] text-white/90 uppercase lg:inline">
-              {desktopTelemetry.backendLabel}
-            </span>
+            {displayTitle}
           </span>
-        )}
+        </div>
 
         {displays.length > 1 && (
-          <div className="ml-0.5 flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-lg border border-white/10 bg-white/[0.04] p-0.5 [scrollbar-width:none]">
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
             {displays.map((disp, idx) => {
               const currentMetaDisp = typeof meta?.display === 'string' ? meta.display : ''
               const selected =
@@ -2319,11 +2922,14 @@ export function RemoteControlWindowScreen() {
                   (currentMetaDisp
                     ? currentMetaDisp.toLowerCase() === disp.name.toLowerCase()
                     : disp.primary))
+              const cleanNum = disp.name.replace(/^\\\\\.\\DISPLAY/i, '')
               const shortLabel = disp.is_virtual
                 ? `虚拟${idx + 1}`
                 : disp.primary
                   ? '主屏'
-                  : disp.name.replace(/^\\\\\.\\/, '')
+                  : /^\d+$/.test(cleanNum)
+                    ? `屏${cleanNum}`
+                    : disp.name.replace(/^\\\\\.\\/, '')
               return (
                 <div
                   key={disp.name}
@@ -2337,213 +2943,127 @@ export function RemoteControlWindowScreen() {
                     type="button"
                     title={`切换到 ${disp.name}（${disp.width}×${disp.height}）`}
                     onClick={() => setTarget((prev) => ({ ...prev, display: disp.name }))}
-                    className="inline-flex h-full items-center gap-1 px-1.5 text-[11px] font-medium sm:px-2"
+                    className="inline-flex h-full items-center gap-1 px-2 text-[11px] font-medium"
                   >
                     <span>{shortLabel}</span>
-                    <span className="hidden font-mono text-[9px] opacity-65 xl:inline">
-                      {disp.width >= 3800
-                        ? '4K'
-                        : disp.width >= 2500
-                          ? '2K'
-                          : disp.width >= 1900
-                            ? '1080P'
-                            : `${disp.width}p`}
-                    </span>
                   </button>
                   <button
                     type="button"
-                    title={`在独立窗口中打开 ${disp.name}（${disp.width}×${disp.height}）`}
+                    title={`在新窗口打开 ${disp.name}（${disp.width}×${disp.height}）`}
                     onClick={(e) => {
                       e.stopPropagation()
                       void openDisplayWindow(disp.name)
                     }}
-                    className="hidden h-full items-center justify-center rounded-r-md px-1 text-slate-400 transition-colors hover:bg-white/15 hover:text-white sm:inline-flex"
+                    className="hidden h-full items-center justify-center rounded-r-md pr-1 text-slate-400 transition-colors hover:bg-white/15 hover:text-white md:inline-flex"
                   >
-                    <ArrowUpRight size={11} />
+                    <ArrowUpRight size={10.5} />
                   </button>
                 </div>
               )
             })}
             <button
               type="button"
-              title="将所有其他显示器一键展开为独立窗口"
+              title="将其他显示器一键展开为独立窗口"
               onClick={() => void handleOpenAllOtherDisplays()}
-              className="hidden h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20 hover:text-sky-100 sm:inline-flex"
+              className="hidden h-6 w-6 shrink-0 items-center justify-center rounded-md text-sky-300 transition-colors hover:bg-sky-500/20 hover:text-sky-100 lg:inline-flex"
             >
-              <Columns2 size={11} />
-              <span className="hidden lg:inline">多窗</span>
+              <Columns2 size={11.5} />
             </button>
           </div>
         )}
+
+        {streamStatus === 'live' && (
+          <button
+            type="button"
+            data-telemetry-trigger="true"
+            title="点击查看画质、码率、RGB 4:4:4 无损状态与连接详情"
+            onClick={() => setDesktopPopover((p) => (p === 'telemetry' ? 'none' : 'telemetry'))}
+            className={`hidden h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 font-mono text-[10.5px] tabular-nums transition-colors sm:inline-flex ${
+              desktopPopover === 'telemetry'
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/[0.08]'
+            }`}
+          >
+            <span className="font-medium text-white/95">{compactFpsText}</span>
+            {desktopTelemetry.rttDisplay && (
+              <>
+                <span className="text-white/25">·</span>
+                <span className={desktopTelemetry.rttToneClass || 'text-slate-300'}>
+                  {desktopTelemetry.rttDisplay}
+                </span>
+              </>
+            )}
+            {stats.rgb444Active && (
+              <span
+                title="已开启分块无损 RGB 4:4:4 文字精修"
+                className="hidden rounded bg-emerald-500/18 px-1 text-[9px] font-semibold text-emerald-300 sm:inline"
+              >
+                4:4:4
+              </span>
+            )}
+            {qualityTierMode !== 'auto' && (
+              <span
+                data-tier-locked-badge="true"
+                title={`已手动锁定 ${QUALITY_TIERS[qualityTierMode].code} · ${QUALITY_TIERS[qualityTierMode].label}（不会自动切换）`}
+                className="hidden items-center gap-0.5 rounded bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-300 md:inline-flex"
+              >
+                <Lock size={8.5} />
+                {QUALITY_TIERS[qualityTierMode].code}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
+      {/* Right Zone: High-frequency controls + Organized Tools menu + Fullscreen/Window controls */}
       <div className="flex shrink-0 items-center gap-1">
-        {resolvedAsset && (
-          <button
-            type="button"
-            title="多虚拟屏管理（2K/4K 虚拟显示器 & 多窗口展开）"
-            onClick={() => setDesktopPopover((p) => (p === 'virtual' ? 'none' : 'virtual'))}
-            className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
-              desktopPopover === 'virtual' ||
-              virtualStatus?.active ||
-              displays.some((d) => d.is_virtual)
-                ? 'border-violet-400/45 bg-violet-500/20 text-violet-100'
-                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
-            }`}
-          >
-            <Monitor size={12} />
-            <span className="hidden md:inline">
-              {displays.filter((d) => d.is_virtual).length > 0
-                ? `虚拟屏 ×${displays.filter((d) => d.is_virtual).length}`
-                : '虚拟屏'}
-            </span>
-          </button>
-        )}
-
-        {resolvedAsset && (
-          <button
-            type="button"
-            title={isHumanTakeover ? '交还给 Agent' : '人工接管'}
-            onClick={() =>
-              stageRef.current?.sendControl(
-                isHumanTakeover ? 'resume_agent' : 'human_takeover',
-                undefined,
-                isHumanTakeover ? '' : '原生远控窗口接管',
-              )
-            }
-            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
-              isHumanTakeover
-                ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
-            }`}
-          >
-            <Hand size={12} />
-            <span className="hidden sm:inline">{isHumanTakeover ? '交还' : '接管'}</span>
-          </button>
-        )}
-
-        {resolvedAsset &&
-          (resolvedAsset.host_platform || '').toLowerCase() === 'windows' &&
-          resolvedAsset.source !== 'control_session' && (
-            <div className="relative inline-flex items-center">
-              <button
-                type="button"
-                disabled={rdpBusy}
-                title={
-                  rdpUsername
-                    ? `一键原生 RDP 登录 (${rdpUsername})`
-                    : '通过 Astmora Mesh 加密隧道一键拉起原生 RDP（4:4:4 无损文字 + 0ms 光标）'
-                }
-                onClick={() => void handleLaunchNativeRdp()}
-                className="inline-flex h-7 items-center gap-1 rounded-l-lg border border-r-0 border-emerald-400/40 bg-emerald-500/18 px-1.5 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/30 disabled:opacity-50 sm:px-2"
-              >
-                <ArrowUpRight size={12} />
-                <span className="hidden sm:inline">{rdpBusy ? '连接中…' : '原生 RDP'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={rdpBusy}
-                title="配置 RDP 用户名与端口（自动记住）"
-                onClick={() => setRdpPopoverOpen((v) => !v)}
-                className="inline-flex h-7 items-center justify-center rounded-r-lg border border-emerald-400/40 bg-emerald-500/14 px-1 text-emerald-200 transition-colors hover:bg-emerald-500/30 disabled:opacity-50"
-              >
-                <ChevronDown size={11} />
-              </button>
-              {rdpPopoverOpen && (
-                <form
-                  onSubmit={(ev) => {
-                    ev.preventDefault()
-                    void handleLaunchNativeRdp(rdpUsername)
-                  }}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                  className="absolute top-9 right-0 z-50 w-60 rounded-xl border border-white/12 bg-[#0d1320]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-xl"
-                >
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="font-semibold text-white">原生 RDP 连接选项</span>
-                    <button
-                      type="button"
-                      onClick={() => setRdpPopoverOpen(false)}
-                      className="inline-flex size-5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-white"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                  <label className="mb-2 block">
-                    <span className="mb-1 block text-[10px] text-slate-400">
-                      Windows 用户名（可选，自动记住）
-                    </span>
-                    <input
-                      type="text"
-                      value={rdpUsername}
-                      onChange={(ev) => setRdpUsername(ev.target.value)}
-                      placeholder="例如 Maxen 或 Might"
-                      className="h-7 w-full rounded-lg border border-white/12 bg-black/40 px-2 text-xs text-white outline-none focus:border-emerald-400/60"
-                    />
-                  </label>
-                  <label className="mb-2.5 block">
-                    <span className="mb-1 block text-[10px] text-slate-400">远端 RDP 端口</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={65535}
-                      value={rdpPort}
-                      onChange={(ev) => setRdpPort(Math.max(1, Number(ev.target.value) || 3389))}
-                      className="h-7 w-full rounded-lg border border-white/12 bg-black/40 px-2 font-mono text-xs text-white outline-none focus:border-emerald-400/60"
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    disabled={rdpBusy}
-                    className="h-7 w-full rounded-lg bg-emerald-500/85 text-[11px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                  >
-                    保存并连接原生 RDP
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
-
+        {/* Unified Control / AI Takeover Pill (merges redundant 接管 + 控制中 buttons) */}
         <button
           type="button"
-          title={remoteAudioEnabled ? '关闭远控声音' : '开启远控声音同步播放'}
+          title={
+            isHumanTakeover
+              ? '当前由人工接管（AI 已暂停）· 点击交还控制权给 AI'
+              : interactive
+                ? '鼠键控制中 · 双击 Alt 释放控制，点击切为只读观看'
+                : '当前为只读观看 · 点击恢复鼠键交互控制'
+          }
           onClick={() => {
-            const next = !remoteAudioEnabled
-            if (next) {
-              stageRef.current?.unlockAudio()
+            if (isHumanTakeover) {
+              stageRef.current?.sendControl('resume_agent', undefined, '')
+              showToast('已交还控制权给 AI')
+            } else {
+              setInteractive((v) => !v)
             }
-            setRemoteAudioEnabled(next)
-            showToast(next ? '已开启远控声音同步' : '已关闭远控声音')
           }}
-          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
-            remoteAudioEnabled
-              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
-              : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
+          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+            isHumanTakeover
+              ? 'border-amber-400/45 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+              : interactive
+                ? 'border-sky-400/35 bg-sky-500/16 text-sky-100 hover:bg-sky-500/24'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
           }`}
         >
-          {remoteAudioEnabled ? <Volume2 size={12} /> : <VolumeX size={12} />}
-          <span className="hidden md:inline">{remoteAudioEnabled ? '声音开' : '静音'}</span>
+          {isHumanTakeover ? (
+            <Hand size={12} />
+          ) : interactive ? (
+            <MousePointerClick size={12} />
+          ) : (
+            <Eye size={12} />
+          )}
+          <span className="hidden sm:inline">
+            {isHumanTakeover ? '交还 AI' : interactive ? '控制中' : '只读'}
+          </span>
         </button>
 
+        {/* Clipboard Sync */}
         <button
           type="button"
-          title={interactive ? '双击 Alt 释放鼠键，或点击切为只读观看' : '开启交互控制'}
-          onClick={() => setInteractive((v) => !v)}
-          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors sm:px-2 ${
-            interactive
-              ? 'border-sky-400/35 bg-sky-500/18 text-sky-100'
-              : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
-          }`}
-        >
-          {interactive ? <MousePointerClick size={12} /> : <Eye size={12} />}
-          <span className="hidden sm:inline">{interactive ? '控制中' : '只读'}</span>
-        </button>
-
-        <div className="mx-0.5 hidden h-4 w-px bg-white/10 sm:block" />
-
-        {/* Clipboard menu (unambiguous push vs pull) */}
-        <button
-          type="button"
-          title="双向剪贴板同步"
+          data-clipboard-trigger="true"
+          title={
+            autoClipboardActive
+              ? '双向剪贴板已开启自动共享（本机 ↔ 远端 Ctrl+C / Ctrl+V 互通）'
+              : '双向剪贴板同步（本机 ↔ 远端）'
+          }
           onClick={() => setDesktopPopover((p) => (p === 'clipboard' ? 'none' : 'clipboard'))}
           className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
             desktopPopover === 'clipboard'
@@ -2553,137 +3073,118 @@ export function RemoteControlWindowScreen() {
         >
           <Clipboard size={12} />
           <span className="hidden md:inline">剪贴板</span>
-          <ChevronDown size={11} className="opacity-70" />
+          {autoClipboardActive && (
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)]"
+              aria-hidden="true"
+            />
+          )}
         </button>
 
-        {/* System Shortcuts menu (sends OS-intercepted combos cleanly) */}
+        {/* Quality / Display Settings */}
         <button
           type="button"
-          title="发送常用系统快捷键（Win / Alt+Tab / 任务管理器等）"
-          onClick={() => setDesktopPopover((p) => (p === 'keys' ? 'none' : 'keys'))}
-          className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
-            desktopPopover === 'keys'
+          title="画质、帧率、码率、光标与缩放设置"
+          onClick={() => setDesktopPopover((p) => (p === 'settings' ? 'none' : 'settings'))}
+          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+            desktopPopover === 'settings'
               ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
               : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
           }`}
         >
-          <Command size={12} />
-          <span className="hidden lg:inline">快捷键</span>
+          <SlidersHorizontal size={12} />
+          <span className="hidden md:inline">画质</span>
         </button>
 
-        <button
-          type="button"
-          title="显示/隐藏中文文本输入条"
-          onClick={() => setShowTextBar((v) => !v)}
-          className={`hidden h-7 w-7 items-center justify-center rounded-lg border transition-colors sm:inline-flex ${
-            showTextBar
-              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
-              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-          }`}
-        >
-          <Keyboard size={13} />
-        </button>
-
-        <button
-          type="button"
-          title="画质、帧率与缩放设置"
-          onClick={() => setDesktopPopover((p) => (p === 'settings' ? 'none' : 'settings'))}
-          className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
-            desktopPopover === 'settings'
-              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
-              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-          }`}
-        >
-          <SlidersHorizontal size={13} />
-        </button>
-
-        <button
-          type="button"
-          title="刷新关键帧 / 重新连接"
-          onClick={() => {
-            if (streamStatus === 'live') {
-              stageRef.current?.requestKeyframe()
-              showToast('已请求刷新关键帧')
-            } else {
-              stageRef.current?.reconnect()
+        {/* Keyboard Grab Indicator (shown inline whenever fullscreen or active) */}
+        {(isFullscreen || keyboardGrabActive) && (
+          <button
+            type="button"
+            title={
+              keyboardGrabActive
+                ? '已锁键盘（Win / Alt+Tab 发往远端 · 双击 Win 退回本机）'
+                : '锁定键盘焦点（抓取 Win / Alt+Tab · 双击 Win 退回本机）'
             }
-          }}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
-        >
-          <RefreshCw size={12.5} />
-        </button>
-
-        {isDesktopNative && (
-          <button
-            type="button"
-            title={alwaysOnTop ? '取消置顶悬浮' : '置顶悬浮窗口'}
-            onClick={() => void handleToggleAlwaysOnTop()}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
-              alwaysOnTop
-                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            {alwaysOnTop ? <Pin size={12.5} /> : <PinOff size={12.5} />}
-          </button>
-        )}
-
-        <button
-          type="button"
-          title={
-            keyboardGrabActive
-              ? '已接管键鼠（Win/Alt+Tab 发往远端 · 双击 Win 退回本机）'
-              : '开启键鼠接管（抓取 Win 快捷键与焦点 · 双击 Win 退回本机）'
-          }
-          onClick={() => {
-            setKeyboardGrabActive((v) => {
-              const next = !v
-              setGrabReleasedInFs(!next && isFullscreen)
-              showToast(
-                next
-                  ? '已锁定键盘焦点（Win 快捷键发往远端 · 双击 Win 退回本机）'
-                  : '已退回本机键盘焦点',
-              )
-              return next
-            })
-          }}
-          className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
-            keyboardGrabActive
-              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
-              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-          }`}
-        >
-          {keyboardGrabActive ? <Lock size={12} /> : <Unlock size={12} />}
-          <span className="hidden lg:inline">{keyboardGrabActive ? '已锁键' : '锁键盘'}</span>
-        </button>
-
-        {!isFullscreen && (
-          <button
-            type="button"
-            title="缩回右下角画中画小窗 (520×324)"
-            onClick={() => void handleTogglePipMode(true)}
-            className="hidden h-7 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white sm:inline-flex"
-          >
-            <Minimize2 size={12} />
-            <span className="hidden lg:inline">小窗</span>
-          </button>
-        )}
-
-        {!isFullscreen && (
-          <button
-            type="button"
-            title={desktopMinimalFloat ? '恢复固定顶栏' : '无标题悬浮模式（自动隐藏顶栏）'}
             onClick={() => {
-              setDesktopMinimalFloat((v) => {
+              setKeyboardGrabActive((v) => {
                 const next = !v
-                if (next) setFsHeaderVisible(false)
-                showToast(next ? '已切换无标题悬浮（悬停顶部展开控制栏）' : '已恢复固定控制栏')
+                setGrabReleasedInFs(!next && isFullscreen)
+                showToast(
+                  next
+                    ? '已锁定键盘焦点（双击 Win 退回本机）'
+                    : '已退回本机键盘焦点',
+                )
                 return next
               })
             }}
-            className={`hidden h-7 w-7 items-center justify-center rounded-lg border transition-colors sm:inline-flex ${
+            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+              keyboardGrabActive
+                ? 'border-emerald-400/45 bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28'
+                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            {keyboardGrabActive ? <Lock size={12} /> : <Unlock size={12} />}
+            <span className="hidden sm:inline">{keyboardGrabActive ? '已锁键' : '锁键盘'}</span>
+          </button>
+        )}
+
+        {/* Organized Tools & More Menu (Audio / Shortcuts / Virtual Display / Text Bar / RDP / Window Modes) */}
+        <button
+          type="button"
+          data-tools-trigger="true"
+          title="更多工具（声音、快捷键、虚拟屏、中文输入、原生 RDP、小窗等）"
+          onClick={() => setDesktopPopover((p) => (p === 'tools' ? 'none' : 'tools'))}
+          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+            desktopPopover === 'tools' ||
+            desktopPopover === 'keys' ||
+            desktopPopover === 'virtual' ||
+            rdpPopoverOpen
+              ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+          }`}
+        >
+          <MoreHorizontal size={13.5} />
+          <span className="hidden lg:inline">工具</span>
+        </button>
+
+        <div className="mx-0.5 h-4 w-px bg-white/10" />
+
+        {hideDesktopHeader && (
+          <button
+            type="button"
+            title="收起顶栏为顶部小白条（Ctrl+Alt+Shift+H）"
+            onClick={closeFsHeader}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            <ChevronUp size={13} />
+          </button>
+        )}
+
+        {!isFullscreen && (
+          <button
+            type="button"
+            data-minimal-toggle="true"
+            title={
               desktopMinimalFloat
-                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                ? '恢复固定顶部控制栏'
+                : '极简无顶栏 1:1 原画模式（消除顶栏缩放，点击顶部小白条可展开控制栏）'
+            }
+            onClick={() => {
+              setDesktopMinimalFloat((v) => {
+                const next = !v
+                setDesktopMinimalFloatPref(next)
+                if (next) setFsHeaderVisible(false)
+                showToast(
+                  next
+                    ? '已开启无顶栏 1:1 极简画布（点击顶部小白条或 Ctrl+Alt+Shift+H 展开）'
+                    : '已恢复固定控制栏',
+                )
+                return next
+              })
+            }}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+              desktopMinimalFloat
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
                 : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2693,7 +3194,7 @@ export function RemoteControlWindowScreen() {
 
         <button
           type="button"
-          title={isFullscreen ? '退出全屏' : '全屏'}
+          title={isFullscreen ? '退出全屏' : '全屏沉浸控制'}
           onClick={handleToggleFullscreen}
           className={`inline-flex h-7 items-center justify-center gap-1 rounded-lg border transition-colors ${
             isFullscreen
@@ -2742,14 +3243,573 @@ export function RemoteControlWindowScreen() {
         )}
       </div>
 
-      {/* Popover: Clipboard Sync (with non-HTTPS HTTP fallback paste/copy box) */}
+      {/* Popover: Connection Telemetry & Quality Diagnostics */}
+      {desktopPopover === 'telemetry' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-12 left-2 z-40 w-72 max-w-[calc(100vw-24px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="font-semibold text-white">连接与画质详情</span>
+            {stats.rgb444Active && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                <Sparkles size={10} />
+                RGB 4:4:4 无损文字
+              </span>
+            )}
+          </div>
+          <div className="mb-2.5 grid grid-cols-2 gap-1.5 rounded-lg border border-white/8 bg-black/30 p-2 font-mono text-[11px] tabular-nums">
+            <div>
+              <div className="text-[10px] text-slate-500">分辨率</div>
+              <div className="text-white">{desktopDims || '自适应'}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">帧率 / 码率</div>
+              <div className="text-white">
+                {desktopTelemetry.fpsDisplay}
+                {desktopTelemetry.bitrateDisplay ? ` · ${desktopTelemetry.bitrateDisplay}` : ''}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">链路 / 延迟</div>
+              <div className={desktopTelemetry.rttToneClass || 'text-white'}>
+                {desktopTelemetry.pathLabel || '直连'} {desktopTelemetry.rttDisplay || '--'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">渲染引擎</div>
+              <div className="text-slate-200">{desktopTelemetry.backendLabel}</div>
+            </div>
+          </div>
+          {stats.adaptiveTier && (
+            <div
+              data-adaptive-tier-card="true"
+              className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-1.5"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-white">
+                  <span className="font-mono text-[10px] text-sky-300">
+                    {stats.adaptiveTier.code}
+                  </span>
+                  <span>{stats.adaptiveTier.label}</span>
+                  {stats.adaptiveTier.locked ? (
+                    <span
+                      data-adaptive-lock-state="locked"
+                      className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1 text-[9.5px] font-medium text-amber-300"
+                    >
+                      <Lock size={8.5} />
+                      已锁定
+                    </span>
+                  ) : (
+                    <span
+                      data-adaptive-lock-state={stats.adaptiveTier.auto ? 'auto' : 'fixed'}
+                      className="rounded bg-white/8 px-1 text-[9.5px] font-normal text-slate-400"
+                    >
+                      {stats.adaptiveTier.auto ? '智能逐级' : '手动固定'}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[9.5px] text-slate-400">
+                  设备画像：{stats.adaptiveTier.deviceLabel}
+                </div>
+              </div>
+              <div
+                className="flex shrink-0 items-end gap-0.5"
+                title={
+                  stats.adaptiveTier.locked
+                    ? `已手动锁定 ${stats.adaptiveTier.code}（不会自动切换）`
+                    : `画质档位 ${stats.adaptiveTier.total - stats.adaptiveTier.index}/${stats.adaptiveTier.total}（网络拥塞自动逐级降档）`
+                }
+              >
+                {Array.from({ length: stats.adaptiveTier.total }, (_, barIdx) => {
+                  const activeBars = stats.adaptiveTier!.total - stats.adaptiveTier!.index
+                  const filled = barIdx < activeBars
+                  const hPx = 5 + barIdx * 2
+                  return (
+                    <span
+                      key={barIdx}
+                      style={{ height: `${hPx}px` }}
+                      className={`w-1 rounded-full transition-colors ${
+                        filled
+                          ? stats.adaptiveTier!.locked
+                            ? 'bg-amber-400'
+                            : activeBars >= 4
+                              ? 'bg-emerald-400'
+                              : activeBars === 3
+                                ? 'bg-sky-400'
+                                : 'bg-amber-400'
+                          : 'bg-white/12'
+                      }`}
+                    />
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          <div className="mb-2.5" data-tier-selector="telemetry">
+            <div className="mb-1 flex items-center justify-between text-[10px]">
+              <span className="text-slate-400">画质档位</span>
+              <span className={qualityTierMode !== 'auto' ? 'text-amber-300' : 'text-slate-500'}>
+                {qualityTierMode !== 'auto' ? '已锁定 · 不自动跳档' : '选中即锁定不跳档'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                data-tier-select="auto"
+                onClick={() => handleSelectQualityTier('auto')}
+                className={`h-7 rounded-lg text-[10.5px] font-medium transition-colors ${
+                  qualityTierMode === 'auto'
+                    ? 'bg-sky-500/25 text-sky-100 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.05] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                自动最优
+              </button>
+              {QUALITY_TIERS.map((tier) => {
+                const selected = qualityTierMode === tier.index
+                return (
+                  <button
+                    key={tier.code}
+                    type="button"
+                    data-tier-select={String(tier.index)}
+                    title={`${tier.code} ${tier.label} · ${tier.fps} FPS · ${tier.bitrateKbps / 1000}M${tier.losslessRefine ? ' · 4:4:4 无损文字' : ''}`}
+                    onClick={() => handleSelectQualityTier(tier.index)}
+                    className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[10.5px] font-medium transition-colors ${
+                      selected
+                        ? 'bg-amber-500/22 text-amber-200 ring-1 ring-amber-400/55'
+                        : 'bg-white/[0.05] text-slate-300 hover:bg-white/12'
+                    }`}
+                  >
+                    {selected && <Lock size={9} className="shrink-0" />}
+                    <span className="font-mono text-[10px] opacity-80">{tier.code}</span>
+                    <span>{tier.shortLabel}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (streamStatus === 'live') {
+                  stageRef.current?.requestKeyframe()
+                  showToast('已请求刷新关键帧')
+                } else {
+                  stageRef.current?.reconnect()
+                }
+                setDesktopPopover('none')
+              }}
+              className="inline-flex h-7 items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] text-[11px] text-slate-200 transition hover:bg-white/12"
+            >
+              <RefreshCw size={11.5} />
+              <span>刷新画面</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                stageRef.current?.resetInputs()
+                showToast('已重置远端键鼠状态')
+                setDesktopPopover('none')
+              }}
+              className="inline-flex h-7 items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] text-[11px] text-slate-200 transition hover:bg-white/12"
+            >
+              <Keyboard size={11.5} />
+              <span>重置键鼠</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Popover: Organized Tools & Secondary Actions Menu */}
+      {desktopPopover === 'tools' && (
+        <div
+          data-tauri-drag-region="false"
+          data-no-drag="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-12 right-2 z-40 w-72 max-w-[calc(100vw-24px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2 text-xs text-slate-200 shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="mb-1.5 grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !remoteAudioEnabled
+                if (next) stageRef.current?.unlockAudio()
+                setRemoteAudioEnabled(next)
+                showToast(next ? '已开启远控声音同步' : '已关闭远控声音')
+              }}
+              className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                remoteAudioEnabled
+                  ? 'border-emerald-400/40 bg-emerald-500/18 text-emerald-100'
+                  : 'border-white/8 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              {remoteAudioEnabled ? <Volume2 size={13.5} /> : <VolumeX size={13.5} />}
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium">{remoteAudioEnabled ? '声音已开' : '远端静音'}</div>
+                <div className="text-[9.5px] text-slate-400">音频同步</div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDesktopPopover('keys')}
+              className="flex items-center gap-2 rounded-lg border border-white/8 bg-white/[0.04] px-2.5 py-2 text-left text-slate-200 transition-colors hover:bg-white/10"
+            >
+              <Command size={13.5} className="text-sky-300" />
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium">系统快捷键</div>
+                <div className="text-[9.5px] text-slate-400">Win / 任务管理</div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowTextBar((v) => !v)
+                setDesktopPopover('none')
+              }}
+              className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                showTextBar
+                  ? 'border-sky-400/40 bg-sky-500/18 text-sky-100'
+                  : 'border-white/8 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              <Keyboard size={13.5} />
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium">中文输入条</div>
+                <div className="text-[9.5px] text-slate-400">{showTextBar ? '已显示' : '点击展开'}</div>
+              </div>
+            </button>
+
+            {resolvedAsset && (
+              <button
+                type="button"
+                onClick={() => setDesktopPopover('virtual')}
+                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                  virtualStatus?.active || displays.some((d) => d.is_virtual)
+                    ? 'border-violet-400/40 bg-violet-500/18 text-violet-100'
+                    : 'border-white/8 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                <Monitor size={13.5} className="text-violet-300" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium">虚拟显示器</div>
+                  <div className="text-[9.5px] text-slate-400">2K/4K 扩展屏</div>
+                </div>
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-0.5 border-t border-white/8 pt-1.5">
+            {resolvedAsset && (
+              <button
+                type="button"
+                onClick={() => {
+                  stageRef.current?.sendControl(
+                    isHumanTakeover ? 'resume_agent' : 'human_takeover',
+                    undefined,
+                    isHumanTakeover ? '' : '原生远控窗口接管',
+                  )
+                  setDesktopPopover('none')
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition hover:bg-white/10"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Hand size={12.5} className={isHumanTakeover ? 'text-amber-300' : 'text-slate-400'} />
+                  {isHumanTakeover ? '交还控制权给 AI' : '人工独占接管（暂停 AI）'}
+                </span>
+                <span className="text-[10px] text-slate-500">{isHumanTakeover ? '已接管' : '协同'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setKeyboardGrabActive((v) => {
+                  const next = !v
+                  setGrabReleasedInFs(!next && isFullscreen)
+                  showToast(
+                    next
+                      ? '已锁定键盘焦点（双击 Win 退回本机）'
+                      : '已退回本机键盘焦点',
+                  )
+                  return next
+                })
+                setDesktopPopover('none')
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition hover:bg-white/10"
+            >
+              <span className="inline-flex items-center gap-2">
+                {keyboardGrabActive ? (
+                  <Lock size={12.5} className="text-emerald-300" />
+                ) : (
+                  <Unlock size={12.5} className="text-slate-400" />
+                )}
+                锁定键盘焦点（抓取 Win 键）
+              </span>
+              <span className="font-mono text-[10px] text-slate-400">
+                {keyboardGrabActive ? '已开' : '关'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (streamStatus === 'live') {
+                  stageRef.current?.requestKeyframe()
+                  showToast('已请求刷新关键帧')
+                } else {
+                  stageRef.current?.reconnect()
+                }
+                setDesktopPopover('none')
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition hover:bg-white/10"
+            >
+              <span className="inline-flex items-center gap-2">
+                <RefreshCw size={12.5} className="text-slate-400" />
+                刷新画面关键帧 / 重连
+              </span>
+            </button>
+
+            {!isFullscreen && (
+              <div className="flex items-center gap-1 pt-1">
+                {isDesktopNative && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleToggleAlwaysOnTop()
+                      setDesktopPopover('none')
+                    }}
+                    className={`inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg border text-[10.5px] transition ${
+                      alwaysOnTop
+                        ? 'border-sky-400/40 bg-sky-500/20 text-sky-200'
+                        : 'border-white/8 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {alwaysOnTop ? <Pin size={11.5} /> : <PinOff size={11.5} />}
+                    <span>{alwaysOnTop ? '已置顶' : '置顶'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopPopover('none')
+                    void handleTogglePipMode(true)
+                  }}
+                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg border border-white/8 bg-white/[0.04] text-[10.5px] text-slate-300 transition hover:bg-white/10"
+                >
+                  <Minimize2 size={11.5} />
+                  <span>画中画</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMinimalFloat((v) => {
+                      const next = !v
+                      setDesktopMinimalFloatPref(next)
+                      if (next) setFsHeaderVisible(false)
+                      showToast(
+                        next ? '已切换无标题悬浮（点击顶部小白条展开控制栏）' : '已恢复固定控制栏',
+                      )
+                      return next
+                    })
+                    setDesktopPopover('none')
+                  }}
+                  className={`inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg border text-[10.5px] transition ${
+                    desktopMinimalFloat
+                      ? 'border-sky-400/40 bg-sky-500/20 text-sky-200'
+                      : 'border-white/8 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  {desktopMinimalFloat ? <PanelTopOpen size={11.5} /> : <PanelTopClose size={11.5} />}
+                  <span>{desktopMinimalFloat ? '显示栏' : '无边框'}</span>
+                </button>
+              </div>
+            )}
+
+            {isDesktopNative && isLinuxClientUa && !isPhone && resolvedAsset && (
+              <div className="mt-1.5 border-t border-white/8 pt-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setDesktopPopover('none')
+                    const opened = await openNativeRemoteControlWindow({
+                      assetId: resolvedAsset.id,
+                      title: displayTitle,
+                      isPhone: false,
+                      platform: resolvedAsset.host_platform ?? target.platform ?? undefined,
+                      source: resolvedAsset.source,
+                      display: target.display,
+                      preferChromium: true,
+                    })
+                    if (opened) {
+                      showToast('已切到 Wayland 原画硬解窗（WebCodecs + 1:1 像素）')
+                      window.setTimeout(() => {
+                        void controlCurrentDesktopWindow('close')
+                      }, 180)
+                    } else {
+                      showToast('未检测到 Chromium/Chrome 或本地 Web 服务未开启')
+                    }
+                  }}
+                  className="flex h-7 w-full items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-[11px] text-sky-100 transition hover:bg-sky-500/22"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles size={12} className="text-sky-300" />
+                    切到原画硬解窗 (WebCodecs)
+                  </span>
+                  <span className="text-[9.5px] text-sky-300/80">1:1 低延迟</span>
+                </button>
+              </div>
+            )}
+
+            {isWindowsDirectHost && (
+              <div className="mt-1.5 border-t border-white/8 pt-1.5">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={rdpBusy}
+                    onClick={() => {
+                      setDesktopPopover('none')
+                      void handleLaunchNativeRdp()
+                    }}
+                    className="flex h-7 flex-1 items-center justify-between rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11px] text-slate-200 transition hover:border-emerald-400/35 hover:bg-emerald-500/15 hover:text-emerald-100 disabled:opacity-50"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <ArrowUpRight size={12} className="text-emerald-300" />
+                      {rdpBusy ? '正在拉起原生 RDP…' : '改用原生 RDP 连接'}
+                    </span>
+                    <span className="text-[9.5px] text-slate-500">备用通道</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="配置 RDP 用户名与端口"
+                    onClick={() => setRdpPopoverOpen((v) => !v)}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition hover:bg-white/12 hover:text-white"
+                  >
+                    <Settings size={12} />
+                  </button>
+                </div>
+                {rdpPopoverOpen && (
+                  <form
+                    onSubmit={(ev) => {
+                      ev.preventDefault()
+                      setDesktopPopover('none')
+                      void handleLaunchNativeRdp(rdpUsername)
+                    }}
+                    className="mt-1.5 space-y-2 rounded-lg border border-white/10 bg-black/40 p-2"
+                  >
+                    <input
+                      type="text"
+                      value={rdpUsername}
+                      onChange={(ev) => setRdpUsername(ev.target.value)}
+                      placeholder="Windows 用户名（可选，自动记住）"
+                      className="h-7 w-full rounded-md border border-white/12 bg-black/40 px-2 text-[11px] text-white outline-none focus:border-emerald-400/60"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={rdpPort}
+                        onChange={(ev) => setRdpPort(Math.max(1, Number(ev.target.value) || 3389))}
+                        className="h-7 w-20 rounded-md border border-white/12 bg-black/40 px-2 font-mono text-[11px] text-white outline-none focus:border-emerald-400/60"
+                      />
+                      <button
+                        type="submit"
+                        disabled={rdpBusy}
+                        className="h-7 flex-1 rounded-md bg-emerald-500/85 text-[11px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        保存并连接
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 3-line Quick Shortcut Cheat-Sheet */}
+          <div className="mt-2 rounded-lg border border-white/8 bg-black/30 px-2.5 py-1.5 text-[10px] leading-4 text-slate-400">
+            <div className="flex justify-between">
+              <span>展开/收起顶栏</span>
+              <span className="font-mono text-slate-300">小白条 / Ctrl+Alt+Shift+H</span>
+            </div>
+            <div className="flex justify-between">
+              <span>全屏退回本机焦点</span>
+              <span className="font-mono text-slate-300">双击 Win</span>
+            </div>
+            <div className="flex justify-between">
+              <span>释放鼠键切只读</span>
+              <span className="font-mono text-slate-300">双击 Alt</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Popover: Clipboard Sync (Auto bidirectional sync + manual push/pull + HTTP fallback) */}
       {desktopPopover === 'clipboard' && (
         <div
           data-tauri-drag-region="false"
           data-no-drag="true"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute top-11 right-2 z-40 w-68 max-w-[calc(100vw-16px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-24"
+          className="absolute top-11 right-2 z-40 w-72 max-w-[calc(100vw-16px)] rounded-xl border border-white/12 bg-[#0d1320]/96 p-2 text-xs text-slate-200 shadow-2xl backdrop-blur-xl sm:right-24"
         >
+          {!isPhone && !isSameHostMainScreen && (
+            <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 font-medium text-white">
+                  <span>自动共享剪贴板</span>
+                  <span
+                    className={`rounded px-1 py-0.2 text-[9px] font-medium ${
+                      autoClipboardSync
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-600/30 text-slate-400'
+                    }`}
+                  >
+                    {autoClipboardSync ? '已开启' : '已暂停'}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-400">
+                  {isIsolatedScreen
+                    ? '本机 ↔ 隔离屏 (ISO-X11) Ctrl+C/V 自动互通'
+                    : '本机 ↔ 远端主机 Ctrl+C/V 自动互通'}
+                </div>
+                {clipboardSyncStatus && autoClipboardSync && (
+                  <div className="mt-0.5 text-[9.5px] text-emerald-300/85">
+                    最近自动同步：
+                    {clipboardSyncStatus.direction === 'push' ? '本机 → 远端' : '远端 → 本机'}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoClipboardSync}
+                data-auto-clipboard-toggle="true"
+                onClick={() => {
+                  setAutoClipboardSync((prev) => {
+                    const next = !prev
+                    showToast(next ? '已开启自动双向剪贴板共享' : '已关闭自动剪贴板共享')
+                    return next
+                  })
+                }}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  autoClipboardSync ? 'bg-emerald-500/80' : 'bg-white/15'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                    autoClipboardSync ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => void handlePushClipboard()}
@@ -2757,8 +3817,12 @@ export function RemoteControlWindowScreen() {
           >
             <ClipboardPaste size={14} className="shrink-0 text-sky-400" />
             <div>
-              <div className="font-medium text-white">推送到远端剪贴板</div>
-              <div className="text-[10px] text-slate-400">本机 → 远端主机</div>
+              <div className="font-medium text-white">
+                {isIsolatedScreen ? '立即推送到隔离屏' : '推送到远端剪贴板'}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                {isIsolatedScreen ? '本机 → 隔离屏 (ISO-X11)' : '本机 → 远端主机'}
+              </div>
             </div>
           </button>
           <button
@@ -2768,8 +3832,12 @@ export function RemoteControlWindowScreen() {
           >
             <ClipboardCopy size={14} className="shrink-0 text-emerald-400" />
             <div>
-              <div className="font-medium text-white">拉取到本机剪贴板</div>
-              <div className="text-[10px] text-slate-400">远端主机 → 本机</div>
+              <div className="font-medium text-white">
+                {isIsolatedScreen ? '立即拉取隔离屏剪贴板' : '拉取到本机剪贴板'}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                {isIsolatedScreen ? '隔离屏 (ISO-X11) → 本机' : '远端主机 → 本机'}
+              </div>
             </div>
           </button>
 
@@ -3138,6 +4206,57 @@ export function RemoteControlWindowScreen() {
             )}
           </div>
 
+          <div className="mb-3" data-tier-selector="settings">
+            <div className="mb-1 flex items-center justify-between text-[10px]">
+              <span className="text-slate-400">画质档位（5 档阶梯）</span>
+              <span className={qualityTierMode !== 'auto' ? 'text-amber-300' : 'text-sky-300'}>
+                {qualityTierMode !== 'auto'
+                  ? `已锁定 ${QUALITY_TIERS[qualityTierMode].code}`
+                  : '智能逐级'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                data-tier-select-settings="auto"
+                onClick={() => handleSelectQualityTier('auto')}
+                className={`h-7 rounded-lg text-[11px] font-medium transition-colors ${
+                  qualityTierMode === 'auto'
+                    ? 'bg-sky-500/25 text-sky-100 ring-1 ring-sky-400/50'
+                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                自动最优
+              </button>
+              {QUALITY_TIERS.map((tier) => {
+                const selected = qualityTierMode === tier.index
+                return (
+                  <button
+                    key={tier.code}
+                    type="button"
+                    data-tier-select-settings={String(tier.index)}
+                    title={`${tier.code} ${tier.label} · ${tier.fps} FPS · ${tier.bitrateKbps / 1000}M${tier.losslessRefine ? ' · 4:4:4 无损文字' : ''}`}
+                    onClick={() => handleSelectQualityTier(tier.index)}
+                    className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors ${
+                      selected
+                        ? 'bg-amber-500/22 text-amber-200 ring-1 ring-amber-400/55'
+                        : 'bg-white/[0.06] text-slate-300 hover:bg-white/12'
+                    }`}
+                  >
+                    {selected && <Lock size={9.5} className="shrink-0" />}
+                    <span className="font-mono text-[10px] opacity-80">{tier.code}</span>
+                    <span>{tier.shortLabel}</span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="mt-1 text-[10px] text-slate-500">
+              {qualityTierMode !== 'auto'
+                ? `已锁定 ${QUALITY_TIERS[qualityTierMode].code} ${QUALITY_TIERS[qualityTierMode].label}（${QUALITY_TIERS[qualityTierMode].fps} FPS · ${QUALITY_TIERS[qualityTierMode].bitrateKbps / 1000}M${QUALITY_TIERS[qualityTierMode].losslessRefine ? ' · 4:4:4' : ''}），不会再自动跳档`
+                : '默认按网络和设备智能逐级调整；选中具体档位后即锁定不跳档'}
+            </div>
+          </div>
+
           <div className="mb-2.5">
             <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
               <span>实时切换分辨率</span>
@@ -3157,8 +4276,9 @@ export function RemoteControlWindowScreen() {
                 本机
               </button>
               {RESOLUTION_PRESETS.map((preset) => {
-                const isCur =
-                  meta?.screenWidth === preset.width && meta?.screenHeight === preset.height
+                const curW = meta?.imageWidth || meta?.screenWidth
+                const curH = meta?.imageHeight || meta?.screenHeight
+                const isCur = curW === preset.width && curH === preset.height
                 return (
                   <button
                     key={preset.label}
@@ -3205,8 +4325,10 @@ export function RemoteControlWindowScreen() {
                   type="button"
                   onClick={() => {
                     setSelectedScalePercent(sc.value)
-                    if (sc.value !== null && meta && meta.screenWidth > 0 && meta.screenHeight > 0) {
-                      stageRef.current?.setResolution(meta.screenWidth, meta.screenHeight, sc.value)
+                    const curW = meta?.imageWidth || meta?.screenWidth || 0
+                    const curH = meta?.imageHeight || meta?.screenHeight || 0
+                    if (sc.value !== null && curW > 0 && curH > 0) {
+                      stageRef.current?.setResolution(curW, curH, sc.value)
                       showToast(`正在切换系统缩放 ${sc.label}…`)
                     } else if (sc.value === null) {
                       showToast('系统缩放已设为自动')
@@ -3227,16 +4349,24 @@ export function RemoteControlWindowScreen() {
           <div className="mb-2.5">
             <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
               <span>目标帧率</span>
-              <span>实时生效</span>
+              <span className={qualityTierMode !== 'auto' ? 'text-amber-300/90' : ''}>
+                {qualityTierMode !== 'auto'
+                  ? `由 ${QUALITY_TIERS[qualityTierMode].code} 锁定 · ${QUALITY_TIERS[qualityTierMode].fps} FPS`
+                  : '实时生效'}
+              </span>
             </div>
-            <div className="grid grid-cols-4 gap-1">
+            <div className={`grid grid-cols-4 gap-1 ${qualityTierMode !== 'auto' ? 'opacity-55' : ''}`}>
               {[30, 60, 90, 120].map((v) => (
                 <button
                   key={v}
                   type="button"
                   onClick={() => {
                     setLiveFps(v)
-                    showToast(`目标帧率已切为 ${v} FPS`)
+                    showToast(
+                      qualityTierMode !== 'auto'
+                        ? `已保存自动模式帧率上限 ${v} FPS（当前仍锁定 ${QUALITY_TIERS[qualityTierMode].code}）`
+                        : `目标帧率已切为 ${v} FPS`,
+                    )
                   }}
                   className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
                     liveFps === v
@@ -3253,16 +4383,24 @@ export function RemoteControlWindowScreen() {
           <div className="mb-2.5">
             <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
               <span>码率上限 (Mbps)</span>
-              <span className="text-slate-500">跨网流畅推荐 6–8M</span>
+              <span className={qualityTierMode !== 'auto' ? 'text-amber-300/90' : 'text-slate-500'}>
+                {qualityTierMode !== 'auto'
+                  ? `由 ${QUALITY_TIERS[qualityTierMode].code} 锁定 · ${QUALITY_TIERS[qualityTierMode].bitrateKbps / 1000}M`
+                  : '跨网流畅推荐 6–8M'}
+              </span>
             </div>
-            <div className="grid grid-cols-6 gap-1">
+            <div className={`grid grid-cols-6 gap-1 ${qualityTierMode !== 'auto' ? 'opacity-55' : ''}`}>
               {[4, 6, 8, 12, 20, 32].map((mbps) => (
                 <button
                   key={mbps}
                   type="button"
                   onClick={() => {
                     setDesktopBitrateMbps(mbps)
-                    showToast(`码率上限已切为 ${mbps} Mbps`)
+                    showToast(
+                      qualityTierMode !== 'auto'
+                        ? `已保存自动模式码率上限 ${mbps}M（当前仍锁定 ${QUALITY_TIERS[qualityTierMode].code}）`
+                        : `码率上限已切为 ${mbps} Mbps`,
+                    )
                   }}
                   className={`h-7 rounded-lg font-mono text-[11px] font-medium transition-colors ${
                     desktopBitrateMbps === mbps
@@ -3290,6 +4428,9 @@ export function RemoteControlWindowScreen() {
               onClick={() => {
                 const next = !matchLocalResolution
                 setMatchLocalResolution(next)
+                if (!next) {
+                  stageRef.current?.restoreResolution()
+                }
                 showToast(
                   next
                     ? '已开启匹配本地分辨率（断开自动恢复）'
@@ -3336,20 +4477,22 @@ export function RemoteControlWindowScreen() {
               <button
                 type="button"
                 onClick={() => {
-                  setAutoBitrate((v) => {
-                    const next = !v
-                    showToast(next ? '已开启跨网自适应码率 (ABR)' : '已切为固定码率上限')
-                    return next
-                  })
+                  if (qualityTierMode !== 'auto' || !autoBitrate) {
+                    handleSelectQualityTier('auto')
+                  } else {
+                    handleSelectQualityTier(stats.adaptiveTier?.index ?? 0)
+                  }
                 }}
                 className={`flex h-7 flex-1 items-center justify-between rounded-lg border px-2 text-[11px] font-medium transition-colors ${
-                  autoBitrate
+                  autoBitrate && qualityTierMode === 'auto'
                     ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
-                    : 'border-white/10 bg-white/[0.05] text-slate-300 hover:bg-white/10'
+                    : 'border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
                 }`}
               >
-                <span>自适应码率</span>
-                <span className="font-mono text-[10px]">{autoBitrate ? '开' : '关'}</span>
+                <span>{qualityTierMode !== 'auto' ? '档位已锁定' : '智能降档'}</span>
+                <span className="font-mono text-[10px]">
+                  {autoBitrate && qualityTierMode === 'auto' ? '自动' : '锁定'}
+                </span>
               </button>
             </div>
             <div className="grid grid-cols-3 gap-1">
@@ -3406,8 +4549,9 @@ export function RemoteControlWindowScreen() {
                 onClick={() => {
                   setLocalCursorMode(true)
                   showToast(
-                    resolvedAsset?.host_platform === 'linux'
-                      ? '已开启本地零延迟光标（Linux Wayland 暂不同步光标形状）'
+                    resolvedAsset?.host_platform === 'linux' ||
+                      resolvedAsset?.host_platform === 'macos'
+                      ? '已开启本地零延迟光标（当前远端暂不同步光标形状）'
                       : '已开启本地零延迟光标（需远端支持隐藏光标）',
                   )
                 }}
@@ -3545,17 +4689,70 @@ export function RemoteControlWindowScreen() {
       onMouseLeave={() => setPipHovered(false)}
       className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#070a11] text-slate-100 select-none"
     >
-      {hideDesktopHeader && !fsHeaderVisible && desktopPopover === 'none' && (
-        <div
-          onMouseEnter={() => setFsHeaderVisible(true)}
-          className="fixed top-0 right-0 left-0 z-40 flex h-3.5 items-start justify-center"
-        >
+      {hideDesktopHeader && !fsHeaderVisible && desktopPopover === 'none' && !rdpPopoverOpen && (
+        <div className="pointer-events-none fixed top-0 right-0 left-0 z-40 h-12">
           <div
-            data-tauri-drag-region={isDesktopNative && !isFullscreen ? 'deep' : undefined}
-            onClick={() => setFsHeaderVisible(true)}
-            className="mt-0.5 flex h-1.5 w-16 cursor-grab items-center justify-center rounded-full bg-white/35 shadow transition-all hover:h-2 hover:w-20 hover:bg-white/65 active:cursor-grabbing"
-            title={isDesktopNative ? '悬停展开控制栏 · 拖拽移动窗口' : '悬停或点击展开控制栏'}
-          />
+            style={{
+              left: `${isFullscreen || !isDesktopNative ? fsPillXPercent : 50}%`,
+              transform: 'translateX(-50%)',
+            }}
+            className="absolute top-0 flex flex-col items-center"
+          >
+            <button
+              type="button"
+              data-fs-edge-pill="true"
+              data-tauri-drag-region={isDesktopNative && !isFullscreen ? 'deep' : undefined}
+              aria-label="展开顶部控制栏"
+              title={
+                isFullscreen || !isDesktopNative
+                  ? '点击或下拉展开控制栏 · 左右拖动贴边换位 · 双击居中复位'
+                  : '点击展开控制栏 · 拖拽移动窗口'
+              }
+              onMouseEnter={handleFsPillMouseEnter}
+              onMouseLeave={handleFsPillMouseLeave}
+              onDoubleClick={handleFsPillDoubleClick}
+              onPointerDown={handleFsPillPointerDown}
+              onPointerMove={handleFsPillPointerMove}
+              onPointerUp={handleFsPillPointerUp}
+              onPointerCancel={handleFsPillPointerCancel}
+              className={`group pointer-events-auto flex items-center justify-center gap-1.5 rounded-b-full border-x border-b border-white/15 bg-[#0b101b]/55 px-3 pb-[2px] shadow-[0_2px_10px_rgba(0,0,0,0.35)] backdrop-blur-md transition-[opacity,background-color,height] duration-150 ${
+                fsPillDragging
+                  ? 'h-[16px] min-w-[82px] cursor-grabbing bg-[#0b101b]/85 opacity-100'
+                  : isFullscreen
+                    ? 'h-[12px] min-w-[76px] cursor-pointer opacity-60 hover:h-[16px] hover:bg-[#0b101b]/80 hover:opacity-100'
+                    : 'h-[10px] min-w-[68px] cursor-pointer opacity-35 hover:h-[16px] hover:bg-[#0b101b]/80 hover:opacity-100'
+              }`}
+            >
+              {pillHealthLevel !== 'ok' && (
+                <span
+                  aria-hidden
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    pillHealthLevel === 'error'
+                      ? 'bg-red-400 animate-pulse'
+                      : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+              )}
+              <span
+                className={`block h-[3px] rounded-full bg-white/85 shadow-[0_0_6px_rgba(255,255,255,0.45)] transition-all duration-150 ${
+                  fsPillDragging
+                    ? 'w-14 bg-white'
+                    : 'w-11 group-hover:w-14 group-hover:bg-white'
+                }`}
+              />
+            </button>
+            {fsPillHoverPreview && !fsPillDragging && (
+              <div
+                data-fs-edge-preview="true"
+                className="pointer-events-none mt-1.5 whitespace-nowrap rounded-full border border-white/12 bg-[#0b101b]/88 px-2.5 py-0.5 font-mono text-[10px] text-slate-200 shadow-lg backdrop-blur-md tabular-nums"
+              >
+                {compactFpsText}
+                {desktopTelemetry.rttDisplay ? ` · ${desktopTelemetry.rttDisplay}` : ''}
+                {stats.rgb444Active ? ' · 4:4:4' : ''}
+                <span className="ml-1.5 font-sans text-slate-400">点按展开</span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -3565,6 +4762,7 @@ export function RemoteControlWindowScreen() {
         onPointerDown={() => {
           if (desktopPopover !== 'none') setDesktopPopover('none')
           if (rdpPopoverOpen) setRdpPopoverOpen(false)
+          if (hideDesktopHeader && fsHeaderVisible) closeFsHeader()
         }}
         onDoubleClick={() => {
           if (isCompactPip && !interactive && resolvedAsset) {
@@ -3590,6 +4788,7 @@ export function RemoteControlWindowScreen() {
             audioEnabled={remoteAudioEnabled}
             sharpen={desktopSharpen}
             autoBitrate={autoBitrate}
+            qualityTierMode={qualityTierMode}
             decoderPreference={decoderPreference}
             localCursorMode={localCursorMode}
             invertScroll={invertScroll}
@@ -3612,6 +4811,8 @@ export function RemoteControlWindowScreen() {
                 showToast('已恢复远端键鼠接管（双击 Win 退回本机）')
               }
             }}
+            onBeforeRemotePaste={handleBeforeRemotePaste}
+            onAfterRemoteCopy={handleAfterRemoteCopy}
             interactive={interactive}
             active
             compact={false}
@@ -3652,7 +4853,12 @@ export function RemoteControlWindowScreen() {
         )}
 
         {toast && (
-          <div className="pointer-events-none absolute top-3 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-[#0c1220]/92 px-3.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+          <div
+            data-remote-toast="true"
+            className={`pointer-events-none absolute left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/14 bg-[#0c1220]/92 px-3.5 py-1.5 text-[11px] text-slate-100 shadow-[0_8px_28px_rgba(0,0,0,0.55)] backdrop-blur-xl ${
+              isCompactPip ? 'bottom-11' : 'bottom-5'
+            }`}
+          >
             {toast}
           </div>
         )}

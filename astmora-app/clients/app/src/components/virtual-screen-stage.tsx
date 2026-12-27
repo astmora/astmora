@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -17,19 +18,37 @@ import {
   type AiGesturePayload,
 } from '@/components/ai-gesture-overlay'
 import {
+  AdaptiveQualityController,
+  detectViewerDeviceProfile,
+  resolveLockedTierParams,
+  type AdaptiveTierSnapshot,
+  type QualityTierMode,
+} from '@/lib/adaptive-quality'
+import {
   createDoubleAltTracker,
   isLoopbackHost,
   shouldHideLocalCursor,
 } from '@/lib/control-escape'
+import { classifyClipboardShortcut } from '@/lib/remote-clipboard-sync'
+import { computePixelLockedMediaBox } from '@/lib/pixel-lock'
 import {
   computeControlReconnectDelayMs,
   isH264WsPacket,
+  isRefineWsPacket,
   parseH264WsPacket,
+  parseRefineWsPacket,
+  REFINE_FLAG_TILE_PATCH,
   resolveEffectiveControlFps,
   supportsNativeH264Playback,
 } from '@/lib/h264-stream'
 import { isAudioWsPacket, parseAudioWsPacket, WebAudioPcmPlayer } from '@/lib/web-audio-player'
-import { WebH264Player, type H264DecoderPreference } from '@/lib/web-h264-player'
+import {
+  isMseH264Available,
+  isWebCodecsH264Available,
+  resolvePreferredH264Backend,
+  WebH264Player,
+  type H264DecoderPreference,
+} from '@/lib/web-h264-player'
 import {
   isPhoneAsset,
   mapClientPointToScreen,
@@ -69,6 +88,8 @@ export type VirtualScreenStats = {
   backend: 'webcodecs' | 'mse' | 'jpeg' | 'none'
   rttMs?: number
   path?: 'local' | 'direct' | 'relay'
+  rgb444Active?: boolean
+  adaptiveTier?: AdaptiveTierSnapshot
 }
 
 export type VirtualScreenStageHandle = {
@@ -310,6 +331,7 @@ export const VirtualScreenStage = forwardRef<
     audioEnabled?: boolean
     sharpen?: boolean
     autoBitrate?: boolean
+    qualityTierMode?: QualityTierMode
     decoderPreference?: H264DecoderPreference
     localCursorMode?: boolean
     invertScroll?: boolean
@@ -317,6 +339,8 @@ export const VirtualScreenStage = forwardRef<
     onKeyboardGrabRelease?: () => void
     onKeyboardGrabReacquire?: () => void
     onReleaseControl?: () => void
+    onBeforeRemotePaste?: () => Promise<void> | void
+    onAfterRemoteCopy?: () => void
     onMetaChange?: (meta: VirtualScreenMeta | null) => void
     onControlChange?: (control: DesktopControlState | null, displays?: DesktopDisplayInfo[]) => void
     onVirtualSessionsChange?: (sessions: AndroidVirtualSession[]) => void
@@ -342,6 +366,7 @@ export const VirtualScreenStage = forwardRef<
     audioEnabled = false,
     sharpen = true,
     autoBitrate = true,
+    qualityTierMode = 'auto',
     decoderPreference = 'auto',
     localCursorMode = false,
     invertScroll = false,
@@ -349,6 +374,8 @@ export const VirtualScreenStage = forwardRef<
     onKeyboardGrabRelease,
     onKeyboardGrabReacquire,
     onReleaseControl,
+    onBeforeRemotePaste,
+    onAfterRemoteCopy,
     onMetaChange,
     onControlChange,
     onVirtualSessionsChange,
@@ -362,9 +389,13 @@ export const VirtualScreenStage = forwardRef<
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const refineCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const aiGestureRef = useRef<AiGestureOverlayHandle | null>(null)
   const h264PlayerRef = useRef<WebH264Player | null>(null)
   const audioPlayerRef = useRef<WebAudioPcmPlayer | null>(null)
+  const adaptiveCtrlRef = useRef<AdaptiveQualityController | null>(null)
+  const transportPathRef = useRef<'local' | 'direct' | 'relay' | undefined>(undefined)
+  const lastStatsRef = useRef<VirtualScreenStats | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const decodingFrameRef = useRef(false)
   const pendingFrameRef = useRef<ArrayBuffer | null>(null)
@@ -388,7 +419,14 @@ export const VirtualScreenStage = forwardRef<
   const rippleSeqRef = useRef(1)
 
   const [status, setStatus] = useState<VirtualScreenStatus>('idle')
-  const [useMseVideo, setUseMseVideo] = useState(false)
+  const [useMseVideo, setUseMseVideo] = useState<boolean>(
+    () =>
+      resolvePreferredH264Backend(
+        decoderPreference,
+        isWebCodecsH264Available(),
+        isMseH264Available(),
+      ) === 'mse',
+  )
   const [forceJpegFallback, setForceJpegFallback] = useState(false)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [approvalMessage, setApprovalMessage] = useState('')
@@ -399,7 +437,14 @@ export const VirtualScreenStage = forwardRef<
   const [inputError, setInputError] = useState('')
   const [reconnectSeq, setReconnectSeq] = useState(0)
   const activeDisplayIsVirtualRef = useRef(false)
-  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
+  const [stageSize, setStageSize] = useState<{ w: number; h: number; dpr: number }>(() => ({
+    w: 0,
+    h: 0,
+    dpr:
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1,
+  }))
   const [yieldedToOtherWindow, setYieldedToOtherWindow] = useState(false)
   const [hostCursorHidden, setHostCursorHidden] = useState(false)
   const [remoteCursorShape, setRemoteCursorShape] = useState<string>('default')
@@ -531,6 +576,7 @@ export const VirtualScreenStage = forwardRef<
     forceJpegFallback,
     audioEnabled,
     autoBitrate,
+    qualityTierMode,
     localCursorMode,
     invertScroll,
     keyboardGrabActive,
@@ -550,6 +596,7 @@ export const VirtualScreenStage = forwardRef<
     forceJpegFallback,
     audioEnabled,
     autoBitrate,
+    qualityTierMode,
     localCursorMode,
     invertScroll,
     keyboardGrabActive,
@@ -565,6 +612,8 @@ export const VirtualScreenStage = forwardRef<
     onKeyboardGrabRelease,
     onKeyboardGrabReacquire,
     onReleaseControl,
+    onBeforeRemotePaste,
+    onAfterRemoteCopy,
   })
   callbacksRef.current = {
     onMetaChange,
@@ -576,6 +625,8 @@ export const VirtualScreenStage = forwardRef<
     onKeyboardGrabRelease,
     onKeyboardGrabReacquire,
     onReleaseControl,
+    onBeforeRemotePaste,
+    onAfterRemoteCopy,
   }
 
   const updateStatus = useCallback((next: VirtualScreenStatus, msg = '') => {
@@ -745,6 +796,43 @@ export const VirtualScreenStage = forwardRef<
     const isControlSession = asset.source === 'control_session'
     const preferH264 = !forceJpegFallback && supportsNativeH264Playback()
     const initialFps = resolveEffectiveControlFps(initial.fps, preferH264)
+    const readViewerProfile = (p: typeof initial) => {
+      const vw =
+        typeof window !== 'undefined' && window.screen ? window.screen.width : 1920
+      const vh =
+        typeof window !== 'undefined' && window.screen ? window.screen.height : 1080
+      const dpr =
+        typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+          ? window.devicePixelRatio
+          : 1
+      const hc =
+        typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+          ? navigator.hardwareConcurrency
+          : 8
+      return detectViewerDeviceProfile({
+        viewportW: vw,
+        viewportH: vh,
+        dpr,
+        isPhone: p.isPhone,
+        compact: p.compact,
+        hardwareConcurrency: hc,
+        userMaxFps: resolveEffectiveControlFps(p.fps, preferH264),
+        userMaxBitrateMbps: p.bitrateMbps,
+        userMaxEdge: preferH264 ? 3840 : 1440,
+      })
+    }
+    const initDeviceProfile = readViewerProfile(initial)
+    const adaptiveCtrl = new AdaptiveQualityController(
+      initDeviceProfile,
+      undefined,
+      initial.qualityTierMode,
+    )
+    adaptiveCtrlRef.current = adaptiveCtrl
+    const initTierEffective = adaptiveCtrl.getCurrentEffective({
+      maxFps: initialFps,
+      maxBitrateMbps: initial.bitrateMbps,
+    })
+
     const params = new URLSearchParams()
     if (initial.isPhone) {
       params.set('display_id', String(initial.displayId))
@@ -760,31 +848,18 @@ export const VirtualScreenStage = forwardRef<
       !initial.isPhone && !initial.compact && initial.matchLocalResolution && allowInitialAutoResize
         ? readLocalDisplayTarget(stageRef.current)
         : null
-    const resolvePhoneOrDesktopMaxEdge = (
-      isCompact: boolean,
-      useH264: boolean,
-      phone: boolean,
-      mbps?: number,
-    ) => {
-      if (isCompact) return 960
-      if (!useH264) return 1440
-      if (!phone) return 3840
-      if (typeof mbps === 'number' && mbps >= 20) return 3200
-      return typeof mbps === 'number' && mbps >= 12 ? 2400 : 2160
-    }
-    const maxEdge = resolvePhoneOrDesktopMaxEdge(
-      initial.compact,
-      preferH264,
-      initial.isPhone,
-      initial.bitrateMbps,
-    )
+    const maxEdge = preferH264 ? initTierEffective.maxEdge : initial.compact ? 960 : 1440
+    const startFps = preferH264 ? initTierEffective.fps : initialFps
     params.set('max_edge', String(maxEdge))
     params.set('quality', String(initial.quality))
-    params.set('fps', String(initialFps))
+    params.set('fps', String(startFps))
     if (!initial.isPhone) {
-      // Default to host-rendered native cursor + local `cursor: none` so Windows hosts whose
-      // WGC/DWM software cursor cannot be suppressed never produce two cursors on screen.
+      // Request host cursor suppression when 0ms local cursor mode is active; hosts whose capture
+      // backend cannot suppress cursor report `cursorHidden: false` and auto-fall back cleanly.
       params.set('hide_cursor', initial.localCursorMode ? 'true' : 'false')
+      if (preferH264) {
+        params.set('lossless_refine', initTierEffective.losslessRefine ? 'true' : 'false')
+      }
     }
     const isExplicitVirtualTarget =
       (!initial.isPhone && initial.display.trim().toLowerCase() === '@virtual') ||
@@ -794,8 +869,8 @@ export const VirtualScreenStage = forwardRef<
       params.set('target_height', String(localTarget.height))
       params.set('target_scale_percent', String(localTarget.scalePercent))
     }
-    if (preferH264 && typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0) {
-      params.set('bitrate_kbps', String(Math.round(initial.bitrateMbps * 1000)))
+    if (preferH264 && initTierEffective.bitrateKbps > 0) {
+      params.set('bitrate_kbps', String(initTierEffective.bitrateKbps))
     }
     if (initial.audioEnabled) {
       params.set('audio', 'true')
@@ -811,26 +886,22 @@ export const VirtualScreenStage = forwardRef<
 
     const initDisplay = initial.isPhone ? '' : initial.display || 'auto'
     const initDisplayId = initial.isPhone ? initial.displayId : 0
-    const initFps = initialFps
+    const initFps = startFps
     const initMaxEdge = maxEdge
     const initQuality = initial.quality
-    const initBitrateKbps =
-      preferH264 && typeof initial.bitrateMbps === 'number' && initial.bitrateMbps > 0
-        ? Math.round(initial.bitrateMbps * 1000)
-        : 0
+    const initBitrateKbps = preferH264 ? initTierEffective.bitrateKbps : 0
     const initAudio = Boolean(initial.audioEnabled)
 
     let statsFrames = 0
     let statsBytes = 0
     let statsBackend: 'webcodecs' | 'mse' | 'jpeg' | 'none' = 'none'
+    let statsRgb444Active = false
     let statsLastAt = performance.now()
     let isLiveReported = false
     let lastDecodedW = 0
     let lastDecodedH = 0
     let abrIdrSignals = 0
-    let abrRttSpikeStreak = 0
-    let abrCalmSecs = 0
-    let abrActiveKbps = initBitrateKbps > 0 ? initBitrateKbps : initial.isPhone ? 12000 : 8000
+    let lastTierNoticeAt = 0
     let measuredRttMs: number | undefined
     let baselineRttMs = 0
     let transportPath: 'local' | 'direct' | 'relay' | undefined
@@ -845,81 +916,74 @@ export const VirtualScreenStage = forwardRef<
       statsFrames = 0
       statsBytes = 0
       statsLastAt = now
-      callbacksRef.current.onStatsChange?.({
-        fps: measuredFps,
-        kbps: measuredKbps,
-        backend: statsBackend,
-        rttMs: measuredRttMs,
-        path: transportPath,
-      })
 
       if (ws.readyState === WebSocket.OPEN && (pendingPingSentAt === 0 || now - pendingPingSentAt > 3000)) {
         pendingPingSentAt = now
         ws.send(JSON.stringify({ type: 'ping', t: now }))
       }
 
-      // RTT + path-aware Adaptive Bitrate (ABR): soft-cap Relay to 8 Mbps, step down quickly on
-      // RTT inflation or IDR bursts, and ramp smoothly once RTT stabilizes near baseline.
+      // 5-tier device + network adaptive quality ladder (progressive step-down & smooth recovery).
+      // Hard-lock guard: when the user selected a specific tier (`qualityTierMode !== 'auto'`),
+      // never call adaptive stepping or emit auto-config changes.
       const curP = latestPropsRef.current
+      adaptiveCtrl.updateDeviceProfile(readViewerProfile(curP))
+      const autoModeActive =
+        Boolean(curP.autoBitrate) &&
+        curP.qualityTierMode === 'auto' &&
+        !adaptiveCtrl.isLocked()
       if (
         preferH264 &&
-        curP.autoBitrate &&
+        autoModeActive &&
         isLiveReported &&
         ws.readyState === WebSocket.OPEN &&
         statsBackend !== 'jpeg'
       ) {
-        const userCeilingKbps =
-          typeof curP.bitrateMbps === 'number' && curP.bitrateMbps > 0
-            ? Math.round(curP.bitrateMbps * 1000)
-            : curP.isPhone
-              ? 12000
-              : 12000
-        const effectiveCeilingKbps =
-          transportPath === 'relay' ? Math.min(userCeilingKbps, 10000) : userCeilingKbps
-        const minKbps = Math.min(curP.isPhone ? 4000 : 2000, effectiveCeilingKbps)
-        if (abrActiveKbps > effectiveCeilingKbps) {
-          abrCalmSecs = 0
-          abrRttSpikeStreak = 0
-          abrActiveKbps = effectiveCeilingKbps
-          ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
-          abrIdrSignals = 0
-          return
-        }
-        const rttSpikedNow =
-          measuredRttMs !== undefined &&
-          baselineRttMs > 0 &&
-          measuredRttMs > Math.max(baselineRttMs * 1.85 + 35, 115)
-        abrRttSpikeStreak = rttSpikedNow ? abrRttSpikeStreak + 1 : 0
-        const rttCalmForIdle =
-          transportPath === 'local' ||
-          (measuredRttMs !== undefined && baselineRttMs > 0 && measuredRttMs <= baselineRttMs + 20)
-        const congested =
-          abrIdrSignals >= 2 ||
-          abrRttSpikeStreak >= 2 ||
-          (!rttCalmForIdle && measuredKbps > 2600 && measuredFps > 0 && measuredFps < 14)
+        const decision = adaptiveCtrl.evaluateTick({
+          nowMs: now,
+          rttMs: measuredRttMs,
+          path: transportPath,
+          idrBursts: abrIdrSignals,
+          measuredFps,
+          measuredKbps,
+          backend: statsBackend,
+          userMaxFps: resolveEffectiveControlFps(curP.fps, true),
+          userMaxBitrateMbps: curP.bitrateMbps,
+        })
         abrIdrSignals = 0
-        if (congested) {
-          abrCalmSecs = 0
-          const nextKbps = Math.max(minKbps, Math.round(abrActiveKbps * 0.78))
-          if (nextKbps < abrActiveKbps - 250) {
-            abrActiveKbps = nextKbps
-            ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
-          }
-        } else {
-          const rttCalm =
-            measuredRttMs === undefined ||
-            baselineRttMs === 0 ||
-            measuredRttMs <= baselineRttMs + 25
-          abrCalmSecs = rttCalm ? abrCalmSecs + 1 : 0
-          if (abrCalmSecs >= 3 && abrActiveKbps < effectiveCeilingKbps) {
-            abrCalmSecs = 0
-            abrActiveKbps = Math.min(effectiveCeilingKbps, Math.round(abrActiveKbps * 1.22))
-            ws.send(JSON.stringify({ type: 'config', bitrate_kbps: abrActiveKbps }))
+        if (decision.changed) {
+          ws.send(
+            JSON.stringify({
+              type: 'config',
+              bitrate_kbps: decision.effective.bitrateKbps,
+              fps: decision.effective.fps,
+              max_edge: decision.effective.maxEdge,
+              lossless_refine: decision.effective.losslessRefine,
+            }),
+          )
+          if (now - lastTierNoticeAt >= 12_000 && (decision.direction === 'down' || decision.tier.index <= 1)) {
+            lastTierNoticeAt = now
+            callbacksRef.current.onNotice?.(
+              decision.direction === 'down'
+                ? `网络波动，已逐级调整为「${decision.tier.label}」保障流畅`
+                : `网络恢复，已升档至「${decision.tier.label}」`,
+            )
           }
         }
       } else {
         abrIdrSignals = 0
       }
+
+      const nextStats: VirtualScreenStats = {
+        fps: measuredFps,
+        kbps: measuredKbps,
+        backend: statsBackend,
+        rttMs: measuredRttMs,
+        path: transportPath,
+        rgb444Active: statsRgb444Active,
+        adaptiveTier: adaptiveCtrl.getSnapshot(autoModeActive),
+      }
+      lastStatsRef.current = nextStats
+      callbacksRef.current.onStatsChange?.(nextStats)
     }, 1000)
 
     let lastKeyframeReqAt = 0
@@ -1041,6 +1105,67 @@ export const VirtualScreenStage = forwardRef<
       setUseMseVideo(false)
     }
 
+    const REFINE_TILE_W = 160
+    const REFINE_TILE_H = 120
+    let lastFreshH264PtsUs = 0
+    let refineDecodeSeq = 0
+    let refineToggleTimes: number[] = []
+    let refineSuppressedUntil = 0
+    let tiledRefineActive = false
+    let tiledDecodeEpoch = 0
+    let globalClearedSeq = 0
+    const tileClearedSeq = new Map<number, number>()
+    const getRefineCtx = (el: HTMLCanvasElement) =>
+      el.getContext('2d', { alpha: true, colorSpace: 'srgb' })
+    const clearRefineCanvasAll = (nextSeq: number, resetTiledMode = false) => {
+      tiledDecodeEpoch += 1
+      globalClearedSeq = nextSeq
+      tileClearedSeq.clear()
+      statsRgb444Active = false
+      if (resetTiledMode) {
+        tiledRefineActive = false
+      }
+      const el = refineCanvasRef.current
+      if (!el) return
+      const rctx = getRefineCtx(el)
+      if (rctx && el.width > 0 && el.height > 0) {
+        rctx.clearRect(0, 0, el.width, el.height)
+      }
+      if (resetTiledMode && el.style.opacity !== '0') {
+        el.style.transition = 'none'
+        el.style.opacity = '0'
+      }
+    }
+    const clearRefineRects = (seq: number, rects: number[][]) => {
+      const el = refineCanvasRef.current
+      const rctx = el ? getRefineCtx(el) : null
+      for (const rect of rects) {
+        if (!Array.isArray(rect) || rect.length < 4) continue
+        const x = Math.max(0, Math.floor(Number(rect[0]) || 0))
+        const y = Math.max(0, Math.floor(Number(rect[1]) || 0))
+        const rw = Math.max(0, Math.floor(Number(rect[2]) || 0))
+        const rh = Math.max(0, Math.floor(Number(rect[3]) || 0))
+        if (rw === 0 || rh === 0) continue
+        rctx?.clearRect(x, y, rw, rh)
+        const tx0 = Math.floor(x / REFINE_TILE_W)
+        const ty0 = Math.floor(y / REFINE_TILE_H)
+        const tx1 = Math.floor((x + rw - 1) / REFINE_TILE_W)
+        const ty1 = Math.floor((y + rh - 1) / REFINE_TILE_H)
+        for (let ty = ty0; ty <= ty1; ty += 1) {
+          for (let tx = tx0; tx <= tx1; tx += 1) {
+            const key = ty * 256 + tx
+            const prev = tileClearedSeq.get(key) ?? 0
+            if (seq > prev) tileClearedSeq.set(key, seq)
+          }
+        }
+      }
+    }
+    const hideRefineOverlay = () => {
+      refineDecodeSeq += 1
+      clearRefineCanvasAll(0, true)
+    }
+    hideRefineOverlay()
+
     const paintNextFrame = (buffer: ArrayBuffer) => {
       if (disposed) return
       statsBytes += buffer.byteLength
@@ -1056,9 +1181,136 @@ export const VirtualScreenStage = forwardRef<
         }
         return
       }
+      if (isRefineWsPacket(buffer)) {
+        const pkt = parseRefineWsPacket(buffer)
+        if (!pkt || pkt.data.byteLength === 0) return
+        if (pkt.flags === REFINE_FLAG_TILE_PATCH && pkt.rect) {
+          tiledRefineActive = true
+          const patchSeq = pkt.ptsUs
+          if (patchSeq < globalClearedSeq) return
+          const myEpoch = tiledDecodeEpoch
+          const { x, y, width: rw, height: rh } = pkt.rect
+          const refineBytes = new Uint8Array(pkt.data.byteLength)
+          refineBytes.set(pkt.data)
+          const blob = new Blob([refineBytes], { type: 'image/png' })
+          void createImageBitmap(blob)
+            .then((bitmap) => {
+              try {
+                if (disposed || myEpoch !== tiledDecodeEpoch || patchSeq < globalClearedSeq) {
+                  return
+                }
+                const rc = refineCanvasRef.current
+                if (!rc) return
+                if (rc.width !== pkt.width || rc.height !== pkt.height) {
+                  rc.width = pkt.width
+                  rc.height = pkt.height
+                  tileClearedSeq.clear()
+                }
+                const rctx = getRefineCtx(rc)
+                if (!rctx) return
+                const tx0 = Math.floor(x / REFINE_TILE_W)
+                const ty0 = Math.floor(y / REFINE_TILE_H)
+                const tx1 = Math.floor((x + rw - 1) / REFINE_TILE_W)
+                const ty1 = Math.floor((y + rh - 1) / REFINE_TILE_H)
+                let allValid = true
+                for (let ty = ty0; ty <= ty1 && allValid; ty += 1) {
+                  for (let tx = tx0; tx <= tx1; tx += 1) {
+                    if ((tileClearedSeq.get(ty * 256 + tx) ?? 0) > patchSeq) {
+                      allValid = false
+                      break
+                    }
+                  }
+                }
+                if (allValid) {
+                  rctx.drawImage(bitmap, x, y, rw, rh)
+                } else {
+                  for (let ty = ty0; ty <= ty1; ty += 1) {
+                    for (let tx = tx0; tx <= tx1; tx += 1) {
+                      if ((tileClearedSeq.get(ty * 256 + tx) ?? 0) > patchSeq) continue
+                      const cx0 = Math.max(x, tx * REFINE_TILE_W)
+                      const cy0 = Math.max(y, ty * REFINE_TILE_H)
+                      const cx1 = Math.min(x + rw, (tx + 1) * REFINE_TILE_W)
+                      const cy1 = Math.min(y + rh, (ty + 1) * REFINE_TILE_H)
+                      const cw = cx1 - cx0
+                      const ch = cy1 - cy0
+                      if (cw > 0 && ch > 0) {
+                        rctx.drawImage(bitmap, cx0 - x, cy0 - y, cw, ch, cx0, cy0, cw, ch)
+                      }
+                    }
+                  }
+                }
+                if (rc.style.opacity !== '1') {
+                  rc.style.transition = 'none'
+                  rc.style.opacity = '1'
+                }
+                statsRgb444Active = true
+              } finally {
+                bitmap.close()
+              }
+            })
+            .catch(() => {
+              // Ignore malformed tile patches; live H.264 stream underneath stays active.
+            })
+          return
+        }
+        // Legacy full-frame refine path (`flags === 0`).
+        if (pkt.ptsUs < lastFreshH264PtsUs) return
+        const nowMs = performance.now()
+        if (nowMs < refineSuppressedUntil) return
+        const mySeq = ++refineDecodeSeq
+        const refineBytes = new Uint8Array(pkt.data.byteLength)
+        refineBytes.set(pkt.data)
+        const blob = new Blob([refineBytes], { type: 'image/png' })
+        void createImageBitmap(blob)
+          .then((bitmap) => {
+            try {
+              if (disposed || refineDecodeSeq !== mySeq || pkt.ptsUs < lastFreshH264PtsUs) {
+                return
+              }
+              const rc = refineCanvasRef.current
+              if (!rc) return
+              const tNow = performance.now()
+              // Anti-shimmer guard: if periodic widgets/clocks toggle refine >2x within 5s,
+              // suppress overlay for 12s so screen luminance stays 100% rock-steady.
+              while (refineToggleTimes.length > 0 && tNow - refineToggleTimes[0] > 5000) {
+                refineToggleTimes.shift()
+              }
+              if (refineToggleTimes.length >= 2) {
+                refineSuppressedUntil = tNow + 12000
+                return
+              }
+              refineToggleTimes.push(tNow)
+              if (rc.width !== bitmap.width || rc.height !== bitmap.height) {
+                rc.width = bitmap.width
+                rc.height = bitmap.height
+              }
+              const rctx = getRefineCtx(rc)
+              if (rctx) {
+                rctx.drawImage(bitmap, 0, 0)
+                rc.style.transition = 'opacity 120ms ease-out'
+                rc.style.opacity = '1'
+                statsRgb444Active = true
+              }
+            } finally {
+              bitmap.close()
+            }
+          })
+          .catch(() => {
+            // Ignore malformed refine frames; H.264 stream underneath stays live.
+          })
+        return
+      }
       if (isH264WsPacket(buffer)) {
         const pkt = parseH264WsPacket(buffer)
         if (!pkt || pkt.data.byteLength === 0) return
+        if (!pkt.keepalive) {
+          if (pkt.ptsUs > lastFreshH264PtsUs) {
+            lastFreshH264PtsUs = pkt.ptsUs
+          }
+          if (!tiledRefineActive) {
+            hideRefineOverlay()
+          }
+        }
         if (h264Player) {
           if (statsBackend === 'jpeg' || statsBackend === 'none') {
             const activeBackend = h264Player.getActiveBackend()
@@ -1070,6 +1322,7 @@ export const VirtualScreenStage = forwardRef<
         }
         return
       }
+      hideRefineOverlay()
       statsBackend = 'jpeg'
       statsFrames += 1
       setUseMseVideo(false)
@@ -1146,17 +1399,23 @@ export const VirtualScreenStage = forwardRef<
       const cur = latestPropsRef.current
       const curDisplay = cur.isPhone ? '' : cur.display || 'auto'
       const curDisplayId = cur.isPhone ? cur.displayId : 0
-      const openFps = resolveEffectiveControlFps(cur.fps, preferH264)
-      const openMaxEdge = resolvePhoneOrDesktopMaxEdge(
-        cur.compact,
-        preferH264,
-        cur.isPhone,
-        cur.bitrateMbps,
+      const openProfile = readViewerProfile(cur)
+      adaptiveCtrl.updateDeviceProfile(openProfile)
+      adaptiveCtrl.setMode(
+        cur.qualityTierMode,
+        {
+          maxFps: resolveEffectiveControlFps(cur.fps, preferH264),
+          maxBitrateMbps: cur.bitrateMbps,
+        },
+        transportPath,
       )
-      const openBitrateKbps =
-        preferH264 && typeof cur.bitrateMbps === 'number' && cur.bitrateMbps > 0
-          ? Math.round(cur.bitrateMbps * 1000)
-          : 0
+      const openTier = adaptiveCtrl.getCurrentEffective({
+        maxFps: resolveEffectiveControlFps(cur.fps, preferH264),
+        maxBitrateMbps: cur.bitrateMbps,
+      })
+      const openFps = preferH264 ? openTier.fps : resolveEffectiveControlFps(cur.fps, preferH264)
+      const openMaxEdge = preferH264 ? openTier.maxEdge : cur.compact ? 960 : 1440
+      const openBitrateKbps = preferH264 ? openTier.bitrateKbps : 0
       // Only send `config` when props changed between WS dial and open; query string already
       // configures the initial stream cleanly without triggering a duplicate startup IDR burst.
       if (
@@ -1165,7 +1424,8 @@ export const VirtualScreenStage = forwardRef<
         openFps !== initFps ||
         openMaxEdge !== initMaxEdge ||
         cur.quality !== initQuality ||
-        openBitrateKbps !== initBitrateKbps
+        openBitrateKbps !== initBitrateKbps ||
+        openTier.losslessRefine !== initTierEffective.losslessRefine
       ) {
         ws.send(
           JSON.stringify({
@@ -1175,6 +1435,7 @@ export const VirtualScreenStage = forwardRef<
             quality: cur.quality,
             fps: openFps,
             ...(openBitrateKbps > 0 ? { bitrate_kbps: openBitrateKbps } : {}),
+            ...(!cur.isPhone && preferH264 ? { lossless_refine: openTier.losslessRefine } : {}),
           }),
         )
       }
@@ -1213,6 +1474,9 @@ export const VirtualScreenStage = forwardRef<
           projectionAvailable?: boolean
           cursorHidden?: boolean
           shape?: string
+          seq?: number
+          all?: boolean
+          rects?: number[][]
           controlState?: DesktopControlState | null
           displays?: DesktopDisplayInfo[]
           sessions?: unknown[]
@@ -1243,6 +1507,7 @@ export const VirtualScreenStage = forwardRef<
         if (msg.type === 'transport') {
           if (msg.path === 'local' || msg.path === 'direct' || msg.path === 'relay') {
             transportPath = msg.path
+            transportPathRef.current = msg.path
           }
           const pongStale = lastPongAt === 0 || performance.now() - lastPongAt > 3000
           if (
@@ -1361,6 +1626,14 @@ export const VirtualScreenStage = forwardRef<
             callbacksRef.current.onMetaChange?.(merged)
             return merged
           })
+        } else if (msg.type === 'refine_clear') {
+          tiledRefineActive = true
+          const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : 0
+          if (msg.all) {
+            clearRefineCanvasAll(seq, false)
+          } else if (Array.isArray(msg.rects)) {
+            clearRefineRects(seq, msg.rects)
+          }
         } else if (msg.type === 'cursor' && typeof msg.shape === 'string') {
           if (latestPropsRef.current.localCursorMode) {
             setHostCursorHidden(true)
@@ -1470,8 +1743,13 @@ export const VirtualScreenStage = forwardRef<
 
     return () => {
       disposed = true
+      hideRefineOverlay()
       window.clearInterval(statsTimer)
       window.removeEventListener('online', handleOnline)
+      if (adaptiveCtrlRef.current === adaptiveCtrl) {
+        adaptiveCtrlRef.current = null
+      }
+      transportPathRef.current = undefined
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
@@ -1506,22 +1784,34 @@ export const VirtualScreenStage = forwardRef<
     yieldedToOtherWindow,
   ])
 
-  // Track live stage container dimensions so tiny residual aspect mismatches (e.g. 40px header
-  // bar on a fixed 1080p physical monitor or 16px-aligned phone streams) auto-fill cleanly.
+  // Track live stage container dimensions & DPR so 1:1 physical pixel lock and residual aspect
+  // adjustments stay exact across window resizes and cross-monitor fractional scale moves.
   useEffect(() => {
     const el = stageRef.current
     if (!el) return
     const measure = () => {
       const r = el.getBoundingClientRect()
-      const w = Math.round(r.width)
-      const h = Math.round(r.height)
-      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+      const w = Math.round(r.width * 100) / 100
+      const h = Math.round(r.height * 100) / 100
+      const dpr =
+        typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1
+      setStageSize((prev) =>
+        prev.w === w && prev.h === h && prev.dpr === dpr ? prev : { w, h, dpr },
+      )
     }
     measure()
-    if (typeof ResizeObserver === 'undefined') return
+    window.addEventListener('resize', measure)
+    if (typeof ResizeObserver === 'undefined') {
+      return () => window.removeEventListener('resize', measure)
+    }
     const ro = new ResizeObserver(measure)
     ro.observe(el)
-    return () => ro.disconnect()
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', measure)
+    }
   }, [])
 
   // Dynamic window-level 1:1 display resolution matching (like RDP Dynamic Display Resize):
@@ -1535,9 +1825,11 @@ export const VirtualScreenStage = forwardRef<
   } | null>(null)
   const latestMetaDimsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 })
   latestMetaDimsRef.current = {
-    width: meta?.screenWidth || 0,
-    height: meta?.screenHeight || 0,
+    width: meta?.imageWidth || meta?.screenWidth || 0,
+    height: meta?.imageHeight || meta?.screenHeight || 0,
   }
+  const latestPlatformRef = useRef<string>('')
+  latestPlatformRef.current = (meta?.platform || asset.host_platform || '').trim().toLowerCase()
 
   useEffect(() => {
     if (isPhone || compact || !active || !matchLocalResolution || status !== 'live') {
@@ -1553,7 +1845,9 @@ export const VirtualScreenStage = forwardRef<
         timer = null
         const ws = wsRef.current
         if (!ws || ws.readyState !== WebSocket.OPEN) return
-        if (!activeDisplayIsVirtualRef.current) return
+        const isMacHost =
+          latestPlatformRef.current === 'macos' || latestPlatformRef.current === 'darwin'
+        if (!activeDisplayIsVirtualRef.current && !isMacHost) return
         if (document.visibilityState !== 'visible') return
         if (isResizeEvent && !document.hasFocus()) return
         const target = readLocalDisplayTarget(el)
@@ -1569,9 +1863,22 @@ export const VirtualScreenStage = forwardRef<
           return
         }
         const curMeta = latestMetaDimsRef.current
+        const sameOrientation =
+          curMeta.width > 0 &&
+          curMeta.height > 0 &&
+          (target.width >= target.height) === (curMeta.width >= curMeta.height)
+        const macNativeTol = sameOrientation ? 0.08 : 0.04
+        const matchTolW =
+          !activeDisplayIsVirtualRef.current && isMacHost
+            ? Math.max(48, Math.round(curMeta.width * macNativeTol))
+            : 16
+        const matchTolH =
+          !activeDisplayIsVirtualRef.current && isMacHost
+            ? Math.max(48, Math.round(curMeta.height * macNativeTol))
+            : 16
         if (
-          Math.abs(target.width - curMeta.width) < 16 &&
-          Math.abs(target.height - curMeta.height) < 16
+          Math.abs(target.width - curMeta.width) <= matchTolW &&
+          Math.abs(target.height - curMeta.height) <= matchTolH
         ) {
           lastRequestedResRef.current = {
             display,
@@ -1629,57 +1936,106 @@ export const VirtualScreenStage = forwardRef<
     ws.send(JSON.stringify({ type: 'audio', enabled: Boolean(audioEnabled) }))
   }, [active, audioEnabled])
 
-  // Hot-update stream display_id / quality / fps / bitrate without tearing down the WebSocket.
+  // Hot-update stream display_id / quality / fps / bitrate / tier lock without tearing down the WebSocket.
   useEffect(() => {
-    const ws = wsRef.current
-    if (!active || !ws || ws.readyState !== WebSocket.OPEN) return
     const useH264 =
       (asset.source === 'control' || asset.source === 'control_session') &&
       !forceJpegFallback &&
       supportsNativeH264Playback()
+    const effFpsCeiling = resolveEffectiveControlFps(fps, useH264)
+    const profile = detectViewerDeviceProfile({
+      viewportW: typeof window !== 'undefined' && window.screen ? window.screen.width : 1920,
+      viewportH: typeof window !== 'undefined' && window.screen ? window.screen.height : 1080,
+      dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      isPhone,
+      compact,
+      hardwareConcurrency:
+        typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 8,
+      userMaxFps: effFpsCeiling,
+      userMaxBitrateMbps: bitrateMbps,
+      userMaxEdge: useH264 ? 3840 : 1440,
+    })
+    let eff =
+      qualityTierMode === 'auto'
+        ? {
+            maxEdge: profile.maxEdge,
+            fps: profile.maxFps,
+            bitrateKbps: profile.maxBitrateKbps,
+            losslessRefine: profile.allowLosslessRefine,
+          }
+        : resolveLockedTierParams(qualityTierMode, profile)
+    const ctrl = adaptiveCtrlRef.current
+    if (ctrl) {
+      ctrl.updateDeviceProfile(profile)
+      const modeRes = ctrl.setMode(
+        qualityTierMode,
+        { maxFps: effFpsCeiling, maxBitrateMbps: bitrateMbps },
+        transportPathRef.current,
+      )
+      if (useH264) {
+        eff = modeRes.effective
+      }
+      const prevStats = lastStatsRef.current
+      if (prevStats) {
+        const syncedStats: VirtualScreenStats = {
+          ...prevStats,
+          adaptiveTier: ctrl.getSnapshot(Boolean(autoBitrate) && qualityTierMode === 'auto'),
+        }
+        lastStatsRef.current = syncedStats
+        callbacksRef.current.onStatsChange?.(syncedStats)
+      }
+    }
+    const ws = wsRef.current
+    if (!active || !ws || ws.readyState !== WebSocket.OPEN) return
     ws.send(
       JSON.stringify({
         type: 'config',
         ...(isPhone ? { display_id: displayId } : { display: display || 'auto' }),
-        max_edge: compact
-          ? 960
-          : useH264
-            ? isPhone
-              ? typeof bitrateMbps === 'number' && bitrateMbps >= 20
-                ? 3200
-                : typeof bitrateMbps === 'number' && bitrateMbps >= 12
-                  ? 2400
-                  : 2160
-              : 3840
-            : 1440,
+        max_edge: useH264 ? eff.maxEdge : profile.maxEdge,
         quality,
-        fps: resolveEffectiveControlFps(fps, useH264),
-        ...(useH264 && typeof bitrateMbps === 'number' && bitrateMbps > 0
-          ? { bitrate_kbps: Math.round(bitrateMbps * 1000) }
-          : {}),
+        fps: useH264 ? eff.fps : profile.maxFps,
+        ...(useH264 && eff.bitrateKbps > 0 ? { bitrate_kbps: eff.bitrateKbps } : {}),
+        ...(!isPhone && useH264 ? { lossless_refine: eff.losslessRefine } : {}),
       }),
     )
-  }, [active, asset.source, bitrateMbps, compact, display, displayId, forceJpegFallback, fps, isPhone, matchLocalResolution, quality])
+  }, [active, asset.source, autoBitrate, bitrateMbps, compact, display, displayId, forceJpegFallback, fps, isPhone, matchLocalResolution, quality, qualityTierMode])
 
   const screenWidth = meta?.screenWidth || (isPhone ? 1080 : 1920)
   const screenHeight = meta?.screenHeight || (isPhone ? 2400 : 1080)
   const mediaWidth = meta?.imageWidth || screenWidth
   const mediaHeight = meta?.imageHeight || screenHeight
-  // Eliminate thin residual black bars (<= 8% aspect mismatch, e.g. 40px top bar on a fixed
-  // 1080p physical monitor or 16px-aligned mobile video) by snapping contain -> fill while
-  // keeping 100% pixel-accurate pointer mapping; large mismatches still preserve aspect ratio.
+  const pixelLockBox = useMemo(
+    () =>
+      computePixelLockedMediaBox({
+        stageCssW: stageSize.w,
+        stageCssH: stageSize.h,
+        mediaW: mediaWidth,
+        mediaH: mediaHeight,
+        fitMode,
+        dpr: stageSize.dpr,
+      }),
+    [fitMode, mediaHeight, mediaWidth, stageSize.dpr, stageSize.h, stageSize.w],
+  )
+  // Eliminate tiny residual alignment black bars (<= 1.5% aspect mismatch, e.g. 16px-aligned
+  // encoder rounding) ONLY when exact 1:1 physical pixel lock is NOT active; never stretch a
+  // crisp 1:1 stream like 1872×2058 across 1880×2058 physical pixels (which causes moiré blur).
   const effectiveFitMode: VirtualScreenFitMode =
+    !pixelLockBox &&
     fitMode === 'contain' &&
     stageSize.w > 0 &&
     stageSize.h > 0 &&
     mediaWidth > 0 &&
     mediaHeight > 0 &&
-    Math.abs(stageSize.w / stageSize.h / (mediaWidth / mediaHeight) - 1) <= 0.08
+    Math.abs(stageSize.w / stageSize.h / (mediaWidth / mediaHeight) - 1) <= 0.015
       ? 'stretch'
       : fitMode
   const effectivePlatform = (meta?.platform || asset.host_platform || '').trim().toLowerCase()
   const useRealtimeMouse =
-    !isPhone && (effectivePlatform === 'windows' || effectivePlatform === 'linux')
+    !isPhone &&
+    (effectivePlatform === 'windows' ||
+      effectivePlatform === 'linux' ||
+      effectivePlatform === 'macos' ||
+      effectivePlatform === 'darwin')
   const isLoopbackSelfControl =
     Boolean(asset.is_local) &&
     typeof window !== 'undefined' &&
@@ -1975,8 +2331,8 @@ export const VirtualScreenStage = forwardRef<
     if (!pt) return
     const now = performance.now()
     const elapsed = now - lastMoveSentRef.current.at
-    // 125Hz mouse tracking with trailing flush so rapid cursor stops always land at final pixel.
-    if (elapsed < 8) {
+    // 200Hz mouse tracking with trailing flush so rapid drags/stops always land at final pixel.
+    if (elapsed < 5) {
       pendingMoveRef.current = {
         x: pt.x,
         y: pt.y,
@@ -1992,7 +2348,7 @@ export const VirtualScreenStage = forwardRef<
           if (pend) {
             emitMovePoint(pend.x, pend.y, pend.isPhoneTouch, pend.displayId, pend.display)
           }
-        }, Math.max(1, 8 - elapsed))
+        }, Math.max(1, 5 - elapsed))
       }
       return
     }
@@ -2187,7 +2543,7 @@ export const VirtualScreenStage = forwardRef<
       meta?.codec === 'h264' &&
       meta?.source !== 'ws_bridge' &&
       meta?.source !== 'android_mediaprojection_h264'
-    const minWheelInterval = isPhone && !supportsRealtimePhoneShellInput ? 150 : 25
+    const minWheelInterval = isPhone && !supportsRealtimePhoneShellInput ? 150 : 12
     if (now - lastWheelAtRef.current < minWheelInterval) return
     lastWheelAtRef.current = now
     const pt = resolveMediaPoint(e.clientX, e.clientY)
@@ -2433,13 +2789,41 @@ export const VirtualScreenStage = forwardRef<
       if (e.shiftKey && (hasModifier || mapped.length > 1)) parts.push('shift')
       if (metaHeld) parts.push('super')
       parts.push(mapped)
+      const keyPayload = {
+        kind: parts.length > 1 ? 'hotkey' : 'key',
+        key: parts.join('+'),
+      }
+      const clipShortcut = classifyClipboardShortcut(
+        {
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: metaHeld,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+        },
+        latestPropsRef.current.assetPlatform,
+      )
+      if (clipShortcut === 'paste' && callbacksRef.current.onBeforeRemotePaste) {
+        const beforePaste = callbacksRef.current.onBeforeRemotePaste
+        void Promise.race([
+          Promise.resolve().then(() => beforePaste()).catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+        ]).finally(() => {
+          sendWsJson({
+            type: 'input',
+            payload: keyPayload,
+          })
+        })
+        return
+      }
       sendWsJson({
         type: 'input',
-        payload: {
-          kind: parts.length > 1 ? 'hotkey' : 'key',
-          key: parts.join('+'),
-        },
+        payload: keyPayload,
       })
+      if (clipShortcut === 'copy' && callbacksRef.current.onAfterRemoteCopy) {
+        callbacksRef.current.onAfterRemoteCopy()
+      }
     }
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -2538,26 +2922,68 @@ export const VirtualScreenStage = forwardRef<
     if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
       return
     }
+    const clipShortcut = classifyClipboardShortcut(
+      {
+        key: e.key,
+        code: e.code,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      },
+      latestPropsRef.current.assetPlatform,
+    )
+    const displayExtra = displayId > 0 ? { displayId } : {}
+    if (clipShortcut === 'paste') {
+      e.preventDefault()
+      const beforePaste = callbacksRef.current.onBeforeRemotePaste
+      const firePaste = () => {
+        sendWsJson({ type: 'input', payload: { operation: 'key', key: 'paste', ...displayExtra } })
+      }
+      if (beforePaste) {
+        void Promise.race([
+          Promise.resolve().then(() => beforePaste()).catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+        ]).finally(firePaste)
+      } else {
+        firePaste()
+      }
+      return
+    }
+    if (clipShortcut === 'copy') {
+      e.preventDefault()
+      const isCut = e.code === 'KeyX' || e.key.toLowerCase() === 'x'
+      sendWsJson({
+        type: 'input',
+        payload: { operation: 'key', key: isCut ? 'cut' : 'copy', ...displayExtra },
+      })
+      callbacksRef.current.onAfterRemoteCopy?.()
+      return
+    }
     e.preventDefault()
     if (e.key === 'Escape') {
-      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'back' } })
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'back', ...displayExtra } })
     } else if (e.key === 'Enter') {
-      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'enter' } })
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'enter', ...displayExtra } })
     } else if (e.key === 'Backspace') {
-      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'del' } })
+      sendWsJson({ type: 'input', payload: { operation: 'key', key: 'del', ...displayExtra } })
     } else if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
-      sendWsJson({ type: 'input', payload: { operation: 'type', text: e.key, submit: false } })
+      sendWsJson({
+        type: 'input',
+        payload: { operation: 'type', text: e.key, submit: false, ...displayExtra },
+      })
     }
   }
 
-  const fitClass =
-    effectiveFitMode === 'cover'
+  const fitClass = pixelLockBox
+    ? 'object-fill'
+    : effectiveFitMode === 'cover'
       ? 'object-cover'
       : effectiveFitMode === 'stretch'
         ? 'object-fill'
         : 'object-contain'
   // under object-contain instead of shrinking to a small centered box with wide margins.
-  const mediaSizeClass = 'h-full w-full will-change-transform'
+  const mediaSizeClass = pixelLockBox ? 'h-full w-full' : 'h-full w-full will-change-transform'
   // Default (`localCursorMode=false`): host renders its true native OS cursor and viewer hides
   // the local OS cursor (`cursor: none` on stage + media) so two cursors can NEVER appear.
   // Optional `localCursorMode=true`: only renders local synced cursor when host confirmed hidden.
@@ -2570,11 +2996,24 @@ export const VirtualScreenStage = forwardRef<
     useLocalSyncedCursor,
     isLoopbackSelfControl,
   })
-  const mediaStyle = useLocalSyncedCursor
+  const baseMediaCursorStyle = useLocalSyncedCursor
     ? { cursor: remoteCursorShape }
     : hideLocalCursor
       ? { cursor: 'none' }
       : undefined
+  const canvasMediaStyle = pixelLockBox
+    ? { ...baseMediaCursorStyle, imageRendering: 'pixelated' as const }
+    : baseMediaCursorStyle
+  const mediaStyle = baseMediaCursorStyle
+  const frameWrapperStyle = pixelLockBox
+    ? {
+        position: 'absolute' as const,
+        left: `${pixelLockBox.leftCss}px`,
+        top: `${pixelLockBox.topCss}px`,
+        width: `${pixelLockBox.widthCss}px`,
+        height: `${pixelLockBox.heightCss}px`,
+      }
+    : undefined
   const mediaCursorClass = interactive
     ? isPhone
       ? 'cursor-pointer touch-none'
@@ -2596,41 +3035,55 @@ export const VirtualScreenStage = forwardRef<
         fillContainer
           ? status === 'live'
             ? 'h-full w-full bg-transparent'
-            : 'h-full w-full bg-panel dark:bg-[#090c10]'
-          : 'bg-panel/85 dark:bg-[#090c10]'
+            : 'h-full w-full bg-[#07090e]'
+          : 'bg-[#07090e]'
       }`}
     >
-      <canvas
-        ref={canvasRef}
-        tabIndex={0}
-        aria-label={`${asset.name} 隔离屏画布`}
-        onContextMenu={(e) => e.preventDefault()}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onWheel={handleWheel}
-        onKeyDown={handleKeyDown}
-        style={mediaStyle}
-        className={`${useMseVideo ? 'hidden' : 'block'} ${mediaSizeClass} ${fitClass} outline-none ${mediaCursorClass}`}
-      />
-      <video
-        ref={videoRef}
-        tabIndex={0}
-        muted
-        playsInline
-        autoPlay
-        aria-label={`${asset.name} 隔离屏视频流`}
-        onContextMenu={(e) => e.preventDefault()}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onWheel={handleWheel}
-        onKeyDown={handleKeyDown}
-        style={mediaStyle}
-        className={`${useMseVideo ? 'block' : 'hidden'} ${mediaSizeClass} ${fitClass} outline-none ${mediaCursorClass}`}
-      />
+      <div
+        data-pixel-lock={pixelLockBox ? '1:1' : undefined}
+        style={frameWrapperStyle}
+        className={pixelLockBox ? 'overflow-hidden' : 'relative h-full w-full'}
+      >
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          aria-label={`${asset.name} 隔离屏画布`}
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          style={canvasMediaStyle}
+          className={`${useMseVideo ? 'hidden' : 'block'} ${mediaSizeClass} ${fitClass} outline-none ${mediaCursorClass}`}
+        />
+        <video
+          ref={videoRef}
+          tabIndex={0}
+          muted
+          playsInline
+          autoPlay
+          aria-label={`${asset.name} 隔离屏视频流`}
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          style={mediaStyle}
+          className={`${useMseVideo ? 'block' : 'hidden'} ${mediaSizeClass} ${fitClass} outline-none ${mediaCursorClass}`}
+        />
+        <canvas
+          ref={refineCanvasRef}
+          aria-hidden
+          style={{ opacity: 0 }}
+          className={`pointer-events-none absolute inset-0 ${mediaSizeClass} ${fitClass} ${
+            pixelLockBox ? '[image-rendering:pixelated]' : ''
+          }`}
+        />
+      </div>
 
       <AiGestureOverlay
         ref={aiGestureRef}

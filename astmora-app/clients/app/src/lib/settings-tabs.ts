@@ -1,5 +1,6 @@
 export type SettingsTab =
   | 'devices'
+  | 'billing'
   | 'network'
   | 'host'
   | 'channels'
@@ -7,11 +8,13 @@ export type SettingsTab =
   | 'security'
   | 'general'
   | 'advanced'
+  | 'about'
 
 export const DEFAULT_SETTINGS_TAB: SettingsTab = 'devices'
 
 export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   devices: '设备管理',
+  billing: '订阅与方案',
   network: '网络管理',
   host: '访问与存储',
   channels: '消息通道',
@@ -19,18 +22,21 @@ export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   security: '安全与凭证',
   general: '外观与扩展',
   advanced: '高级配置',
+  about: '关于',
 }
 
 export function parseSettingsTab(value: unknown): SettingsTab | undefined {
   if (
     value === 'devices' ||
+    value === 'billing' ||
     value === 'network' ||
     value === 'host' ||
     value === 'channels' ||
     value === 'models' ||
     value === 'security' ||
     value === 'general' ||
-    value === 'advanced'
+    value === 'advanced' ||
+    value === 'about'
   ) {
     return value
   }

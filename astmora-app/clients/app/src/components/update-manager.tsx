@@ -11,11 +11,53 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 
+import { AstmoraLogo } from '@/components/icons/astmora-icons'
+import { SettingsCard, SettingsGroup, SettingsRow } from '@/components/ui/settings-rows'
 import { apiUrl, isTauriDesktop } from '@/server-base'
 
 export const OPEN_UPDATE_DIALOG_EVENT = 'astmora:check-for-updates'
 export const UPDATE_AVAILABLE_EVENT = 'astmora:update-available'
+const UPDATE_CHECKED_EVENT = 'astmora:update-checked'
 const DEFAULT_RELEASE_PAGE_URL = 'https://dl.astmora.ai/apps/astmora'
+
+let cachedUpdateCheck: DesktopUpdateCheck | null = null
+
+export function getCachedUpdateCheck(): DesktopUpdateCheck | null {
+  return cachedUpdateCheck
+}
+
+export function useAvailableUpdate(): DesktopUpdateCheck | null {
+  const [available, setAvailable] = useState<DesktopUpdateCheck | null>(() =>
+    cachedUpdateCheck?.available ? cachedUpdateCheck : null,
+  )
+
+  useEffect(() => {
+    const onAvailable = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopUpdateCheck | null>).detail
+      setAvailable(detail?.available ? detail : null)
+    }
+    const onChecked = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopUpdateCheck | null>).detail
+      setAvailable(detail?.available ? detail : null)
+    }
+    window.addEventListener(UPDATE_AVAILABLE_EVENT, onAvailable)
+    window.addEventListener(UPDATE_CHECKED_EVENT, onChecked)
+    return () => {
+      window.removeEventListener(UPDATE_AVAILABLE_EVENT, onAvailable)
+      window.removeEventListener(UPDATE_CHECKED_EVENT, onChecked)
+    }
+  }, [])
+
+  return available
+}
+
+function publishUpdateCheck(check: DesktopUpdateCheck) {
+  cachedUpdateCheck = check
+  window.dispatchEvent(new CustomEvent(UPDATE_CHECKED_EVENT, { detail: check }))
+  if (check.available) {
+    window.dispatchEvent(new CustomEvent(UPDATE_AVAILABLE_EVENT, { detail: check }))
+  }
+}
 
 export type DesktopAppVersion = {
   version_name: string
@@ -203,11 +245,7 @@ export function DesktopUpdateController() {
     try {
       const check = await checkUpdatesUnified()
       setResult(check)
-      if (check.available) {
-        window.dispatchEvent(
-          new CustomEvent(UPDATE_AVAILABLE_EVENT, { detail: check }),
-        )
-      }
+      publishUpdateCheck(check)
     } catch (err) {
       if (!silent) {
         setError(err instanceof Error ? err.message : String(err))
@@ -516,12 +554,9 @@ export function DesktopUpdateController() {
   )
 }
 
-export function AppUpdateCard() {
+function useDesktopAppVersion(): DesktopAppVersion | null {
   const isDesktop = isTauriDesktop()
   const [appVersion, setAppVersion] = useState<DesktopAppVersion | null>(null)
-  const [checking, setChecking] = useState(false)
-  const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(null)
-  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!isDesktop) return
@@ -530,15 +565,77 @@ export function AppUpdateCard() {
       .catch(() => {})
   }, [isDesktop])
 
+  return appVersion
+}
+
+export function DesktopTrayCard() {
+  const isDesktop = isTauriDesktop()
+  const appVersion = useDesktopAppVersion()
+
+  if (!isDesktop) return null
+
+  const enabled = appVersion?.tray_installed !== false
+
+  return (
+    <SettingsGroup
+      title="系统托盘"
+      description="配置桌面端关闭窗口后的后台常驻行为。"
+      label="系统托盘"
+    >
+      <SettingsRow
+        title="系统托盘常驻"
+        description={
+          enabled
+            ? '点击窗口右上角关闭按钮将最小化到系统托盘；单击托盘图标可快速唤起，右键托盘或主菜单可彻底退出。'
+            : '当前桌面环境未启用系统托盘，关闭窗口将直接退出。'
+        }
+        control={
+          <span
+            className={`inline-flex shrink-0 items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
+              enabled
+                ? 'bg-emerald-500/15 text-emerald-500'
+                : 'bg-muted text-muted-foreground'
+            }`}
+          >
+            {enabled ? '已启用' : '未启用'}
+          </span>
+        }
+      />
+    </SettingsGroup>
+  )
+}
+
+function formatVersionLabel(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return '—'
+  return /^\d/.test(trimmed) ? `v${trimmed}` : trimmed
+}
+
+export function AppUpdateCard() {
+  const isDesktop = isTauriDesktop()
+  const appVersion = useDesktopAppVersion()
+  const [checking, setChecking] = useState(false)
+  const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(
+    () => cachedUpdateCheck,
+  )
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onChecked = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopUpdateCheck | null>).detail
+      if (detail) setCheckResult(detail)
+    }
+    window.addEventListener(UPDATE_CHECKED_EVENT, onChecked)
+    return () => window.removeEventListener(UPDATE_CHECKED_EVENT, onChecked)
+  }, [])
+
   const handleQuickCheck = async () => {
     setChecking(true)
     setError(null)
     try {
       const res = await checkUpdatesUnified()
       setCheckResult(res)
-      if (res.available) {
-        window.dispatchEvent(new CustomEvent(UPDATE_AVAILABLE_EVENT, { detail: res }))
-      }
+      publishUpdateCheck(res)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -546,53 +643,54 @@ export function AppUpdateCard() {
     }
   }
 
+  const releasePage =
+    checkResult?.release_page_url ||
+    appVersion?.release_page_url ||
+    DEFAULT_RELEASE_PAGE_URL
+
   return (
-    <section className="space-y-3" aria-label="软件更新与桌面托盘">
-      <div className="flex flex-col gap-1">
-        <h2 className="text-sm font-medium text-foreground">软件更新与桌面托盘</h2>
-        <p className="text-xs text-muted-foreground">
-          直连 Astmora 发布中心检测新版本，桌面端支持系统托盘常驻与一键增量升级。
-        </p>
-      </div>
-
-      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-        <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-2">
-              <p className="text-sm font-medium text-foreground">
-                {isDesktop
-                  ? `Astmora 桌面端 v${appVersion?.version_name || checkResult?.current_version || '—'}`
-                  : 'Astmora Web 工作台'}
-              </p>
-              {checkResult && !checkResult.available && (
-                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-500">
-                  已是最新
-                </span>
-              )}
-              {checkResult?.available && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-500">
-                  可更新至 v{checkResult.latest_version}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
+    <SettingsGroup
+      title="软件更新"
+      description="直连 Astmora 发布中心检查最新版本，桌面端与服务端均支持一键升级。"
+      label="软件更新"
+    >
+      <SettingsRow
+        title={
+          <div className="flex flex-wrap items-center gap-2">
+            <span>
               {isDesktop
-                ? `平台 ${appVersion?.platform || 'desktop'} · 通道 ${appVersion?.channel || 'stable'}`
-                : '可检查服务端发行版本，或前往发布中心下载桌面端 / Android 客户端。'}
-            </p>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {(appVersion?.release_page_url || DEFAULT_RELEASE_PAGE_URL) && (
-              <button
-                type="button"
-                onClick={() => openReleasePage(appVersion?.release_page_url || DEFAULT_RELEASE_PAGE_URL)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              >
-                <ExternalLink size={12.5} />
-                <span>发布中心</span>
-              </button>
+                ? `Astmora 桌面端 ${formatVersionLabel(appVersion?.version_name || checkResult?.current_version || '—')}`
+                : checkResult?.current_version
+                  ? `Astmora 服务端 ${formatVersionLabel(checkResult.current_version)}`
+                  : 'Astmora Web 工作台'}
+            </span>
+            {checkResult && !checkResult.available && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-500">
+                已是最新
+              </span>
             )}
+            {checkResult?.available && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-500">
+                可更新至 v{checkResult.latest_version}
+              </span>
+            )}
+          </div>
+        }
+        description={
+          isDesktop
+            ? `平台 ${appVersion?.platform || checkResult?.platform || 'desktop'} · 通道 ${appVersion?.channel || checkResult?.channel || 'stable'}`
+            : '可检查服务端发行版本，或前往发布中心下载桌面端与 Android 客户端。'
+        }
+        control={
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openReleasePage(releasePage)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <ExternalLink size={12.5} />
+              <span>发布中心</span>
+            </button>
             <button
               type="button"
               disabled={checking}
@@ -615,36 +713,113 @@ export function AppUpdateCard() {
               <span>{checkResult?.available ? '查看并更新' : '检查更新'}</span>
             </button>
           </div>
-        </div>
-
+        }
+      >
         {error && (
-          <div className="px-4 py-2.5 text-xs text-destructive">
+          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
             检查更新失败：{error}
           </div>
         )}
-
-        {isDesktop && (
-          <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
-            <div className="space-y-0.5">
-              <p className="font-normal text-foreground">系统托盘常驻</p>
-              <p className="text-muted-foreground">
-                {appVersion?.tray_installed === false
-                  ? '当前桌面环境未启用系统托盘，关闭窗口将直接退出。'
-                  : '点击窗口右上角关闭按钮将最小化到系统托盘；单击托盘图标可快速唤起，右键托盘或主菜单可彻底退出。'}
-              </p>
-            </div>
-            <span
-              className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${
-                appVersion?.tray_installed === false
-                  ? 'bg-muted text-muted-foreground'
-                  : 'bg-emerald-500/15 text-emerald-500'
-              }`}
-            >
-              {appVersion?.tray_installed === false ? '未启用' : '已启用'}
-            </span>
+        {!error && checkResult?.available && checkResult.notes && (
+          <div className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border/80 bg-muted/35 p-3 text-xs leading-relaxed text-muted-foreground">
+            {checkResult.notes}
           </div>
         )}
-      </div>
-    </section>
+      </SettingsRow>
+    </SettingsGroup>
+  )
+}
+
+export function AboutAstmoraSection() {
+  const isDesktop = isTauriDesktop()
+  const appVersion = useDesktopAppVersion()
+  const [checkResult, setCheckResult] = useState<DesktopUpdateCheck | null>(
+    () => cachedUpdateCheck,
+  )
+
+  useEffect(() => {
+    const onChecked = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopUpdateCheck | null>).detail
+      if (detail) setCheckResult(detail)
+    }
+    window.addEventListener(UPDATE_CHECKED_EVENT, onChecked)
+    return () => window.removeEventListener(UPDATE_CHECKED_EVENT, onChecked)
+  }, [])
+
+  const versionLabel = isDesktop
+    ? appVersion?.version_name || checkResult?.current_version || '—'
+    : checkResult?.current_version || 'Web 工作台'
+  const versionCode = appVersion?.version_code || checkResult?.current_version_code || 0
+  const platformLabel = appVersion?.platform || checkResult?.platform || (isDesktop ? 'desktop' : 'web')
+  const channelLabel = appVersion?.channel || checkResult?.channel || 'stable'
+  const releasePage =
+    checkResult?.release_page_url ||
+    appVersion?.release_page_url ||
+    DEFAULT_RELEASE_PAGE_URL
+
+  return (
+    <div className="space-y-6">
+      <SettingsCard className="p-5">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <div className="inline-flex size-12 shrink-0 items-center justify-center rounded-2xl border border-border/80 bg-muted/60 text-foreground">
+              <AstmoraLogo className="size-6" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold tracking-tight text-foreground">Astmora</h2>
+                <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
+                  {formatVersionLabel(versionLabel)}
+                </span>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                跨端 AI 智能体工作台 · 多设备协同、安全执行与自托管中枢
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => openReleasePage(releasePage)}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 self-start rounded-md border border-border bg-background px-3 text-xs text-foreground transition-colors hover:bg-muted sm:self-center"
+          >
+            <ExternalLink size={12.5} />
+            <span>访问发布页</span>
+          </button>
+        </div>
+      </SettingsCard>
+
+      <AppUpdateCard />
+
+      <SettingsGroup title="版本与环境" label="版本与环境">
+        <SettingsRow
+          title="运行形态"
+          description={isDesktop ? '本地桌面工作台（Tauri）' : '浏览器 Web 工作台'}
+          control={
+            <span className="font-mono text-xs text-muted-foreground">
+              {isDesktop ? 'Desktop' : 'Web'}
+            </span>
+          }
+        />
+        <SettingsRow
+          title="当前版本"
+          description={versionCode > 0 ? `构建编号 ${versionCode}` : '可通过上方软件更新检测最新发行版本'}
+          control={
+            <span className="font-mono text-xs text-foreground">
+              {formatVersionLabel(versionLabel)}
+            </span>
+          }
+        />
+        <SettingsRow
+          title="发布平台与通道"
+          description="用于匹配客户端或服务端增量更新包"
+          control={
+            <span className="font-mono text-xs text-muted-foreground">
+              {platformLabel} · {channelLabel}
+            </span>
+          }
+        />
+      </SettingsGroup>
+    </div>
   )
 }

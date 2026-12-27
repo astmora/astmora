@@ -70,6 +70,7 @@ pub async fn open_remote_control_window(
     always_on_top: Option<bool>,
     focus: Option<bool>,
     compact_pip: Option<bool>,
+    prefer_chromium: Option<bool>,
 ) -> Result<String, String> {
     let trimmed_id = asset_id.trim();
     if trimmed_id.is_empty() {
@@ -183,33 +184,67 @@ pub async fn open_remote_control_window(
         return Ok(label);
     }
 
-    let mut query = format!(
-        "index.html?remote_window=1&assetId={}&name={}&isPhone={}",
+    let mut query_params = format!(
+        "remote_window=1&assetId={}&name={}&isPhone={}",
         percent_encode_query(trimmed_id),
         percent_encode_query(clean_name),
         if phone { "1" } else { "0" },
     );
     if is_compact_pip {
-        query.push_str("&compact=1");
+        query_params.push_str("&compact=1");
     }
     if want_on_top {
-        query.push_str("&alwaysOnTop=1");
+        query_params.push_str("&alwaysOnTop=1");
     }
     if let Some(plat) = platform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push_str("&platform=");
-        query.push_str(&percent_encode_query(plat));
+        query_params.push_str("&platform=");
+        query_params.push_str(&percent_encode_query(plat));
     }
     if let Some(src) = source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push_str("&source=");
-        query.push_str(&percent_encode_query(src));
+        query_params.push_str("&source=");
+        query_params.push_str(&percent_encode_query(src));
     }
     if let Some(disp) = display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push_str("&display=");
-        query.push_str(&percent_encode_query(disp));
+        query_params.push_str("&display=");
+        query_params.push_str(&percent_encode_query(disp));
     }
     if let Some(did) = display_id {
-        query.push_str(&format!("&displayId={}", did.max(0)));
+        query_params.push_str(&format!("&displayId={}", did.max(0)));
     }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = prefer_chromium;
+
+    // On Linux desktops (especially Wayland fractional-scale outputs like 4K @ 1.5x / 144Hz),
+    // GTK3/WebKitGTK falls back to MSE (<video> ~50-70ms buffer, no WebGL2 CAS) and XWayland.
+    // Launching a dedicated Chromium/Chrome `--app=` window gives native `wp_fractional_scale_v1`
+    // 1:1 physical pixels, native monitor refresh rate, VA-API WebCodecs hardware decode (~8-15ms),
+    // WebGL2 CAS sharpening, and exact 1:1 lossless RGB 4:4:4 refinement.
+    #[cfg(target_os = "linux")]
+    {
+        let should_try_chromium = !phone
+            && !is_compact_pip
+            && !want_on_top
+            && match prefer_chromium {
+                Some(explicit) => explicit,
+                None => !linux_remote_viewer_forced_webkit(),
+            };
+        if should_try_chromium {
+            if let Some(launched) = try_open_linux_chromium_remote_window(
+                &app,
+                &label,
+                &window_title,
+                &query_params,
+                want_focus,
+            )
+            .await
+            {
+                return Ok(launched);
+            }
+        }
+    }
+
+    let query = format!("index.html?{query_params}");
 
     let existing_remote_count = app
         .webview_windows()
@@ -393,6 +428,237 @@ pub fn launch_native_rdp(
     {
         let _ = (win_title, username);
         Err(format!("当前平台暂不支持自动拉起 RDP，请手动连接 {addr}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_remote_viewer_forced_webkit() -> bool {
+    std::env::var("ASTMORA_LINUX_REMOTE_VIEWER")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "webkit" | "webkitgtk" | "tauri" | "0" | "false" | "no"
+            )
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn is_chromium_app_id(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    lower.contains("chrome")
+        || lower.contains("chromium")
+        || lower.contains("brave")
+        || lower.contains("edge")
+        || lower.contains("astmora-remote-viewer")
+}
+
+#[cfg(target_os = "linux")]
+fn find_chromium_niri_window(expected_title: &str) -> Option<u64> {
+    let wins_resp = niri_ipc_request(json!("Windows"))?;
+    let windows = wins_resp.get("Windows")?.as_array()?;
+    windows.iter().find_map(|w| {
+        let title = w.get("title").and_then(|v| v.as_str())?;
+        let app_id = w.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
+        if title == expected_title && is_chromium_app_id(app_id) {
+            w.get("id").and_then(|v| v.as_u64())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_chromium_binary() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("ASTMORA_LINUX_CHROMIUM_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    const CANDIDATES: &[&str] = &[
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+        "brave-browser",
+        "microsoft-edge-stable",
+    ];
+    let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    for name in CANDIDATES {
+        for dir in &path_dirs {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        for fixed in ["/usr/bin", "/usr/local/bin"] {
+            let candidate = std::path::Path::new(fixed).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for extra in [
+        "/opt/google/chrome/google-chrome",
+        "/usr/lib/chromium/chromium",
+    ] {
+        let p = std::path::PathBuf::from(extra);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn extract_loopback_origin_and_token(url: &tauri::Url) -> Option<(String, Option<String>)> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return None;
+    }
+    let port = url.port()?;
+    let token = url
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty());
+    Some((format!("http://{host}:{port}"), token))
+}
+
+#[cfg(target_os = "linux")]
+fn build_chromium_remote_url(origin: &str, query_params: &str, token: Option<&str>) -> String {
+    let base = origin.trim_end_matches('/');
+    match token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => format!(
+            "{base}/?{query_params}&viewer=chromium&token={}",
+            percent_encode_query(tok)
+        ),
+        None => format!("{base}/?{query_params}&viewer=chromium"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_chromium_remote_profile_dir() -> Option<std::path::PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+        })?;
+    let dir = data_home.join("astmora").join("remote-viewer-chromium");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+#[cfg(target_os = "linux")]
+async fn resolve_linux_chromium_web_origin(app: &AppHandle) -> Option<(String, Option<String>)> {
+    if let Some(main_url) = app
+        .get_webview_window("main")
+        .and_then(|win| win.url().ok())
+    {
+        if let Some(resolved) = extract_loopback_origin_and_token(&main_url) {
+            return Some(resolved);
+        }
+    }
+    let local_base = app
+        .try_state::<crate::node_bridge::DesktopNodeBridge>()
+        .map(|bridge| bridge.local_base_url())
+        .unwrap_or_else(|| crate::DEFAULT_BACKEND_BASE_URL.to_owned());
+    let live_url = crate::web_access::resolve_live_workbench_url(&local_base).await?;
+    extract_loopback_origin_and_token(&live_url)
+}
+
+#[cfg(target_os = "linux")]
+async fn try_open_linux_chromium_remote_window(
+    app: &AppHandle,
+    label: &str,
+    window_title: &str,
+    query_params: &str,
+    want_focus: bool,
+) -> Option<String> {
+    if let Some(existing_win_id) = find_chromium_niri_window(window_title) {
+        if want_focus {
+            let _ = niri_ipc_request(json!({
+                "Action": {
+                    "FocusWindow": {
+                        "id": existing_win_id,
+                    }
+                }
+            }));
+        }
+        return Some(format!("chromium:{existing_win_id}"));
+    }
+
+    let browser_bin = find_linux_chromium_binary()?;
+    let (origin, token) = resolve_linux_chromium_web_origin(app).await?;
+    let profile_dir = linux_chromium_remote_profile_dir()?;
+    let full_url = build_chromium_remote_url(&origin, query_params, token.as_deref());
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+
+    let mut cmd = std::process::Command::new(&browser_bin);
+    // Strip GTK3/XWayland & WebKitGTK workarounds inherited from the Tauri parent process so
+    // Chromium runs natively on Wayland with full fractional-scale & VA-API hardware decode.
+    cmd.env_remove("GDK_BACKEND")
+        .env_remove("GDK_SCALE")
+        .env_remove("GDK_DPI_SCALE")
+        .env_remove("WEBKIT_GST_DMABUF_SINK_DISABLED")
+        .env_remove("WEBKIT_WEB_RENDER_DEVICE_FILE")
+        .env_remove("GST_PLUGIN_FEATURE_RANK")
+        .arg(if has_wayland {
+            "--ozone-platform=wayland"
+        } else {
+            "--ozone-platform=x11"
+        })
+        .arg("--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks")
+        .arg("--ignore-gpu-blocklist")
+        .arg("--password-store=basic")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-sync")
+        .arg("--disable-features=Translate")
+        .arg("--class=astmora-remote-viewer")
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--window-size=1440,850")
+        .arg(format!("--app={full_url}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    match cmd.spawn() {
+        Ok(_) => {
+            eprintln!(
+                "astmora desktop: opened Linux native Chromium WebCodecs remote window ({}) for {}",
+                browser_bin.display(),
+                window_title
+            );
+            Some(format!("chromium:{label}"))
+        }
+        Err(err) => {
+            eprintln!(
+                "astmora desktop: failed to launch Chromium remote viewer ({}): {err}; falling back to WebKitGTK",
+                browser_bin.display()
+            );
+            None
+        }
     }
 }
 
@@ -1160,5 +1426,26 @@ mod tests {
         assert!(d2.contains("-display2-"));
         assert!(a.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')));
         assert!(d1.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromium_remote_url_and_app_id_helpers_work() {
+        assert_eq!(
+            build_chromium_remote_url("http://127.0.0.1:3000", "remote_window=1&assetId=abc", None),
+            "http://127.0.0.1:3000/?remote_window=1&assetId=abc&viewer=chromium"
+        );
+        assert_eq!(
+            build_chromium_remote_url(
+                "http://127.0.0.1:3000/",
+                "remote_window=1&assetId=abc",
+                Some("tok 1+2"),
+            ),
+            "http://127.0.0.1:3000/?remote_window=1&assetId=abc&viewer=chromium&token=tok%201%2B2"
+        );
+        assert!(is_chromium_app_id("chrome-127.0.0.1__-Default"));
+        assert!(is_chromium_app_id("astmora-remote-viewer"));
+        assert!(!is_chromium_app_id("Astmora-desktop-tauri"));
+        assert!(!is_chromium_app_id("reims-vgpu"));
     }
 }

@@ -70,7 +70,14 @@ export function parseAnnexBAu(
   const sampleNals: Uint8Array[] = []
   let totalBytes = 0
 
-  for (const nal of nals) {
+  for (const rawNal of nals) {
+    // Strip H.264 Annex-B trailing_zero_8bits (0x00 CBR stuffing after RBSP stop bit;
+    // valid H.264 NAL units always end with a non-zero rbsp_trailing_bits byte).
+    let trimmedLen = rawNal.length
+    while (trimmedLen > 1 && rawNal[trimmedLen - 1] === 0) {
+      trimmedLen -= 1
+    }
+    const nal = trimmedLen === rawNal.length ? rawNal : rawNal.subarray(0, trimmedLen)
     if (nal.length === 0) continue
     const nalType = nal[0] & 0x1f
     if (nalType === 7) {
@@ -302,7 +309,12 @@ export function buildFmp4InitSegment(
   avc1View.setInt16(76, -1, false)
   const avcC = box('avcC', buildAvcCRecord(sps, pps))
   const pasp = box('pasp', u32be(1), u32be(1))
-  const avc1 = box('avc1', avc1Header, avcC, pasp)
+  // Declare BT.709 limited-range colorimetry (`nclx`, primaries=1, transfer=1, matrix=1, full=0)
+  // matching `xrgb8_to_nv12_bt709` so hardware decoders (e.g. Intel QSV without VUI) render
+  // exact BT.709 colors without BT.601 green/brightness shift.
+  const colrBody = new Uint8Array([0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00])
+  const colr = box('colr', asciiBytes('nclx'), colrBody)
+  const avc1 = box('avc1', avc1Header, avcC, pasp, colr)
   const stsd = fullBox('stsd', 0, 0, u32be(1), avc1)
 
   const stts = fullBox('stts', 0, 0, u32be(0))

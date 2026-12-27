@@ -20,6 +20,7 @@ import {
   type SecurityApprovalRequest,
 } from '@/api'
 import { SingleApprovalCard } from '@/components/approval-card'
+import { AstmoraRobotAvatar } from '@/components/astmora-robot-avatar'
 import { SingleChoiceCard } from '@/components/choice-card'
 import {
   Dialog,
@@ -119,6 +120,12 @@ export function GlobalDecisionCenter() {
         void queryClient.invalidateQueries({ queryKey: ['choices'] })
         void queryClient.invalidateQueries({ queryKey: ['credential-requests'] })
         void queryClient.invalidateQueries({ queryKey: ['service-notices'] })
+        void queryClient.invalidateQueries({ queryKey: ['agents'] })
+        void queryClient.invalidateQueries({ queryKey: ['runtime-overview'] })
+        void queryClient.invalidateQueries({ queryKey: ['statusbar-mesh'] })
+        void queryClient.invalidateQueries({ queryKey: ['clients'] })
+        void queryClient.invalidateQueries({ queryKey: ['groups'] })
+        void queryClient.invalidateQueries({ queryKey: ['plugins'] })
       },
     })
     return stopWs
@@ -495,9 +502,9 @@ export function GlobalDecisionCenter() {
           <button
             type="button"
             onClick={() => openDecisionModal()}
-            className="inline-flex h-9 items-center gap-2 rounded-full border border-amber-500/50 bg-card/95 px-3.5 text-xs font-medium text-foreground shadow-lg shadow-black/25 backdrop-blur-sm transition-colors hover:border-amber-400 hover:bg-muted"
+            className="inline-flex h-10 items-center gap-2 rounded-full border border-amber-500/50 bg-card/95 pl-2 pr-3.5 text-xs font-medium text-foreground shadow-lg shadow-black/25 backdrop-blur-sm transition-colors hover:border-amber-400 hover:bg-muted"
           >
-            <span className="size-2 animate-pulse rounded-full bg-amber-400" aria-hidden />
+            <AstmoraRobotAvatar mood="confirm" variant="head" size={24} />
             <span>待决策 {items.length} 项</span>
           </button>
         </div>

@@ -103,6 +103,7 @@ internal enum class SettingsSubPage {
     Copilot,
     Notifications,
     Devices,
+    About,
 }
 
 @Composable
@@ -324,8 +325,17 @@ internal fun SettingsScreen(
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
-                        SectionLabel("版本与更新")
-                        UpdateCard(context, serverConfigRevision)
+                        SectionLabel("关于")
+                        CardShell {
+                            SettingsNavRow(
+                                icon = R.drawable.ic_lucide_info,
+                                title = "关于 Astmora",
+                                subtitle = "版本信息、发布通道与软件更新检查",
+                                badge = "v${BuildConfig.VERSION_NAME}",
+                                active = false,
+                                onClick = { openSubPage(SettingsSubPage.About) },
+                            )
+                        }
                     }
                 }
             }
@@ -523,6 +533,16 @@ internal fun SettingsScreen(
                         onClick = { openSubPage(SettingsSubPage.Server) },
                     )
                 }
+            }
+
+            SettingsSubPage.About -> SettingsSubScreen(
+                title = "关于 Astmora",
+                subtitle = "版本信息、发布中心与软件更新",
+                onBack = { openSubPage(SettingsSubPage.Home) },
+            ) {
+                AboutAppInfoCard(context)
+                SectionLabel("软件更新")
+                UpdateCard(context, serverConfigRevision)
             }
         }
     }
@@ -2880,6 +2900,163 @@ private fun CopilotDropdownRow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AboutAppInfoCard(context: Context) {
+    val colors = LocalWorkbenchColors.current
+    val releaseBase = BuildConfig.RELEASES_BASE_URL.trim().trimEnd('/').ifEmpty { "https://dl.astmora.ai" }
+    val releaseSlug = BuildConfig.RELEASES_APP_SLUG.trim().ifEmpty { "astmora" }
+    val releasePageUrl = "$releaseBase/apps/$releaseSlug"
+
+    CardShell {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(colors.brand.copy(alpha = 0.14f)),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_stat_astmora),
+                        contentDescription = null,
+                        tint = colors.brandBright,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Astmora",
+                            color = colors.foreground,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.muted)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                color = colors.mutedForeground,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "跨端 AI 智能体工作台 · 多设备协同与自托管中枢",
+                        color = colors.mutedForeground,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            CopilotDivider(colors)
+            AboutInfoRow(
+                label = "当前版本",
+                value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                colors = colors,
+            )
+            CopilotDivider(colors)
+            AboutInfoRow(
+                label = "发布平台与通道",
+                value = "${BuildConfig.RELEASES_PLATFORM} · ${BuildConfig.RELEASES_CHANNEL}",
+                colors = colors,
+            )
+            CopilotDivider(colors)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releasePageUrl)).apply {
+                                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }.onFailure {
+                            Toast.makeText(context, "无法打开发布中心：$releasePageUrl", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "发布中心",
+                        color = colors.foreground,
+                        fontSize = 13.5f.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = releasePageUrl,
+                        color = colors.mutedForeground,
+                        fontSize = 11.5f.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                    contentDescription = null,
+                    tint = colors.extraMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutInfoRow(
+    label: String,
+    value: String,
+    colors: WorkbenchColors,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+    ) {
+        Text(
+            text = label,
+            color = colors.mutedForeground,
+            fontSize = 13.sp,
+        )
+        Text(
+            text = value,
+            color = colors.foreground,
+            fontSize = 12.5f.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

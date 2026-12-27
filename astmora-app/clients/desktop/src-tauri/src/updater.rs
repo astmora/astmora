@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::{path::Path, process::Command};
 
 use futures_util::StreamExt;
@@ -326,7 +326,9 @@ fn sanitize_filename(raw: &str, fallback_version: &str) -> String {
         return format!("Astmora-{fallback_version}-x64-setup.exe");
         #[cfg(target_os = "linux")]
         return format!("astmora-{fallback_version}-linux-x86_64.tar.gz");
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        return format!("Astmora-{fallback_version}-macos.dmg");
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         return format!("astmora-{fallback_version}.update");
     }
     cleaned
@@ -647,12 +649,12 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn shell_literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -832,6 +834,129 @@ exit 1
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn detect_macos_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    // .../Astmora.app/Contents/MacOS/astmora-desktop-tauri -> .../Astmora.app
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension()?.to_str()?.eq_ignore_ascii_case("app") {
+        Some(bundle_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_replacement(downloaded: &Path) -> Result<(), String> {
+    let target_app = std::env::current_exe()
+        .ok()
+        .and_then(|exe| detect_macos_app_bundle_from_exe(&exe))
+        .unwrap_or_else(|| PathBuf::from("/Applications/Astmora.app"));
+
+    if let Some(parent) = target_app.parent()
+        && !is_dir_writable(parent)
+    {
+        // Fallback: open the downloaded DMG/archive in Finder so the user can drag-install with admin prompt.
+        let _ = Command::new("open").arg(downloaded).spawn();
+        return Err(format!(
+            "目录 {} 没有写入权限，已在访达中打开安装包请手动拖拽安装",
+            parent.display()
+        ));
+    }
+
+    let script_path = downloaded
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("apply-macos-update.sh");
+    let source = shell_literal(downloaded);
+    let target = shell_literal(&target_app);
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+source={source}
+target={target}
+backup="${{target}}.bak"
+pid={pid}
+
+for _ in $(seq 1 120); do
+  if ! kill -0 "$pid" 2>/dev/null; then break; fi
+  sleep 0.5
+done
+
+stage="$(mktemp -d "${{TMPDIR:-/tmp}}/astmora-macos-update-XXXXXX")"
+mount_dir=""
+cleanup() {{
+  if [ -n "$mount_dir" ]; then
+    hdiutil detach "$mount_dir" -quiet 2>/dev/null || hdiutil detach "$mount_dir" -force -quiet 2>/dev/null || true
+  fi
+  rm -rf -- "$stage"
+}}
+trap cleanup EXIT
+
+case "$(printf '%s' "$source" | tr '[:upper:]' '[:lower:]')" in
+  *.dmg)
+    mount_dir="$stage/mnt"
+    mkdir -p "$mount_dir"
+    hdiutil attach "$source" -nobrowse -readonly -mountpoint "$mount_dir" -quiet
+    new_app="$(find "$mount_dir" -maxdepth 2 -type d -name '*.app' | head -n 1)"
+    ;;
+  *.tar.gz|*.tgz)
+    tar -xzf "$source" -C "$stage"
+    new_app="$(find "$stage" -maxdepth 3 -type d -name '*.app' | head -n 1)"
+    ;;
+  *.zip)
+    ditto -x -k "$source" "$stage"
+    new_app="$(find "$stage" -maxdepth 3 -type d -name '*.app' | head -n 1)"
+    ;;
+  *)
+    open "$source"
+    rm -f -- "$0"
+    exit 0
+    ;;
+esac
+
+[ -n "${{new_app:-}}" ] || exit 1
+rm -rf -- "$backup"
+if [ -d "$target" ]; then
+  mv -f -- "$target" "$backup"
+fi
+if ditto "$new_app" "$target"; then
+  xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+  rm -rf -- "$backup" "$source" "$0"
+  open -n "$target"
+  exit 0
+else
+  rm -rf -- "$target"
+  if [ -d "$backup" ]; then
+    mv -f -- "$backup" "$target"
+  fi
+  exit 1
+fi
+"#,
+        pid = std::process::id()
+    );
+    std::fs::write(&script_path, script).map_err(|error| format!("创建 macOS 更新脚本失败：{error}"))?;
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script_path)
+        .map_err(|error| format!("读取更新脚本权限失败：{error}"))?
+        .permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&script_path, permissions)
+        .map_err(|error| format!("设置更新脚本权限失败：{error}"))?;
+    Command::new("/bin/sh")
+        .arg(&script_path)
+        .spawn()
+        .map_err(|error| format!("启动 macOS 更新脚本失败：{error}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
     let cfg = UpdateConfig::resolve();
@@ -873,7 +998,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         "正在启动安装并重启 Astmora...",
     );
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         if let Err(err) = launch_replacement(&downloaded) {
             emit_progress(&app, "error", update.size_bytes, update.size_bytes, err.clone());
@@ -886,7 +1011,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = downloaded;
         Err("当前系统暂不支持自动安装，请前往发布页手动下载".into())
@@ -989,6 +1114,19 @@ mod tests {
         assert_eq!(
             update.url.as_str(),
             "https://releases.example.com/dl/astmora/stable/2026120406/linux-x64/astmora-1.0.20261204.6-linux-x86_64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_from_executable_path() {
+        let exe = Path::new("/Applications/Astmora.app/Contents/MacOS/astmora-desktop-tauri");
+        assert_eq!(
+            detect_macos_app_bundle_from_exe(exe),
+            Some(PathBuf::from("/Applications/Astmora.app"))
+        );
+        assert_eq!(
+            detect_macos_app_bundle_from_exe(Path::new("/usr/local/bin/astmora-desktop")),
+            None
         );
     }
 }

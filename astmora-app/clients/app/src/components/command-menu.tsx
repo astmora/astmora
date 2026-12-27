@@ -7,6 +7,7 @@ import {
   FileText,
   Folder,
   Home,
+  Info,
   KeyRound,
   Laptop,
   LayoutGrid,
@@ -380,11 +381,11 @@ export function CommandMenu() {
         )}
         {pluginNavItems.length > 0 && (
           <>
-            <CommandGroup heading="导航应用插件">
+            <CommandGroup heading="工作台应用">
               {pluginNavItems.map((nav) => (
                 <CommandItem
                   key={nav.entryKey}
-                  value={`插件 导航 应用 plugin nav ${nav.title} ${nav.sourceId} ${nav.url} ${nav.subtitle ?? ''}`}
+                  value={`工作台应用 应用 插件 app plugin nav ${nav.title} ${nav.sourceId} ${nav.url} ${nav.subtitle ?? ''}`}
                   onSelect={() => {
                     setOpen(false)
                     if (nav.openMode === 'external') {
@@ -408,7 +409,7 @@ export function CommandMenu() {
                   />
                   <span className="truncate font-normal">{nav.title}</span>
                   <span className="ms-auto max-w-[44%] truncate text-xs text-muted-foreground">
-                    {nav.openMode === 'external' ? '外部打开' : '导航插件'}
+                    {nav.openMode === 'external' ? '外部打开' : '工作台应用'}
                   </span>
                 </CommandItem>
               ))}
@@ -443,15 +444,15 @@ export function CommandMenu() {
         )}
         <CommandGroup heading="页面">
           <CommandItem
-            value="应用 启动台 桌面 常用软件 常用网页 apps launchpad desktop"
+            value="应用 应用中心 应用商店 启动台 桌面 常用软件 常用网页 apps store launchpad desktop"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/apps', search: {} })
             }}
           >
             <LayoutGrid size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>应用 · 常用软件与网页</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">快捷启动本机软件与内嵌网页</span>
+            <span>应用中心 · 工作台应用与网页</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">工作台应用、应用商店、本地软件与网页</span>
           </CommandItem>
           <CommandItem
             value="首页 个人中枢 仪表盘 home dashboard"
@@ -496,15 +497,15 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">记忆流水线、文档知识与媒体库</span>
           </CommandItem>
           <CommandItem
-            value="插件管理 外部服务 插件 plugins external blueprints mcp"
+            value="能力中心 技能 扩展 插件管理 外部服务 插件 capabilities skills plugins external blueprints mcp"
             onSelect={() => {
               setOpen(false)
               void navigate({ to: '/plugins' })
             }}
           >
             <Puzzle size={16} strokeWidth={1.5} className="text-muted-foreground" />
-            <span>插件管理</span>
-            <span className="ms-auto truncate text-xs text-muted-foreground">插件管理、角色模板与外部服务</span>
+            <span>能力中心</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">智能体技能、系统扩展、角色模板与 MCP 服务</span>
           </CommandItem>
           <CommandItem
             value="触发器 定时 cron webhook 外部触发 自动化 脚本 triggers schedule"
@@ -570,6 +571,17 @@ export function CommandMenu() {
             <Cpu size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>模型与引擎 · 算力分享</span>
             <span className="ms-auto truncate text-xs text-muted-foreground">设置 · API 渠道、ACP 与算力分享</span>
+          </CommandItem>
+          <CommandItem
+            value="关于 检查更新 版本 发布中心 about update version"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/settings', search: { tab: 'about' } })
+            }}
+          >
+            <Info size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>关于 · 检查更新</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">设置 · 版本信息与软件更新</span>
           </CommandItem>
           <CommandItem
             value="设置 settings"

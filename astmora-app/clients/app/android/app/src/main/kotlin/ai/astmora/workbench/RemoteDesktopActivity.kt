@@ -60,10 +60,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject as OrgJsonObject
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -89,6 +93,8 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         private const val PREF_FIT_MODE = "fit_mode"
         private const val PREF_FPS = "fps"
         private const val PREF_BITRATE_MBPS = "bitrate_mbps"
+        private const val PREF_AUTO_CLIPBOARD = "auto_clipboard_sync"
+        private const val MAX_CLIPBOARD_CHARS = 200_000
 
         private val FPS_OPTIONS = intArrayOf(30, 60, 90)
         private val BITRATE_OPTIONS_MBPS = intArrayOf(4, 8, 14, 24)
@@ -178,6 +184,21 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var reqFps = 60
     private var reqBitrateMbps = 14
     private var landscapeLocked = false
+    private var autoClipboardSync = true
+    private var lastAutoLocalClip: String? = null
+    private var lastAutoRemoteClip: String? = null
+    private var clipboardSeeded = false
+    private var clipboardSeedTargetKey = ""
+    private var clipboardPollJob: Job? = null
+    private var clipboardCopyPullJob: Job? = null
+    private var clipboardPushInFlight = false
+    private var clipboardPullInFlight = false
+    private var clipboardManagerRef: ClipboardManager? = null
+    private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (autoClipboardSync && streamStatus == RemoteStreamStatus.Live && hasWindowFocus()) {
+            scope.launch { syncLocalClipboardToRemoteAuto() }
+        }
+    }
 
     private var screenW = 1920
     private var screenH = 1080
@@ -254,6 +275,7 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var rightClickBtn: Button
     private lateinit var keyBarBtn: Button
     private lateinit var takeoverBtn: Button
+    private lateinit var autoClipboardBtn: Button
     private val fpsButtons = arrayOfNulls<Button>(FPS_OPTIONS.size)
     private val bitrateButtons = arrayOfNulls<Button>(BITRATE_OPTIONS_MBPS.size)
 
@@ -299,6 +321,10 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         fitMode = prefs.getInt(PREF_FIT_MODE, RemoteViewportMath.FIT_CONTAIN)
             .takeIf { it == RemoteViewportMath.FIT_COVER || it == RemoteViewportMath.FIT_STRETCH }
             ?: RemoteViewportMath.FIT_CONTAIN
+        autoClipboardSync = prefs.getBoolean(PREF_AUTO_CLIPBOARD, true)
+        clipboardManagerRef = (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)?.also { cm ->
+            runCatching { cm.addPrimaryClipChangedListener(primaryClipChangedListener) }
+        }
 
         val snapshot = resolveAndBindSession(intent)
         if (snapshot == null) {
@@ -402,6 +428,10 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onStop() {
         super.onStop()
+        stopClipboardPollLoop()
+        if (autoClipboardSync && streamStatus == RemoteStreamStatus.Live && deviceId.isNotBlank()) {
+            scope.launch { syncRemoteClipboardToLocalAuto() }
+        }
         if (isChangingConfigurations || leavingIntentionally) return
         if (wasInPipMode && !isInPictureInPictureMode) {
             // User explicitly dismissed the system PiP window: park session as low-power background pill.
@@ -423,10 +453,22 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (hasFocus && !isInPictureInPictureMode) {
             applyImmersiveMode()
         }
+        if (hasFocus && autoClipboardSync && streamStatus == RemoteStreamStatus.Live) {
+            scope.launch { syncLocalClipboardToRemoteAuto() }
+            ensureClipboardPollLoop()
+        } else if (!hasFocus) {
+            stopClipboardPollLoop()
+        }
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
+        stopClipboardPollLoop()
+        clipboardCopyPullJob?.cancel()
+        clipboardManagerRef?.let { cm ->
+            runCatching { cm.removePrimaryClipChangedListener(primaryClipChangedListener) }
+        }
+        clipboardManagerRef = null
         liveVoiceClearJob?.cancel()
         liveVoiceJob?.cancel()
         liveVoiceClient?.close()
@@ -602,6 +644,11 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
             takeoverBtn.text = if (takeover.humanTakeover) "交还 Agent" else "接管控权"
             styleSheetTile(takeoverBtn, takeover.humanTakeover)
         }
+        if (::autoClipboardBtn.isInitialized) {
+            autoClipboardBtn.text = if (autoClipboardSync) "自动剪贴板" else "剪贴板暂停"
+            styleSheetTile(autoClipboardBtn, autoClipboardSync)
+        }
+        maybeSyncClipboardLifecycle()
 
         if (sizeChanged) {
             updateSurfaceLayout()
@@ -1347,16 +1394,45 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         )
         sheet.addView(pcControlsGroup)
 
-        // ── Universal Row: Push Clipboard / Pull Clipboard / Rotate / Takeover ──
-        val utilRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        addTileToRow(utilRow, "发剪贴板", false) {
+        // ── Universal Row: Auto Clipboard / Push / Pull / Rotate / Takeover ──
+        val clipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        autoClipboardBtn = addTileToRow(
+            clipRow,
+            if (autoClipboardSync) "自动剪贴板" else "剪贴板暂停",
+            autoClipboardSync,
+        ) {
+            autoClipboardSync = !autoClipboardSync
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_AUTO_CLIPBOARD, autoClipboardSync)
+                .apply()
+            autoClipboardBtn.text = if (autoClipboardSync) "自动剪贴板" else "剪贴板暂停"
+            styleSheetTile(autoClipboardBtn, autoClipboardSync)
+            if (autoClipboardSync) {
+                resetAutoClipboardState()
+                maybeSyncClipboardLifecycle()
+                Toast.makeText(this, "已开启双向自动剪贴板共享", Toast.LENGTH_SHORT).show()
+            } else {
+                stopClipboardPollLoop()
+                Toast.makeText(this, "已关闭自动剪贴板共享", Toast.LENGTH_SHORT).show()
+            }
+        }
+        addTileToRow(clipRow, "发剪贴板", false) {
             pushLocalClipboardNow()
             setToolbarExpanded(false)
         }
-        addTileToRow(utilRow, "拉剪贴板", false) {
+        addTileToRow(clipRow, "拉剪贴板", false) {
             pullRemoteClipboardNow()
             setToolbarExpanded(false)
         }
+        sheet.addView(
+            clipRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            },
+        )
+
+        val utilRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         addTileToRow(utilRow, "旋转画面", false) {
             toggleOrientationManual()
             setToolbarExpanded(false)
@@ -2126,9 +2202,166 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
             .show()
     }
 
+    private fun clipboardActionParams(text: String? = null): OrgJsonObject {
+        val params = OrgJsonObject()
+        if (text != null) {
+            params.put("text", text.take(MAX_CLIPBOARD_CHARS))
+        }
+        if (selectedDisplay.equals("ISO-X11", ignoreCase = true) || selectedDisplay == "@virtual") {
+            params.put("display", "ISO-X11")
+        }
+        return params
+    }
+
+    private fun readLocalAndroidClipboardText(): String? {
+        val cm = clipboardManagerRef ?: (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)
+        val clip = runCatching { cm?.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        val text = runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull()
+        return text?.takeIf { it.isNotEmpty() && it.length <= MAX_CLIPBOARD_CHARS }
+    }
+
+    private fun writeLocalAndroidClipboardText(text: String): Boolean {
+        val cm = clipboardManagerRef ?: (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager) ?: return false
+        return runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText("Astmora Remote", text))
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun resetAutoClipboardState() {
+        lastAutoLocalClip = null
+        lastAutoRemoteClip = null
+        clipboardSeeded = false
+        clipboardSeedTargetKey = ""
+        stopClipboardPollLoop()
+        clipboardCopyPullJob?.cancel()
+    }
+
+    private fun maybeSyncClipboardLifecycle() {
+        val targetKey = "$deviceId|$selectedDisplay"
+        if (targetKey != clipboardSeedTargetKey) {
+            resetAutoClipboardState()
+            clipboardSeedTargetKey = targetKey
+        }
+        if (!autoClipboardSync || streamStatus != RemoteStreamStatus.Live || deviceId.isBlank()) {
+            stopClipboardPollLoop()
+            return
+        }
+        if (!clipboardSeeded) {
+            clipboardSeeded = true
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    RemoteControlApi.invokeAction(
+                        context = this@RemoteDesktopActivity,
+                        deviceId = deviceId,
+                        action = "clipboard.get",
+                        params = clipboardActionParams(),
+                        overrideBaseUrl = overrideBaseUrl,
+                    )
+                }
+                res.onSuccess { obj ->
+                    val text = obj.optString("text", "")
+                    if (text.isNotEmpty()) {
+                        lastAutoRemoteClip = text
+                    }
+                }
+                if (hasWindowFocus()) {
+                    syncLocalClipboardToRemoteAuto()
+                    ensureClipboardPollLoop()
+                }
+            }
+        } else if (hasWindowFocus()) {
+            ensureClipboardPollLoop()
+        }
+    }
+
+    private fun ensureClipboardPollLoop() {
+        if (!autoClipboardSync || streamStatus != RemoteStreamStatus.Live || deviceId.isBlank()) return
+        if (clipboardPollJob?.isActive == true) return
+        clipboardPollJob = scope.launch {
+            while (isActive && autoClipboardSync && streamStatus == RemoteStreamStatus.Live) {
+                delay(2500L)
+                if (hasWindowFocus()) {
+                    syncRemoteClipboardToLocalAuto()
+                }
+            }
+        }
+    }
+
+    private fun stopClipboardPollLoop() {
+        clipboardPollJob?.cancel()
+        clipboardPollJob = null
+    }
+
+    private suspend fun syncLocalClipboardToRemoteAuto(): Boolean {
+        if (!autoClipboardSync || deviceId.isBlank() || clipboardPushInFlight) return false
+        val localText = readLocalAndroidClipboardText() ?: return false
+        if (localText == lastAutoLocalClip) return false
+        clipboardPushInFlight = true
+        return try {
+            val res = withContext(Dispatchers.IO) {
+                RemoteControlApi.invokeAction(
+                    context = this@RemoteDesktopActivity,
+                    deviceId = deviceId,
+                    action = "clipboard.set",
+                    params = clipboardActionParams(localText),
+                    overrideBaseUrl = overrideBaseUrl,
+                )
+            }
+            if (res.isSuccess) {
+                lastAutoLocalClip = localText
+                lastAutoRemoteClip = localText
+                true
+            } else {
+                false
+            }
+        } finally {
+            clipboardPushInFlight = false
+        }
+    }
+
+    private suspend fun syncRemoteClipboardToLocalAuto(): Boolean {
+        if (!autoClipboardSync || deviceId.isBlank() || clipboardPullInFlight) return false
+        clipboardPullInFlight = true
+        return try {
+            val res = withContext(Dispatchers.IO) {
+                RemoteControlApi.invokeAction(
+                    context = this@RemoteDesktopActivity,
+                    deviceId = deviceId,
+                    action = "clipboard.get",
+                    params = clipboardActionParams(),
+                    overrideBaseUrl = overrideBaseUrl,
+                )
+            }
+            val remoteText = res.getOrNull()?.optString("text", "").orEmpty()
+            if (remoteText.isEmpty() || remoteText.length > MAX_CLIPBOARD_CHARS) return false
+            if (remoteText == lastAutoRemoteClip) return false
+            val wrote = writeLocalAndroidClipboardText(remoteText)
+            lastAutoRemoteClip = remoteText
+            if (wrote) {
+                lastAutoLocalClip = remoteText
+            }
+            wrote
+        } finally {
+            clipboardPullInFlight = false
+        }
+    }
+
+    private fun scheduleAfterRemoteCopyPull() {
+        if (!autoClipboardSync || streamStatus != RemoteStreamStatus.Live) return
+        clipboardCopyPullJob?.cancel()
+        clipboardCopyPullJob = scope.launch {
+            delay(200L)
+            if (!syncRemoteClipboardToLocalAuto()) {
+                delay(360L)
+                syncRemoteClipboardToLocalAuto()
+            }
+        }
+    }
+
     private fun pushLocalClipboardNow() {
-        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-        val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        val text = readLocalAndroidClipboardText().orEmpty()
         if (text.isEmpty()) {
             Toast.makeText(this, "手机剪贴板为空", Toast.LENGTH_SHORT).show()
             return
@@ -2139,12 +2372,16 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
                     context = this@RemoteDesktopActivity,
                     deviceId = deviceId,
                     action = "clipboard.set",
-                    params = OrgJsonObject().put("text", text.take(8000)),
+                    params = clipboardActionParams(text),
                     overrideBaseUrl = overrideBaseUrl,
                 )
             }
             res.fold(
-                onSuccess = { Toast.makeText(this@RemoteDesktopActivity, "已发送剪贴板到远端", Toast.LENGTH_SHORT).show() },
+                onSuccess = {
+                    lastAutoLocalClip = text
+                    lastAutoRemoteClip = text
+                    Toast.makeText(this@RemoteDesktopActivity, "已发送剪贴板到远端", Toast.LENGTH_SHORT).show()
+                },
                 onFailure = { Toast.makeText(this@RemoteDesktopActivity, "发送剪贴板失败：${it.message}", Toast.LENGTH_SHORT).show() },
             )
         }
@@ -2157,7 +2394,7 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
                     context = this@RemoteDesktopActivity,
                     deviceId = deviceId,
                     action = "clipboard.get",
-                    params = OrgJsonObject(),
+                    params = clipboardActionParams(),
                     overrideBaseUrl = overrideBaseUrl,
                 )
             }
@@ -2167,8 +2404,9 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
                     if (text.isBlank()) {
                         Toast.makeText(this@RemoteDesktopActivity, "远端剪贴板为空", Toast.LENGTH_SHORT).show()
                     } else {
-                        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("Astmora Remote", text))
+                        val wrote = writeLocalAndroidClipboardText(text)
+                        lastAutoRemoteClip = text
+                        if (wrote) lastAutoLocalClip = text
                         Toast.makeText(this@RemoteDesktopActivity, "已复制到手机剪贴板", Toast.LENGTH_SHORT).show()
                     }
                 },
@@ -2198,14 +2436,43 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (modShift != MOD_OFF) add("shift")
             if (modWin != MOD_OFF) add("win")
         }
-        if (mods.isNotEmpty() && !keyName.contains("+")) {
-            val combo = (mods + keyName.lowercase()).joinToString("+")
-            RemoteControlSessionManager.sendInput(OrgJsonObject().put("kind", "hotkey").put("key", combo))
-            releaseOnceModifiers()
+        val finalKey = if (mods.isNotEmpty() && !keyName.contains("+")) {
+            (mods + keyName.lowercase()).joinToString("+")
         } else {
-            val kind = if (keyName.contains("+")) "hotkey" else "key"
-            RemoteControlSessionManager.sendInput(OrgJsonObject().put("kind", kind).put("key", keyName))
-            releaseOnceModifiers()
+            keyName
+        }
+        val kind = if (finalKey.contains("+")) "hotkey" else "key"
+        val normalizedCombo = finalKey.lowercase()
+        val isPasteCombo =
+            normalizedCombo == "ctrl+v" ||
+                normalizedCombo == "ctrl+shift+v" ||
+                normalizedCombo == "shift+insert" ||
+                normalizedCombo == "win+v" ||
+                normalizedCombo == "super+v" ||
+                normalizedCombo == "cmd+v"
+        val isCopyCombo =
+            normalizedCombo == "ctrl+c" ||
+                normalizedCombo == "ctrl+x" ||
+                normalizedCombo == "ctrl+shift+c" ||
+                normalizedCombo == "ctrl+insert" ||
+                normalizedCombo == "win+c" ||
+                normalizedCombo == "win+x" ||
+                normalizedCombo == "super+c" ||
+                normalizedCombo == "super+x" ||
+                normalizedCombo == "cmd+c" ||
+                normalizedCombo == "cmd+x"
+
+        releaseOnceModifiers()
+        if (isPasteCombo && autoClipboardSync && streamStatus == RemoteStreamStatus.Live) {
+            scope.launch {
+                withTimeoutOrNull(450L) { syncLocalClipboardToRemoteAuto() }
+                RemoteControlSessionManager.sendInput(OrgJsonObject().put("kind", kind).put("key", finalKey))
+            }
+            return
+        }
+        RemoteControlSessionManager.sendInput(OrgJsonObject().put("kind", kind).put("key", finalKey))
+        if (isCopyCombo) {
+            scheduleAfterRemoteCopyPull()
         }
     }
 

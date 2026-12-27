@@ -36,6 +36,7 @@ export type PluginRecordLike = {
     version?: string
     category: string
     icon: string
+    icon_url?: string
     description: string
     origin?: string
     has_bundled_ui?: boolean
@@ -234,7 +235,7 @@ export function inferPluginIconSpec(rawIcon: string | undefined): {
   if (!trimmed) {
     return { iconKind: 'auto', iconValue: '' }
   }
-  if (/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
+  if (/^(https?:\/\/|data:image\/|\/api\/apps\/)/i.test(trimmed)) {
     return { iconKind: 'image', iconValue: trimmed }
   }
   const lowered = trimmed.toLowerCase()
@@ -288,7 +289,7 @@ export function buildSidebarNavItems(
     if (seen.has(entryKey)) continue
     seen.add(entryKey)
 
-    const { iconKind, iconValue } = inferPluginIconSpec(nav.icon)
+    const { iconKind, iconValue } = inferPluginIconSpec(rec.manifest.icon_url || nav.icon)
     const isBundledUi = hasNative || hasHtml
     out.push({
       entryKey,
@@ -675,7 +676,7 @@ export type SidebarNavPrefs = {
 
 const DEFAULT_SIDEBAR_NAV_PREFS: SidebarNavPrefs = {
   order: [],
-  hiddenBuiltins: [],
+  hiddenBuiltins: ['world', 'triggers', 'credentials'],
 }
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -720,13 +721,26 @@ export function normalizeSidebarNavPrefs(raw: unknown): SidebarNavPrefs {
 }
 
 export function readSidebarNavPrefs(storage: StorageLike | null = getLocalStorageSafe()): SidebarNavPrefs {
-  if (!storage) return { ...DEFAULT_SIDEBAR_NAV_PREFS, order: [], hiddenBuiltins: [] }
+  if (!storage) {
+    return {
+      order: [],
+      hiddenBuiltins: [...DEFAULT_SIDEBAR_NAV_PREFS.hiddenBuiltins],
+    }
+  }
   try {
     const raw = storage.getItem(SIDEBAR_NAV_PREFS_STORAGE_KEY)
-    if (!raw) return { ...DEFAULT_SIDEBAR_NAV_PREFS, order: [], hiddenBuiltins: [] }
+    if (!raw) {
+      return {
+        order: [],
+        hiddenBuiltins: [...DEFAULT_SIDEBAR_NAV_PREFS.hiddenBuiltins],
+      }
+    }
     return normalizeSidebarNavPrefs(JSON.parse(raw))
   } catch {
-    return { ...DEFAULT_SIDEBAR_NAV_PREFS, order: [], hiddenBuiltins: [] }
+    return {
+      order: [],
+      hiddenBuiltins: [...DEFAULT_SIDEBAR_NAV_PREFS.hiddenBuiltins],
+    }
   }
 }
 
@@ -736,10 +750,6 @@ export function writeSidebarNavPrefs(
 ): void {
   if (!storage) return
   try {
-    if (prefs.order.length === 0 && prefs.hiddenBuiltins.length === 0) {
-      storage.removeItem(SIDEBAR_NAV_PREFS_STORAGE_KEY)
-      return
-    }
     storage.setItem(SIDEBAR_NAV_PREFS_STORAGE_KEY, JSON.stringify(prefs))
   } catch {
     // Ignore storage quota errors.

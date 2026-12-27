@@ -269,9 +269,12 @@ import {
   captureShellRegion,
   captureViewport,
   cropIsValid,
+  desktopPayloadToFile,
   readDesktopClipboardImage,
+  screenshotName,
   SHELL_SCREENSHOT_UNAVAILABLE,
   usesDesktopShellScreenshot,
+  type DesktopImagePayload,
   type ScreenshotCrop,
 } from '../screenshot'
 import { isTauriDesktop } from '../server-base'
@@ -8011,31 +8014,52 @@ const Composer = forwardRef<
 
   const takeScreenshotRef = useRef<() => void>(() => {})
 
+  const addFilesRef = useRef<(list: File[] | FileList) => void>(() => {})
+  addFilesRef.current = addFiles
+
   useEffect(() => {
     if (!isTauriDesktop() || typeof window === 'undefined') return
     const listen = (
       window as Window & {
         __TAURI__?: {
           event?: {
-            listen?: (event: string, cb: () => void) => Promise<() => void>
+            listen?: <T = unknown>(
+              event: string,
+              cb: (ev: { payload?: T }) => void,
+            ) => Promise<() => void>
           }
         }
       }
     ).__TAURI__?.event?.listen
     if (typeof listen !== 'function') return
     let cancelled = false
-    let unlisten: (() => void) | null = null
-    void listen('desktop://screenshot-requested', () => {
-      takeScreenshotRef.current()
-    })
-      .then((fn) => {
-        if (cancelled) fn()
-        else unlisten = fn
+    const unlisteners: Array<() => void> = []
+    void Promise.all([
+      listen('desktop://screenshot-requested', () => {
+        takeScreenshotRef.current()
+      }),
+      listen<DesktopImagePayload>('desktop://screenshot-captured', (ev) => {
+        const payload = ev?.payload
+        if (!payload?.data_base64) return
+        try {
+          const file = desktopPayloadToFile(payload, screenshotName())
+          addFilesRef.current([file])
+        } catch {
+          // ignore malformed screenshot payload
+        }
+      }),
+    ])
+      .then((fns) => {
+        if (cancelled) {
+          for (const fn of fns) fn()
+        } else {
+          unlisteners.push(...fns)
+        }
       })
       .catch(() => {})
     return () => {
       cancelled = true
-      unlisten?.()
+      for (const fn of unlisteners) fn()
     }
   }, [])
 
@@ -8432,7 +8456,7 @@ const Composer = forwardRef<
             value={draft}
             disabled={!ready || uploading}
             placeholder={ready ? `给${name}发消息，或输入 / 使用快捷命令` : '先选一个人'}
-            className="max-h-40 min-h-11 w-full resize-none bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground"
+            className="block max-h-40 min-h-11 w-full resize-none overflow-x-hidden overflow-y-auto bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground"
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
               if (
@@ -10606,8 +10630,9 @@ function threadLines(entries: JournalEntry[]): Line[] {
       })
       continue
     }
-    const startedAt = entry.kind === 'assistant' ? pendingStart : ''
-    if (entry.kind === 'assistant') pendingStart = ''
+    const isProactive = entry.kind === 'assistant' && entry.origin === 'proactive'
+    const startedAt = entry.kind === 'assistant' && !isProactive ? pendingStart : ''
+    if (entry.kind === 'assistant' && !isProactive) pendingStart = ''
     const assistantThinking =
       entry.kind === 'assistant' && entry.detail.trim()
         ? [
@@ -11122,7 +11147,7 @@ function TurnFooter({
 function durationLabel(startedAt: string, endedAt: string) {
   const start = Date.parse(startedAt)
   const end = Date.parse(endedAt)
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return ''
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 1000) return ''
   return `工作了 ${formatDuration(end - start)}`
 }
 

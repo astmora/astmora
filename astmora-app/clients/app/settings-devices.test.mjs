@@ -23,10 +23,12 @@ test('settings tabs default to devices and parse all valid tabs', () => {
   assert.equal(parseSettingsTab('security'), 'security')
   assert.equal(parseSettingsTab('general'), 'general')
   assert.equal(parseSettingsTab('advanced'), 'advanced')
+  assert.equal(parseSettingsTab('about'), 'about')
   assert.equal(parseSettingsTab('unknown'), undefined)
   assert.equal(parseSettingsTab(undefined), undefined)
   assert.equal(SETTINGS_TAB_LABELS.devices, '设备管理')
   assert.equal(SETTINGS_TAB_LABELS.network, '网络管理')
+  assert.equal(SETTINGS_TAB_LABELS.about, '关于')
 })
 
 test('resolveSettingsTabTitle formats tab-specific desktop tab titles', () => {
@@ -34,6 +36,7 @@ test('resolveSettingsTabTitle formats tab-specific desktop tab titles', () => {
   assert.equal(resolveSettingsTabTitle({ tab: 'devices' }), '设置 · 设备管理')
   assert.equal(resolveSettingsTabTitle({ tab: 'host' }), '设置 · 访问与存储')
   assert.equal(resolveSettingsTabTitle({ tab: 'models' }), '设置 · 模型与引擎')
+  assert.equal(resolveSettingsTabTitle({ tab: 'about' }), '设置 · 关于')
   assert.equal(resolveSettingsTabTitle({ tab: 'invalid' }), '设置')
 })
 
@@ -105,12 +108,25 @@ test('settings screen assigns devices, network (TUN), and models (compute share)
   assert.match(hostSection, /<WebAccessCard\s*\/>/)
   assert.match(hostSection, /<WebDavCard\s*\/>/)
   assert.match(hostSection, /<VaultStorageCard\s*\/>/)
+
+  // General tab keeps appearance & desktop tray, while software update lives in About
+  const generalStart = settingsSource.indexOf("{activeTab === 'general' &&")
+  const advancedStart = settingsSource.indexOf("{activeTab === 'advanced' &&")
+  const aboutStart = settingsSource.indexOf("{activeTab === 'about' &&")
+  assert.ok(generalStart > 0 && advancedStart > generalStart && aboutStart > advancedStart)
+  const generalSection = settingsSource.slice(generalStart, advancedStart)
+  assert.match(generalSection, /<DesktopTrayCard\s*\/>/)
+  assert.doesNotMatch(generalSection, /<AppUpdateCard\s*\/>/)
+  assert.doesNotMatch(generalSection, /<AboutAstmoraSection\s*\/>/)
+  const aboutSection = settingsSource.slice(aboutStart)
+  assert.match(aboutSection, /<AboutAstmoraSection\s*\/>/)
 })
 
 test('in-app navigation entries route directly to /settings?tab=devices', () => {
   const commandMenu = read('./src/components/command-menu.tsx')
   assert.doesNotMatch(commandMenu, /to:\s*'\/devices'/)
   assert.match(commandMenu, /to:\s*'\/settings',\s*search:\s*\{\s*tab:\s*'devices'\s*\}/)
+  assert.match(commandMenu, /to:\s*'\/settings',\s*search:\s*\{\s*tab:\s*'about'\s*\}/)
 
   const spaceSwitcher = read('./src/components/host-space-switcher.tsx')
   assert.match(spaceSwitcher, /to:\s*'\/settings',\s*search:\s*\{\s*tab:\s*'devices'\s*\}/)

@@ -1,4 +1,4 @@
-export type AppsLaunchpadSection = 'web' | 'local' | 'workspace' | 'all'
+export type AppsLaunchpadSection = 'all' | 'workbench' | 'web' | 'local' | 'workspace'
 
 export const APPS_SECTION_STORAGE_KEY = 'astmora.apps.section.v1'
 
@@ -15,20 +15,31 @@ function getDefaultStorage(): Storage | null {
 }
 
 export function normalizeAppsSection(raw: unknown): AppsLaunchpadSection {
-  if (raw === 'local' || raw === 'workspace' || raw === 'all' || raw === 'web') {
+  if (
+    raw === 'workbench' ||
+    raw === 'local' ||
+    raw === 'workspace' ||
+    raw === 'all' ||
+    raw === 'web'
+  ) {
     return raw
   }
-  return 'web'
+  return 'all'
 }
 
 export function itemMatchesAppsSection(kind: string, section: AppsLaunchpadSection): boolean {
   if (section === 'all') return true
+  if (section === 'workbench') return false
   if (section === 'web') return kind === 'web'
   if (section === 'local') return kind === 'local'
   return kind === 'route' || kind === 'agent'
 }
 
-export function countItemsByAppsSection(items: ReadonlyArray<{ kind: string }>): {
+export function countItemsByAppsSection(
+  items: ReadonlyArray<{ kind: string }>,
+  workbenchCount = 0,
+): {
+  workbench: number
   web: number
   local: number
   workspace: number
@@ -42,7 +53,7 @@ export function countItemsByAppsSection(items: ReadonlyArray<{ kind: string }>):
     else if (item.kind === 'local') local += 1
     else if (item.kind === 'route' || item.kind === 'agent') workspace += 1
   }
-  return { web, local, workspace, all: items.length }
+  return { workbench: workbenchCount, web, local, workspace, all: items.length + workbenchCount }
 }
 
 export function filterGroupsForAppsSection<
@@ -62,11 +73,11 @@ export function filterGroupsForAppsSection<
 export function readStoredAppsSection(
   storage: StorageReaderLike | null = getDefaultStorage(),
 ): AppsLaunchpadSection {
-  if (!storage) return 'web'
+  if (!storage) return 'all'
   try {
     return normalizeAppsSection(storage.getItem(APPS_SECTION_STORAGE_KEY))
   } catch {
-    return 'web'
+    return 'all'
   }
 }
 

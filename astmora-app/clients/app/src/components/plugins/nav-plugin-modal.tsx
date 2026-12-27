@@ -18,7 +18,8 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 
 import { ACCENT_SWATCHES, normalizeWebUrl } from '@/components/apps/api'
 import { AppTileIcon, LUCIDE_ICON_MAP, PICKABLE_LUCIDE_ICONS } from '@/components/apps/app-icon'
-import { fetchPluginDetail, upsertSkillPlugin, type PluginRecord } from '@/components/plugins/api'
+import { WORKBENCH_APPS_QUERY_KEY, upsertWorkbenchApp } from '@/components/apps/workbench-api'
+import { fetchPluginDetail, type PluginRecord } from '@/components/plugins/api'
 import { CANONICAL_CATEGORIES, normalizeCategorySlug } from '@/lib/categories'
 import {
   PLUGIN_BRIDGE_SCOPES,
@@ -33,12 +34,14 @@ type NavPluginMode = 'url' | 'html'
 export function NavPluginModal({
   open,
   editingPlugin = null,
+  defaultMode = 'html',
   onClose,
   onCreated,
   onSaved,
 }: {
   open: boolean
   editingPlugin?: PluginRecord | null
+  defaultMode?: NavPluginMode
   onClose: () => void
   onCreated?: (plugin: PluginRecord) => void
   onSaved?: (plugin: PluginRecord) => void
@@ -141,7 +144,7 @@ export function NavPluginModal({
       return
     }
 
-    setPluginMode('url')
+    setPluginMode(defaultMode)
     setName('')
     setPluginId('')
     setIdTouched(false)
@@ -161,7 +164,7 @@ export function NavPluginModal({
     setShowAdvancedSkill(false)
     setSkillTools('')
     setSkillBody('')
-  }, [editingPlugin, open])
+  }, [defaultMode, editingPlugin, open])
 
   useEffect(() => {
     if (!open || isEditing || idTouched) return
@@ -231,13 +234,14 @@ export function NavPluginModal({
           ? editingPlugin!.manifest.id
           : (pluginId.trim() || suggestPluginSlug(cleanName)).toLowerCase()
         const scopes = bridgeScopes.length > 0 ? bridgeScopes : (['storage'] as PluginBridgeScope[])
-        return upsertSkillPlugin({
+        return upsertWorkbenchApp({
           id: cleanId,
           name: cleanName,
           version: editingPlugin?.manifest.version,
+          kind: 'app',
           category,
           icon: resolvedIcon,
-          description: description.trim() || `沙箱交互 HTML 插件：${cleanName}`,
+          description: description.trim() || `自定义交互工作台应用：${cleanName}`,
           tools: skillTools
             .split(',')
             .map((s) => s.trim())
@@ -272,14 +276,15 @@ export function NavPluginModal({
         ? editingPlugin!.manifest.id
         : (pluginId.trim() || suggestPluginSlug(cleanName, normalizedUrl)).toLowerCase()
 
-      return upsertSkillPlugin({
+      return upsertWorkbenchApp({
         id: cleanId,
         name: cleanName,
         version: editingPlugin?.manifest.version,
+        kind: 'app',
         category,
         icon: resolvedIcon,
         description:
-          description.trim() || `通过导航插件嵌入外部应用：${normalizedUrl}`,
+          description.trim() || `嵌入工作台的外部应用：${normalizedUrl}`,
         tools: skillTools
           .split(',')
           .map((s) => s.trim())
@@ -299,18 +304,20 @@ export function NavPluginModal({
       })
     },
     onSuccess: async (res) => {
+      const saved = res.app
       setError('')
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: ['plugins'] }),
-        queryClient.invalidateQueries({ queryKey: ['plugin-detail', res.plugin.manifest.id] }),
-        queryClient.invalidateQueries({ queryKey: ['plugin-ui-bundle', res.plugin.manifest.id] }),
+        queryClient.invalidateQueries({ queryKey: ['plugin-detail', saved.manifest.id] }),
+        queryClient.invalidateQueries({ queryKey: ['plugin-ui-bundle', saved.manifest.id] }),
         queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
       ])
       if (isEditing) {
-        onSaved?.(res.plugin)
+        onSaved?.(saved)
       } else {
-        onCreated?.(res.plugin)
-        onSaved?.(res.plugin)
+        onCreated?.(saved)
+        onSaved?.(saved)
       }
     },
     onError: (err: Error) => {
@@ -355,12 +362,12 @@ export function NavPluginModal({
             />
             <div>
               <h2 className="text-sm font-medium text-foreground">
-                {isEditing ? '编辑导航应用插件' : '新建导航应用插件'}
+                {isEditing ? '编辑工作台应用' : '新建自定义工作台应用'}
               </h2>
               <p className="text-[11px] text-muted-foreground">
                 {isEditing
-                  ? '修改名称、外部链接、图标、配色与嵌入模式，保存后立即同步侧边栏'
-                  : '配置外部链接并挂载至左侧导航栏，点击即以嵌入式应用打开'}
+                  ? '修改应用名称、页面源码或链接、图标与侧栏配置，保存后立即同步'
+                  : '编写或导入本地 HTML 交互应用并挂载到工作台与侧边栏（纯网址建议直接在「应用 → 网页书签」固定）'}
               </p>
             </div>
           </div>
@@ -375,22 +382,10 @@ export function NavPluginModal({
         </div>
 
         <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
-          {/* Plugin Mode Toggle */}
+          {/* App Mode Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2">
-            <span className="text-xs font-medium text-foreground">插件界面形式</span>
+            <span className="text-xs font-medium text-foreground">应用界面形式</span>
             <div className="inline-flex rounded-md border border-border bg-background p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setPluginMode('url')}
-                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors ${
-                  pluginMode === 'url'
-                    ? 'bg-accent font-medium text-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Globe size={11} />
-                <span>外部链接应用</span>
-              </button>
               <button
                 type="button"
                 onClick={() => setPluginMode('html')}
@@ -402,6 +397,18 @@ export function NavPluginModal({
               >
                 <Code2 size={11} />
                 <span>本地 HTML 应用</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPluginMode('url')}
+                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition-colors ${
+                  pluginMode === 'url'
+                    ? 'bg-accent font-medium text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Globe size={11} />
+                <span>外部链接应用</span>
               </button>
             </div>
           </div>
@@ -763,7 +770,7 @@ export function NavPluginModal({
             {showAdvancedSkill && (
               <div className="space-y-2.5 border-t border-border/70 px-3 py-3">
                 <label className="block text-xs text-muted-foreground">
-                  允许工具（逗号分隔，留空表示纯 UI 导航插件）
+                  允许工具（逗号分隔，留空表示纯 UI 应用）
                   <input
                     value={skillTools}
                     onChange={(e) => setSkillTools(e.target.value)}

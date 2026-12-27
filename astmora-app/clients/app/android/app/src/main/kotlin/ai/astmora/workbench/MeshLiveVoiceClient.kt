@@ -618,8 +618,9 @@ internal class MeshLiveVoiceClient(context: Context) {
         )
         if (!sent) {
             scope.launch {
+                val encodedId = URLEncoder.encode(confirmId, "UTF-8")
                 postJsonToHub(
-                    "/api/live-control/confirm",
+                    "/api/live-control/confirm/$encodedId",
                     OrgJsonObject()
                         .put("confirm_id", confirmId)
                         .put("allow", allow),

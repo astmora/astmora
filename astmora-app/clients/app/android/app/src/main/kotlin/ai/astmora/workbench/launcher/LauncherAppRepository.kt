@@ -47,7 +47,19 @@ internal data class LauncherShortcutEntry(
 )
 
 internal object LauncherAppRepository {
-    private val iconCache = LruCache<String, ImageBitmap>(180)
+    private val iconCache = LruCache<String, ImageBitmap>(256)
+
+    fun getCachedAppIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
+
+    suspend fun preloadAppIcons(context: Context, packages: List<String>) {
+        withContext(Dispatchers.IO) {
+            for (pkg in packages) {
+                if (iconCache.get(pkg) == null) {
+                    loadAppIcon(context, pkg)
+                }
+            }
+        }
+    }
 
     internal val CHINESE_APP_ALIASES: Map<String, List<String>> = mapOf(
         "com.tencent.mm" to listOf("微信", "wx", "weixin", "wechat"),
@@ -94,6 +106,17 @@ internal object LauncherAppRepository {
         listOf("chrome", "emmx", "browser", "浏览器"),
         listOf("camera", "相机"),
         listOf("ai.astmora"),
+        // Smart defaults for multi-page circular Dock (Page 2 / Page 3)
+        listOf("mms", "messaging", "短信", "信息"),
+        listOf("com.eg.android.alipaygphone", "alipay", "支付宝"),
+        listOf("com.ss.android.ugc.aweme", "douyin", "抖音"),
+        listOf("tv.danmaku.bili", "bilibili", "哔哩哔哩"),
+        listOf("com.xingin.xhs", "xiaohongshu", "小红书"),
+        listOf("com.taobao.taobao", "taobao", "淘宝"),
+        listOf("com.jingdong.app.mall", "jingdong", "京东"),
+        listOf("com.sankuai.meituan", "meituan", "美团"),
+        listOf("com.ss.android.lark", "feishu", "飞书", "dingtalk", "钉钉", "wework", "企业微信"),
+        listOf("com.autonavi.minimap", "baidumap", "高德", "地图"),
     )
 
     private val SMART_HOME_GRID_HINTS: List<List<String>> = listOf(
@@ -150,6 +173,7 @@ internal object LauncherAppRepository {
         pinnedPackages: List<String>,
         selfPackage: String,
         maxCount: Int = 5,
+        avoidDefaultFillPackages: Set<String> = emptySet(),
     ): List<LauncherAppEntry> {
         if (apps.isEmpty() || maxCount <= 0) return emptyList()
         val byPkg = apps.associateBy { it.packageName }
@@ -162,28 +186,42 @@ internal object LauncherAppRepository {
             }
         }
 
-        // 1. User pinned packages in order
+        // 1. User pinned packages in exact order (always honored)
         for (pkg in pinnedPackages) {
             addIfAbsent(byPkg[pkg])
         }
 
-        // 2. Smart default slots when pinned list is short
-        for (hints in SMART_DOCK_HINTS) {
-            if (result.size >= maxCount) break
-            val candidate = apps.firstOrNull { entry ->
-                !used.contains(entry.packageName) && hints.any { hint ->
-                    if (hint == "ai.astmora") {
-                        entry.packageName == selfPackage || entry.isSelf
-                    } else {
-                        entry.packageName.lowercase(Locale.ROOT).contains(hint) ||
-                            entry.label.lowercase(Locale.ROOT).contains(hint)
-                    }
+        // 2. Smart default slots — prefer apps not already occupying the Home grid first
+        fun fillSmartHints(skipAvoidSet: Boolean) {
+            for (hints in SMART_DOCK_HINTS) {
+                if (result.size >= maxCount) break
+                val candidate = apps.firstOrNull { entry ->
+                    !used.contains(entry.packageName) &&
+                        (!skipAvoidSet || !avoidDefaultFillPackages.contains(entry.packageName)) &&
+                        hints.any { hint ->
+                            if (hint == "ai.astmora") {
+                                entry.packageName == selfPackage || entry.isSelf
+                            } else {
+                                entry.packageName.lowercase(Locale.ROOT).contains(hint) ||
+                                    entry.label.lowercase(Locale.ROOT).contains(hint)
+                            }
+                        }
                 }
+                addIfAbsent(candidate)
             }
-            addIfAbsent(candidate)
+        }
+        fillSmartHints(skipAvoidSet = true)
+        if (result.size < maxCount && avoidDefaultFillPackages.isNotEmpty()) {
+            fillSmartHints(skipAvoidSet = false)
         }
 
-        // 3. Fill remaining slots alphabetically
+        // 3. Fill remaining slots alphabetically (preferring non-Home apps first)
+        for (entry in apps) {
+            if (result.size >= maxCount) break
+            if (!avoidDefaultFillPackages.contains(entry.packageName)) {
+                addIfAbsent(entry)
+            }
+        }
         for (entry in apps) {
             if (result.size >= maxCount) break
             addIfAbsent(entry)

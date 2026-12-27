@@ -268,8 +268,11 @@ export type VoiceSessionOptions = {
   mode?: VoiceInteractionMode
   continuousVad?: boolean
   streamPcm?: boolean
+  initialTtsEnabled?: boolean
+  startMic?: boolean
   onUpdate: (snapshot: VoiceSessionSnapshot) => void
   onTurnCompleted?: () => void
+  onPlaybackFinished?: () => void
 }
 
 export class HubVoiceSessionClient {
@@ -329,11 +332,14 @@ export class HubVoiceSessionClient {
   private levelRaf = 0
   private pingTimer: number | null = null
   private playbackEndTimer: number | null = null
+  private pendingTextQueue: string[] = []
+  private wsReady = false
 
   constructor(opts: VoiceSessionOptions) {
     this.opts = opts
     this.mode = opts.mode ?? 'handsfree'
-    this.voice = opts.voice ?? 'Vivian'
+    this.voice = opts.voice?.trim() ?? ''
+    this.ttsEnabled = opts.initialTtsEnabled ?? true
   }
 
   public getSnapshot(): VoiceSessionSnapshot {
@@ -368,8 +374,38 @@ export class HubVoiceSessionClient {
   public async start(): Promise<void> {
     this.ensurePlaybackContext()
     this.connectWebSocket()
-    await this.startMicrophone()
+    if (this.opts.startMic !== false) {
+      await this.startMicrophone()
+    }
     this.startAssistantMeterLoop()
+  }
+
+  public async enableMicrophone(): Promise<void> {
+    if (this.disposed) return
+    this.micMuted = false
+    if (!this.micActive) {
+      await this.startMicrophone()
+    }
+    this.emit()
+  }
+
+  public disableMicrophone(): void {
+    if (this.serverListening) {
+      this.sendJson({ type: 'cancel_listening' })
+      this.serverListening = false
+      this.vadSpeaking = false
+      this.manualRecording = false
+      this.partialUserText = ''
+    }
+    this.userLevel = 0
+    this.stopMicrophone()
+    this.emit()
+  }
+
+  public clearTranscript(): void {
+    this.transcript = []
+    this.partialUserText = ''
+    this.emit()
   }
 
   public dispose(): void {
@@ -505,6 +541,24 @@ export class HubVoiceSessionClient {
     this.stopPlayback()
     this.error = ''
     this.partialUserText = ''
+    this.transcript = [
+      ...this.transcript.slice(-24),
+      {
+        id: `u-txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        text: trimmed,
+        turnId: this.activeTurnId + 1,
+        timestamp: Date.now(),
+      },
+    ]
+    if (!this.wsReady || this.ws?.readyState !== WebSocket.OPEN) {
+      this.pendingTextQueue.push(trimmed)
+      this.state = 'thinking'
+      this.emit()
+      return
+    }
+    this.state = 'thinking'
+    this.emit()
     this.sendJson({ type: 'text_input', text: trimmed })
   }
 
@@ -574,6 +628,7 @@ export class HubVoiceSessionClient {
     ws.onclose = () => {
       if (this.disposed) return
       this.connected = false
+      this.wsReady = false
       this.serverListening = false
       this.state = 'closed'
       if (this.pingTimer !== null) {
@@ -590,6 +645,7 @@ export class HubVoiceSessionClient {
 
     switch (type) {
       case 'ready': {
+        this.wsReady = true
         this.asrConfigured = Boolean(msg.asr_configured)
         this.ttsConfigured = Boolean(msg.tts_configured)
         this.serverVad = msg.vad_mode === 'silero_server'
@@ -599,7 +655,18 @@ export class HubVoiceSessionClient {
         if (typeof msg.voice === 'string' && msg.voice.trim()) {
           this.voice = msg.voice.trim()
         }
-        this.state = 'idle'
+        if (!this.ttsEnabled) {
+          this.sendJson({ type: 'set_config', tts_enabled: false })
+        }
+        if (this.pendingTextQueue.length > 0) {
+          const queued = this.pendingTextQueue.splice(0, this.pendingTextQueue.length)
+          this.state = 'thinking'
+          for (const item of queued) {
+            this.sendJson({ type: 'text_input', text: item })
+          }
+        } else {
+          this.state = 'idle'
+        }
         this.emit()
         break
       }
@@ -745,9 +812,12 @@ export class HubVoiceSessionClient {
       }
       case 'tts_done': {
         this.serverTtsDoneForTurn.add(turnId)
-        if (this.activeSources.size === 0 && this.state === 'speaking') {
-          this.state = 'idle'
-          this.emit()
+        if (this.activeSources.size === 0) {
+          if (this.state === 'speaking') {
+            this.state = 'idle'
+            this.emit()
+          }
+          this.opts.onPlaybackFinished?.()
         }
         break
       }
@@ -911,9 +981,16 @@ export class HubVoiceSessionClient {
     }
 
     // Server-side neural Silero VAD + Smart Turn full-duplex mode:
-    // Stream continuous 16kHz PCM directly; server handles speech onset, echo rejection, and barge-in.
+    // Gate raw mic PCM while loudspeaker TTS is actively playing (+ echo-tail grace) so platforms
+    // without real WebRTC AEC (e.g. Linux WebKitGTK / Tauri) never transcribe their own voice.
     if (this.serverVad) {
-      this.sendBinary(pcm)
+      const echoGuarded =
+        this.state === 'speaking' ||
+        this.activeSources.size > 0 ||
+        this.playbackEndTimer !== null
+      if (!echoGuarded) {
+        this.sendBinary(pcm)
+      }
       this.emit()
       return
     }
@@ -1056,8 +1133,8 @@ export class HubVoiceSessionClient {
           this.activeSources.delete(src)
           if (this.activeSources.size === 0 && !this.disposed) {
             this.assistantLevel = 0
-            // Hold acoustic echo-tail grace for 350ms after loudspeaker audio stops so room
-            // reverb of the last TTS syllable is never transcribed back as user speech.
+            // Hold acoustic echo-tail grace for 700ms after loudspeaker audio stops so PipeWire/ALSA
+            // hardware output buffers and room reverb of the last TTS syllable are never transcribed back.
             if (this.playbackEndTimer !== null) {
               window.clearTimeout(this.playbackEndTimer)
             }
@@ -1066,9 +1143,12 @@ export class HubVoiceSessionClient {
               if (!this.disposed && this.activeSources.size === 0) {
                 this.reportAssistantPlayback(false)
               }
-            }, 350)
-            if (this.serverTtsDoneForTurn.has(meta.turnId) && this.state === 'speaking') {
-              this.state = 'idle'
+            }, 700)
+            if (this.serverTtsDoneForTurn.has(meta.turnId)) {
+              if (this.state === 'speaking') {
+                this.state = 'idle'
+              }
+              this.opts.onPlaybackFinished?.()
             }
             this.emit()
           }

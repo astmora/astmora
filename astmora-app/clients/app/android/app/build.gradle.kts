@@ -1,7 +1,9 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.FileInputStream
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -34,6 +36,34 @@ val defaultReleasesChannel: String = (System.getenv("ASTMORA_RELEASES_CHANNEL") 
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val keystoreProps = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.exists()) {
+        FileInputStream(propFile).use { load(it) }
+    }
+}
+val releaseStoreFilePath: String? = (
+    System.getenv("ASTMORA_RELEASE_STORE_FILE")
+        ?: keystoreProps.getProperty("storeFile")
+)?.trim()?.takeIf { it.isNotEmpty() }
+val releaseStorePassword: String? = (
+    System.getenv("ASTMORA_RELEASE_STORE_PASSWORD")
+        ?: keystoreProps.getProperty("storePassword")
+)?.takeIf { it.isNotEmpty() }
+val releaseKeyAlias: String? = (
+    System.getenv("ASTMORA_RELEASE_KEY_ALIAS")
+        ?: keystoreProps.getProperty("keyAlias")
+)?.trim()?.takeIf { it.isNotEmpty() }
+val releaseKeyPassword: String? = (
+    System.getenv("ASTMORA_RELEASE_KEY_PASSWORD")
+        ?: keystoreProps.getProperty("keyPassword")
+)?.takeIf { it.isNotEmpty() }
+val hasReleaseSigning: Boolean =
+    releaseStoreFilePath != null &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
+
 android {
     namespace = "ai.astmora.workbench"
     compileSdk = 36
@@ -60,10 +90,29 @@ android {
         compose = true
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                logger.warn(
+                    "ASTMORA_RELEASE_STORE_FILE / keystore.properties not set; falling back to debug signing for local dev release APK only.",
+                )
+                signingConfig = signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

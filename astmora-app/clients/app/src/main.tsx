@@ -6,7 +6,7 @@ import {
   redirect,
   RouterProvider,
 } from '@tanstack/react-router'
-import { StrictMode, Suspense, createContext, lazy, useContext, useEffect, useRef, useState } from 'react'
+import { StrictMode, Suspense, createContext, lazy, useContext, useEffect, useRef, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { closeAllLiveSockets } from './api'
@@ -14,21 +14,84 @@ import { resetClientsEndpointState } from './client'
 import { AuthGateScreen } from './components/auth-gate-screen'
 import { AppErrorBoundary, RootRouterErrorFallback } from './components/error-boundary'
 import { KeepAliveOutlet, type KeepAliveScreenRegistry } from './components/layout/keep-alive-outlet'
-import { AppsScreen } from './screens/apps'
-import { Contacts } from './screens/contacts'
-import { Credentials } from './screens/credentials'
-import { EmbeddedAppScreen } from './screens/embedded-app'
-import { Files } from './screens/files'
 import { Home } from './screens/home'
-import { LibraryScreen } from './screens/library'
-import { LiveHudWindowScreen } from './screens/live-hud-window'
-import { LiveOverlayWindowScreen } from './screens/live-overlay-window'
-import { Plugins } from './screens/plugins'
-import { RemoteControlScreen } from './screens/remote-control'
-import { RemoteControlWindowScreen } from './screens/remote-control-window'
-import { Settings } from './screens/settings'
-import { TriggersScreen } from './screens/triggers'
 import { Messages } from './screens/messages'
+
+function withLazyScreen(
+  loader: () => Promise<{ default: ComponentType }>,
+  label = '正在加载模块…',
+) {
+  const LazyScreen = lazy(loader)
+  return function LazyRouteWrapper() {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex h-full w-full items-center justify-center bg-background text-xs text-muted-foreground">
+            {label}
+          </div>
+        }
+      >
+        <LazyScreen />
+      </Suspense>
+    )
+  }
+}
+
+const AppsScreen = withLazyScreen(
+  () => import('./screens/apps').then((m) => ({ default: m.AppsScreen })),
+  '正在加载应用工作台…',
+)
+const Contacts = withLazyScreen(
+  () => import('./screens/contacts').then((m) => ({ default: m.Contacts })),
+  '正在加载联系人…',
+)
+const Credentials = withLazyScreen(
+  () => import('./screens/credentials').then((m) => ({ default: m.Credentials })),
+  '正在加载凭证库…',
+)
+const EmbeddedAppScreen = withLazyScreen(
+  () => import('./screens/embedded-app').then((m) => ({ default: m.EmbeddedAppScreen })),
+  '正在加载应用…',
+)
+const Files = withLazyScreen(
+  () => import('./screens/files').then((m) => ({ default: m.Files })),
+  '正在加载文件工作台…',
+)
+const LibraryScreen = withLazyScreen(
+  () => import('./screens/library').then((m) => ({ default: m.LibraryScreen })),
+  '正在加载资料库…',
+)
+const LiveHudWindowScreen = withLazyScreen(
+  () => import('./screens/live-hud-window').then((m) => ({ default: m.LiveHudWindowScreen })),
+  '正在加载实时状态窗…',
+)
+const LiveOverlayWindowScreen = withLazyScreen(
+  () => import('./screens/live-overlay-window').then((m) => ({ default: m.LiveOverlayWindowScreen })),
+  '正在加载悬浮遮罩…',
+)
+const Plugins = withLazyScreen(
+  () => import('./screens/plugins').then((m) => ({ default: m.Plugins })),
+  '正在加载能力插件…',
+)
+const RemoteControlScreen = withLazyScreen(
+  () => import('./screens/remote-control').then((m) => ({ default: m.RemoteControlScreen })),
+  '正在加载远程控制…',
+)
+const RemoteControlWindowScreen = withLazyScreen(
+  () =>
+    import('./screens/remote-control-window').then((m) => ({
+      default: m.RemoteControlWindowScreen,
+    })),
+  '正在加载远程控制窗口…',
+)
+const Settings = withLazyScreen(
+  () => import('./screens/settings').then((m) => ({ default: m.Settings })),
+  '正在加载设置…',
+)
+const TriggersScreen = withLazyScreen(
+  () => import('./screens/triggers').then((m) => ({ default: m.TriggersScreen })),
+  '正在加载触发器…',
+)
 import {
   validateAppsSearch,
   validateContactsSearch,
@@ -50,6 +113,7 @@ import {
   hydrateDesktopEnvironment,
   installAuthFetchInterceptor,
   isTauriDesktop,
+  LOCAL_SERVER_READY_EVENT,
   markDesktopLocalServerReady,
   pollDesktopLocalServerReady,
   resolveActiveMeshTarget,
@@ -109,6 +173,19 @@ const pluginsRoute = createRoute({
   path: '/plugins',
   validateSearch: validatePluginsSearch,
   component: Plugins,
+})
+
+const capabilitiesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/capabilities',
+  validateSearch: validatePluginsSearch,
+  beforeLoad: ({ search }) => {
+    throw redirect({
+      to: '/plugins',
+      search,
+      replace: true,
+    })
+  },
 })
 
 const settingsRoute = createRoute({
@@ -196,7 +273,7 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
 }
 
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, capabilitiesRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
   defaultErrorComponent: RootRouterErrorFallback,
 })
 
@@ -343,10 +420,11 @@ function AppRoot() {
         setAuthChecking(false)
       } catch {
         if (cancelled) return
-        if (attempt < 6) {
+        if (attempt < 14) {
+          const delayMs = attempt < 4 ? 500 : 800
           retryTimer = window.setTimeout(() => {
             void loadAuthStatus(attempt + 1)
-          }, 500)
+          }, delayMs)
         } else {
           // If the local daemon is temporarily unreachable or older without `/api/auth/status`,
           // enforce login gate safely rather than silently bypassing authentication.
@@ -507,7 +585,7 @@ function AppRoot() {
       if (!resolveActiveMeshTarget()) return
       void healActiveMeshTunnelIfStale({ probeTimeoutMs: 1500, notify: true }).then((status) => {
         if (cancelled) return
-        if (status === 'pending' && attempt < 36) {
+        if (status === 'pending') {
           const delay = backoffsMs[Math.min(attempt, backoffsMs.length - 1)]
           attempt += 1
           clearTimer()
@@ -526,12 +604,19 @@ function AppRoot() {
       runHealCheck()
     }
 
+    const onLocalServerReadyEvent = () => {
+      if (cancelled) return
+      recoverQueriesAfterLocalServerReady(queryClientRef.current)
+      onWakeOrReconnect()
+    }
+
     const onVisibility = () => {
       if (document.visibilityState === 'visible') onWakeOrReconnect()
     }
 
     window.addEventListener('online', onWakeOrReconnect)
     window.addEventListener('focus', onWakeOrReconnect)
+    window.addEventListener(LOCAL_SERVER_READY_EVENT, onLocalServerReadyEvent)
     document.addEventListener('visibilitychange', onVisibility)
 
     let unlistenTauri: (() => void) | null = null
@@ -578,6 +663,7 @@ function AppRoot() {
       clearTimer()
       window.removeEventListener('online', onWakeOrReconnect)
       window.removeEventListener('focus', onWakeOrReconnect)
+      window.removeEventListener(LOCAL_SERVER_READY_EVENT, onLocalServerReadyEvent)
       document.removeEventListener('visibilitychange', onVisibility)
       if (unlistenTauri) unlistenTauri()
       if (unlistenLocalReady) unlistenLocalReady()

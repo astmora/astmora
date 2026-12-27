@@ -111,6 +111,8 @@ public class AstmoraBridgeService extends Service {
     private WifiManager.WifiLock wifiLock;
     private final Object powerLockGuard = new Object();
     private int activeCommandLockRefs;
+    private boolean screenInteractive = true;
+    private android.content.BroadcastReceiver screenStateReceiver;
     private ExecutorService executor;
     private ExecutorService controlExecutor;
     private AndroidControlExecutor controlEngine;
@@ -230,13 +232,17 @@ public class AstmoraBridgeService extends Service {
         startNotification();
         createAgentNotificationChannel(this);
         createDecisionNotificationChannel(this);
-        // Prepare locks without acquiring them permanently: holding PARTIAL_WAKE_LOCK and
-        // WIFI_MODE_FULL_HIGH_PERF/LOW_LATENCY 24/7 prevents Android deep sleep (0% APSS sleep)
-        // and disables Wi-Fi DTIM power saving. Acquire briefly only during active commands.
+        // Balance zero-stall screen-on networking with full screen-off deep sleep:
+        // - PARTIAL_WAKE_LOCK is acquired only briefly (<=30s) during active device commands so
+        //   the device enters APSS deep sleep overnight.
+        // - WifiLock (low-latency / disables 802.11 PSM) is held while the screen is ON (or a
+        //   device command is executing) to prevent high TX-retry micro-stalls & frame drops, and
+        //   released immediately on ACTION_SCREEN_OFF.
         PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (power != null) {
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "astmora:device-bridge");
             wakeLock.setReferenceCounted(false);
+            screenInteractive = power.isInteractive();
         }
         WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
         if (wifi != null) {
@@ -245,6 +251,59 @@ public class AstmoraBridgeService extends Service {
                 "astmora:device-bridge-network"
             );
             wifiLock.setReferenceCounted(false);
+        }
+        synchronized (powerLockGuard) {
+            syncWifiLockLocked();
+        }
+        registerScreenStateReceiver();
+    }
+
+    private void registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return;
+        screenStateReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    synchronized (powerLockGuard) {
+                        screenInteractive = true;
+                        syncWifiLockLocked();
+                    }
+                } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    synchronized (powerLockGuard) {
+                        screenInteractive = false;
+                        syncWifiLockLocked();
+                    }
+                }
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenStateReceiver, filter);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void syncWifiLockLocked() {
+        if (wifiLock == null) return;
+        boolean shouldHold = screenInteractive || activeCommandLockRefs > 0;
+        if (shouldHold && !wifiLock.isHeld()) {
+            try {
+                wifiLock.acquire();
+            } catch (Throwable ignored) {
+            }
+        } else if (!shouldHold && wifiLock.isHeld()) {
+            try {
+                wifiLock.release();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -257,12 +316,7 @@ public class AstmoraBridgeService extends Service {
                 } catch (Throwable ignored) {
                 }
             }
-            if (wifiLock != null && !wifiLock.isHeld()) {
-                try {
-                    wifiLock.acquire();
-                } catch (Throwable ignored) {
-                }
-            }
+            syncWifiLockLocked();
         }
     }
 
@@ -278,13 +332,8 @@ public class AstmoraBridgeService extends Service {
                     } catch (Throwable ignored) {
                     }
                 }
-                if (wifiLock != null && wifiLock.isHeld()) {
-                    try {
-                        wifiLock.release();
-                    } catch (Throwable ignored) {
-                    }
-                }
             }
+            syncWifiLockLocked();
         }
     }
 
@@ -372,8 +421,17 @@ public class AstmoraBridgeService extends Service {
         socket = null;
         if (executor != null) executor.shutdown();
         if (controlExecutor != null) controlExecutor.shutdownNow();
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        if (screenStateReceiver != null) {
+            try {
+                unregisterReceiver(screenStateReceiver);
+            } catch (Throwable ignored) {
+            }
+            screenStateReceiver = null;
+        }
+        synchronized (powerLockGuard) {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        }
         super.onDestroy();
     }
 

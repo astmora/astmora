@@ -260,23 +260,37 @@ export type StatusBarMeshSummary = {
 }
 
 export function summarizeStatusBarMesh(
-  meshStatus: { status?: string; device_name?: string; active_tunnels?: unknown[] } | null | undefined,
+  meshStatus:
+    | { status?: string; device_name?: string; last_error?: string | null; active_tunnels?: unknown[] }
+    | null
+    | undefined,
   shareState: {
     providerIds?: string[]
     acpIds?: string[]
     peers?: Array<{ online?: boolean; providers?: unknown[]; acpAgents?: unknown[] }>
   } | null | undefined,
 ): StatusBarMeshSummary {
-  const ready = meshStatus?.status === 'ready'
+  const rawStatus = (meshStatus?.status ?? '').trim().toLowerCase()
+  const ready = rawStatus === 'ready'
+  const connecting = rawStatus === 'connecting' || rawStatus === 'starting'
   const peers = shareState?.peers ?? []
   const onlinePeers = peers.filter((p) => p.online === true).length
   const sharedOut = (shareState?.providerIds?.length ?? 0) + (shareState?.acpIds?.length ?? 0)
 
   if (!ready && peers.length === 0 && sharedOut === 0) {
+    if (connecting) {
+      return {
+        online: false,
+        label: 'Mesh 连接中…',
+        title: '正在连接 Astmora Mesh 组网…',
+        tone: 'warn',
+      }
+    }
+    const errDetail = (meshStatus?.last_error ?? '').trim()
     return {
       online: false,
       label: 'Mesh 未连接',
-      title: '尚未连接 Mesh 组网',
+      title: errDetail ? `尚未连接 Mesh 组网：${errDetail}` : '尚未连接 Mesh 组网',
       tone: 'default',
     }
   }

@@ -14,10 +14,16 @@ export type ConnectionProfile = {
 
 export const DEFAULT_MESH_HUB_URL = 'https://hub.astmora.ai'
 export const AUTH_STATE_CHANGED_EVENT = 'astmora:auth-state-changed'
+export const LOCAL_SERVER_READY_EVENT = 'astmora:local-server-ready'
 
 export function notifyAuthStateChanged() {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return
   window.dispatchEvent(new CustomEvent(AUTH_STATE_CHANGED_EVENT))
+}
+
+export function notifyLocalServerReady() {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent(LOCAL_SERVER_READY_EVENT))
 }
 
 const PROFILE_STORAGE_KEY = 'astmora.connection-profile'
@@ -113,7 +119,11 @@ export function resetDesktopAuthCache() {
 
 /** 标记本机桌面端后台服务已就绪（由 `desktop://local-server-ready` 或 IPC 状态更新）。 */
 export function markDesktopLocalServerReady() {
+  const wasNotReady = cachedDesktopLocalServerReady === false
   cachedDesktopLocalServerReady = true
+  if (wasNotReady) {
+    notifyLocalServerReady()
+  }
 }
 
 /** 返回本机桌面端后台服务是否已确认就绪（旧版桌面端未上报该字段时默认视为就绪）。 */
@@ -421,6 +431,10 @@ export function getPluginRuntimeLocation(pluginId?: string | null): PluginRuntim
 }
 
 export function extractPluginIdFromPath(path: string): string | null {
+  const wbMatch = path.match(/^\/api\/apps\/workbench\/([^/?#]+)(?:\/|$|\?)/)
+  if (wbMatch) {
+    return decodeURIComponent(wbMatch[1])
+  }
   const match = path.match(/^\/api\/plugins\/([^/?#]+)(?:\/|$|\?)/)
   if (!match) return null
   const seg = decodeURIComponent(match[1])
@@ -472,6 +486,36 @@ export function isConnectedToRemoteHost(): boolean {
 
 export function apiUrl(path: string): string {
   return activeRuntimeBaseUrl() + path
+}
+
+/**
+ * Appends `?device_token=<token>` for `<img>` / media URLs targeting a token-protected
+ * remote Attach host (since HTML element requests bypass `window.fetch` header injection).
+ */
+export function appendActiveDeviceToken(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return trimmed
+  const token = activeDeviceToken()
+  if (!token) return trimmed
+  try {
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://127.0.0.1'
+    const parsed = new URL(trimmed, origin)
+    if (!parsed.pathname.startsWith('/api/')) return trimmed
+    const activeBase = activeRuntimeBaseUrl()
+    const matchesActive = activeBase
+      ? trimmed.startsWith(activeBase)
+      : parsed.origin === origin
+    if (!matchesActive) return trimmed
+    if (!parsed.searchParams.has('device_token') && !parsed.searchParams.has('token')) {
+      parsed.searchParams.set('device_token', token)
+    }
+    return trimmed.startsWith('/') ? `${parsed.pathname}${parsed.search}` : parsed.toString()
+  } catch {
+    return trimmed
+  }
 }
 
 function configuredWebSocketBase(): string {
@@ -574,6 +618,7 @@ export async function openNativeRemoteControlWindow(opts: {
   source?: string
   display?: string
   displayId?: number
+  preferChromium?: boolean
 }): Promise<boolean> {
   if (!isTauriDesktop() || !opts.assetId.trim()) return false
   try {
@@ -585,6 +630,7 @@ export async function openNativeRemoteControlWindow(opts: {
       source: opts.source ?? null,
       display: opts.display ?? null,
       displayId: typeof opts.displayId === 'number' ? opts.displayId : null,
+      preferChromium: typeof opts.preferChromium === 'boolean' ? opts.preferChromium : null,
     })
     return true
   } catch {
@@ -813,7 +859,7 @@ export async function writeDesktopClipboardText(text: string): Promise<boolean> 
   return false
 }
 
-export async function hydrateDesktopConnectionProfile(timeoutMs = 600): Promise<void> {
+export async function hydrateDesktopConnectionProfile(timeoutMs = 2000): Promise<void> {
   if (!isTauriDesktop()) return
   await Promise.race([
     fetchDesktopConnectionState().then(() => undefined),
@@ -919,9 +965,13 @@ export async function setDesktopPetEnabled(enabled: boolean): Promise<DesktopPet
 export async function fetchDesktopConnectionState(): Promise<DesktopConnectionState | null> {
   if (!isTauriDesktop()) return null
   try {
+    const prevProfile = getConnectionProfile()
+    const prevActiveBase = normalizeBase(activeRuntimeBaseUrl())
+    const prevReady = cachedDesktopLocalServerReady
     const state = await tauriInvoke<DesktopConnectionState>('get_desktop_connection_state')
-    cachedDesktopLocalServerReady =
+    const nextReady =
       typeof state.local_server_ready === 'boolean' ? state.local_server_ready : true
+    cachedDesktopLocalServerReady = nextReady
     saveConnectionProfile({
       mode: state.mode,
       localUrl: state.local_url,
@@ -933,6 +983,18 @@ export async function fetchDesktopConnectionState(): Promise<DesktopConnectionSt
       meshNodeId: state.mesh_node_id ?? undefined,
       meshHubUrl: state.mesh_hub_url ?? undefined,
     })
+    if (prevReady === false && nextReady) {
+      notifyLocalServerReady()
+    }
+    const nextActiveBase = normalizeBase(activeRuntimeBaseUrl())
+    const spaceChanged =
+      prevActiveBase !== nextActiveBase ||
+      (prevProfile !== null &&
+        (prevProfile.mode !== state.mode ||
+          (prevProfile.meshNodeId || '') !== (state.mesh_node_id || '')))
+    if (spaceChanged) {
+      notifySpaceSwitched()
+    }
     return state
   } catch {
     return null
@@ -1415,7 +1477,7 @@ export const HOSTS_UPDATED_EVENT = 'astmora:hosts-updated'
 export const OPEN_SPACE_SWITCHER_EVENT = 'astmora:open-space-switcher'
 
 export function notifySpaceSwitched() {
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent(SPACE_SWITCHED_EVENT))
   }
 }
@@ -1634,7 +1696,7 @@ export async function hydrateSharedHosts(): Promise<SavedHostProfile[]> {
   return merged
 }
 
-export async function hydrateDesktopEnvironment(timeoutMs = 600): Promise<void> {
+export async function hydrateDesktopEnvironment(timeoutMs = 2000): Promise<void> {
   if (isTauriDesktop()) {
     await Promise.all([
       hydrateDesktopConnectionProfile(timeoutMs),
@@ -2128,11 +2190,37 @@ export function parseMeshPairingUri(raw: string): {
   return { hubUrl, nodeId, code, name }
 }
 
+async function fetchLocalWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10_000,
+): Promise<Response> {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer =
+    controller && typeof globalThis.setTimeout === 'function'
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller && !init.signal ? { signal: controller.signal } : {}),
+    })
+  } finally {
+    if (timer != null && typeof globalThis.clearTimeout === 'function') {
+      globalThis.clearTimeout(timer)
+    }
+  }
+}
+
 export async function fetchMeshStatus(): Promise<MeshStatusView> {
-  const response = await fetch(localApiUrl('/api/mesh/status'), {
-    headers: { accept: 'application/json' },
-    cache: 'no-store',
-  })
+  const response = await fetchLocalWithTimeout(
+    localApiUrl('/api/mesh/status'),
+    {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    },
+    10_000,
+  )
   if (!response.ok) {
     throw await readDaemonError(response, '读取 Astmora Mesh 状态失败')
   }
@@ -2230,10 +2318,14 @@ export async function setMeshTunEnabled(
 }
 
 export async function fetchAccountAuthStatus(): Promise<AccountAuthStatusView> {
-  const response = await fetch(localApiUrl('/api/auth/status'), {
-    headers: { accept: 'application/json' },
-    cache: 'no-store',
-  })
+  const response = await fetchLocalWithTimeout(
+    localApiUrl('/api/auth/status'),
+    {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    },
+    8_000,
+  )
   if (!response.ok) {
     throw await readDaemonError(response, '获取账号登录状态失败')
   }
@@ -3574,4 +3666,138 @@ export async function probeMeshNetworkTarget(input: {
     throw await readDaemonError(response, '跳板连通性测试失败')
   }
   return (await response.json()) as MeshNetworkProbeResult
+}
+
+// ============================================================================
+// Dual-Edition Billing & Personal SaaS Entitlements (Free-All / Subscription)
+// ============================================================================
+
+export type HubEdition = 'personal_saas' | 'enterprise'
+export type BillingMode = 'free_all' | 'subscription'
+
+export interface BillingPublicInfo {
+  edition: HubEdition
+  billing_mode: BillingMode
+  subscriptions_enabled: boolean
+  default_plan_id: string
+  free_all_effective_plan_id: string
+  self_serve_checkout_enabled: boolean
+  notice?: string | null
+}
+
+export interface PlanLimitsView {
+  max_devices: number
+  max_groups: number
+  max_mesh_groups: number
+  max_domain_routes: number
+  max_file_bytes: number
+  monthly_credits: number
+}
+
+export interface BillingPlanView {
+  id: string
+  edition: HubEdition
+  name: string
+  description: string
+  price_monthly_cents: number
+  price_yearly_cents: number
+  currency: string
+  limits: PlanLimitsView
+  features: string[]
+  sort_order: number
+  is_public: boolean
+  updated_at: string
+}
+
+export interface AccountSubscriptionView {
+  account_id: string
+  plan_id: string
+  plan_name: string
+  status: string
+  source: string
+  current_period_start?: string | null
+  current_period_end?: string | null
+  cancel_at_period_end: boolean
+  updated_at: string
+}
+
+export interface AccountUsageSummaryView {
+  active_devices: number
+  owned_groups: number
+  owned_mesh_groups: number
+  domain_routes: number
+  credits_balance: number
+  credits_used_30d: number
+}
+
+export interface EntitlementSnapshotView {
+  account_id: string
+  edition: HubEdition
+  billing_mode: BillingMode
+  billing_enforced: boolean
+  assigned_plan_id: string
+  effective_plan_id: string
+  effective_plan_name: string
+  subscription: AccountSubscriptionView
+  limits: PlanLimitsView
+  usage: AccountUsageSummaryView
+  features: string[]
+  notice?: string | null
+  issued_at: number
+  expires_at: number
+}
+
+export interface BillingStatusView {
+  hub_url: string
+  hub_reachable: boolean
+  edition: HubEdition
+  billing: BillingPublicInfo
+  plans: BillingPlanView[]
+  entitlement?: EntitlementSnapshotView | null
+  signature_verified: boolean
+  offline_grace_active: boolean
+  cached_at?: string | null
+  error?: string | null
+}
+
+export interface BillingCheckoutResult {
+  ok: boolean
+  mode: string
+  message: string
+  checkout_url?: string | null
+}
+
+export async function fetchBillingStatus(refresh = false): Promise<BillingStatusView> {
+  const qs = refresh ? '?refresh=true' : ''
+  const response = await fetchLocalWithTimeout(
+    localApiUrl(`/api/billing/status${qs}`),
+    {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    },
+    10_000,
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '读取账号订阅与权益状态失败')
+  }
+  return (await response.json()) as BillingStatusView
+}
+
+export async function requestBillingCheckout(
+  planId: string,
+  billingCycle: 'monthly' | 'yearly' = 'monthly',
+): Promise<BillingCheckoutResult> {
+  const response = await fetchLocalWithTimeout(
+    localApiUrl('/api/billing/checkout'),
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ plan_id: planId, billing_cycle: billingCycle }),
+    },
+    12_000,
+  )
+  if (!response.ok) {
+    throw await readDaemonError(response, '提交订阅变更请求失败')
+  }
+  return (await response.json()) as BillingCheckoutResult
 }

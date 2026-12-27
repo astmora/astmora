@@ -6,12 +6,12 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "1.0.20261224.20".to_string());
+        .unwrap_or_else(|| "1.0.20261227.2".to_string());
     let version_code = std::env::var("ASTMORA_DESKTOP_VERSION_CODE")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "2026122420".to_string());
+        .unwrap_or_else(|| "2026122702".to_string());
     let releases_url = std::env::var("ASTMORA_BUILD_RELEASES_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())

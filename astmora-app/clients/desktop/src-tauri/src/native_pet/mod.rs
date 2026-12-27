@@ -5,10 +5,11 @@
 //! GTK3 loop, keeping the floating robot non-focus-stealing with shaped click-through transparency,
 //! custom-drawn Obsidian Liquid Glass Hover Pill & Right-Click Command Card, and full voice/live control.
 
-mod layer_shell;
+pub(crate) mod layer_shell;
 mod live_client;
 mod overlay_draw;
 mod robot_draw;
+mod robot_sfx;
 mod smart_intent;
 pub(crate) mod sys_metrics;
 mod voice_engine;
@@ -31,6 +32,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 static NATIVE_PET_VISIBLE: AtomicBool = AtomicBool::new(false);
 static HELPER_PIP_OPEN: AtomicBool = AtomicBool::new(false);
+static HELPER_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static HELPER_RESPAWN_STATE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 static SHUTDOWN_CB: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 static CSS_INIT: Once = Once::new();
 static HELPER_STDOUT_LOCK: Mutex<()> = Mutex::new(());
@@ -44,6 +47,8 @@ enum HelperCommand {
     Toggle,
     TogglePip,
     ToggleVoice,
+    ToggleTextInput,
+    Screenshot,
     EmergencyStop,
     PipState { open: bool },
     Shutdown,
@@ -109,6 +114,7 @@ impl PetHost {
         }
     }
 
+    #[allow(dead_code)]
     fn toggle_live_hud(&self) {
         match self {
             Self::InProcess(handle) => crate::live_overlay::toggle_live_hud_sync(handle),
@@ -168,6 +174,7 @@ impl PetHost {
                         Some(true),
                         Some(false),
                         Some(!is_phone),
+                        Some(false),
                     )
                     .await;
                 });
@@ -192,6 +199,23 @@ impl PetHost {
                 let handle = handle.clone();
                 crate::tray::show_main_window(&handle);
                 tauri::async_runtime::spawn(async move {
+                    if let Ok(bytes) = tokio::fs::read(&path).await
+                        && !bytes.is_empty()
+                    {
+                        use base64::Engine as _;
+                        let file_name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or("screenshot.png")
+                            .to_string();
+                        let payload = crate::DesktopImagePayload {
+                            mime_type: "image/png".to_string(),
+                            file_name,
+                            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        };
+                        let _ = handle.emit("desktop://screenshot-captured", &payload);
+                    }
                     if let Ok(attachment) = crate::upload_local_attachment(&path, "main").await {
                         let _ = handle.emit_to("main", "desktop://screenshot-completed", attachment);
                     }
@@ -234,7 +258,8 @@ use gdk::{Cursor, CursorType, EventMask, NotifyType};
 use glib::Propagation;
 use gtk::prelude::*;
 use gtk::{
-    Align, CssProvider, DrawingArea, EventBox, Label, Overlay, StyleContext, Window, WindowType,
+    Align, Box as GtkBox, Button, CssProvider, DrawingArea, Entry, EventBox, Label, Orientation,
+    Overlay, PolicyType, ScrolledWindow, StyleContext, Window, WindowType,
 };
 
 use layer_shell::{Edge, KeyboardMode, Layer};
@@ -242,10 +267,12 @@ use live_client::{
     normalize_http_base, spawn_live_client, ConfirmRequest, ControlMode, DeviceOption,
     LiveClientHandle, LiveInbound, LiveOutbound,
 };
-use overlay_draw::{draw_live_overlays, ActiveOverlay};
+use overlay_draw::{draw_live_overlays, ActiveOverlay, AiOperatorState};
+use robot_sfx::{RobotSfxKind, RobotSfxPlayer};
 use robot_draw::{
     build_robot_input_region_ex, draw_astmora_robot, RobotHit, RobotLayout, RobotMood,
-    RobotRenderState, ROBOT_CANVAS_H, ROBOT_CANVAS_W,
+    RobotRenderState, ROBOT_CANVAS_H, ROBOT_CANVAS_W, ROBOT_COL_W, WING_EDGE_PAD, WING_SHIFT_X,
+    WING_W,
 };
 use smart_intent::{
     is_emergency_stop_voice_command, is_end_dialogue_voice_command, is_noise_or_dismissive_filler,
@@ -264,32 +291,170 @@ const APP_CSS: &str = r#"
 window.astmora-transparent {
     background-color: transparent;
 }
+.astmora-whisper-card {
+    background-color: rgba(7, 11, 22, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 18px;
+    padding: 12px 15px;
+}
+.astmora-wing-left {
+    border-right: 2px solid rgba(56, 189, 248, 0.50);
+}
+.astmora-wing-right {
+    border-left: 2px solid rgba(56, 189, 248, 0.50);
+}
+.astmora-whisper-card-alert {
+    background-color: rgba(34, 22, 10, 0.94);
+    border: 1px solid rgba(251, 191, 36, 0.70);
+    border-radius: 18px;
+    padding: 12px 15px;
+}
+.astmora-whisper-card-action {
+    background-color: rgba(8, 28, 26, 0.94);
+    border: 1px solid rgba(45, 212, 191, 0.62);
+    border-radius: 18px;
+    padding: 12px 15px;
+}
+.astmora-whisper-user {
+    color: rgba(203, 213, 225, 0.80);
+    font-size: 12px;
+    font-weight: 400;
+    margin-bottom: 3px;
+}
 .astmora-whisper {
-    background-color: rgba(11, 18, 34, 0.95);
-    color: #e2f1ff;
-    border: 1px solid rgba(56, 189, 248, 0.44);
-    border-radius: 16px;
-    padding: 5px 12px;
-    font-size: 11.5px;
-    font-weight: 600;
+    color: #f8fafc;
+    font-size: 14px;
+    font-weight: 500;
 }
 .astmora-whisper-alert {
-    background-color: rgba(34, 22, 10, 0.95);
     color: #fef3c7;
-    border: 1px solid rgba(251, 191, 36, 0.72);
-    border-radius: 16px;
-    padding: 5px 12px;
-    font-size: 11.5px;
+    font-size: 13.5px;
     font-weight: 600;
 }
 .astmora-whisper-action {
-    background-color: rgba(8, 28, 26, 0.95);
     color: #d1fae5;
-    border: 1px solid rgba(45, 212, 191, 0.65);
-    border-radius: 16px;
-    padding: 5px 12px;
+    font-size: 13.5px;
+    font-weight: 600;
+}
+.astmora-whisper-hint {
+    color: #7dd3fc;
+    font-size: 10.5px;
+    font-weight: 600;
+    margin-top: 5px;
+}
+.astmora-input-bar {
+    background-color: transparent;
+    padding: 0 2px;
+}
+.astmora-input-entry {
+    background-color: transparent;
+    background-image: none;
+    color: #ffffff;
+    border: none;
+    box-shadow: none;
+    padding: 4px 8px;
+    font-size: 13.5px;
+    caret-color: #7dd3fc;
+    min-height: 32px;
+    min-width: 0;
+}
+.astmora-input-entry:focus {
+    outline: none;
+    box-shadow: none;
+    border: none;
+}
+.astmora-input-entry placeholder {
+    color: rgba(203, 213, 225, 0.56);
+}
+.astmora-input-mic-btn {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.11);
+    background-image: none;
+    color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 13px;
+    box-shadow: none;
+}
+.astmora-input-mic-btn:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+}
+.astmora-input-send-btn {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: #f8fafc;
+    background-image: none;
+    color: #090e1b;
+    border: none;
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: none;
+}
+.astmora-input-send-btn:hover {
+    background-color: #ffffff;
+}
+.astmora-chat-drawer {
+    background-color: rgba(7, 11, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 22px;
+    color: #f1f5f9;
+}
+.astmora-chat-header {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 8px 14px;
+}
+.astmora-chat-title {
+    color: #cbd5e1;
     font-size: 11.5px;
     font-weight: 600;
+}
+.astmora-chat-hdr-btn {
+    min-width: 28px;
+    min-height: 22px;
+    padding: 0 8px;
+    border-radius: 11px;
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    color: #cbd5e1;
+    border: none;
+    font-size: 10.5px;
+    box-shadow: none;
+}
+.astmora-chat-hdr-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+}
+.astmora-chat-scroll {
+    background-color: transparent;
+}
+.astmora-chat-scroll viewport {
+    background-color: transparent;
+}
+.astmora-chat-user {
+    background-color: rgba(56, 189, 248, 0.22);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    border-radius: 14px;
+    padding: 8px 12px;
+    color: #f8fafc;
+    font-size: 13px;
+}
+.astmora-chat-assistant {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    padding: 8px 12px;
+    color: #f8fafc;
+    font-size: 13px;
+}
+.astmora-chat-empty {
+    color: #94a3b8;
+    font-size: 12px;
+    padding: 24px 12px;
 }
 "#;
 
@@ -300,7 +465,12 @@ enum ReactionKind {
 }
 
 enum ScreenshotOutcome {
-    Captured(PathBuf),
+    Captured {
+        path: PathBuf,
+        send_to_ai: bool,
+        saved_path: Option<PathBuf>,
+    },
+    ColorPicked(String),
     Cancelled,
     Error(String),
 }
@@ -474,7 +644,7 @@ fn move_pet_to_monitor(
     state.edge_push_y = 0;
     state.last_monitor_hop = Instant::now();
 
-    let prefer_left = nr < (mw - PET_W - 140).max(160);
+    let prefer_left = nr < (mw - PET_W).max(160) / 2;
     state.dock_on_left = prefer_left;
 
     // On Wayland zwlr_layer_shell_v1, unmapping and remapping guarantees the compositor binds
@@ -489,9 +659,15 @@ fn move_pet_to_monitor(
         layer_shell::set_margin(&refs.pet_win, Edge::Right, nr);
         layer_shell::set_margin(&refs.pet_win, Edge::Bottom, nb);
         if was_visible {
-            refs.pet_win.show_all();
+            refs.pet_win.show();
             if !state.bubble_visible {
                 refs.whisper_box.hide();
+            }
+            if !state.keyboard_mode && !state.chat_expanded {
+                refs.input_bar.hide();
+            }
+            if !state.chat_expanded {
+                refs.chat_drawer.hide();
             }
         }
     } else {
@@ -501,7 +677,7 @@ fn move_pet_to_monitor(
     }
 
     sync_whisper_alignment(state, refs);
-    state.last_input_shape = (!state.dock_on_left, false, false, false);
+    state.last_input_shape = (!state.dock_on_left, false, false, false, false, false);
     sync_input_shape_if_needed(state, refs);
     let mon_name = mon
         .model()
@@ -560,11 +736,15 @@ struct PetUiState {
     pet_visible: bool,
     client: LiveClientHandle,
     voice: VoiceHandle,
+    sfx: RobotSfxPlayer,
+    persona_girl: bool,
+    sfx_enabled: bool,
     ws_connected: bool,
     voice_ready: bool,
     voice_mode: VoiceMode,
     voice_phase: VoicePhase,
     voice_level: f64,
+    continuous_mode: bool,
     tts_reply_enabled: bool,
     wake_word_enabled: bool,
     external_voice_busy: bool,
@@ -576,6 +756,7 @@ struct PetUiState {
     last_handled_call_id: Option<String>,
     pending_speak_hint: Option<String>,
     active_overlays: Vec<ActiveOverlay>,
+    ai_operator: AiOperatorState,
     tick_count: u64,
     mode: ControlMode,
     initial_mode_synced: bool,
@@ -609,11 +790,20 @@ struct PetUiState {
     click_t: f64,
     menu_open: bool,
     last_robot_click_at: Option<Instant>,
+    last_button_release: Option<(u32, u32, Instant)>,
     pending_single_click: Option<Instant>,
     pending_screenshot_path: Option<PathBuf>,
+    pending_notice_open: bool,
     screenshot_rx: Option<mpsc::Receiver<ScreenshotOutcome>>,
     bubble_visible: bool,
-    last_input_shape: (bool, bool, bool, bool),
+    subtitle_shift: f64,
+    keyboard_mode: bool,
+    layer_kb_on_demand: bool,
+    chat_expanded: bool,
+    chat_turns: Vec<(bool, String)>,
+    streaming_reply: String,
+    last_user_subtitle: String,
+    last_input_shape: (bool, bool, bool, bool, bool, bool),
 }
 
 impl PetUiState {
@@ -657,28 +847,289 @@ struct UiRefs {
     overlay_area: DrawingArea,
     drawing: DrawingArea,
     whisper_box: EventBox,
+    whisper_card: GtkBox,
+    whisper_user_lbl: Label,
     whisper_lbl: Label,
+    whisper_hint: Label,
+    input_bar: GtkBox,
+    input_entry: Entry,
+    chat_drawer: GtkBox,
+    chat_title_lbl: Label,
+    chat_scroll: ScrolledWindow,
+    chat_list_box: GtkBox,
 }
 
 fn sync_input_shape_if_needed(state: &mut PetUiState, refs: &UiRefs) {
-    let dock_active = !state.menu_open && (state.hovered || state.dock_open > 0.05);
-    let next = (state.dock_on_left, dock_active, state.menu_open, state.bubble_visible);
+    let dock_active = !state.menu_open
+        && (state.hovered || state.dock_open > 0.05 || state.keyboard_mode || state.chat_expanded);
+    let next = (
+        state.dock_on_left,
+        dock_active,
+        state.menu_open,
+        state.bubble_visible && !state.chat_expanded,
+        state.keyboard_mode,
+        state.chat_expanded,
+    );
     if next != state.last_input_shape {
         state.last_input_shape = next;
-        let region = build_robot_input_region_ex(PET_W, PET_H, next.0, next.1, next.2, next.3);
+        let region = build_robot_input_region_ex(
+            PET_W, PET_H, next.0, next.1, next.2, next.3, next.4, next.5,
+        );
         refs.pet_win.input_shape_combine_region(Some(&region));
     }
 }
 
-fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
-    if state.dock_on_left {
-        refs.whisper_box.set_halign(Align::End);
-        refs.whisper_box.set_margin_end(12);
-        refs.whisper_box.set_margin_start(248);
+fn push_chat_turn(state: &mut PetUiState, is_user: bool, text: &str) {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Some((last_user, last_text)) = state.chat_turns.last() {
+        if *last_user == is_user && last_text == clean {
+            return;
+        }
+    }
+    state.chat_turns.push((is_user, clean.to_owned()));
+    if state.chat_turns.len() > 30 {
+        let excess = state.chat_turns.len() - 30;
+        state.chat_turns.drain(0..excess);
+    }
+}
+
+fn rebuild_chat_drawer(state: &PetUiState, refs: &UiRefs) {
+    let count = state.chat_turns.len() + usize::from(!state.streaming_reply.trim().is_empty());
+    refs.chat_title_lbl
+        .set_text(&format!("实时对话 · {count} 条"));
+
+    for child in refs.chat_list_box.children() {
+        refs.chat_list_box.remove(&child);
+    }
+
+    if count == 0 {
+        let empty = Label::new(Some("输入文字或点击语音，即可与小墨/小柠连续对话"));
+        empty.style_context().add_class("astmora-chat-empty");
+        empty.set_line_wrap(true);
+        empty.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+        empty.set_xalign(0.5);
+        refs.chat_list_box.pack_start(&empty, false, false, 0);
     } else {
-        refs.whisper_box.set_halign(Align::Start);
-        refs.whisper_box.set_margin_start(12);
-        refs.whisper_box.set_margin_end(248);
+        for (is_user, text) in &state.chat_turns {
+            let row = GtkBox::new(Orientation::Horizontal, 0);
+            let lbl = Label::new(Some(text));
+            lbl.set_line_wrap(true);
+            lbl.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            lbl.set_max_width_chars(30);
+            lbl.set_xalign(0.0);
+            lbl.set_selectable(true);
+            if *is_user {
+                lbl.style_context().add_class("astmora-chat-user");
+                row.pack_end(&lbl, false, false, 0);
+            } else {
+                lbl.style_context().add_class("astmora-chat-assistant");
+                row.pack_start(&lbl, false, false, 0);
+            }
+            refs.chat_list_box.pack_start(&row, false, false, 0);
+        }
+        if !state.streaming_reply.trim().is_empty() {
+            let row = GtkBox::new(Orientation::Horizontal, 0);
+            let lbl = Label::new(Some(state.streaming_reply.trim()));
+            lbl.style_context().add_class("astmora-chat-assistant");
+            lbl.set_line_wrap(true);
+            lbl.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            lbl.set_max_width_chars(30);
+            lbl.set_xalign(0.0);
+            lbl.set_selectable(true);
+            row.pack_start(&lbl, false, false, 0);
+            refs.chat_list_box.pack_start(&row, false, false, 0);
+        }
+    }
+
+    refs.chat_list_box.show_all();
+    let scroll = refs.chat_scroll.clone();
+    glib::idle_add_local_once(move || {
+        let vadj = scroll.vadjustment();
+        let target = (vadj.upper() - vadj.page_size()).max(0.0);
+        vadj.set_value(target);
+    });
+}
+
+fn sync_layer_keyboard_mode(state: &mut PetUiState, refs: &UiRefs) {
+    let want = state.keyboard_mode
+        || state.chat_expanded
+        || state.hovered_hit == RobotHit::DockCommandHub
+        || state.hovered_hit == RobotHit::MenuCommandHub;
+    if want != state.layer_kb_on_demand {
+        state.layer_kb_on_demand = want;
+        refs.pet_win.set_accept_focus(want);
+        if layer_shell::is_supported() {
+            layer_shell::set_keyboard_mode(
+                &refs.pet_win,
+                if want {
+                    KeyboardMode::OnDemand
+                } else {
+                    KeyboardMode::None
+                },
+            );
+        }
+    }
+}
+
+fn is_point_in_wing_gtk(state: &PetUiState, layout: &RobotLayout, x: f64, y: f64) -> bool {
+    if state.menu_open {
+        return false;
+    }
+    if state.chat_expanded && layout.wing_rect.contains(x, y) {
+        return true;
+    }
+    if state.keyboard_mode && layout.wing_input_pill.contains(x, y) {
+        return true;
+    }
+    false
+}
+
+fn set_keyboard_mode_active(state: &mut PetUiState, refs: &UiRefs, active: bool) {
+    if state.keyboard_mode == active {
+        if active {
+            sync_whisper_alignment(state, refs);
+            sync_layer_keyboard_mode(state, refs);
+            refs.input_bar.show_all();
+            refs.input_entry.grab_focus();
+        }
+        return;
+    }
+    state.keyboard_mode = active;
+    if active {
+        close_obsidian_menu(state, refs);
+        state.hovered = true;
+        state.dock_open = 1.0;
+        state.leave_at = None;
+        sync_whisper_alignment(state, refs);
+        sync_layer_keyboard_mode(state, refs);
+        refs.input_bar.show_all();
+        refs.input_entry.grab_focus();
+        let entry_focus = refs.input_entry.clone();
+        glib::timeout_add_local_once(Duration::from_millis(25), move || {
+            entry_focus.grab_focus();
+        });
+    } else {
+        if state.chat_expanded {
+            state.chat_expanded = false;
+            refs.chat_drawer.hide();
+        }
+        refs.input_bar.hide();
+        sync_whisper_alignment(state, refs);
+        sync_layer_keyboard_mode(state, refs);
+    }
+    sync_input_shape_if_needed(state, refs);
+    refs.drawing.queue_draw();
+}
+
+fn set_chat_expanded(state: &mut PetUiState, refs: &UiRefs, expanded: bool) {
+    if state.chat_expanded == expanded {
+        if expanded {
+            rebuild_chat_drawer(state, refs);
+        }
+        return;
+    }
+    state.chat_expanded = expanded;
+    if expanded {
+        close_obsidian_menu(state, refs);
+        state.hovered = true;
+        state.dock_open = 1.0;
+        state.leave_at = None;
+        state.bubble_visible = false;
+        refs.whisper_box.hide();
+        state.keyboard_mode = true;
+        sync_whisper_alignment(state, refs);
+        sync_layer_keyboard_mode(state, refs);
+        rebuild_chat_drawer(state, refs);
+        refs.chat_drawer.show_all();
+        refs.input_bar.show_all();
+        refs.input_entry.grab_focus();
+    } else {
+        refs.chat_drawer.hide();
+        sync_whisper_alignment(state, refs);
+        sync_layer_keyboard_mode(state, refs);
+    }
+    sync_input_shape_if_needed(state, refs);
+    refs.drawing.queue_draw();
+}
+
+fn submit_inline_text(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
+    let raw = refs.input_entry.text().to_string();
+    let clean = raw.trim().to_owned();
+    if clean.is_empty() {
+        return;
+    }
+    refs.input_entry.set_text("");
+
+    let mut s = state.borrow_mut();
+    s.last_interaction_at = Instant::now();
+    s.proactive_unanswered_streak = 0;
+    s.streaming_reply.clear();
+    if s.human_takeover {
+        s.human_takeover = false;
+        s.client.send(LiveOutbound::ResumeAgent);
+    }
+    push_chat_turn(&mut s, true, &clean);
+    s.last_user_subtitle = clean.clone();
+    s.click_t = 0.7;
+    s.sfx.play(RobotSfxKind::Thinking, s.persona_girl, s.sfx_enabled);
+    if s.chat_expanded {
+        rebuild_chat_drawer(&s, refs);
+    } else {
+        set_whisper_text(&mut s, refs, "正在思考…", 30000);
+    }
+    s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
+    s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
+    s.voice.send(VoiceCmd::SendTextInput { text: clean });
+    refs.drawing.queue_draw();
+}
+
+fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
+    let wing_bottom = if state.keyboard_mode { 66 } else { 82 };
+    refs.whisper_box.set_margin_bottom(wing_bottom);
+
+    let (align, m_start, m_end, inp_start, inp_end, wing_cls, rm_cls) = if state.dock_on_left {
+        (
+            Align::Start,
+            WING_EDGE_PAD,
+            0,
+            WING_EDGE_PAD + 6,
+            0,
+            "astmora-wing-left",
+            "astmora-wing-right",
+        )
+    } else {
+        (
+            Align::End,
+            0,
+            WING_EDGE_PAD,
+            0,
+            WING_EDGE_PAD + 6,
+            "astmora-wing-right",
+            "astmora-wing-left",
+        )
+    };
+
+    refs.whisper_box.set_halign(align);
+    refs.whisper_box.set_margin_start(m_start);
+    refs.whisper_box.set_margin_end(m_end);
+
+    refs.chat_drawer.set_halign(align);
+    refs.chat_drawer.set_margin_start(m_start);
+    refs.chat_drawer.set_margin_end(m_end);
+
+    refs.input_bar.set_halign(align);
+    refs.input_bar.set_margin_start(inp_start);
+    refs.input_bar.set_margin_end(inp_end);
+
+    for sc in [
+        refs.whisper_card.style_context(),
+        refs.chat_drawer.style_context(),
+    ] {
+        sc.remove_class(rm_cls);
+        sc.add_class(wing_cls);
     }
 }
 
@@ -809,11 +1260,15 @@ fn toggle_voice_action(
             s.voice.send(VoiceCmd::InterruptPlayback);
         } else {
             s.voice_mode = m;
+            s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
+            s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
             s.voice.send(VoiceCmd::StartListening { mode: m });
             let hint = if m == VoiceMode::LiveControl {
                 "声控已开启，请直接说指令"
+            } else if s.continuous_mode {
+                "连续对话已开启 · 请直接说话"
             } else {
-                "正在开启连续语音对话…"
+                "单轮语音已开启 · 请说话"
             };
             set_whisper_text(&mut s, refs, hint, 5000);
         }
@@ -821,21 +1276,27 @@ fn toggle_voice_action(
         match s.voice_phase {
             VoicePhase::Idle | VoicePhase::Standby => {
                 let mode = s.voice_mode;
+                s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
+                s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
                 s.voice.send(VoiceCmd::StartListening { mode });
                 let hint = if mode == VoiceMode::LiveControl {
                     "声控已开启，请直接说指令"
+                } else if s.continuous_mode {
+                    "连续对话已开启 · 请直接说话"
                 } else {
-                    "正在开启连续语音对话…"
+                    "单轮语音已开启 · 请说话"
                 };
                 set_whisper_text(&mut s, refs, hint, 5000);
             }
-            VoicePhase::Speaking if s.voice_mode == VoiceMode::LiveControl => {
+            VoicePhase::Speaking => {
+                // Instant barge-in during assistant speech so continuous dialogue keeps flowing
                 s.voice.send(VoiceCmd::InterruptPlayback);
-                set_whisper_text(&mut s, refs, "已打断播报", 2000);
+                set_whisper_text(&mut s, refs, "已打断播报，请继续说…", 2200);
             }
             _ => {
                 s.voice.send(VoiceCmd::StopListening);
                 s.voice.send(VoiceCmd::InterruptPlayback);
+                set_whisper_text(&mut s, refs, "已暂停语音通话", 1800);
             }
         }
     }
@@ -850,6 +1311,21 @@ fn set_whisper_styled(
     ttl_ms: u64,
     style_class: &str,
 ) {
+    let card_class = match style_class {
+        "astmora-whisper-alert" => "astmora-whisper-card-alert",
+        "astmora-whisper-action" => "astmora-whisper-card-action",
+        _ => "astmora-whisper-card",
+    };
+    let card_sc = refs.whisper_card.style_context();
+    for cls in [
+        "astmora-whisper-card",
+        "astmora-whisper-card-alert",
+        "astmora-whisper-card-action",
+    ] {
+        card_sc.remove_class(cls);
+    }
+    card_sc.add_class(card_class);
+
     let sc = refs.whisper_lbl.style_context();
     for cls in ["astmora-whisper", "astmora-whisper-alert", "astmora-whisper-action"] {
         sc.remove_class(cls);
@@ -857,14 +1333,40 @@ fn set_whisper_styled(
     sc.add_class(style_class);
 
     let trimmed = text.trim();
-    if trimmed.is_empty() || state.menu_open {
+    if trimmed.is_empty() || state.menu_open || state.chat_expanded {
         refs.whisper_box.hide();
         state.whisper_until = None;
         state.bubble_visible = false;
     } else {
         sync_whisper_alignment(state, refs);
         refs.whisper_lbl.set_text(trimmed);
+        let user_line = state.last_user_subtitle.trim();
+        let show_user = !user_line.is_empty()
+            && state.pending_screenshot_path.is_none()
+            && !state.pending_notice_open
+            && user_line != trimmed;
+        if show_user {
+            refs.whisper_user_lbl.set_text(user_line);
+        }
+        let hint = if state.pending_screenshot_path.is_some() {
+            "轻点发给 AI 工作台 ↗"
+        } else if state.pending_notice_open {
+            "轻点打开工作台查看 ↗"
+        } else if !state.chat_turns.is_empty() || !state.streaming_reply.is_empty() {
+            "轻点展开完整对话 ↗"
+        } else {
+            ""
+        };
+        if !hint.is_empty() {
+            refs.whisper_hint.set_text(hint);
+        }
         refs.whisper_box.show_all();
+        if !show_user {
+            refs.whisper_user_lbl.hide();
+        }
+        if hint.is_empty() {
+            refs.whisper_hint.hide();
+        }
         state.whisper_until = Some(Instant::now() + Duration::from_millis(ttl_ms));
         state.bubble_visible = true;
     }
@@ -891,6 +1393,15 @@ fn trigger_pet_screenshot(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
         s.hovered = false;
         s.hovered_hit = RobotHit::None;
         s.menu_open = false;
+        if s.keyboard_mode {
+            s.keyboard_mode = false;
+            refs.input_bar.hide();
+        }
+        sync_layer_keyboard_mode(&mut s, refs);
+        if s.chat_expanded {
+            s.chat_expanded = false;
+            refs.chat_drawer.hide();
+        }
         s.leave_at = None;
         s.dock_open = 0.0;
         s.hover_t = 0.0;
@@ -899,15 +1410,31 @@ fn trigger_pet_screenshot(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
         refs.whisper_box.hide();
         refs.overlay_win.hide();
         refs.pet_win.hide();
+        if let Some(display) = gdk::Display::default() {
+            display.flush();
+        }
 
         let (tx, rx) = mpsc::channel::<ScreenshotOutcome>();
         s.screenshot_rx = Some(rx);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(90));
-            let outcome = match crate::platform::capture_region_interactive() {
-                Ok(Some(path)) => {
-                    let _ = crate::platform::copy_png_to_clipboard(&path);
-                    ScreenshotOutcome::Captured(path)
+            // Brief 1-frame flush so the non-focus-stealing pet unmaps cleanly before snapshot.
+            std::thread::sleep(Duration::from_millis(25));
+            let outcome = match crate::platform::capture_region_interactive_detailed() {
+                Ok(Some(meta)) => {
+                    use crate::screenshot_engine::OverlayOutcomeAction;
+                    if meta.action == OverlayOutcomeAction::ColorPicked {
+                        ScreenshotOutcome::ColorPicked(
+                            meta.color_hex.unwrap_or_else(|| "#000000".to_owned()),
+                        )
+                    } else if let Some(path) = meta.path {
+                        ScreenshotOutcome::Captured {
+                            path,
+                            send_to_ai: meta.action == OverlayOutcomeAction::SendToAi,
+                            saved_path: meta.saved_path,
+                        }
+                    } else {
+                        ScreenshotOutcome::Cancelled
+                    }
                 }
                 Ok(None) => ScreenshotOutcome::Cancelled,
                 Err(err) => ScreenshotOutcome::Error(err),
@@ -952,6 +1479,7 @@ fn trigger_emergency_stop_inner(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRef
     let mut st = state.borrow_mut();
     st.pending_confirms.clear();
     st.active_overlays.clear();
+    st.ai_operator.clear();
     st.pending_speak_hint = None;
     st.human_takeover = true;
     st.reaction = Some((ReactionKind::Stop, Some(Instant::now() + Duration::from_secs(4))));
@@ -993,8 +1521,17 @@ fn toggle_obsidian_menu(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
     s.menu_open = !s.menu_open;
     s.pending_single_click = None;
     if s.menu_open {
+        if s.keyboard_mode {
+            s.keyboard_mode = false;
+            refs.input_bar.hide();
+        }
+        if s.chat_expanded {
+            s.chat_expanded = false;
+            refs.chat_drawer.hide();
+        }
         s.leave_at = None;
         s.hovered_hit = RobotHit::None;
+        sync_layer_keyboard_mode(&mut s, refs);
         s.metrics_sampler.sample();
         s.client.send(LiveOutbound::RefreshDevices);
         // Hide whisper bubble cleanly while command card occupies space
@@ -1080,13 +1617,9 @@ fn handle_obsidian_menu_click(
             host.show_main_window();
         }
         RobotHit::MenuCommandHub => {
-            let host = {
-                let mut s = state.borrow_mut();
-                close_obsidian_menu(&mut s, refs);
-                s.click_t = 0.75;
-                s.host.clone()
-            };
-            host.toggle_live_hud();
+            let mut s = state.borrow_mut();
+            s.click_t = 0.75;
+            set_chat_expanded(&mut s, refs, true);
         }
         RobotHit::MenuScreenshot => {
             trigger_pet_screenshot(state, refs);
@@ -1099,6 +1632,7 @@ fn handle_obsidian_menu_click(
         RobotHit::MenuToggleTts => {
             let mut s = state.borrow_mut();
             s.tts_reply_enabled = !s.tts_reply_enabled;
+            s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
             if !s.tts_reply_enabled {
                 s.voice.send(VoiceCmd::InterruptPlayback);
             }
@@ -1119,6 +1653,37 @@ fn handle_obsidian_menu_click(
             s.proactive_dialogue_enabled = !s.proactive_dialogue_enabled;
             s.proactive_unanswered_streak = 0;
             s.last_interaction_at = Instant::now();
+            refs.drawing.queue_draw();
+        }
+        RobotHit::MenuTogglePersona => {
+            let mut s = state.borrow_mut();
+            s.persona_girl = !s.persona_girl;
+            s.ai_operator.persona_girl = s.persona_girl;
+            let next_persona = if s.persona_girl { "girl" } else { "boy" };
+            s.client.send(LiveOutbound::SetRobotProfile {
+                persona: Some(next_persona.to_owned()),
+                sfx_enabled: None,
+            });
+            s.click_t = 0.9;
+            s.sfx.play(RobotSfxKind::Greet, s.persona_girl, s.sfx_enabled);
+            let hint = if s.persona_girl {
+                "已切换为小柠 · 女款猫耳（音色同步）"
+            } else {
+                "已切换为小墨 · 男款冰蓝（音色同步）"
+            };
+            set_whisper_text(&mut s, refs, hint, 2600);
+            refs.drawing.queue_draw();
+        }
+        RobotHit::MenuToggleSfx => {
+            let mut s = state.borrow_mut();
+            s.sfx_enabled = !s.sfx_enabled;
+            s.client.send(LiveOutbound::SetRobotProfile {
+                persona: None,
+                sfx_enabled: Some(s.sfx_enabled),
+            });
+            if s.sfx_enabled {
+                s.sfx.play(RobotSfxKind::Greet, s.persona_girl, true);
+            }
             refs.drawing.queue_draw();
         }
         RobotHit::MenuCycleDevice => {
@@ -1148,6 +1713,7 @@ fn handle_obsidian_menu_click(
         RobotHit::MenuToggleSleep => {
             {
                 let mut s = state.borrow_mut();
+                s.sfx.play(RobotSfxKind::Sleep, s.persona_girl, s.sfx_enabled);
                 close_obsidian_menu(&mut s, refs);
             }
             apply_reaction(state, refs, ReactionKind::Sleep);
@@ -1185,13 +1751,19 @@ fn show_controller(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
         (s.host.clone(), active)
     };
     host.notify_visible(true);
-    refs.pet_win.show_all();
+    refs.pet_win.show();
     if !show_whisper {
         refs.whisper_box.hide();
     }
+    if !state.borrow().keyboard_mode {
+        refs.input_bar.hide();
+    }
+    if !state.borrow().chat_expanded {
+        refs.chat_drawer.hide();
+    }
     {
         let mut s = state.borrow_mut();
-        s.last_input_shape = (!s.dock_on_left, true, true, !show_whisper);
+        s.last_input_shape = (!s.dock_on_left, true, true, !show_whisper, false, false);
         sync_input_shape_if_needed(&mut s, refs);
     }
     refs.drawing.queue_draw();
@@ -1202,6 +1774,16 @@ fn hide_controller(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
         let mut s = state.borrow_mut();
         s.pet_visible = false;
         s.menu_open = false;
+        if s.keyboard_mode {
+            s.keyboard_mode = false;
+            refs.input_bar.hide();
+        }
+        s.hovered_hit = RobotHit::None;
+        sync_layer_keyboard_mode(&mut s, refs);
+        if s.chat_expanded {
+            s.chat_expanded = false;
+            refs.chat_drawer.hide();
+        }
         s.voice.send(VoiceCmd::StopListening);
         s.voice.send(VoiceCmd::InterruptPlayback);
         s.host.clone()
@@ -1287,25 +1869,124 @@ fn build_controller_inner(
     let pet_overlay = Overlay::new();
     let drawing = DrawingArea::new();
     drawing.set_size_request(PET_W, PET_H);
+    drawing.show();
     pet_overlay.add(&drawing);
+    pet_overlay.show();
 
-    // Clickable floating Obsidian toast: 100% hidden when idle; floats cleanly above ceramic robot.
+    // Clickable Adaptive Side-Wing Speech Card (364px wide, blooms LEFT when docked right / RIGHT when docked left!)
     let whisper_box = EventBox::new();
     whisper_box.set_visible_window(false);
-    whisper_box.set_halign(Align::End);
-    whisper_box.set_valign(Align::Start);
-    whisper_box.set_margin_top(174);
-    whisper_box.set_margin_end(14);
-    whisper_box.set_no_show_all(true);
+    whisper_box.set_halign(Align::Start);
+    whisper_box.set_valign(Align::End);
+    whisper_box.set_margin_bottom(92);
+    whisper_box.set_margin_start(WING_EDGE_PAD);
+    whisper_box.set_margin_end(0);
+    whisper_box.set_size_request(WING_W, -1);
+
+    let whisper_card = GtkBox::new(Orientation::Vertical, 3);
+    whisper_card.style_context().add_class("astmora-whisper-card");
+    whisper_card.style_context().add_class("astmora-wing-left");
+    whisper_card.set_size_request(WING_W, -1);
+
+    let whisper_user_lbl = Label::new(None);
+    whisper_user_lbl.style_context().add_class("astmora-whisper-user");
+    whisper_user_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    whisper_user_lbl.set_max_width_chars(30);
+    whisper_user_lbl.set_xalign(0.0);
+    whisper_card.pack_start(&whisper_user_lbl, false, false, 0);
 
     let whisper_lbl = Label::new(None);
     whisper_lbl.style_context().add_class("astmora-whisper");
+    whisper_lbl.set_line_wrap(true);
+    whisper_lbl.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    whisper_lbl.set_lines(4);
     whisper_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    whisper_lbl.set_max_width_chars(15);
-    whisper_box.add(&whisper_lbl);
+    whisper_lbl.set_max_width_chars(28);
+    whisper_lbl.set_justify(gtk::Justification::Left);
+    whisper_lbl.set_xalign(0.0);
+    whisper_card.pack_start(&whisper_lbl, false, false, 0);
+
+    let whisper_hint = Label::new(None);
+    whisper_hint.style_context().add_class("astmora-whisper-hint");
+    whisper_hint.set_xalign(0.0);
+    whisper_card.pack_start(&whisper_hint, false, false, 0);
+
+    whisper_box.add(&whisper_card);
     whisper_box.hide();
 
+    // Adaptive Side-Wing Multi-Turn Conversation Stream (336x286 right above the Side-Wing pill input!)
+    let chat_drawer = GtkBox::new(Orientation::Vertical, 0);
+    chat_drawer.style_context().add_class("astmora-chat-drawer");
+    chat_drawer.style_context().add_class("astmora-wing-left");
+    chat_drawer.set_halign(Align::Start);
+    chat_drawer.set_valign(Align::End);
+    chat_drawer.set_margin_bottom(64);
+    chat_drawer.set_margin_start(WING_EDGE_PAD);
+    chat_drawer.set_size_request(WING_W, 286);
+
+    let chat_header = GtkBox::new(Orientation::Horizontal, 6);
+    chat_header.style_context().add_class("astmora-chat-header");
+    let chat_title_lbl = Label::new(Some("实时对话 · 0 条"));
+    chat_title_lbl.style_context().add_class("astmora-chat-title");
+    chat_title_lbl.set_xalign(0.0);
+    let chat_clear_btn = Button::with_label("清空");
+    chat_clear_btn.style_context().add_class("astmora-chat-hdr-btn");
+    chat_clear_btn.set_can_focus(false);
+    let chat_close_btn = Button::with_label("收起");
+    chat_close_btn.style_context().add_class("astmora-chat-hdr-btn");
+    chat_close_btn.set_can_focus(false);
+    chat_header.pack_start(&chat_title_lbl, true, true, 0);
+    chat_header.pack_end(&chat_close_btn, false, false, 0);
+    chat_header.pack_end(&chat_clear_btn, false, false, 0);
+    chat_drawer.pack_start(&chat_header, false, false, 0);
+
+    let chat_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    chat_scroll.style_context().add_class("astmora-chat-scroll");
+    chat_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    chat_scroll.set_vexpand(true);
+    let chat_list_box = GtkBox::new(Orientation::Vertical, 8);
+    chat_list_box.set_margin_top(10);
+    chat_list_box.set_margin_bottom(10);
+    chat_list_box.set_margin_start(12);
+    chat_list_box.set_margin_end(12);
+    chat_scroll.add(&chat_list_box);
+    chat_drawer.pack_start(&chat_scroll, true, true, 0);
+    chat_drawer.hide();
+
+    // Seamless Single-Pill Side-Wing Input Bar nested inside the 336x46 Cairo glass pill
+    let input_bar = GtkBox::new(Orientation::Horizontal, 8);
+    input_bar.style_context().add_class("astmora-input-bar");
+    input_bar.set_halign(Align::Start);
+    input_bar.set_valign(Align::End);
+    input_bar.set_margin_bottom(12);
+    input_bar.set_margin_start(WING_EDGE_PAD + 6);
+    input_bar.set_size_request(WING_W - 12, 38);
+
+    let input_mic_btn = Button::with_label("✕");
+    input_mic_btn.style_context().add_class("astmora-input-mic-btn");
+    input_mic_btn.set_tooltip_text(Some("收起对话侧翼 (Esc)"));
+    input_mic_btn.set_can_focus(false);
+
+    let input_entry = Entry::new();
+    input_entry.style_context().add_class("astmora-input-entry");
+    input_entry.set_placeholder_text(Some("和 小墨 对话，或下达控屏指令…"));
+    input_entry.set_has_frame(false);
+    input_entry.set_width_chars(10);
+    input_entry.set_hexpand(true);
+
+    let input_send_btn = Button::with_label("↑");
+    input_send_btn.style_context().add_class("astmora-input-send-btn");
+    input_send_btn.set_tooltip_text(Some("发送 (Enter)"));
+    input_send_btn.set_can_focus(false);
+
+    input_bar.pack_start(&input_mic_btn, false, false, 0);
+    input_bar.pack_start(&input_entry, true, true, 0);
+    input_bar.pack_end(&input_send_btn, false, false, 0);
+    input_bar.hide();
+
     pet_overlay.add_overlay(&whisper_box);
+    pet_overlay.add_overlay(&chat_drawer);
+    pet_overlay.add_overlay(&input_bar);
     pet_win.add(&pet_overlay);
 
     pet_win.add_events(
@@ -1317,7 +1998,8 @@ fn build_controller_inner(
             | EventMask::KEY_PRESS_MASK,
     );
     pet_win.connect_realize(|w| {
-        let region = build_robot_input_region_ex(PET_W, PET_H, true, false, false, false);
+        let region =
+            build_robot_input_region_ex(PET_W, PET_H, true, false, false, false, false, false);
         w.input_shape_combine_region(Some(&region));
     });
 
@@ -1379,11 +2061,15 @@ fn build_controller_inner(
         pet_visible: false,
         client,
         voice,
+        sfx: RobotSfxPlayer::spawn(),
+        persona_girl: false,
+        sfx_enabled: true,
         ws_connected: false,
         voice_ready: false,
         voice_mode: VoiceMode::FullDuplex,
         voice_phase: VoicePhase::Idle,
         voice_level: 0.0,
+        continuous_mode: true,
         tts_reply_enabled: true,
         wake_word_enabled: wake_enabled,
         external_voice_busy: false,
@@ -1395,6 +2081,7 @@ fn build_controller_inner(
         last_handled_call_id: None,
         pending_speak_hint: None,
         active_overlays: Vec::new(),
+        ai_operator: AiOperatorState::default(),
         tick_count: 0,
         mode: ControlMode::Background,
         initial_mode_synced: false,
@@ -1433,11 +2120,20 @@ fn build_controller_inner(
         click_t: 0.0,
         menu_open: false,
         last_robot_click_at: None,
+        last_button_release: None,
         pending_single_click: None,
         pending_screenshot_path: None,
+        pending_notice_open: false,
         screenshot_rx: None,
         bubble_visible: false,
-        last_input_shape: (true, false, false, false),
+        subtitle_shift: 0.0,
+        keyboard_mode: false,
+        layer_kb_on_demand: false,
+        chat_expanded: false,
+        chat_turns: Vec::new(),
+        streaming_reply: String::new(),
+        last_user_subtitle: String::new(),
+        last_input_shape: (true, false, false, false, false, false),
     }));
 
     let refs = Rc::new(UiRefs {
@@ -1446,10 +2142,75 @@ fn build_controller_inner(
         overlay_area: overlay_area.clone(),
         drawing: drawing.clone(),
         whisper_box: whisper_box.clone(),
+        whisper_card: whisper_card.clone(),
+        whisper_user_lbl: whisper_user_lbl.clone(),
         whisper_lbl: whisper_lbl.clone(),
+        whisper_hint: whisper_hint.clone(),
+        input_bar: input_bar.clone(),
+        input_entry: input_entry.clone(),
+        chat_drawer: chat_drawer.clone(),
+        chat_title_lbl: chat_title_lbl.clone(),
+        chat_scroll: chat_scroll.clone(),
+        chat_list_box: chat_list_box.clone(),
     });
 
-    // Clicking the floating notification bubble triggers contextual action (e.g. send screenshot to AI)
+    // Inline text composer signals (Enter -> send, Esc -> exit keyboard mode, Mic/Send buttons)
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        input_entry.connect_activate(move |_| {
+            submit_inline_text(&st, &rf);
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        input_entry.connect_key_press_event(move |_, ev| {
+            if ev.keyval() == gdk::keys::constants::Escape {
+                let mut s = st.borrow_mut();
+                set_keyboard_mode_active(&mut s, &rf, false);
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        input_send_btn.connect_clicked(move |_| {
+            submit_inline_text(&st, &rf);
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        input_mic_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            set_keyboard_mode_active(&mut s, &rf, false);
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        chat_close_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            set_chat_expanded(&mut s, &rf, false);
+            set_keyboard_mode_active(&mut s, &rf, false);
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        chat_clear_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            s.chat_turns.clear();
+            s.streaming_reply.clear();
+            s.last_user_subtitle.clear();
+            rebuild_chat_drawer(&s, &rf);
+        });
+    }
+
+    // Clicking the floating subtitle/reply card opens contextual action or expands conversation drawer
     {
         let st = state.clone();
         let rf = refs.clone();
@@ -1460,10 +2221,13 @@ fn build_controller_inner(
             let mut s = st.borrow_mut();
             if s.pending_screenshot_path.is_some() {
                 send_pending_screenshot_to_workbench(&mut s, &rf);
-            } else if !s.pending_confirms.is_empty() {
+            } else if !s.pending_confirms.is_empty() || s.pending_notice_open {
+                s.pending_notice_open = false;
                 let host = s.host.clone();
                 host.show_main_window();
                 set_whisper_text(&mut s, &rf, "", 0);
+            } else if !s.chat_turns.is_empty() || !s.streaming_reply.is_empty() {
+                set_chat_expanded(&mut s, &rf, true);
             } else {
                 set_whisper_text(&mut s, &rf, "", 0);
             }
@@ -1477,7 +2241,7 @@ fn build_controller_inner(
             let s = st.borrow();
             let w = widget.allocated_width() as f64;
             let h = widget.allocated_height() as f64;
-            draw_live_overlays(cr, w, h, s.phase, &s.active_overlays);
+            draw_live_overlays(cr, w, h, s.phase, &s.active_overlays, &s.ai_operator);
             Propagation::Proceed
         });
     }
@@ -1510,13 +2274,19 @@ fn build_controller_inner(
                 hovered_hit: s.hovered_hit,
                 click_t: s.click_t,
                 menu_open: s.menu_open,
+                keyboard_mode: s.keyboard_mode,
+                chat_expanded: s.chat_expanded,
+                subtitle_shift: s.subtitle_shift,
                 metrics: s.metrics_sampler.latest(),
                 telemetry_mode: s.telemetry_mode,
                 voice_active,
+                continuous_mode: s.continuous_mode,
                 pip_open,
                 tts_enabled: s.tts_reply_enabled,
                 wake_enabled: s.wake_word_enabled,
                 proactive_enabled: s.proactive_dialogue_enabled,
+                persona_girl: s.persona_girl,
+                sfx_enabled: s.sfx_enabled,
                 sleeping,
                 device_label: s.current_device_label(),
                 device_count: s.devices.len(),
@@ -1566,6 +2336,7 @@ fn build_controller_inner(
             let mut s = st.borrow_mut();
             if s.drag_down.is_none() {
                 s.hovered_hit = RobotHit::None;
+                sync_layer_keyboard_mode(&mut s, &rf);
                 if s.hovered && !s.menu_open {
                     s.leave_at = Some(Instant::now());
                 }
@@ -1592,6 +2363,12 @@ fn build_controller_inner(
                     s.dock_on_left,
                     has_confirm,
                 );
+                // Never hijack clicks/drags inside the active Side-Wing GTK widgets!
+                if is_point_in_wing_gtk(&s, &layout, x, y) {
+                    s.drag_down = None;
+                    s.drag_moved = false;
+                    return Propagation::Proceed;
+                }
                 let hit = layout.hit_test(x, y, s.dock_open, s.menu_open);
                 if hit == RobotHit::Robot {
                     s.drag_down = Some((x, y));
@@ -1642,8 +2419,34 @@ fn build_controller_inner(
                             let (mw, mh) = monitor_size_for(&rf.pet_win);
                             let max_r = (mw - PET_W - 8).max(8);
                             let max_b = (mh - PET_H - 8).max(8);
-                            let raw_r = s.margin_r + step_r;
+                            let mut raw_r = s.margin_r + step_r;
                             let raw_b = s.margin_b + step_b;
+
+                            // Zero-jump adaptive side-wing flip when dragged across monitor midline!
+                            let mut flipped_side = false;
+                            if s.dock_on_left {
+                                let next_robot_cx = mw - raw_r - ROBOT_COL_W / 2;
+                                let flip_left_x = (mw / 2 - 48).max(ROBOT_COL_W / 2 + 24);
+                                if next_robot_cx < flip_left_x || raw_r > (max_r - 12).max(8) {
+                                    s.dock_on_left = false;
+                                    raw_r -= WING_SHIFT_X;
+                                    if let Some((ref mut ox, _)) = s.drag_down {
+                                        *ox -= WING_SHIFT_X as f64;
+                                    }
+                                    flipped_side = true;
+                                }
+                            } else {
+                                let next_robot_cx = mw - raw_r - PET_W + ROBOT_COL_W / 2;
+                                let flip_right_x = (mw / 2 + 48).min(mw - ROBOT_COL_W / 2 - 24);
+                                if next_robot_cx > flip_right_x || raw_r < 20 {
+                                    s.dock_on_left = true;
+                                    raw_r += WING_SHIFT_X;
+                                    if let Some((ref mut ox, _)) = s.drag_down {
+                                        *ox += WING_SHIFT_X as f64;
+                                    }
+                                    flipped_side = true;
+                                }
+                            }
 
                             // Accumulate deliberate edge push for seamless multi-monitor crossing
                             if raw_r < 8 {
@@ -1702,9 +2505,7 @@ fn build_controller_inner(
                                 let (nr, nb) = clamp_pet_margins(raw_r, raw_b, mw, mh, PET_W, PET_H);
                                 s.margin_r = nr;
                                 s.margin_b = nb;
-                                let prefer_left = nr < (mw - PET_W - 140).max(160);
-                                if s.dock_on_left != prefer_left {
-                                    s.dock_on_left = prefer_left;
+                                if flipped_side {
                                     sync_whisper_alignment(&s, &rf);
                                     sync_input_shape_if_needed(&mut s, &rf);
                                 }
@@ -1714,7 +2515,11 @@ fn build_controller_inner(
                         }
                     }
                 } else {
-                    let hit = layout.hit_test(x, y, s.dock_open, s.menu_open);
+                    let hit = if is_point_in_wing_gtk(&s, &layout, x, y) {
+                        RobotHit::None
+                    } else {
+                        layout.hit_test(x, y, s.dock_open, s.menu_open)
+                    };
                     if hit != RobotHit::None {
                         if !s.hovered {
                             s.hovered = true;
@@ -1722,6 +2527,7 @@ fn build_controller_inner(
                         }
                         s.leave_at = None;
                         s.hovered_hit = hit;
+                        sync_layer_keyboard_mode(&mut s, &rf);
                         sync_input_shape_if_needed(&mut s, &rf);
                         want_pointer_cursor = !matches!(
                             hit,
@@ -1729,6 +2535,7 @@ fn build_controller_inner(
                         );
                     } else if s.hovered && !s.menu_open && s.leave_at.is_none() {
                         s.hovered_hit = RobotHit::None;
+                        sync_layer_keyboard_mode(&mut s, &rf);
                         s.leave_at = Some(Instant::now());
                     }
                     need_redraw = true;
@@ -1753,6 +2560,19 @@ fn build_controller_inner(
         let rf = refs.clone();
         pet_win.connect_button_release_event(move |_, ev| {
             let button = ev.button();
+            let ev_time = ev.time();
+            {
+                let mut s = st.borrow_mut();
+                let now = Instant::now();
+                if let Some((pb, pt, pat)) = s.last_button_release {
+                    if pb == button
+                        && (pt == ev_time || now.duration_since(pat) < Duration::from_millis(35))
+                    {
+                        return Propagation::Stop;
+                    }
+                }
+                s.last_button_release = Some((button, ev_time, now));
+            }
             if button == 3 {
                 // Right-Click: Toggle custom Obsidian Liquid Glass Command Card (zero ugly grey GTK3 menu!)
                 toggle_obsidian_menu(&st, &rf);
@@ -1777,24 +2597,83 @@ fn build_controller_inner(
                         s.dock_on_left,
                         has_confirm,
                     );
-                    (moved, layout.hit_test(x, y, s.dock_open, s.menu_open))
+                    let raw_hit = if is_point_in_wing_gtk(&s, &layout, x, y) {
+                        RobotHit::None
+                    } else {
+                        layout.hit_test(x, y, s.dock_open, s.menu_open)
+                    };
+                    (moved, raw_hit)
                 };
                 if !was_drag {
                     match hit {
-                        RobotHit::DockTelemetry => {
+                        RobotHit::DockPersona => {
                             let mut s = st.borrow_mut();
-                            s.telemetry_mode = if s.telemetry_mode == 0 { 1 } else { 0 };
-                            s.metrics_sampler.sample();
+                            s.persona_girl = !s.persona_girl;
+                            s.ai_operator.persona_girl = s.persona_girl;
+                            let next_persona = if s.persona_girl { "girl" } else { "boy" };
+                            s.client.send(LiveOutbound::SetRobotProfile {
+                                persona: Some(next_persona.to_owned()),
+                                sfx_enabled: None,
+                            });
+                            s.click_t = 0.9;
+                            s.sfx.play(RobotSfxKind::Greet, s.persona_girl, s.sfx_enabled);
+                            let hint = if s.persona_girl {
+                                rf.input_entry
+                                    .set_placeholder_text(Some("和 小柠 对话，或下达控屏指令…"));
+                                "已切换为小柠 · 女款猫耳"
+                            } else {
+                                rf.input_entry
+                                    .set_placeholder_text(Some("和 小墨 对话，或下达控屏指令…"));
+                                "已切换为小墨 · 男款冰蓝"
+                            };
+                            set_whisper_text(&mut s, &rf, hint, 2400);
                             rf.drawing.queue_draw();
                         }
-                        RobotHit::DockCommandHub => {
-                            let host = {
-                                let mut s = st.borrow_mut();
-                                s.click_t = 0.75;
-                                s.host.clone()
+                        RobotHit::DockTts => {
+                            let mut s = st.borrow_mut();
+                            s.tts_reply_enabled = !s.tts_reply_enabled;
+                            s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
+                            if !s.tts_reply_enabled {
+                                s.voice.send(VoiceCmd::InterruptPlayback);
+                            }
+                            let hint = if s.tts_reply_enabled {
+                                "语音播报已开启"
+                            } else {
+                                "语音播报已静音"
                             };
-                            host.toggle_live_hud();
+                            set_whisper_text(&mut s, &rf, hint, 1800);
                             rf.drawing.queue_draw();
+                        }
+                        RobotHit::DockMode => {
+                            let mut s = st.borrow_mut();
+                            let next_mode = if s.mode == ControlMode::Drive {
+                                ControlMode::Background
+                            } else {
+                                ControlMode::Drive
+                            };
+                            s.mode = next_mode;
+                            s.human_takeover = false;
+                            s.client.send(LiveOutbound::SetMode(next_mode));
+                            rf.drawing.queue_draw();
+                        }
+                        RobotHit::DockWorkbench => {
+                            let host = st.borrow().host.clone();
+                            host.show_main_window();
+                        }
+                        RobotHit::DockMore => {
+                            toggle_obsidian_menu(&st, &rf);
+                        }
+                        RobotHit::DockCommandHub => {
+                            let mut s = st.borrow_mut();
+                            s.click_t = 0.75;
+                            if s.keyboard_mode || s.chat_expanded {
+                                set_chat_expanded(&mut s, &rf, false);
+                                set_keyboard_mode_active(&mut s, &rf, false);
+                            } else if !s.chat_turns.is_empty() || !s.streaming_reply.is_empty() {
+                                set_chat_expanded(&mut s, &rf, true);
+                            } else {
+                                set_keyboard_mode_active(&mut s, &rf, true);
+                            }
                         }
                         RobotHit::DockVoice => {
                             toggle_voice_action(&st, &rf, None);
@@ -1802,10 +2681,45 @@ fn build_controller_inner(
                         RobotHit::DockScreenshot => {
                             trigger_pet_screenshot(&st, &rf);
                         }
-                        RobotHit::DockPip => {
+                        RobotHit::DockContinuous => {
                             let mut s = st.borrow_mut();
                             s.click_t = 0.7;
-                            toggle_isolated_pip(&mut s, &rf);
+                            s.last_interaction_at = Instant::now();
+                            s.proactive_unanswered_streak = 0;
+                            let in_call = !matches!(
+                                s.voice_phase,
+                                VoicePhase::Idle | VoicePhase::Standby
+                            );
+                            if !in_call {
+                                // One-tap instant continuous full-duplex conversation!
+                                if s.human_takeover {
+                                    s.human_takeover = false;
+                                    s.client.send(LiveOutbound::ResumeAgent);
+                                }
+                                s.continuous_mode = true;
+                                s.voice_mode = VoiceMode::FullDuplex;
+                                s.voice.send(VoiceCmd::SetContinuousMode(true));
+                                s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
+                                s.voice.send(VoiceCmd::StartListening {
+                                    mode: VoiceMode::FullDuplex,
+                                });
+                                set_whisper_text(
+                                    &mut s,
+                                    &rf,
+                                    "连续对话已开启 · 请直接说话",
+                                    4500,
+                                );
+                            } else {
+                                s.continuous_mode = !s.continuous_mode;
+                                s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
+                                let hint = if s.continuous_mode {
+                                    "连续对话：已开启"
+                                } else {
+                                    "单轮语音：说完自动闭麦"
+                                };
+                                set_whisper_text(&mut s, &rf, hint, 2200);
+                            }
+                            sync_voice_buttons(&s, &rf);
                             rf.drawing.queue_draw();
                         }
                         RobotHit::Robot => {
@@ -1819,8 +2733,12 @@ fn build_controller_inner(
                             let host = {
                                 let mut s = st.borrow_mut();
                                 s.click_t = 1.0;
+                                s.sfx.play(RobotSfxKind::Greet, s.persona_girl, s.sfx_enabled);
                                 if s.menu_open {
                                     close_obsidian_menu(&mut s, &rf);
+                                } else if s.chat_expanded {
+                                    set_chat_expanded(&mut s, &rf, false);
+                                    set_keyboard_mode_active(&mut s, &rf, false);
                                 } else if s.voice_phase == VoicePhase::Speaking {
                                     s.voice.send(VoiceCmd::InterruptPlayback);
                                     set_whisper_text(&mut s, &rf, "已打断播报", 2000);
@@ -1865,6 +2783,8 @@ fn build_controller_inner(
                         | RobotHit::MenuToggleTts
                         | RobotHit::MenuToggleWake
                         | RobotHit::MenuToggleProactive
+                        | RobotHit::MenuTogglePersona
+                        | RobotHit::MenuToggleSfx
                         | RobotHit::MenuCycleDevice
                         | RobotHit::MenuEmergencyStop
                         | RobotHit::MenuToggleSleep
@@ -1873,6 +2793,9 @@ fn build_controller_inner(
                             handle_obsidian_menu_click(hit, &st, &rf);
                         }
                         RobotHit::MenuBody | RobotHit::DockBody | RobotHit::None => {}
+                    }
+                    if hit != RobotHit::None {
+                        return Propagation::Stop;
                     }
                 }
             }
@@ -1928,21 +2851,43 @@ fn build_controller_inner(
             if let Some(outcome) = shot_outcome {
                 let should_reshow = st.borrow().pet_visible;
                 if should_reshow {
-                    rf.pet_win.show_all();
+                    rf.pet_win.show();
                     rf.whisper_box.hide();
+                    rf.input_bar.hide();
+                    rf.chat_drawer.hide();
                 }
                 let mut s = st.borrow_mut();
                 match outcome {
-                    ScreenshotOutcome::Captured(path) => {
-                        s.pending_screenshot_path = Some(path);
+                    ScreenshotOutcome::Captured {
+                        path,
+                        send_to_ai,
+                        saved_path,
+                    } => {
                         s.click_t = 0.85;
-                        set_whisper_styled(
-                            &mut s,
-                            &rf,
-                            "截图已复制 · 点此发给 AI",
-                            8000,
-                            "astmora-whisper-action",
-                        );
+                        if send_to_ai {
+                            s.pending_screenshot_path = None;
+                            let host = s.host.clone();
+                            set_whisper_text(&mut s, &rf, "已发送截图到工作台", 2400);
+                            host.attach_screenshot(path);
+                        } else {
+                            s.pending_screenshot_path = Some(path);
+                            let label = if saved_path.is_some() {
+                                "已保存并复制 · 点此发给 AI"
+                            } else {
+                                "截图已复制 · 点此发给 AI"
+                            };
+                            set_whisper_styled(
+                                &mut s,
+                                &rf,
+                                label,
+                                8000,
+                                "astmora-whisper-action",
+                            );
+                        }
+                    }
+                    ScreenshotOutcome::ColorPicked(hex) => {
+                        s.click_t = 0.7;
+                        set_whisper_text(&mut s, &rf, &format!("已复制色值 {hex}"), 3200);
                     }
                     ScreenshotOutcome::Cancelled => {
                         sync_input_shape_if_needed(&mut s, &rf);
@@ -1985,7 +2930,7 @@ fn build_controller_inner(
                 if let Some(left_at) = s.leave_at {
                     if Instant::now().duration_since(left_at) >= Duration::from_millis(380) {
                         s.leave_at = None;
-                        if !s.menu_open {
+                        if !s.menu_open && !s.keyboard_mode && !s.chat_expanded {
                             s.hovered = false;
                             s.hovered_hit = RobotHit::None;
                         }
@@ -1993,8 +2938,16 @@ fn build_controller_inner(
                 }
 
                 // Smooth hover focus & quick-pill slide-out interpolation
-                let hover_target = if s.hovered || s.menu_open { 1.0 } else { 0.0 };
-                let dock_target = if s.hovered && !s.menu_open { 1.0 } else { 0.0 };
+                let hover_target = if s.hovered || s.menu_open || s.keyboard_mode || s.chat_expanded {
+                    1.0
+                } else {
+                    0.0
+                };
+                let dock_target = if !s.menu_open && (s.hovered || s.keyboard_mode || s.chat_expanded) {
+                    1.0
+                } else {
+                    0.0
+                };
                 if (s.hover_t - hover_target).abs() > 0.005 {
                     s.hover_t += (hover_target - s.hover_t) * 0.28;
                     if (s.hover_t - hover_target).abs() <= 0.01 {
@@ -2009,19 +2962,36 @@ fn build_controller_inner(
                     }
                     redraw_pet = true;
                 }
+                let shift_target = if s.bubble_visible && !s.chat_expanded && !s.menu_open {
+                    1.0
+                } else {
+                    0.0
+                };
+                if (s.subtitle_shift - shift_target).abs() > 0.005 {
+                    s.subtitle_shift += (shift_target - s.subtitle_shift) * 0.24;
+                    if (s.subtitle_shift - shift_target).abs() <= 0.01 {
+                        s.subtitle_shift = shift_target;
+                    }
+                    redraw_pet = true;
+                }
                 if s.click_t > 0.005 {
                     s.click_t = (s.click_t - 0.075).max(0.0);
                     redraw_pet = true;
                 }
 
-                // Fire debounced single-click -> toggle Astmora Live Command Hub (unified with mobile!)
+                // Fire debounced single-click -> start/stop voice dialogue (unified with Windows/macOS, no legacy HUD!)
+                let mut fire_voice_single_click = false;
                 if let Some(fire_at) = s.pending_single_click {
                     if Instant::now() >= fire_at {
                         s.pending_single_click = None;
-                        let host = s.host.clone();
-                        host.toggle_live_hud();
+                        fire_voice_single_click = true;
                         redraw_pet = true;
                     }
+                }
+                if fire_voice_single_click {
+                    drop(s);
+                    toggle_voice_action(&st, &rf, None);
+                    return glib::ControlFlow::Continue;
                 }
 
                 if let Some((_, Some(until))) = s.reaction {
@@ -2041,10 +3011,21 @@ fn build_controller_inner(
                 sync_input_shape_if_needed(&mut s, &rf);
 
                 let before_ov = s.active_overlays.len();
+                let before_op = s.ai_operator.is_active();
                 let now_ov = Instant::now();
                 s.active_overlays.retain(|ov| now_ov < ov.expires_at);
-                if s.active_overlays.len() != before_ov {
+                let after_op = s.ai_operator.tick(now_ov);
+                if s.active_overlays.len() != before_ov || before_op != after_op {
                     overlay_changed = true;
+                }
+                // Let the edge-docked corner pet naturally glance toward its active AI Operator!
+                if after_op {
+                    let ow = rf.overlay_area.allocated_width().max(1) as f64;
+                    let oh = rf.overlay_area.allocated_height().max(1) as f64;
+                    if let Some((nx, ny)) = s.ai_operator.active_focus_norm(ow, oh) {
+                        s.gaze_x = ((nx - 0.5) * 4.4).clamp(-3.0, 3.0);
+                        s.gaze_y = ((ny - 0.5) * 3.2).clamp(-2.2, 2.2);
+                    }
                 }
 
                 let now_ms = std::time::SystemTime::now()
@@ -2076,17 +3057,52 @@ fn build_controller_inner(
                             }
                         }
                         VoiceEvent::PhaseChanged(phase) => {
+                            let prev_phase = s.voice_phase;
                             s.voice_phase = phase;
                             if phase != VoicePhase::Listening {
                                 s.voice_level = 0.0;
                             }
                             voice_dirty = true;
                             match phase {
-                                VoicePhase::Connecting => set_whisper_text(&mut s, &rf, "正在连接语音…", 3000),
-                                VoicePhase::Listening => set_whisper_text(&mut s, &rf, "正在聆听…", 8000),
-                                VoicePhase::Transcribing => set_whisper_text(&mut s, &rf, "正在识别…", 4000),
-                                VoicePhase::Thinking => set_whisper_text(&mut s, &rf, "智能中枢思考中…", 6000),
-                                VoicePhase::Speaking => set_whisper_text(&mut s, &rf, "正在语音回应…", 10000),
+                                VoicePhase::Connecting => {
+                                    if !s.bubble_visible && s.streaming_reply.is_empty() {
+                                        set_whisper_text(&mut s, &rf, "正在连接语音…", 3000);
+                                    }
+                                }
+                                VoicePhase::Listening => {
+                                    // Only chime & show hint when freshly entering listening; never wipe out a reply just spoken!
+                                    if matches!(prev_phase, VoicePhase::Idle | VoicePhase::Standby | VoicePhase::Connecting) {
+                                        s.sfx.play(RobotSfxKind::Listen, s.persona_girl, s.sfx_enabled);
+                                        let hint = if s.voice_mode == VoiceMode::FullDuplex {
+                                            if s.continuous_mode {
+                                                "连续对话中 · 直接说话"
+                                            } else {
+                                                "单轮聆听中 · 说完自动闭麦"
+                                            }
+                                        } else {
+                                            "正在聆听…"
+                                        };
+                                        set_whisper_text(&mut s, &rf, hint, 8000);
+                                    }
+                                }
+                                VoicePhase::Transcribing => {
+                                    if s.streaming_reply.is_empty() {
+                                        set_whisper_text(&mut s, &rf, "正在识别…", 4000);
+                                    }
+                                }
+                                VoicePhase::Thinking => {
+                                    if s.voice_mode != VoiceMode::FullDuplex {
+                                        s.sfx.play(RobotSfxKind::Thinking, s.persona_girl, s.sfx_enabled);
+                                    }
+                                    if !s.bubble_visible && s.streaming_reply.is_empty() {
+                                        set_whisper_text(&mut s, &rf, "智能中枢思考中…", 6000);
+                                    }
+                                }
+                                VoicePhase::Speaking => {
+                                    if !s.bubble_visible && s.streaming_reply.is_empty() {
+                                        set_whisper_text(&mut s, &rf, "正在语音回应…", 10000);
+                                    }
+                                }
                                 VoicePhase::Standby | VoicePhase::Idle => {}
                             }
                         }
@@ -2162,6 +3178,7 @@ fn build_controller_inner(
                                     } else if is_emergency_stop_voice_command(&payload) {
                                         s.pending_confirms.clear();
                                         s.active_overlays.clear();
+                                        s.ai_operator.clear();
                                         s.pending_speak_hint = None;
                                         s.human_takeover = true;
                                         s.reaction = Some((
@@ -2268,6 +3285,7 @@ fn build_controller_inner(
                             } else if is_emergency_stop_voice_command(&text) {
                                 s.pending_confirms.clear();
                                 s.active_overlays.clear();
+                                s.ai_operator.clear();
                                 s.pending_speak_hint = None;
                                 s.human_takeover = true;
                                 s.reaction = Some((ReactionKind::Stop, Some(Instant::now() + Duration::from_secs(4))));
@@ -2363,6 +3381,10 @@ fn build_controller_inner(
                                 continue;
                             }
                             if deferred_to_live {
+                                push_chat_turn(&mut s, true, &text);
+                                if s.chat_expanded {
+                                    rebuild_chat_drawer(&s, &rf);
+                                }
                                 s.pending_speak_hint = None;
                                 set_whisper_text(&mut s, &rf, "正在执行指令…", 6000);
                                 let display_cmd = (s.mode == ControlMode::Background).then(|| "@virtual".to_owned());
@@ -2371,11 +3393,32 @@ fn build_controller_inner(
                                     display: display_cmd,
                                 });
                             } else {
-                                set_whisper_text(&mut s, &rf, &format!("你: {text}"), 4000);
+                                push_chat_turn(&mut s, true, &text);
+                                s.last_user_subtitle = text.clone();
+                                if s.chat_expanded {
+                                    rebuild_chat_drawer(&s, &rf);
+                                } else {
+                                    set_whisper_text(&mut s, &rf, "正在思考…", 30000);
+                                }
+                            }
+                        }
+                        VoiceEvent::AssistantDelta(delta) => {
+                            s.streaming_reply.push_str(&delta);
+                            let live_text = s.streaming_reply.clone();
+                            if s.chat_expanded {
+                                rebuild_chat_drawer(&s, &rf);
+                            } else {
+                                set_whisper_text(&mut s, &rf, &live_text, 60000);
                             }
                         }
                         VoiceEvent::AssistantReply(text) => {
-                            set_whisper_text(&mut s, &rf, &text, 5500);
+                            s.streaming_reply.clear();
+                            push_chat_turn(&mut s, false, &text);
+                            if s.chat_expanded {
+                                rebuild_chat_drawer(&s, &rf);
+                            } else {
+                                set_whisper_text(&mut s, &rf, &text, 60000);
+                            }
                         }
                         VoiceEvent::ProactiveTimedOut => {
                             s.proactive_unanswered_streak =
@@ -2432,11 +3475,52 @@ fn build_controller_inner(
                         LiveInbound::OverlayDraw(ov) => {
                             if ov.kind == "clear" {
                                 s.active_overlays.clear();
+                                s.ai_operator.clear();
                             } else {
                                 s.active_overlays.retain(|x| x.shape.id != ov.id);
                                 s.active_overlays.push(ActiveOverlay::from_shape(ov));
                             }
                             overlay_changed = true;
+                        }
+                        LiveInbound::AiGesture(gesture) => {
+                            let (ow, oh, sf) = if let Some(display) = gdk::Display::default() {
+                                if let Some(mon) = display.monitor(s.current_monitor_idx as i32) {
+                                    let g = mon.geometry();
+                                    (
+                                        g.width().max(640) as f64,
+                                        g.height().max(480) as f64,
+                                        mon.scale_factor().max(1) as f64,
+                                    )
+                                } else {
+                                    (
+                                        rf.overlay_area.allocated_width().max(1280) as f64,
+                                        rf.overlay_area.allocated_height().max(720) as f64,
+                                        rf.overlay_area.scale_factor().max(1) as f64,
+                                    )
+                                }
+                            } else {
+                                (1920.0, 1080.0, 1.0)
+                            };
+                            let was_active = s.ai_operator.is_active();
+                            let kind_lc = gesture.kind.trim().to_ascii_lowercase();
+                            if matches!(kind_lc.as_str(), "tap" | "long_press" | "swipe" | "drag") {
+                                s.sfx.play(RobotSfxKind::Click, s.persona_girl, s.sfx_enabled);
+                            } else if matches!(kind_lc.as_str(), "type" | "key") {
+                                s.sfx.play(RobotSfxKind::Type, s.persona_girl, s.sfx_enabled);
+                            }
+                            s.ai_operator.persona_girl = s.persona_girl;
+                            s.ai_operator.push_gesture(gesture, ow, oh, sf);
+                            if !was_active {
+                                overlay_changed = true;
+                            }
+                            redraw_pet = true;
+                        }
+                        LiveInbound::RobotProfileUpdated(prof) => {
+                            let is_girl = prof.is_girl();
+                            s.persona_girl = is_girl;
+                            s.sfx_enabled = prof.sfx_enabled;
+                            s.ai_operator.persona_girl = is_girl;
+                            redraw_pet = true;
                         }
                         LiveInbound::ConfirmRequested(req) => {
                             s.pending_confirms.retain(|c| c.confirm_id != req.confirm_id);
@@ -2462,6 +3546,42 @@ fn build_controller_inner(
                         }
                         LiveInbound::ConfirmResolved { confirm_id } => {
                             s.pending_confirms.retain(|c| c.confirm_id != confirm_id);
+                        }
+                        LiveInbound::Notice {
+                            title,
+                            detail,
+                            level,
+                            attention_level,
+                            category,
+                        } => {
+                            let is_alert = attention_level.eq_ignore_ascii_case("L3")
+                                || category == "decision"
+                                || category == "approval"
+                                || level.eq_ignore_ascii_case("warning")
+                                || level.eq_ignore_ascii_case("error");
+                            let combined = if detail.is_empty() {
+                                title
+                            } else {
+                                format!("{title} · {detail}")
+                            };
+                            let clipped: String = combined.chars().take(42).collect();
+                            s.pending_notice_open = true;
+                            s.click_t = 0.75;
+                            s.sfx.play(
+                                if is_alert {
+                                    RobotSfxKind::Listen
+                                } else {
+                                    RobotSfxKind::Greet
+                                },
+                                s.persona_girl,
+                                s.sfx_enabled,
+                            );
+                            let style = if is_alert {
+                                "astmora-whisper-alert"
+                            } else {
+                                "astmora-whisper"
+                            };
+                            set_whisper_styled(&mut s, &rf, &clipped, 7000, style);
                         }
                         LiveInbound::VoiceCall { event, call } => {
                             if event == "ringing" {
@@ -2520,6 +3640,9 @@ fn build_controller_inner(
                         LiveInbound::PlannerStep { .. } => {}
                         LiveInbound::CommandResult { ok, text, total_ms } => {
                             s.last_interaction_at = Instant::now();
+                            if ok {
+                                s.sfx.play(RobotSfxKind::Done, s.persona_girl, s.sfx_enabled);
+                            }
                             let hint = s.pending_speak_hint.take();
                             let display_text = if ok {
                                 hint.clone().unwrap_or_else(|| text.clone())
@@ -2530,7 +3653,12 @@ fn build_controller_inner(
                                 Some(ms) => format!("{display_text} · {ms}ms"),
                                 None => display_text.clone(),
                             };
-                            set_whisper_text(&mut s, &rf, &full, 3600);
+                            push_chat_turn(&mut s, false, &display_text);
+                            if s.chat_expanded {
+                                rebuild_chat_drawer(&s, &rf);
+                            } else {
+                                set_whisper_text(&mut s, &rf, &full, 8000);
+                            }
                             if !ok
                                 && s.proactive_dialogue_enabled
                                 && s.tts_reply_enabled
@@ -2625,7 +3753,9 @@ fn build_controller_inner(
                     sync_voice_buttons(&s, &rf);
                 }
 
-                has_overlays = s.pet_visible && s.screenshot_rx.is_none() && !s.active_overlays.is_empty();
+                has_overlays = s.pet_visible
+                    && s.screenshot_rx.is_none()
+                    && (!s.active_overlays.is_empty() || s.ai_operator.is_active());
                 let high_fps = redraw_pet
                     || !matches!(s.voice_phase, VoicePhase::Idle | VoicePhase::Standby)
                     || !s.pending_confirms.is_empty()
@@ -2786,7 +3916,49 @@ fn send_wayland_helper_cmd(app: Option<&AppHandle>, cmd: &HelperCommand, spawn_i
                                 host.attach_screenshot(PathBuf::from(path));
                             }
                             HelperEvent::Quit => {
+                                HELPER_SHUTTING_DOWN.store(true, Ordering::Release);
                                 app_clone.exit(0);
+                            }
+                        }
+                    }
+                    let should_respawn = !HELPER_SHUTTING_DOWN.load(Ordering::Acquire)
+                        && NATIVE_PET_VISIBLE.load(Ordering::Acquire);
+                    if should_respawn {
+                        let allow = if let Ok(mut guard) = HELPER_RESPAWN_STATE.lock() {
+                            let now = Instant::now();
+                            match *guard {
+                                Some((window_start, count))
+                                    if now.duration_since(window_start) < Duration::from_secs(60) =>
+                                {
+                                    if count < 5 {
+                                        *guard = Some((window_start, count + 1));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => {
+                                    *guard = Some((now, 1));
+                                    true
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if allow {
+                            eprintln!(
+                                "[native_pet] Wayland helper exited unexpectedly; respawning in 700ms"
+                            );
+                            std::thread::sleep(Duration::from_millis(700));
+                            if !HELPER_SHUTTING_DOWN.load(Ordering::Acquire)
+                                && NATIVE_PET_VISIBLE.load(Ordering::Acquire)
+                            {
+                                send_wayland_helper_cmd(
+                                    Some(&app_clone),
+                                    &HelperCommand::Show,
+                                    true,
+                                );
+                                return;
                             }
                         }
                     }
@@ -2808,6 +3980,25 @@ fn send_wayland_helper_cmd(app: Option<&AppHandle>, cmd: &HelperCommand, spawn_i
 /// Entrypoint for `--native-pet-helper`: runs the pure-GTK3 + `zwlr_layer_shell_v1` desktop robot
 /// on native Wayland while the main Tauri workbench runs under XWayland for crisp fractional DPI.
 pub fn run_wayland_helper() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = directories::BaseDirs::new().map(|d| d.data_local_dir().join("astmora")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("native-pet-helper-panic.log");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(f, "[{ts}] [native-pet-helper] PANIC: {info}");
+            }
+        }
+        prev_hook(info);
+    }));
     if let Err(err) = gtk::init() {
         eprintln!("[native_pet] helper gtk::init failed: {err}");
         return;
@@ -2877,6 +4068,12 @@ pub fn run_wayland_helper() {
                 }
                 Some(HelperCommand::ToggleVoice) => {
                     with_controller(|c| toggle_voice_action(&c.state, &c.refs, None));
+                }
+                Some(HelperCommand::ToggleTextInput) => {
+                    with_controller(|c| toggle_text_input_inner(&c.state, &c.refs));
+                }
+                Some(HelperCommand::Screenshot) => {
+                    with_controller(|c| trigger_pet_screenshot(&c.state, &c.refs));
                 }
                 Some(HelperCommand::EmergencyStop) => {
                     with_controller(|c| trigger_emergency_stop_inner(&c.state, &c.refs));
@@ -2977,6 +4174,54 @@ pub fn toggle_voice(app: &AppHandle) {
     });
 }
 
+fn toggle_text_input_inner(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
+    let visible = state.borrow().pet_visible;
+    if !visible {
+        show_controller(state, refs);
+    }
+    let mut s = state.borrow_mut();
+    s.click_t = 0.75;
+    if s.keyboard_mode || s.chat_expanded {
+        set_chat_expanded(&mut s, refs, false);
+        set_keyboard_mode_active(&mut s, refs, false);
+    } else if !s.chat_turns.is_empty() || !s.streaming_reply.is_empty() {
+        set_chat_expanded(&mut s, refs, true);
+        refs.pet_win.present();
+        refs.input_entry.grab_focus();
+    } else {
+        set_keyboard_mode_active(&mut s, refs, true);
+        refs.pet_win.present();
+        refs.input_entry.grab_focus();
+    }
+}
+
+pub fn toggle_text_input(app: &AppHandle) {
+    if should_use_wayland_helper() {
+        NATIVE_PET_VISIBLE.store(true, Ordering::Release);
+        send_wayland_helper_cmd(Some(app), &HelperCommand::ToggleTextInput, true);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        with_or_init_controller(&handle, |ctrl| {
+            toggle_text_input_inner(&ctrl.state, &ctrl.refs);
+        });
+    });
+}
+
+pub fn trigger_screenshot(app: &AppHandle) {
+    if should_use_wayland_helper() {
+        send_wayland_helper_cmd(Some(app), &HelperCommand::Screenshot, false);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        with_or_init_controller(&handle, |ctrl| {
+            trigger_pet_screenshot(&ctrl.state, &ctrl.refs);
+        });
+    });
+}
+
 pub fn trigger_emergency_stop(app: &AppHandle) {
     if should_use_wayland_helper() {
         send_wayland_helper_cmd(None, &HelperCommand::EmergencyStop, false);
@@ -2999,6 +4244,7 @@ fn shutdown_in_process() {
 }
 
 pub fn shutdown() {
+    HELPER_SHUTTING_DOWN.store(true, Ordering::Release);
     shutdown_in_process();
     if let Ok(mut slot) = WAYLAND_HELPER.lock() {
         if let Some(mut proc) = slot.take() {

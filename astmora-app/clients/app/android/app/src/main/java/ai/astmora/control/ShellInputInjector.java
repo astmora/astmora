@@ -216,6 +216,18 @@ public final class ShellInputInjector {
             case "select_all":
                 injectKeyPress(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
                 return true;
+            case "copy":
+                injectKeyPress(KeyEvent.KEYCODE_COPY, 0);
+                return true;
+            case "ctrl_c":
+                injectKeyPress(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                return true;
+            case "cut":
+                injectKeyPress(KeyEvent.KEYCODE_CUT, 0);
+                return true;
+            case "ctrl_x":
+                injectKeyPress(KeyEvent.KEYCODE_X, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                return true;
             case "paste":
                 injectKeyPress(KeyEvent.KEYCODE_PASTE, 0);
                 return true;

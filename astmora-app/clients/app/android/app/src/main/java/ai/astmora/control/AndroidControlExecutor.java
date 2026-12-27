@@ -1072,6 +1072,28 @@ public final class AndroidControlExecutor {
 
     private JSONObject setClipboard(JSONObject args) throws Exception {
         String text = args.optString("text", "");
+        if (isShellAlive()) {
+            try {
+                JSONObject shellArgs = new JSONObject();
+                shellArgs.put("operation", "clipboard_set");
+                shellArgs.put("text", text);
+                if (args.has("paste")) {
+                    shellArgs.put("paste", args.optBoolean("paste", false));
+                }
+                JSONObject shellReq = new JSONObject();
+                shellReq.put("cmd", "shell.input");
+                shellReq.put("arguments", shellArgs);
+                JSONObject resp = callShellRpc(shellReq, 3000);
+                if (resp != null && resp.optBoolean("ok", false)) {
+                    JSONObject out = new JSONObject();
+                    out.put("ok", true);
+                    out.put("characters", text.length());
+                    out.put("source", "shell");
+                    return out;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<Throwable> err = new AtomicReference<>(null);
         mainHandler.post(() -> {
@@ -1097,6 +1119,24 @@ public final class AndroidControlExecutor {
     }
 
     private JSONObject getClipboard() throws Exception {
+        // Android 10+ silently returns null from ClipboardManager.getPrimaryClip() when the app
+        // is not the focused foreground window. Query the privileged shell host first when alive.
+        if (isShellAlive()) {
+            try {
+                JSONObject shellReq = new JSONObject();
+                shellReq.put("cmd", "shell.input");
+                shellReq.put("arguments", new JSONObject().put("operation", "clipboard_get"));
+                JSONObject resp = callShellRpc(shellReq, 3000);
+                if (resp != null && resp.optBoolean("ok", false) && resp.has("text")) {
+                    JSONObject out = new JSONObject();
+                    out.put("ok", true);
+                    out.put("text", resp.optString("text", ""));
+                    out.put("source", "shell");
+                    return out;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<String> holder = new AtomicReference<>("");
         mainHandler.post(() -> {

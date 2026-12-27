@@ -133,12 +133,47 @@ fn default_device_id() -> String {
     format!("desktop-{}", &Uuid::new_v4().simple().to_string()[..12])
 }
 
+fn detect_os_hostname() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(out) = Command::new("scutil").args(["--get", key]).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("hostname").arg("-s").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+            let s = raw.trim().to_owned();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn default_device_name() -> String {
     let host = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+        .or_else(detect_os_hostname)
         .unwrap_or_else(|| "Desktop".to_owned());
     format!("{host} 桌面端")
 }
@@ -305,6 +340,16 @@ impl DesktopNodeBridge {
             .unwrap_or_else(|e| e.into_inner())
             .profile
             .active_base_url()
+    }
+
+    pub fn local_base_url(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile
+            .local_url
+            .trim_end_matches('/')
+            .to_owned()
     }
 
     pub fn device_name(&self) -> String {
@@ -1433,6 +1478,13 @@ fn try_spawn_local_server(local_url: &str, workspace: Option<&str>) -> (Option<C
 
     let mut candidates: Vec<(PathBuf, Vec<&'static str>)> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
+        #[cfg(target_os = "macos")]
+        {
+            // Self-exec the main app bundle executable (`CFBundleExecutable`) so macOS TCC
+            // Accessibility (`AXIsProcessTrusted` / `CGEventPost`) and Screen Recording
+            // permissions granted to `Astmora.app` apply directly without a separate helper binary.
+            candidates.push((exe.clone(), vec!["--internal-serve", "--quiet"]));
+        }
         if let Some(dir) = exe.parent() {
             candidates.push((dir.join(unified_bin), vec!["serve", "--quiet"]));
             candidates.push((dir.join(bin_name), vec![]));
@@ -1544,7 +1596,7 @@ mod tests {
             "device_name": "workstation"
         });
         let profile: DesktopProfile = serde_json::from_value(legacy).unwrap();
-        assert_eq!(profile.pet.enabled, cfg!(target_os = "linux"));
+        assert_eq!(profile.pet.enabled, default_pet_enabled());
     }
 
     #[test]

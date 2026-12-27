@@ -1,4 +1,5 @@
 export type DomainCategorySlug =
+  | 'product'
   | 'office'
   | 'media'
   | 'creative'
@@ -15,6 +16,7 @@ export type DomainCategoryMeta = {
 }
 
 export const CANONICAL_CATEGORIES: DomainCategoryMeta[] = [
+  { slug: 'product', label: '产研与项目', subtitle: '项目管理、PRD、活原型画布与产研协作看板' },
   { slug: 'office', label: '办公与文档', subtitle: 'PDF / Word / Excel / PPT 解析、表格抽取与文档自动化' },
   { slug: 'media', label: '视频与音画', subtitle: '导演分镜、旁白配音、配乐混音、字幕打轴与 FFmpeg 成片' },
   { slug: 'creative', label: '视觉与写作', subtitle: 'UI 原型、AI 绘画、深度写作、脚本编剧与视觉质检' },
@@ -32,6 +34,8 @@ const CATEGORY_MAP = new Map<string, DomainCategoryMeta>(
 export function normalizeCategorySlug(raw: string | undefined | null): string {
   const slug = (raw ?? '').trim().toLowerCase()
   if (!slug || slug === 'specialist' || slug === 'general') return 'engineering'
+  if (slug === 'ops' || slug === 'devops' || slug === 'sre') return 'operations'
+  if (slug === 'pm' || slug === 'project') return 'product'
   if (slug === 'hub') return 'meta'
   return slug
 }

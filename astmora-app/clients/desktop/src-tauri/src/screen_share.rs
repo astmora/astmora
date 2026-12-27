@@ -150,6 +150,7 @@ async fn run_stream_socket(socket: WebSocket, state: LoopbackWsState) {
         audio: false,
         hide_cursor: false,
         pacing_ack: false,
+        lossless_refine: false,
     });
     let ctrl = handle.controller();
     if let Ok(mut slot) = state.controller.lock() {
@@ -230,6 +231,7 @@ async fn run_stream_socket(socket: WebSocket, state: LoopbackWsState) {
                 }
             }
             ControlStreamPacket::Audio(_) => {}
+            ControlStreamPacket::Refine(_) => {}
             ControlStreamPacket::Event(_) => {}
         }
     }
@@ -387,6 +389,7 @@ mod tests {
             audio: false,
             hide_cursor: false,
             pacing_ack: false,
+            lossless_refine: false,
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         let mut got_frame = None;

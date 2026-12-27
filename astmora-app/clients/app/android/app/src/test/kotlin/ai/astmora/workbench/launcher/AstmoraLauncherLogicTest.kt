@@ -564,8 +564,8 @@ class AstmoraLauncherLogicTest {
             AstmoraRobotVoiceEngine.evaluateVoiceTurnTimeout(
                 speechDetected = true,
                 hasPartialText = true,
-                spokenMs = 1_500L,
-                silenceMs = 700L,
+                spokenMs = 800L,
+                silenceMs = 420L,
             ),
         )
         assertEquals(
@@ -573,8 +573,8 @@ class AstmoraLauncherLogicTest {
             AstmoraRobotVoiceEngine.evaluateVoiceTurnTimeout(
                 speechDetected = true,
                 hasPartialText = true,
-                spokenMs = 1_600L,
-                silenceMs = 1_200L,
+                spokenMs = 900L,
+                silenceMs = 600L,
             ),
         )
         assertEquals(
@@ -582,9 +582,394 @@ class AstmoraLauncherLogicTest {
             AstmoraRobotVoiceEngine.evaluateVoiceTurnTimeout(
                 speechDetected = true,
                 hasPartialText = false,
-                spokenMs = 2_400L,
-                silenceMs = 1_600L,
+                spokenMs = 1_200L,
+                silenceMs = 900L,
             ),
         )
+
+        // Persistent WS /api/voice/session URL builder + early first-clause splitting + local instant clock/battery
+        val wsUrl = AstmoraRobotVoiceEngine.buildHubVoiceSessionWsUrl(
+            baseUrl = "http://127.0.0.1:41051/",
+            deviceToken = "tok123",
+            agentId = "intelligence-hub",
+        )
+        assertTrue(wsUrl.startsWith("ws://127.0.0.1:41051/api/voice/session?"))
+        assertTrue(wsUrl.contains("agent_id=intelligence-hub"))
+        assertTrue(wsUrl.contains("tts_format=pcm"))
+        assertTrue(wsUrl.contains("defer_actions=true"))
+
+        val sb = StringBuilder("晚上好呀老板，今天辛苦了一天")
+        val beforePeriod = AstmoraRobotVoiceEngine.extractCompleteSentences(sb, isFirstClause = true)
+        assertEquals(emptyList<String>(), beforePeriod)
+        sb.append("，想聊点什么呢？")
+        val fullSentence = AstmoraRobotVoiceEngine.extractCompleteSentences(sb, isFirstClause = true)
+        assertEquals(listOf("晚上好呀老板，今天辛苦了一天，想聊点什么呢？"), fullSentence)
+        assertEquals("", sb.toString())
+
+        val batteryReply = AstmoraRobotVoiceEngine.resolveInstantLocalDeviceReply(
+            input = "手机电量多少？",
+            nowMs = 1798120000000L,
+            batteryPercent = 84,
+            isCharging = true,
+        )
+        assertEquals("当前电量 84%，正在充电。", batteryReply)
+        assertEquals(
+            null,
+            AstmoraRobotVoiceEngine.resolveInstantLocalDeviceReply(
+                input = "帮我查一下今天北京天气",
+                nowMs = 1798120000000L,
+                batteryPercent = 84,
+                isCharging = false,
+            ),
+        )
+
+        // WS TTS fallback guard: never fire duplicate HTTP TTS when WS already streamed PCM or when muted
+        assertFalse(
+            AstmoraRobotVoiceEngine.shouldFallbackToHttpTts(
+                ttsMuted = true,
+                wsTtsConfigured = true,
+                wsQueuedAudio = false,
+                wsTtsFailed = true,
+            ),
+        )
+        assertFalse(
+            AstmoraRobotVoiceEngine.shouldFallbackToHttpTts(
+                ttsMuted = false,
+                wsTtsConfigured = true,
+                wsQueuedAudio = true,
+                wsTtsFailed = false,
+            ),
+        )
+        assertTrue(
+            AstmoraRobotVoiceEngine.shouldFallbackToHttpTts(
+                ttsMuted = false,
+                wsTtsConfigured = false,
+                wsQueuedAudio = false,
+                wsTtsFailed = false,
+            ),
+        )
+        assertTrue(
+            AstmoraRobotVoiceEngine.shouldFallbackToHttpTts(
+                ttsMuted = false,
+                wsTtsConfigured = true,
+                wsQueuedAudio = false,
+                wsTtsFailed = true,
+            ),
+        )
+
+        // Continuous full-duplex WS URL & natural voice exit phrases
+        val continuousUrl = AstmoraRobotVoiceEngine.buildHubVoiceSessionWsUrl(
+            baseUrl = "http://127.0.0.1:44893",
+            deviceToken = "tok123",
+            agentId = "intelligence-hub",
+            continuous = true,
+        )
+        assertTrue(continuousUrl.contains("continuous=true"))
+        assertTrue(continuousUrl.contains("tts_format=pcm"))
+        assertTrue(continuousUrl.contains("defer_actions=true"))
+        assertFalse(wsUrl.contains("continuous=true"))
+
+        assertTrue(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("拜拜！"))
+        assertTrue(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("先这样吧。"))
+        assertTrue(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("退下"))
+        assertTrue(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("结束对话"))
+        assertFalse(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("帮我打开微信"))
+        assertFalse(AstmoraRobotVoiceEngine.isEndContinuousVoiceCommand("今天天气怎么样"))
+    }
+
+    @Test
+    fun resolvesPagerAlignmentAndVerticalGestureMutualExclusion() {
+        // Already cleanly aligned -> no snap needed
+        assertEquals(null, resolveSettledPagerPage(currentPage = 1, currentPageOffsetFraction = 0f, pageCount = 3))
+        assertEquals(null, resolveSettledPagerPage(currentPage = 1, currentPageOffsetFraction = -0.004f, pageCount = 3))
+
+        // Interrupted halfway between Negative-One Hub (0) and Home (1) snaps to nearest integer page
+        assertEquals(1, resolveSettledPagerPage(currentPage = 1, currentPageOffsetFraction = -0.35f, pageCount = 3))
+        assertEquals(0, resolveSettledPagerPage(currentPage = 1, currentPageOffsetFraction = -0.62f, pageCount = 3))
+        assertEquals(0, resolveSettledPagerPage(currentPage = 0, currentPageOffsetFraction = 0.42f, pageCount = 3))
+        assertEquals(1, resolveSettledPagerPage(currentPage = 0, currentPageOffsetFraction = 0.58f, pageCount = 3))
+
+        // Clamps edge overscroll and handles NaN safely
+        assertEquals(0, resolveSettledPagerPage(currentPage = 0, currentPageOffsetFraction = -0.4f, pageCount = 3))
+        assertEquals(2, resolveSettledPagerPage(currentPage = 2, currentPageOffsetFraction = 0.4f, pageCount = 3))
+        assertEquals(1, resolveSettledPagerPage(currentPage = 1, currentPageOffsetFraction = Float.NaN, pageCount = 3))
+
+        // Vertical swipe-up drawer must wait when horizontal pager is meaningfully offset
+        assertTrue(isPagerAlignedForVerticalGesture(currentPageOffsetFraction = 0f, isPagerScrolling = false))
+        assertTrue(isPagerAlignedForVerticalGesture(currentPageOffsetFraction = -0.04f, isPagerScrolling = true))
+        assertFalse(isPagerAlignedForVerticalGesture(currentPageOffsetFraction = -0.18f, isPagerScrolling = true))
+        assertFalse(isPagerAlignedForVerticalGesture(currentPageOffsetFraction = 0.25f, isPagerScrolling = false))
+        assertFalse(isPagerAlignedForVerticalGesture(currentPageOffsetFraction = Float.NaN, isPagerScrolling = false))
+    }
+
+    @Test
+    fun insertsMovesAndResolvesDragAndDropTargetsAccurately() {
+        // Insert new app from App Drawer into exact Home slot
+        val baseHome = listOf("a", "b", "c", "d")
+        assertEquals(
+            listOf("a", "new_app", "b", "c", "d"),
+            AstmoraLauncherPreferences.insertOrMovePackageAt(baseHome, "new_app", targetIndex = 1),
+        )
+        // Reorder existing Home app forward & backward without duplicates
+        assertEquals(
+            listOf("c", "a", "b", "d"),
+            AstmoraLauncherPreferences.insertOrMovePackageAt(baseHome, "c", targetIndex = 0),
+        )
+        assertEquals(
+            listOf("b", "c", "d", "a"),
+            AstmoraLauncherPreferences.insertOrMovePackageAt(baseHome, "a", targetIndex = 99),
+        )
+
+        // Dock drop: reorder existing Dock app without eviction
+        val baseDock = listOf("d0", "d1", "d2", "d3", "d4")
+        val reorderDock = LauncherDragMath.resolveDockDrop(baseDock, "d4", targetIndex = 1, maxDockCount = 5)
+        assertEquals(listOf("d0", "d4", "d1", "d2", "d3"), reorderDock.updatedDockPackages)
+        assertEquals(null, reorderDock.evictedPackage)
+
+        // Dock drop: insert new app from Drawer/Home into full 5-slot Dock evicts trailing slot cleanly
+        val insertDock = LauncherDragMath.resolveDockDrop(baseDock, "fresh", targetIndex = 2, maxDockCount = 5)
+        assertEquals(listOf("d0", "d1", "fresh", "d2", "d3"), insertDock.updatedDockPackages)
+        assertEquals("d4", insertDock.evictedPackage)
+
+        // Hit-testing priority: Remove pill (Home/Dock only) > Dock > Folder center > Home slot > Append
+        val removeZone = LauncherDragMath.BoundsEntry(Unit, 200f, 40f, 600f, 120f)
+        val dockBox = LauncherDragMath.BoundsEntry(Unit, 40f, 1800f, 960f, 2000f)
+        val dockSlots = listOf(
+            LauncherDragMath.BoundsEntry(0, 60f, 1820f, 220f, 1980f),
+            LauncherDragMath.BoundsEntry(1, 240f, 1820f, 400f, 1980f),
+        )
+        val folders = listOf(
+            LauncherDragMath.BoundsEntry(LauncherDropTarget.FolderTile("f1", "工具"), 60f, 500f, 220f, 680f),
+        )
+        val homeSlots = listOf(
+            LauncherDragMath.BoundsEntry(LauncherDropTarget.HomeAppSlot(0, page = 1), 260f, 500f, 420f, 680f),
+            LauncherDragMath.BoundsEntry(LauncherDropTarget.HomeAppSlot(1, page = 1), 460f, 500f, 620f, 680f),
+        )
+
+        // Home drag into top Remove zone -> RemoveFromHome
+        assertEquals(
+            LauncherDropTarget.RemoveFromHome,
+            LauncherDragMath.hitTestTarget(
+                x = 400f,
+                y = 80f,
+                source = LauncherDragSource.HomeGrid,
+                activePage = 1,
+                removeZone = removeZone,
+                dockContainer = dockBox,
+                dockSlots = dockSlots,
+                folderSlots = folders,
+                homeSlots = homeSlots,
+                appendIndexForPage = 2,
+                magneticRadiusPx = 90f,
+            ),
+        )
+        // App Drawer drag over top Remove zone must NOT remove (falls back to HomePageAppend)
+        assertEquals(
+            LauncherDropTarget.HomePageAppend(page = 1, appendIndex = 2),
+            LauncherDragMath.hitTestTarget(
+                x = 400f,
+                y = 80f,
+                source = LauncherDragSource.AppDrawer,
+                activePage = 1,
+                removeZone = removeZone,
+                dockContainer = dockBox,
+                dockSlots = dockSlots,
+                folderSlots = folders,
+                homeSlots = homeSlots,
+                appendIndexForPage = 2,
+                magneticRadiusPx = 90f,
+            ),
+        )
+        // Drag over Dock slot 1 -> DockSlot(1)
+        assertEquals(
+            LauncherDropTarget.DockSlot(1),
+            LauncherDragMath.hitTestTarget(
+                x = 320f,
+                y = 1900f,
+                source = LauncherDragSource.AppDrawer,
+                activePage = 1,
+                removeZone = removeZone,
+                dockContainer = dockBox,
+                dockSlots = dockSlots,
+                folderSlots = folders,
+                homeSlots = homeSlots,
+                appendIndexForPage = 2,
+                magneticRadiusPx = 90f,
+            ),
+        )
+        // Drag onto Folder center -> FolderTile("f1")
+        assertEquals(
+            LauncherDropTarget.FolderTile("f1", "工具"),
+            LauncherDragMath.hitTestTarget(
+                x = 140f,
+                y = 590f,
+                source = LauncherDragSource.AppDrawer,
+                activePage = 1,
+                removeZone = removeZone,
+                dockContainer = dockBox,
+                dockSlots = dockSlots,
+                folderSlots = folders,
+                homeSlots = homeSlots,
+                appendIndexForPage = 2,
+                magneticRadiusPx = 90f,
+            ),
+        )
+        // Drag onto Home slot 1 -> HomeAppSlot(1, page = 1)
+        assertEquals(
+            LauncherDropTarget.HomeAppSlot(1, page = 1),
+            LauncherDragMath.hitTestTarget(
+                x = 540f,
+                y = 590f,
+                source = LauncherDragSource.HomeGrid,
+                activePage = 1,
+                removeZone = removeZone,
+                dockContainer = dockBox,
+                dockSlots = dockSlots,
+                folderSlots = folders,
+                homeSlots = homeSlots,
+                appendIndexForPage = 2,
+                magneticRadiusPx = 90f,
+            ),
+        )
+    }
+
+    @Test
+    fun computesCircularMultiPageDockWrappingAndShortestJump() {
+        // Initial virtual page aligns cleanly to logical page 0 across 1..4 pages
+        for (pages in 1..4) {
+            val init = LauncherCircularDockMath.initialVirtualPage(pages)
+            assertEquals(0, LauncherCircularDockMath.logicalPageIndex(init, pages))
+        }
+
+        // Circular wrapping works infinitely in both forward and backward directions
+        assertEquals(0, LauncherCircularDockMath.logicalPageIndex(0, 3))
+        assertEquals(1, LauncherCircularDockMath.logicalPageIndex(1, 3))
+        assertEquals(2, LauncherCircularDockMath.logicalPageIndex(2, 3))
+        assertEquals(0, LauncherCircularDockMath.logicalPageIndex(3, 3))
+        assertEquals(2, LauncherCircularDockMath.logicalPageIndex(-1, 3))
+        assertEquals(1, LauncherCircularDockMath.logicalPageIndex(-2, 3))
+
+        // Shortest arc on 3-page circular Dock: from logical 2 -> logical 0 goes +1 (not -2!)
+        val start3 = LauncherCircularDockMath.initialVirtualPage(3) // logical 0
+        val atPage2 = start3 + 2 // logical 2
+        assertEquals(
+            atPage2 + 1,
+            LauncherCircularDockMath.shortestVirtualTargetForLogicalPage(atPage2, targetLogicalPage = 0, realPageCount = 3),
+        )
+        // From logical 0 -> logical 2 goes -1 (not +2!)
+        assertEquals(
+            start3 - 1,
+            LauncherCircularDockMath.shortestVirtualTargetForLogicalPage(start3, targetLogicalPage = 2, realPageCount = 3),
+        )
+
+        // Multi-page Dock resolution avoids stealing Home grid apps for auto-filled Page 2 slots
+        val dock10 = LauncherAppRepository.resolveDockApps(
+            apps = sampleApps,
+            pinnedPackages = listOf("com.tencent.mm"),
+            selfPackage = "ai.astmora",
+            maxCount = 10,
+            avoidDefaultFillPackages = setOf("com.android.settings", "com.example.calc"),
+        )
+        assertEquals(10, dock10.size)
+        assertEquals("com.tencent.mm", dock10[0].packageName)
+        assertEquals(2, LauncherCircularDockMath.chunkDockPages(dock10).size)
+        // Avoided Home apps should be pushed behind non-Home apps
+        assertTrue(dock10.indexOfFirst { it.packageName == "com.android.settings" } >= 8)
+    }
+
+    @Test
+    fun infersSmartFolderNamesBuildsDrawerIndexAndResolvesLiveContextPill() {
+        // Smart folder naming from app categories
+        val wechat = LauncherAppEntry("com.tencent.mm", "", "微信")
+        val qq = LauncherAppEntry("com.tencent.mobileqq", "", "QQ")
+        val bili = LauncherAppEntry("tv.danmaku.bili", "", "哔哩哔哩")
+        val douyin = LauncherAppEntry("com.ss.android.ugc.aweme", "", "抖音")
+        val customA = LauncherAppEntry("com.foo.bar", "", "甲应用")
+        val customB = LauncherAppEntry("com.baz.qux", "", "乙应用")
+        assertEquals("社交", LauncherCircularDockMath.inferSmartFolderName(wechat, qq))
+        assertEquals("影音", LauncherCircularDockMath.inferSmartFolderName(bili, douyin))
+        assertEquals("文件夹", LauncherCircularDockMath.inferSmartFolderName(customA, customB))
+
+        // A–Z Pinyin drawer index map finds first item per section letter
+        val ordered = listOf(
+            LauncherAppEntry("p1", "", "支付宝"), // Z
+            LauncherAppEntry("p2", "", "Astmora"), // A
+            LauncherAppEntry("p3", "", "微信"), // W
+            LauncherAppEntry("p4", "", "微博"), // W (duplicate section -> keeps index 2)
+        )
+        val map = buildDrawerLetterIndexMap(ordered)
+        assertEquals(0, map["Z"])
+        assertEquals(1, map["A"])
+        assertEquals(2, map["W"])
+
+        // Live Context Atomic Pill priority: Active execution > Unread > Charging > Host Online > Idle
+        val idleAgent = PhoneAgentRunState()
+        assertEquals(
+            "钉钉 5 条未读 · 问 Astmora",
+            resolveLiveContextPillLabel(
+                phoneAgentState = idleAgent,
+                hasVirtualBg = false,
+                topUnreadAppLabel = "钉钉",
+                topUnreadCount = 5,
+                totalUnreadCount = 5,
+                isCharging = true,
+                batteryPercent = 80,
+                hostConnected = true,
+            ),
+        )
+        assertEquals(
+            "钉钉 5 · 共 7 条未读",
+            resolveLiveContextPillLabel(
+                phoneAgentState = idleAgent,
+                hasVirtualBg = false,
+                topUnreadAppLabel = "钉钉",
+                topUnreadCount = 5,
+                totalUnreadCount = 7,
+                isCharging = false,
+                batteryPercent = 80,
+                hostConnected = true,
+            ),
+        )
+        assertEquals(
+            "充电中 88% · 问 Astmora",
+            resolveLiveContextPillLabel(
+                phoneAgentState = idleAgent,
+                hasVirtualBg = false,
+                topUnreadAppLabel = null,
+                topUnreadCount = 0,
+                totalUnreadCount = 0,
+                isCharging = true,
+                batteryPercent = 88,
+                hostConnected = true,
+            ),
+        )
+        assertEquals(
+            "主机在线 · 问 Astmora",
+            resolveLiveContextPillLabel(
+                phoneAgentState = idleAgent,
+                hasVirtualBg = false,
+                topUnreadAppLabel = null,
+                topUnreadCount = 0,
+                totalUnreadCount = 0,
+                isCharging = false,
+                batteryPercent = 88,
+                hostConnected = true,
+            ),
+        )
+        assertEquals(
+            "问 Astmora",
+            resolveLiveContextPillLabel(
+                phoneAgentState = idleAgent,
+                hasVirtualBg = false,
+                topUnreadAppLabel = null,
+                topUnreadCount = 0,
+                totalUnreadCount = 0,
+                isCharging = false,
+                batteryPercent = 88,
+                hostConnected = false,
+            ),
+        )
+        assertEquals(LauncherBadgeStyle.Dot, LauncherBadgeStyle.fromKey("dot"))
+        assertEquals(LauncherSwipeDownAction.Search, LauncherSwipeDownAction.fromKey("search"))
     }
 }

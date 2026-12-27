@@ -358,7 +358,7 @@ class WorkbenchApiParsingTest {
         assertTrue(WorkbenchThemeMode.Terracotta.resolveIsDark(false))
         assertTrue(WorkbenchThemeMode.PureBlack.resolveIsDark(false))
 
-        assertEquals(Color(0xFFFAFAFA), workbenchColorsFor(WorkbenchThemeMode.Light, false).card)
+        assertEquals(Color(0xFFFFFFFF), workbenchColorsFor(WorkbenchThemeMode.Light, false).card)
         assertEquals(Color(0xFFD97757), workbenchColorsFor(WorkbenchThemeMode.Terracotta, false).brand)
         assertEquals(Color(0xFF000000), workbenchColorsFor(WorkbenchThemeMode.PureBlack, false).background)
         assertEquals(Color(0xFF282C34), workbenchColorsFor(WorkbenchThemeMode.Slate, false).background)

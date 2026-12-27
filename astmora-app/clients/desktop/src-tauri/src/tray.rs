@@ -69,7 +69,7 @@ pub fn setup(app: &AppHandle) {
         let live_item = MenuItem::with_id(
             app,
             MENU_LIVE_HUD,
-            "呼出 Astmora Live (Ctrl+Shift+Space)",
+            "唤醒机器人对话 (Ctrl+Shift+Space)",
             true,
             None::<&str>,
         )?;
@@ -106,7 +106,7 @@ pub fn setup(app: &AppHandle) {
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id().as_ref() {
                 MENU_SHOW => show_main_window(app),
-                MENU_LIVE_HUD => crate::live_overlay::toggle_live_hud_sync(app),
+                MENU_LIVE_HUD => crate::pet::toggle_pet_text_input_sync(app),
                 MENU_PET => crate::pet::toggle_pet_sync(app),
                 MENU_CHECK_UPDATE => {
                     show_main_window(app);

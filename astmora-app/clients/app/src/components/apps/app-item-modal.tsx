@@ -46,7 +46,7 @@ const WORKSPACE_ROUTES: Array<{ path: string; label: string; icon: string; color
   { path: '/kanban', label: '全局看板', icon: 'kanban', color: '#6366f1' },
   { path: '/projects', label: '项目管理', icon: 'folder-kanban', color: '#8b5cf6' },
   { path: '/library', label: '资料库', icon: 'book-open', color: '#10b981' },
-  { path: '/plugins', label: '插件与能力', icon: 'sparkles', color: '#ec4899' },
+  { path: '/plugins', label: '能力中心', icon: 'sparkles', color: '#ec4899' },
   { path: '/triggers', label: '触发器', icon: 'zap', color: '#f59e0b' },
   { path: '/settings?tab=devices', label: '设备管理', icon: 'monitor-smartphone', color: '#14b8a6' },
   { path: '/credentials', label: '凭证管理', icon: 'shield', color: '#64748b' },
@@ -59,6 +59,7 @@ export function AppItemModal({
   groups,
   defaultGroupId,
   defaultKind,
+  defaultPinToSidebar = false,
   editingItem,
   onSubmit,
   onOpenLocalScanner,
@@ -68,6 +69,7 @@ export function AppItemModal({
   groups: AppGroup[]
   defaultGroupId?: string
   defaultKind?: AppKind
+  defaultPinToSidebar?: boolean
   editingItem: AppItem | null
   onSubmit: (input: UpsertAppItemInput, editingId?: string) => Promise<void>
   onOpenLocalScanner?: () => void
@@ -128,9 +130,9 @@ export function AppItemModal({
       setAccentColor(initialKind === 'local' ? '#07c160' : '#3370ff')
       setOsHint('all')
       setPinned(false)
-      setPinToSidebar(false)
+      setPinToSidebar(defaultPinToSidebar)
     }
-  }, [defaultGroupId, defaultKind, editingItem, groups, open])
+  }, [defaultGroupId, defaultKind, defaultPinToSidebar, editingItem, groups, open])
 
   const applyPreset = (preset: AppPreset) => {
     setKind(preset.kind)

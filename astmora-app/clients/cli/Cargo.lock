@@ -143,6 +143,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "astmora-app-spec"
+version = "0.1.0"
+dependencies = [
+ "astmora-plugin-spec",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "astmora-cli"
 version = "0.1.0"
 dependencies = [
@@ -176,6 +185,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "capture",
+ "macmedia",
  "media",
  "metrics",
  "serde",
@@ -282,6 +292,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "astmora-app-spec",
  "astmora-control",
  "astmora-core",
  "astmora-mesh",
@@ -2676,6 +2687,16 @@ checksum = "f3d0581a75c45969c63afd2bb87b1d8b25cfcc556c7a918cf9bb13b0fe8d2381"
 dependencies = [
  "nix 0.31.3",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "macmedia"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

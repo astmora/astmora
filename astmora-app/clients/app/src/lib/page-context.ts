@@ -99,14 +99,14 @@ export function resolveRoutePageContext(
   } else if (path.startsWith('/ext')) {
     routeKind = 'embedded-app'
     const entryId = cleanString(search.id)
-    if (entryId) details['导航插件'] = entryId
+    if (entryId) details['工作台应用'] = entryId
     const fallbackName = entryId.includes(':') ? entryId.slice(entryId.indexOf(':') + 1) : entryId
-    title = routeDisplayTitle?.trim() || fallbackName || '导航应用'
+    title = routeDisplayTitle?.trim() || fallbackName || '工作台应用'
     subtitle = '工作台内嵌应用'
   } else if (path.startsWith('/apps')) {
     routeKind = 'apps'
     title = routeDisplayTitle?.trim() || '应用中心'
-    subtitle = '应用启动台与内置浏览器'
+    subtitle = '工作台应用、应用商店与启动台'
   } else if (path.startsWith('/library')) {
     routeKind = 'library'
     const tab = cleanString(search.tab)
@@ -148,14 +148,14 @@ export function resolveRoutePageContext(
     routeKind = 'world'
     title = routeDisplayTitle?.trim() || '数字世界 · 3D 智能体空间'
     subtitle = '3D 体素多智能体办公空间与实时交互'
-  } else if (path.startsWith('/plugins')) {
+  } else if (path.startsWith('/plugins') || path.startsWith('/capabilities')) {
     routeKind = 'plugins'
     const tab = cleanString(search.tab)
     const plugin = cleanString(search.plugin)
     if (tab) details['分类'] = tab
-    if (plugin) details['查看插件'] = plugin
-    title = plugin ? `插件 · ${plugin}` : '插件与能力'
-    subtitle = '导航应用、Skill 与 MCP 能力中心'
+    if (plugin) details['查看能力'] = plugin
+    title = plugin ? `能力 · ${plugin}` : '能力中心'
+    subtitle = '智能体技能、系统扩展、角色模板与 MCP 能力中心'
   } else if (path.startsWith('/contacts')) {
     routeKind = 'contacts'
     const agent = cleanString(search.agent)

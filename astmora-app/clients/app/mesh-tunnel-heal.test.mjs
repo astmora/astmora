@@ -3,9 +3,11 @@ import test from 'node:test'
 
 import {
   activeRuntimeBaseUrl,
+  fetchDesktopConnectionState,
   getConnectionProfile,
   healActiveMeshTunnelIfStale,
   listSavedHosts,
+  LOCAL_SERVER_READY_EVENT,
   resetDesktopAuthCache,
   resolveActiveMeshTarget,
   saveConnectionProfile,
@@ -331,4 +333,42 @@ test('direct LAN remote host is not treated as a Mesh loopback tunnel', async ()
   assert.equal(resolveActiveMeshTarget(), null)
   const status = await healActiveMeshTunnelIfStale({ probeTimeoutMs: 200, notify: true })
   assert.equal(status, 'not_mesh')
+})
+
+test('fetchDesktopConnectionState emits SPACE_SWITCHED_EVENT when authoritative profile diverges from stale localStorage and emits LOCAL_SERVER_READY_EVENT when daemon becomes ready', async () => {
+  let serverReady = false
+  const { events } = setupEnv({
+    invokeImpl: (cmd) => {
+      if (cmd === 'get_desktop_connection_state') {
+        return Promise.resolve({
+          mode: 'server',
+          active_base_url: 'http://127.0.0.1:54321',
+          local_url: 'http://127.0.0.1:8000',
+          server_url: 'http://127.0.0.1:54321',
+          workspace: null,
+          read_only: false,
+          device_id: 'desktop-1',
+          device_name: 'DESKTOP',
+          mesh_node_id: 'node-home-123',
+          mesh_hub_url: null,
+          node_running: false,
+          local_server_ready: serverReady,
+          local_acp_agents: [],
+        })
+      }
+      return Promise.resolve({})
+    },
+  })
+
+  // Stale/empty localStorage starts out defaulting to http://127.0.0.1:8000.
+  await fetchDesktopConnectionState()
+  assert.equal(activeRuntimeBaseUrl(), 'http://127.0.0.1:54321')
+  assert.equal(events.filter((e) => e === SPACE_SWITCHED_EVENT).length, 1)
+  assert.equal(events.includes(LOCAL_SERVER_READY_EVENT), false)
+
+  // Calling again with identical mode/url once local_server_ready flips true emits LOCAL_SERVER_READY_EVENT without spurious SPACE_SWITCHED_EVENT.
+  serverReady = true
+  await fetchDesktopConnectionState()
+  assert.equal(events.filter((e) => e === SPACE_SWITCHED_EVENT).length, 1)
+  assert.equal(events.filter((e) => e === LOCAL_SERVER_READY_EVENT).length, 1)
 })

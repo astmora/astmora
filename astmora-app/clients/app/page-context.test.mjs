@@ -37,7 +37,7 @@ test('resolveRoutePageContext resolves native routes and query details', () => {
   const extCtx = resolveRoutePageContext('/ext', { id: 'plugin:comfyui-workflow' }, 'ComfyUI 创作台')
   assert.equal(extCtx.routeKind, 'embedded-app')
   assert.equal(extCtx.title, 'ComfyUI 创作台')
-  assert.equal(extCtx.details['导航插件'], 'plugin:comfyui-workflow')
+  assert.equal(extCtx.details['工作台应用'], 'plugin:comfyui-workflow')
 })
 
 test('page context store merges embedded webview override and cleans up on unregister', () => {

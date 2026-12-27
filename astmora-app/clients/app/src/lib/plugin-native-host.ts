@@ -102,17 +102,20 @@ export type NativePluginNetFetchResponse = {
   [key: string]: unknown
 }
 
+export type NativePluginIdentityMeta = {
+  id: string
+  name: string
+  version: string
+  entry: string
+  sha256: string
+  hostBase: string
+  source: NativePluginModuleSource
+  bridgeScopes: string[]
+}
+
 export type AstmoraNativePluginSdk = {
-  plugin: {
-    id: string
-    name: string
-    version: string
-    entry: string
-    sha256: string
-    hostBase: string
-    source: NativePluginModuleSource
-    bridgeScopes: string[]
-  }
+  app?: NativePluginIdentityMeta
+  plugin: NativePluginIdentityMeta
   storage: {
     list(prefix?: string): Promise<NativePluginKvEntry[]>
     get(key: string): Promise<NativePluginKvEntry | null>

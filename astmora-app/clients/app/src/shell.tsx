@@ -8,6 +8,7 @@ import { GlobalCredentialPromptModal } from '@/components/credential-prompt-moda
 import { GlobalDecisionCenter } from '@/components/decision-modal'
 import { GlobalGroupNotifier } from '@/components/group-notifier'
 import { GlobalGroupVoiceController } from '@/components/group-voice-call-overlay'
+import { GlobalHubIncomingCallController } from '@/components/hub-incoming-call-overlay'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { DesktopStatusBar } from '@/components/layout/desktop-statusbar'
@@ -239,6 +240,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <GlobalDecisionCenter />
         <GlobalGroupNotifier />
         <GlobalGroupVoiceController />
+        <GlobalHubIncomingCallController />
         <GlobalVirtualScreenPip />
         <DesktopUpdateController />
         <AppErrorBoundary scope="chrome" label="plugin-host-controller" silent>

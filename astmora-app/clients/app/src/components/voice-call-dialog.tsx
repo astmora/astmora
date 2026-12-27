@@ -1,25 +1,24 @@
 import { Select } from '@/components/ui/select'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AudioLines,
   Hand,
-  Loader2,
   Mic,
   MicOff,
   PhoneOff,
   Send,
   Settings,
-  Sparkles,
   Volume2,
   VolumeX,
   Wrench,
 } from 'lucide-react'
+import { AstmoraRobotAvatar, type RobotMood } from '@/components/astmora-robot-avatar'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useRobotProfile } from '@/lib/robot-profile'
 import {
   fetchAudioStatus,
   fetchAudioVoices,
@@ -57,6 +56,8 @@ export type VoiceCallDialogProps = {
   agentName: string
   sessionId: string
   sessionTitle?: string
+  callId?: string
+  openingLine?: string
   onTurnCompleted?: () => void
   onOpenSettings?: () => void
 }
@@ -90,9 +91,18 @@ export function VoiceCallDialog({
   agentName,
   sessionId,
   sessionTitle,
+  callId,
+  openingLine,
   onTurnCompleted,
   onOpenSettings,
 }: VoiceCallDialogProps) {
+  const robotProfile = useRobotProfile()
+  const displayAgentName =
+    agentId === 'intelligence-hub' || agentName === '傻妞' || agentName === '智能中枢'
+      ? robotProfile.persona === 'girl'
+        ? '小柠'
+        : '小墨'
+      : agentName
   const clientRef = useRef<HubVoiceSessionClient | null>(null)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
   const [snap, setSnap] = useState<VoiceSessionSnapshot>(INITIAL_SNAPSHOT)
@@ -121,21 +131,26 @@ export function VoiceCallDialog({
       if (status) setAudioStatus(status)
       if (voiceRes) setVoices(voiceRes.voices)
 
-      // Pick valid stored voice if present in current voice list, else use server default
+      // Pick valid stored voice if present in current voice list, else prefer synced robot persona voice
       const voiceIds = new Set((voiceRes?.voices ?? []).map((v) => v.id))
+      const personaVoice = robotProfile.tts_voice
       const initialVoice =
         storedVoice && (voiceIds.size === 0 || voiceIds.has(storedVoice))
           ? storedVoice
-          : voiceRes?.defaultVoice || storedVoice || undefined
+          : personaVoice && (voiceIds.size === 0 || voiceIds.has(personaVoice))
+            ? personaVoice
+            : voiceRes?.defaultVoice || storedVoice || undefined
 
       const client = new HubVoiceSessionClient({
         agentId,
         sessionId,
         voice: initialVoice,
         language: 'zh',
+        callId,
+        openingLine,
         mode: storedMode,
-        continuousVad: Boolean(status?.asr.vad),
-        streamPcm: Boolean(status?.tts.streaming),
+        continuousVad: Boolean(status?.asr.vad) || true,
+        streamPcm: Boolean(status?.tts.streaming) || true,
         onUpdate: (next) => {
           if (!cancelled) setSnap(next)
         },
@@ -159,7 +174,7 @@ export function VoiceCallDialog({
       }
       setSpaceHolding(false)
     }
-  }, [open, agentId, sessionId])
+  }, [open, agentId, sessionId, callId, openingLine, robotProfile.tts_voice])
 
   // Auto-scroll live captions
   useEffect(() => {
@@ -261,8 +276,21 @@ export function VoiceCallDialog({
           ? 0.22
           : 0.05
 
-  const orbScale = 1 + liveEnergy * 0.24
-  const ringScale = 1.12 + liveEnergy * 0.42
+  const robotMood: RobotMood = (() => {
+    switch (snap.state) {
+      case 'listening':
+        return 'listening'
+      case 'speaking':
+        return 'speaking'
+      case 'thinking':
+      case 'transcribing':
+        return 'thinking'
+      case 'closed':
+        return 'sleeping'
+      default:
+        return 'background'
+    }
+  })()
 
   const statusHeadline = (() => {
     if (!snap.connected) return '正在建立语音通道…'
@@ -272,7 +300,7 @@ export function VoiceCallDialog({
       case 'transcribing':
         return '正在精准转写…'
       case 'thinking':
-        return snap.activeToolLabel || `${agentName}正在思考…`
+        return snap.activeToolLabel || `${displayAgentName}正在思考…`
       case 'speaking':
         return '正在语音回复 · 开口或点击可随时打断'
       case 'interrupted':
@@ -283,7 +311,7 @@ export function VoiceCallDialog({
         if (snap.micMuted) return '麦克风已静音'
         if (!snap.micActive) return '文本语音模式就绪'
         return snap.mode === 'manual'
-          ? '按住空格或点击光球开始说话'
+          ? '按住空格或点击机器人开始说话'
           : '免提监听中，直接开口对话'
     }
   })()
@@ -298,21 +326,21 @@ export function VoiceCallDialog({
         showCloseButton={false}
         className="max-w-lg gap-0 overflow-hidden border-border/80 bg-background/95 p-0 shadow-2xl backdrop-blur-xl sm:rounded-2xl"
       >
-        <DialogTitle className="sr-only">{agentName} 语音对话</DialogTitle>
+        <DialogTitle className="sr-only">{displayAgentName} 语音对话</DialogTitle>
         <DialogDescription className="sr-only">
-          与 {agentName} 进行实时双向语音通话，对话记录同步保存在当前会话中。
+          与 {displayAgentName} 进行实时双向语音通话，对话记录同步保存在当前会话中。
         </DialogDescription>
 
         {/* Top header bar */}
         <div className="flex items-center justify-between gap-3 border-b border-border/60 px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-600/15 text-emerald-700 dark:text-emerald-400">
-              <AudioLines size={16} strokeWidth={1.8} />
+            <div className="shrink-0">
+              <AstmoraRobotAvatar mood={robotMood} variant="head" level={liveEnergy} size={34} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="truncate text-sm font-semibold text-foreground">
-                  {agentName} · 语音对话
+                  {displayAgentName} · 语音对话
                 </span>
                 <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                   {sessionTitle || (sessionId === 'main' ? '主会话同步' : sessionId)}
@@ -417,8 +445,8 @@ export function VoiceCallDialog({
           </div>
         )}
 
-        {/* Central living voice orb */}
-        <div className="relative flex flex-col items-center justify-center px-6 py-8">
+        {/* Central Living Hoodie Robot Stage (unified boy/girl persona) */}
+        <div className="relative flex flex-col items-center justify-center px-6 py-6">
           <button
             type="button"
             onClick={handleOrbClick}
@@ -429,60 +457,18 @@ export function VoiceCallDialog({
                   ? '点击结束说话并发送'
                   : '点击开始说话'
             }
-            className="group relative flex size-36 items-center justify-center rounded-full focus:outline-none"
+            className="group relative flex items-center justify-center rounded-3xl transition-transform duration-200 hover:scale-[1.03] active:scale-[0.97] focus:outline-none"
           >
-            {/* Outer ambient ripple */}
-            <span
-              className={`pointer-events-none absolute inset-0 rounded-full transition-transform duration-150 ${
-                snap.state === 'listening'
-                  ? 'bg-emerald-500/20'
-                  : snap.state === 'speaking'
-                    ? 'bg-teal-500/22'
-                    : snap.state === 'thinking' || snap.state === 'transcribing'
-                      ? 'animate-pulse bg-emerald-600/15'
-                      : 'bg-muted/60'
-              }`}
-              style={{ transform: `scale(${ringScale.toFixed(3)})` }}
+            <AstmoraRobotAvatar
+              mood={robotMood}
+              variant="living"
+              level={liveEnergy}
+              size={168}
             />
-            {/* Secondary ring */}
-            <span
-              className={`pointer-events-none absolute inset-3 rounded-full border transition-all duration-150 ${
-                snap.state === 'listening'
-                  ? 'border-emerald-500/50 bg-emerald-500/12'
-                  : snap.state === 'speaking'
-                    ? 'border-teal-400/60 bg-teal-500/15'
-                    : snap.state === 'thinking'
-                      ? 'border-emerald-500/35 bg-emerald-500/10'
-                      : 'border-border/80 bg-background/60'
-              }`}
-              style={{ transform: `scale(${orbScale.toFixed(3)})` }}
-            />
-            {/* Core orb */}
-            <span
-              className={`relative z-10 flex size-24 flex-col items-center justify-center rounded-full shadow-lg transition-all duration-200 group-hover:scale-105 ${
-                snap.state === 'listening'
-                  ? 'bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-emerald-600/30'
-                  : snap.state === 'speaking'
-                    ? 'bg-gradient-to-br from-teal-600 to-emerald-800 text-white shadow-teal-600/30'
-                    : snap.state === 'thinking' || snap.state === 'transcribing'
-                      ? 'bg-gradient-to-br from-emerald-700/90 to-slate-800 text-white shadow-emerald-700/20'
-                      : 'bg-gradient-to-br from-emerald-800 to-emerald-950 text-emerald-50 shadow-emerald-900/25'
-              }`}
-            >
-              {snap.state === 'thinking' || snap.state === 'transcribing' ? (
-                <Loader2 size={28} strokeWidth={1.7} className="animate-spin" />
-              ) : snap.state === 'speaking' ? (
-                <AudioLines size={30} strokeWidth={1.7} className="animate-pulse" />
-              ) : snap.state === 'listening' ? (
-                <Mic size={28} strokeWidth={1.7} />
-              ) : (
-                <Sparkles size={26} strokeWidth={1.6} />
-              )}
-            </span>
           </button>
 
           {/* Status label + active tool badge */}
-          <div className="mt-5 flex flex-col items-center gap-1.5 text-center">
+          <div className="mt-3 flex flex-col items-center gap-1.5 text-center">
             <div className="text-sm font-medium text-foreground">{statusHeadline}</div>
             {snap.activeToolLabel && (
               <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/25 bg-emerald-600/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">

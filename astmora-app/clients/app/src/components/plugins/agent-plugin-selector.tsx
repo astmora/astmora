@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react'
 
 import { fetchPlugins } from '@/components/plugins/api'
 import { categoryLabel } from '@/lib/categories'
+import { isExtensionPlugin, isWorkbenchAppPlugin } from '@/lib/plugin-kind'
 
 export function AgentPluginSelector({
   selected,
@@ -54,7 +55,7 @@ export function AgentPluginSelector({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
           <Puzzle size={13} className="text-muted-foreground" />
-          <span>挂载独立插件</span>
+          <span>装配技能与应用能力</span>
           <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-normal tabular-nums text-muted-foreground">
             已选 {selected.length} · 可用 {enabledPlugins.length}
           </span>
@@ -63,7 +64,7 @@ export function AgentPluginSelector({
           to="/plugins"
           className="text-[11px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
         >
-          插件与能力中心
+          能力中心
         </Link>
       </div>
 
@@ -73,19 +74,19 @@ export function AgentPluginSelector({
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="筛选插件名、ID 或所属 SOP…"
+            placeholder="筛选技能、应用能力或 ID…"
             className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
           />
         </label>
       )}
 
       {pluginsQuery.isLoading ? (
-        <p className="text-xs text-muted-foreground">正在加载可用插件…</p>
+        <p className="text-xs text-muted-foreground">正在加载可用能力…</p>
       ) : sorted.length === 0 ? (
         <p className="text-xs text-muted-foreground">
           {enabledPlugins.length === 0
-            ? '暂无已启用的插件，请先前往「插件与能力」启用或安装。'
-            : '没有匹配的已启用插件。'}
+            ? '暂无已启用的技能或应用能力，请先前往「能力中心」或「应用中心」安装启用。'
+            : '没有匹配的已启用能力。'}
         </p>
       ) : (
         <div className="grid max-h-52 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-2">
@@ -114,9 +115,19 @@ export function AgentPluginSelector({
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className="truncate text-xs font-medium">{rec.manifest.name}</span>
-                    <span className="shrink-0 rounded bg-muted px-1 py-0.25 text-[10px] text-muted-foreground">
-                      {categoryLabel(rec.manifest.category)}
-                    </span>
+                    {isWorkbenchAppPlugin(rec) ? (
+                      <span className="shrink-0 rounded bg-brand/10 px-1 py-0.25 text-[10px] font-medium text-brand dark:text-brand-bright">
+                        应用能力
+                      </span>
+                    ) : isExtensionPlugin(rec) ? (
+                      <span className="shrink-0 rounded bg-amber-500/12 px-1 py-0.25 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                        扩展
+                      </span>
+                    ) : (
+                      <span className="shrink-0 rounded bg-muted px-1 py-0.25 text-[10px] text-muted-foreground">
+                        {categoryLabel(rec.manifest.category)}
+                      </span>
+                    )}
                   </span>
                   <span className="block truncate font-mono text-[10.5px] text-muted-foreground">
                     {rec.manifest.id}

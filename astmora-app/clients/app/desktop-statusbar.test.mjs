@@ -107,6 +107,19 @@ test('summarizeStatusBarMesh reflects mesh readiness and compute share peers', (
   assert.equal(offline.label, 'Mesh 未连接')
   assert.doesNotMatch(offline.title, /设备管理配置组网与算力分享/)
 
+  const connecting = summarizeStatusBarMesh({ status: 'connecting' }, { providerIds: [], acpIds: [], peers: [] })
+  assert.equal(connecting.online, false)
+  assert.equal(connecting.label, 'Mesh 连接中…')
+  assert.equal(connecting.tone, 'warn')
+
+  const errored = summarizeStatusBarMesh(
+    { status: 'error', last_error: 'hub timeout' },
+    { providerIds: [], acpIds: [], peers: [] },
+  )
+  assert.equal(errored.online, false)
+  assert.equal(errored.label, 'Mesh 未连接')
+  assert.match(errored.title, /hub timeout/)
+
   const withPeers = summarizeStatusBarMesh(
     { status: 'ready', device_name: 'home-server-dev' },
     {

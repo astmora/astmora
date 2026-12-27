@@ -1,4 +1,5 @@
 import type { PluginBadge, PluginStatusTone } from '@/components/plugins/plugin-card-shell'
+import type { PluginKind } from '@/lib/plugin-kind'
 import {
   syncAndFetchNativePluginModule,
   type NativePluginModulePayload,
@@ -18,6 +19,7 @@ import {
   type PluginRuntimeLocation,
 } from '@/server-base'
 
+export type { PluginKind }
 export type PluginCapability = 'tools' | 'prompt' | 'guard' | 'channel' | 'ui'
 export type PluginFieldType = 'url' | 'secret' | 'text' | 'boolean' | 'select'
 export type PluginOrigin = 'builtin' | 'custom' | 'market' | 'external'
@@ -128,8 +130,10 @@ export type PluginManifest = {
   id: string
   name: string
   version: string
+  kind?: PluginKind
   category: string
   icon: string
+  icon_url?: string
   description: string
   capabilities: PluginCapability[]
   credential_id?: string
@@ -144,8 +148,13 @@ export type PluginManifest = {
   has_native_ui?: boolean
   has_managed_runtime?: boolean
   has_rpc?: boolean
+  has_cli?: boolean
+  cli_entry?: string
+  cli_command?: string
   declared_mcp_count?: number
   contributes?: PluginContributes
+  storage_root?: 'apps' | 'plugins' | string
+  manifest_file?: string
 }
 
 export type PluginNavEntry = {
@@ -220,6 +229,7 @@ export type PluginMarketSource = {
   location: string
   branch: string
   builtin: boolean
+  writable?: boolean
   last_synced_at?: string
   /** 面向用户的中文说明（不含本机路径与 git 原始报错）。 */
   last_error?: string
@@ -233,6 +243,8 @@ export type MarketPluginEntry = {
   source_name: string
   name: string
   version: string
+  kind?: PluginKind
+  icon?: string
   category: string
   tags: string[]
   description: string
@@ -268,10 +280,28 @@ export type PluginMarketResponse = {
   blueprints: MarketBlueprintEntry[]
 }
 
+export type PublishMarketPluginRequest = {
+  id: string
+  source_id?: string
+  version?: string
+}
+
+export type PublishMarketPluginResult = {
+  id: string
+  name: string
+  version: string
+  kind: PluginKind
+  source_id: string
+  source_name: string
+  tree_sha256: string
+  market_path: string
+}
+
 export type UpsertSkillPluginPayload = {
   id: string
   name?: string
   version?: string
+  kind?: PluginKind
   category?: string
   icon?: string
   description: string
@@ -641,6 +671,26 @@ export async function installMarketBlueprint(body: {
   return {
     installed_plugins: payload?.installed_plugins ?? [],
   }
+}
+
+export async function publishMarketPlugin(
+  body: PublishMarketPluginRequest,
+): Promise<PublishMarketPluginResult> {
+  const response = await fetch(pluginApiUrl('/api/plugins/market/publish'), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+  })
+  const payload = (await response.json().catch(() => null)) as
+    | { published?: PublishMarketPluginResult; error?: string }
+    | null
+  if (!response.ok || !payload?.published) {
+    throw new Error(payload?.error || '发布到市场源失败')
+  }
+  return payload.published
 }
 
 /** 同步按钮与空态指引共用的可见文案（保持完全一致）。 */

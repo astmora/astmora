@@ -1,6 +1,8 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 
 import type { VirtualScreenFitMode } from '@/components/virtual-screen-stage'
+import { getRobotProfileSnapshot } from '@/lib/robot-profile'
+import { playRobotSfx } from '@/lib/robot-sfx'
 
 export type AiGesturePayload = {
   id?: string
@@ -59,11 +61,38 @@ type ActiveGesture = {
   totalMs: number
 }
 
-type VirtualCursor = {
-  nx: number
-  ny: number
+type OperatorMode = 'click' | 'long_press' | 'drag' | 'type' | 'move'
+
+type OperatorActor = {
+  currNx: number
+  currNy: number
+  targetNx: number
+  targetNy: number
+  vx: number
+  vy: number
+  mode: OperatorMode
+  accent: string
+  actionStartMs: number
+  actionDurMs: number
   updatedAt: number
+  lastTickMs: number
+  // For live swipe/drag tracking
+  dragStartNx: number
+  dragStartNy: number
+  dragEndNx: number
+  dragEndNy: number
 }
+
+// Calibrated from RGBA alpha cutouts of Boy & Girl operator sprites (shared fingertip 0.1328, 0.5117)
+const CLICK_TIP_X = 0.1328
+const CLICK_TIP_Y = 0.5117
+const CLICK_VISOR = { cx: 0.5117, cy: 0.332, w: 0.3516, h: 0.2578 }
+const TYPE_VISOR = { cx: 0.5117, cy: 0.3352, w: 0.3516, h: 0.2514 }
+const GIRL_CLICK_VISOR = { cx: 0.5078, cy: 0.3477, w: 0.3594, h: 0.2734 }
+const GIRL_TYPE_VISOR = { cx: 0.5117, cy: 0.3516, w: 0.3516, h: 0.2812 }
+
+const OPERATOR_IDLE_HOLD_MS = 1850
+const OPERATOR_FADE_END_MS = 2550
 
 export function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0.5
@@ -275,9 +304,15 @@ export function drawGuideAnnotation(
     const angle = Math.atan2(y2 - y1, x2 - x1)
     const headLen = 13
     ctx.beginPath()
-    ctx.moveTo(hx - headLen * Math.cos(angle - Math.PI / 6), hy - headLen * Math.sin(angle - Math.PI / 6))
+    ctx.moveTo(
+      hx - headLen * Math.cos(angle - Math.PI / 6),
+      hy - headLen * Math.sin(angle - Math.PI / 6),
+    )
     ctx.lineTo(hx, hy)
-    ctx.lineTo(hx - headLen * Math.cos(angle + Math.PI / 6), hy - headLen * Math.sin(angle + Math.PI / 6))
+    ctx.lineTo(
+      hx - headLen * Math.cos(angle + Math.PI / 6),
+      hy - headLen * Math.sin(angle + Math.PI / 6),
+    )
     ctx.stroke()
     ctx.restore()
 
@@ -329,9 +364,236 @@ export function drawGuideAnnotation(
 }
 
 /**
- * 60fps vector canvas overlay rendering AI agent click ripples, long-press charge rings,
- * comet swipe trails, input/key pills, and luminous AI cursor feedback right on top of
- * the remote screen stream.
+ * Draws the living 60fps floating Astmora Mini-Robot Operator right at the AI's live action
+ * coordinate: extends its little fingertip onto clicked/dragged buttons, or switches to typing
+ * on its floating holographic mini-keyboard during text/key entry.
+ */
+function drawMiniRobotOperator(
+  ctx: CanvasRenderingContext2D,
+  actor: OperatorActor,
+  clickImg: HTMLImageElement | null,
+  typeImg: HTMLImageElement | null,
+  isGirl: boolean,
+  ox: number,
+  oy: number,
+  vw: number,
+  vh: number,
+  cw: number,
+  ch: number,
+  now: number,
+) {
+  const idleAge = now - actor.updatedAt
+  if (idleAge >= OPERATOR_FADE_END_MS) return false
+
+  const dt = Math.min(0.05, Math.max(0.001, (now - actor.lastTickMs) / 1000))
+  actor.lastTickMs = now
+
+  // While dragging, continuously chase the live moving swipe endpoint
+  const actionAge = now - actor.actionStartMs
+  if (actor.mode === 'drag' && actionAge <= actor.actionDurMs) {
+    const p = Math.min(1, actionAge / Math.max(1, actor.actionDurMs))
+    const eased = 1 - Math.pow(1 - p, 2.2)
+    actor.targetNx = actor.dragStartNx + (actor.dragEndNx - actor.dragStartNx) * eased
+    actor.targetNy = actor.dragStartNy + (actor.dragEndNy - actor.dragStartNy) * eased
+  }
+
+  // Smooth exponential spring follow
+  const prevNx = actor.currNx
+  const prevNy = actor.currNy
+  const followRate = actor.mode === 'drag' ? 24 : 15
+  const k = 1 - Math.exp(-dt * followRate)
+  actor.currNx += (actor.targetNx - actor.currNx) * k
+  actor.currNy += (actor.targetNy - actor.currNy) * k
+  actor.vx = ((actor.currNx - prevNx) * vw) / dt
+  actor.vy = ((actor.currNy - prevNy) * vh) / dt
+
+  const tx = ox + actor.currNx * vw
+  const ty = oy + actor.currNy * vh
+  const fadeOut = 1 - smoothstep(OPERATOR_IDLE_HOLD_MS, OPERATOR_FADE_END_MS, idleAge)
+  const fadeIn = smoothstep(0, 120, actionAge + 90)
+  const alpha = Math.max(0, Math.min(1, fadeOut * fadeIn))
+  if (alpha <= 0.01) return false
+
+  const robotSize = Math.max(68, Math.min(108, Math.min(vw, vh) * 0.118))
+  const isTyping = actor.mode === 'type'
+  const sprite = isTyping ? typeImg : clickImg
+  const spriteReady = Boolean(sprite && sprite.complete && sprite.naturalWidth > 0)
+
+  // Auto-flip so the body always floats inside the viewport while fingertip stays locked to (tx, ty)
+  const preferBodyOnRight = tx + robotSize * (1 - CLICK_TIP_X) < cw - 10
+  const flipX = isTyping ? 1 : preferBodyOnRight ? 1 : -1
+
+  // Kinetic human-like choreography
+  const hoverBob = Math.sin(now * 0.0055) * 2.8
+  let pokeX = 0
+  let pokeY = 0
+  let scaleX = 1
+  let scaleY = 1
+  let extraTilt = 0
+
+  if (actor.mode === 'click' && actionAge < 420) {
+    // Tactile press-in + spring bounce-back onto the button
+    const p = actionAge / 420
+    const poke = Math.sin(Math.min(1, p * 1.35) * Math.PI)
+    pokeX = -flipX * poke * 7.5
+    pokeY = poke * 2.0
+    scaleX = 1 + poke * 0.045
+    scaleY = 1 - poke * 0.04
+    extraTilt = -flipX * poke * 0.11
+  } else if (actor.mode === 'long_press' && actionAge < actor.actionDurMs) {
+    const pressPulse = 0.5 + 0.5 * Math.sin(now * 0.028)
+    pokeX = -flipX * (4.5 + pressPulse * 2.0)
+    extraTilt = -flipX * 0.09
+  } else if (actor.mode === 'type' && actionAge < 1100) {
+    // Energetic rhythmic typing motion
+    pokeY = Math.abs(Math.sin(now * 0.032)) * -3.4
+    extraTilt = Math.sin(now * 0.022) * 0.055
+  }
+
+  const bankTilt = Math.max(-0.22, Math.min(0.22, actor.vx * 0.00038))
+  const totalTilt = bankTilt + extraTilt
+
+  // Compute draw origin so fingertip lands cleanly on (tx, ty) in click/drag/move mode
+  // or robot hovers neatly beside the text input in typing mode
+  let anchorX = tx + pokeX
+  let anchorY = ty + pokeY + hoverBob
+  let drawOx: number
+  let drawOy: number
+
+  if (isTyping) {
+    anchorX = Math.max(robotSize * 0.58, Math.min(cw - robotSize * 0.58, tx + 24))
+    anchorY = Math.max(robotSize * 0.62, Math.min(ch - robotSize * 0.62, ty - robotSize * 0.12))
+    drawOx = -robotSize * 0.5
+    drawOy = -robotSize * 0.5
+  } else {
+    // Anchor at the exact calibrated fingertip pixel in local (unflipped) space
+    drawOx = -CLICK_TIP_X * robotSize
+    drawOy = -CLICK_TIP_Y * robotSize
+  }
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.translate(anchorX, anchorY)
+  ctx.rotate(totalTilt)
+  ctx.scale(flipX * scaleX, scaleY)
+
+  // Soft aurora thruster glow beneath the floating hover-pod
+  const bodyCenterX = drawOx + robotSize * 0.52
+  const bodyCenterY = drawOy + robotSize * 0.55
+  const aura = ctx.createRadialGradient(
+    bodyCenterX,
+    bodyCenterY,
+    robotSize * 0.08,
+    bodyCenterX,
+    bodyCenterY,
+    robotSize * 0.52,
+  )
+  aura.addColorStop(0, `${actor.accent}55`)
+  aura.addColorStop(0.55, `${actor.accent}18`)
+  aura.addColorStop(1, 'rgba(56, 189, 248, 0)')
+  ctx.fillStyle = aura
+  ctx.beginPath()
+  ctx.arc(bodyCenterX, bodyCenterY, robotSize * 0.52, 0, Math.PI * 2)
+  ctx.fill()
+
+  if (spriteReady && sprite) {
+    ctx.shadowColor = 'rgba(2, 6, 23, 0.45)'
+    ctx.shadowBlur = 12
+    ctx.shadowOffsetY = 5
+    ctx.drawImage(sprite, drawOx, drawOy, robotSize, robotSize)
+    ctx.shadowBlur = 0
+    ctx.shadowOffsetY = 0
+
+    // Live 60fps glowing volumetric OLED eyes inside the blank obsidian visor
+    const visor = isGirl
+      ? isTyping
+        ? GIRL_TYPE_VISOR
+        : GIRL_CLICK_VISOR
+      : isTyping
+        ? TYPE_VISOR
+        : CLICK_VISOR
+    const vcx = drawOx + visor.cx * robotSize
+    const vcy = drawOy + visor.cy * robotSize
+    const vwBox = visor.w * robotSize
+    const vhBox = visor.h * robotSize
+
+    // Natural occasional blink while lingering
+    const blinkCycle = (now % 3400) / 3400
+    const isBlinking = blinkCycle > 0.94 && actor.mode === 'move'
+    // Glance slightly toward the fingertip (left) when clicking, or down at mini-keyboard when typing
+    const gazeX = isTyping ? Math.sin(now * 0.015) * vwBox * 0.08 : -vwBox * 0.075
+    const gazeY = isTyping ? vhBox * 0.08 : vhBox * 0.03
+
+    const eyeGap = vwBox * 0.21
+    const eyeW = Math.max(2.4, vwBox * 0.145)
+    const eyeH = isBlinking ? 1.8 : Math.max(4.8, vhBox * (actor.mode === 'click' && actionAge < 280 ? 0.46 : 0.39))
+
+    ctx.save()
+    ctx.shadowColor = actor.accent
+    ctx.shadowBlur = 7
+    const isJoy = actor.mode === 'click' && actionAge >= 280 && actionAge < 700
+    for (const side of [-1, 1]) {
+      const ex = vcx + gazeX + side * eyeGap
+      const ey = vcy + gazeY
+      if (isJoy) {
+        const sr = Math.max(2.2, vwBox * 0.095)
+        ctx.strokeStyle = '#f0fcff'
+        ctx.lineWidth = Math.max(1.8, eyeW * 0.44)
+        ctx.lineCap = 'round'
+        ctx.beginPath()
+        ctx.moveTo(ex - sr, ey + sr * 0.2)
+        ctx.quadraticCurveTo(ex, ey - sr * 0.95, ex + sr, ey + sr * 0.2)
+        ctx.stroke()
+      } else {
+        // Outer phosphor glow
+        ctx.fillStyle = actor.accent
+        drawRoundedRectPath(ctx, ex - eyeW * 0.62, ey - eyeH * 0.56, eyeW * 1.24, eyeH * 1.12, eyeW * 0.62)
+        ctx.fill()
+        // Pure ice-white incandescent core
+        ctx.fillStyle = '#f2fcff'
+        drawRoundedRectPath(ctx, ex - eyeW * 0.44, ey - eyeH * 0.46, eyeW * 0.88, eyeH * 0.92, eyeW * 0.44)
+        ctx.fill()
+      }
+    }
+    ctx.restore()
+
+    // Energetic holographic keystroke shimmer on the mini-keyboard while typing
+    if (isTyping && actionAge < 1100) {
+      const kbY = drawOy + robotSize * 0.78
+      const kbX = drawOx + robotSize * 0.34
+      const kbW = robotSize * 0.34
+      ctx.save()
+      for (let i = 0; i < 4; i++) {
+        const pulse = 0.25 + 0.75 * Math.max(0, Math.sin(now * 0.025 + i * 1.7))
+        ctx.fillStyle = isGirl
+          ? `rgba(251, 113, 133, ${(pulse * 0.85).toFixed(2)})`
+          : `rgba(56, 189, 248, ${(pulse * 0.85).toFixed(2)})`
+        ctx.beginPath()
+        ctx.arc(kbX + (i / 3) * kbW, kbY, 2.2, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+  } else {
+    // Crisp luminous fallback orb while PNG initializes on very first frame
+    ctx.fillStyle = actor.accent
+    ctx.beginPath()
+    ctx.arc(0, 0, 6, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#ffffff'
+    ctx.beginPath()
+    ctx.arc(0, 0, 2.6, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  ctx.restore()
+  return true
+}
+
+/**
+ * 60fps vector & sprite canvas overlay rendering:
+ * - The floating Astmora Mini-Robot Operator flying across the screen to click, drag, and type like a human
+ * - Tactile click ripples, long-press charge rings, comet swipe trails, input/key pills, and guide annotations
  */
 export const AiGestureOverlay = forwardRef<
   AiGestureOverlayHandle,
@@ -345,11 +607,34 @@ export const AiGestureOverlay = forwardRef<
 >(function AiGestureOverlay({ stageRef, getMediaEl, screenWidth, screenHeight, fitMode }, ref) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const gesturesRef = useRef<ActiveGesture[]>([])
-  const cursorRef = useRef<VirtualCursor | null>(null)
+  const operatorRef = useRef<OperatorActor | null>(null)
+  const clickSpriteRef = useRef<HTMLImageElement | null>(null)
+  const typeSpriteRef = useRef<HTMLImageElement | null>(null)
+  const girlClickSpriteRef = useRef<HTMLImageElement | null>(null)
+  const girlTypeSpriteRef = useRef<HTMLImageElement | null>(null)
   const seqRef = useRef(1)
   const rafRef = useRef<number | null>(null)
   const dimsRef = useRef({ screenWidth, screenHeight, fitMode })
   dimsRef.current = { screenWidth, screenHeight, fitMode }
+
+  useEffect(() => {
+    if (typeof Image === 'undefined') return
+    const cImg = new Image()
+    cImg.src = '/astmora-operator-click.png?v=mora3'
+    clickSpriteRef.current = cImg
+
+    const tImg = new Image()
+    tImg.src = '/astmora-operator-type.png?v=mora3'
+    typeSpriteRef.current = tImg
+
+    const gcImg = new Image()
+    gcImg.src = '/astmora-girl-operator-click.png?v=mora3'
+    girlClickSpriteRef.current = gcImg
+
+    const gtImg = new Image()
+    gtImg.src = '/astmora-girl-operator-type.png?v=mora3'
+    girlTypeSpriteRef.current = gtImg
+  }, [])
 
   const scheduleDraw = () => {
     if (rafRef.current !== null) return
@@ -387,39 +672,10 @@ export const AiGestureOverlay = forwardRef<
       const now = performance.now()
       let anyAlive = false
 
-      // 1. Luminous AI virtual cursor orb (for desktop move/click tracking)
-      const cursor = cursorRef.current
-      if (cursor) {
-        const age = now - cursor.updatedAt
-        if (age < 1600) {
-          anyAlive = true
-          const fade = 1 - smoothstep(900, 1600, age)
-          const cx = ox + cursor.nx * vw
-          const cy = oy + cursor.ny * vh
-          ctx.save()
-          ctx.globalAlpha = fade
-          const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, 18)
-          grad.addColorStop(0, 'rgba(56, 189, 248, 0.7)')
-          grad.addColorStop(1, 'rgba(56, 189, 248, 0)')
-          ctx.fillStyle = grad
-          ctx.beginPath()
-          ctx.arc(cx, cy, 18, 0, Math.PI * 2)
-          ctx.fill()
-          ctx.fillStyle = '#38bdf8'
-          ctx.beginPath()
-          ctx.arc(cx, cy, 5, 0, Math.PI * 2)
-          ctx.fill()
-          ctx.fillStyle = '#ffffff'
-          ctx.beginPath()
-          ctx.arc(cx, cy, 2.3, 0, Math.PI * 2)
-          ctx.fill()
-          ctx.restore()
-        } else {
-          cursorRef.current = null
-        }
-      }
-
-      // 2. Active gestures (dual ripples, long-press arc, comet swipe, type/key pills)
+      // 1. Active gestures (dual ripples, long-press arc, comet swipe, guide shapes); defer action pills above robot
+      const deferredLabels: Array<{ label: string; x: number; y: number; alpha: number; accent: string }> = []
+      const robotSize = Math.max(68, Math.min(108, Math.min(vw, vh) * 0.118))
+      const clearAbove = robotSize * 0.64
       const remaining: ActiveGesture[] = []
       for (const ev of gesturesRef.current) {
         const elapsed = now - ev.startMs
@@ -469,22 +725,24 @@ export const AiGestureOverlay = forwardRef<
             ctx.restore()
           }
 
-          // White-core luminous fingertip dot
+          // White-core luminous fingertip impact point
           const coreFade = 1 - smoothstep(0.55, 1.0, t)
           ctx.save()
           ctx.globalAlpha = coreFade
           ctx.fillStyle = ev.accent
           ctx.beginPath()
-          ctx.arc(cx, cy, 6, 0, Math.PI * 2)
+          ctx.arc(cx, cy, 5.5, 0, Math.PI * 2)
           ctx.fill()
           ctx.fillStyle = '#ffffff'
           ctx.beginPath()
-          ctx.arc(cx, cy, 2.8, 0, Math.PI * 2)
+          ctx.arc(cx, cy, 2.5, 0, Math.PI * 2)
           ctx.fill()
           ctx.restore()
 
           if (ev.label) {
-            drawMicroPill(ctx, ev.label, cx, cy - 28, cw, ch, fade, ev.accent)
+            const bodyRight = cx + robotSize * (1 - CLICK_TIP_X) < cw - 10
+            const shiftX = bodyRight ? robotSize * 0.36 : -robotSize * 0.36
+            deferredLabels.push({ label: ev.label, x: cx + shiftX, y: cy - clearAbove, alpha: fade, accent: ev.accent })
           }
         } else if (ev.kind === 'long_press') {
           const cx = ox + ev.nx1 * vw
@@ -526,7 +784,9 @@ export const AiGestureOverlay = forwardRef<
           ctx.restore()
 
           if (ev.label) {
-            drawMicroPill(ctx, ev.label, cx, cy - 32, cw, ch, fade, '#a855f7')
+            const bodyRight = cx + robotSize * (1 - CLICK_TIP_X) < cw - 10
+            const shiftX = bodyRight ? robotSize * 0.36 : -robotSize * 0.36
+            deferredLabels.push({ label: ev.label, x: cx + shiftX, y: cy - clearAbove, alpha: fade, accent: '#a855f7' })
           }
         } else if (ev.kind === 'swipe') {
           const x1 = ox + ev.nx1 * vw
@@ -560,33 +820,45 @@ export const AiGestureOverlay = forwardRef<
           ctx.strokeStyle = '#e0f2fe'
           ctx.lineWidth = 2.2
           ctx.beginPath()
-          ctx.moveTo(hx - headLen * Math.cos(angle - Math.PI / 6), hy - headLen * Math.sin(angle - Math.PI / 6))
+          ctx.moveTo(
+            hx - headLen * Math.cos(angle - Math.PI / 6),
+            hy - headLen * Math.sin(angle - Math.PI / 6),
+          )
           ctx.lineTo(hx, hy)
-          ctx.lineTo(hx - headLen * Math.cos(angle + Math.PI / 6), hy - headLen * Math.sin(angle + Math.PI / 6))
+          ctx.lineTo(
+            hx - headLen * Math.cos(angle + Math.PI / 6),
+            hy - headLen * Math.sin(angle + Math.PI / 6),
+          )
           ctx.stroke()
 
-          // Live sliding luminous orb
+          // Live sliding luminous contact point
           ctx.fillStyle = 'rgba(56, 189, 248, 0.35)'
           ctx.beginPath()
-          ctx.arc(hx, hy, 14, 0, Math.PI * 2)
+          ctx.arc(hx, hy, 12, 0, Math.PI * 2)
           ctx.fill()
           ctx.fillStyle = '#38bdf8'
           ctx.beginPath()
-          ctx.arc(hx, hy, 6.2, 0, Math.PI * 2)
+          ctx.arc(hx, hy, 5.5, 0, Math.PI * 2)
           ctx.fill()
           ctx.fillStyle = '#ffffff'
           ctx.beginPath()
-          ctx.arc(hx, hy, 3, 0, Math.PI * 2)
+          ctx.arc(hx, hy, 2.5, 0, Math.PI * 2)
           ctx.fill()
           ctx.restore()
 
           if (ev.label) {
-            drawMicroPill(ctx, ev.label, (x1 + x2) / 2, Math.min(y1, y2) - 24, cw, ch, trailFade, '#38bdf8')
+            deferredLabels.push({
+              label: ev.label,
+              x: (x1 + x2) / 2,
+              y: Math.min(y1, y2) - clearAbove,
+              alpha: trailFade,
+              accent: '#38bdf8',
+            })
           }
         } else if (ev.kind === 'type' || ev.kind === 'key') {
-          const cx = ev.kind === 'type' ? ox + ev.nx1 * vw : cw / 2
-          const cy = ev.kind === 'type' ? oy + ev.ny1 * vh : ch - 46
-          drawMicroPill(ctx, ev.label, cx, cy, cw, ch, fade, '#22d3ee')
+          const cx = ev.kind === 'type' ? ox + ev.nx1 * vw + 24 : cw / 2
+          const cy = ev.kind === 'type' ? oy + ev.ny1 * vh - clearAbove - 8 : ch - 46
+          deferredLabels.push({ label: ev.label, x: cx, y: cy, alpha: fade, accent: '#2dd4bf' })
         } else if (
           ev.kind === 'point' ||
           ev.kind === 'circle' ||
@@ -597,6 +869,37 @@ export const AiGestureOverlay = forwardRef<
         }
       }
       gesturesRef.current = remaining
+
+      // 2. Living 60fps Floating Mini-Robot Operator drawn cleanly above ripples & trails
+      const actor = operatorRef.current
+      if (actor) {
+        const isGirl = getRobotProfileSnapshot().persona === 'girl'
+        const alive = drawMiniRobotOperator(
+          ctx,
+          actor,
+          isGirl ? girlClickSpriteRef.current : clickSpriteRef.current,
+          isGirl ? girlTypeSpriteRef.current : typeSpriteRef.current,
+          isGirl,
+          ox,
+          oy,
+          vw,
+          vh,
+          cw,
+          ch,
+          now,
+        )
+        if (alive) {
+          anyAlive = true
+        } else {
+          operatorRef.current = null
+        }
+      }
+
+      // 3. Action label pills rendered cleanly ABOVE the Mini-Robot Operator so text is never occluded
+      for (const pill of deferredLabels) {
+        drawMicroPill(ctx, pill.label, pill.x, pill.y, cw, ch, pill.alpha, pill.accent)
+      }
+
       ctx.restore()
 
       if (anyAlive) {
@@ -631,26 +934,50 @@ export const AiGestureOverlay = forwardRef<
         return
       }
 
-      if (kind === 'move') {
-        cursorRef.current = {
-          nx: normX(payload.x),
-          ny: normY(payload.y),
+      const spawnOrMoveOperator = (
+        targetNx: number,
+        targetNy: number,
+        mode: OperatorMode,
+        accent: string,
+        actionDurMs: number,
+        dragEnd?: { nx2: number; ny2: number },
+      ) => {
+        const prev = operatorRef.current
+        // If spawning fresh, swoop in gracefully from slightly outside near the right/bottom side
+        const startNx = prev ? prev.currNx : clamp01(targetNx + (targetNx > 0.7 ? -0.09 : 0.09))
+        const startNy = prev ? prev.currNy : clamp01(targetNy + 0.06)
+        operatorRef.current = {
+          currNx: startNx,
+          currNy: startNy,
+          targetNx,
+          targetNy,
+          vx: prev ? prev.vx : 0,
+          vy: prev ? prev.vy : 0,
+          mode,
+          accent,
+          actionStartMs: now,
+          actionDurMs,
           updatedAt: now,
+          lastTickMs: prev ? prev.lastTickMs : now,
+          dragStartNx: targetNx,
+          dragStartNy: targetNy,
+          dragEndNx: dragEnd ? dragEnd.nx2 : targetNx,
+          dragEndNy: dragEnd ? dragEnd.ny2 : targetNy,
         }
+      }
+
+      if (kind === 'move') {
+        const nx = normX(payload.x)
+        const ny = normY(payload.y)
+        spawnOrMoveOperator(nx, ny, 'move', '#38bdf8', 300)
         scheduleDraw()
         return
       }
 
-      const nx1 = normX(payload.x, 0.5)
-      const ny1 = normY(payload.y, kind === 'type' ? 0.22 : 0.5)
+      const nx1 = normX(payload.x, operatorRef.current?.targetNx ?? 0.5)
+      const ny1 = normY(payload.y, kind === 'type' ? (operatorRef.current?.targetNy ?? 0.52) : 0.5)
       const nx2 = normX(payload.x2, nx1)
       const ny2 = normY(payload.y2, ny1)
-
-      if (kind === 'tap' || kind === 'long_press') {
-        cursorRef.current = { nx: nx1, ny: ny1, updatedAt: now }
-      } else if (kind === 'swipe') {
-        cursorRef.current = { nx: nx2, ny: ny2, updatedAt: now }
-      }
 
       const normKind: ActiveGesture['kind'] =
         kind === 'long_press'
@@ -677,6 +1004,57 @@ export const AiGestureOverlay = forwardRef<
         normKind === 'arrow' ||
         normKind === 'highlight'
 
+      const dur = Math.max(
+        180,
+        Math.min(1400, Number(payload.duration_ms || 0) || (normKind === 'long_press' ? 580 : 340)),
+      )
+
+      const profile = getRobotProfileSnapshot()
+      const isGirl = profile.persona === 'girl'
+
+      const defaultAccent = isGuideKind
+        ? payload.dry_run
+          ? '#f59e0b'
+          : '#10b981'
+        : normKind === 'long_press'
+          ? isGirl
+            ? '#c084fc'
+            : '#a855f7'
+          : normKind === 'type' || normKind === 'key'
+            ? isGirl
+              ? '#fda4af'
+              : '#2dd4bf'
+            : isGirl
+              ? '#fb7185'
+              : '#38bdf8'
+
+      const resolvedAccent = payload.color?.trim() || defaultAccent
+
+      // Dispatch our living Mini-Robot Operator + cute subtle sound effect!
+      if (normKind === 'tap') {
+        spawnOrMoveOperator(nx1, ny1, 'click', resolvedAccent, 420)
+        playRobotSfx('click', profile.persona, profile.sfx_enabled)
+      } else if (normKind === 'long_press') {
+        spawnOrMoveOperator(nx1, ny1, 'long_press', resolvedAccent, dur)
+        playRobotSfx('click', profile.persona, profile.sfx_enabled)
+      } else if (normKind === 'swipe') {
+        spawnOrMoveOperator(nx1, ny1, 'drag', resolvedAccent, dur, { nx2, ny2 })
+        playRobotSfx('click', profile.persona, profile.sfx_enabled)
+      } else if (normKind === 'type' || normKind === 'key') {
+        const tx =
+          typeof payload.x === 'number' && Number.isFinite(payload.x)
+            ? nx1
+            : (operatorRef.current?.targetNx ?? 0.5)
+        const ty =
+          typeof payload.y === 'number' && Number.isFinite(payload.y)
+            ? ny1
+            : normKind === 'key'
+              ? 0.82
+              : (operatorRef.current?.targetNy ?? 0.52)
+        spawnOrMoveOperator(tx, ty, 'type', resolvedAccent, 1100)
+        playRobotSfx('type', profile.persona, profile.sfx_enabled)
+      }
+
       const rawRadius = typeof payload.radius === 'number' && payload.radius > 0 ? payload.radius : 42
       const radiusNorm =
         payload.normalized || (rawRadius > 0 && rawRadius <= 1)
@@ -690,26 +1068,15 @@ export const AiGestureOverlay = forwardRef<
       const heightNorm =
         payload.normalized || (rawH > 0 && rawH <= 1) ? rawH : rawH / Math.max(1, sh || 1080)
 
-      const dur = Math.max(180, Math.min(1400, Number(payload.duration_ms || 0) || (normKind === 'long_press' ? 580 : 340)))
       const totalMs = isGuideKind
         ? Math.max(1000, Math.min(30000, Number(payload.ttl_ms || 0) || 4500))
         : normKind === 'swipe'
           ? dur + 900
           : normKind === 'long_press'
             ? 1450
-            : normKind === 'type'
-              ? 1400
+            : normKind === 'type' || normKind === 'key'
+              ? 1450
               : 1250
-
-      const defaultAccent = isGuideKind
-        ? payload.dry_run
-          ? '#f59e0b'
-          : '#10b981'
-        : normKind === 'long_press'
-          ? '#a855f7'
-          : normKind === 'type'
-            ? '#22d3ee'
-            : '#38bdf8'
 
       const next: ActiveGesture = {
         id: seqRef.current++,
@@ -723,7 +1090,7 @@ export const AiGestureOverlay = forwardRef<
         heightNorm,
         dryRun: Boolean(payload.dry_run),
         label: (payload.label || '').trim(),
-        accent: payload.color?.trim() || defaultAccent,
+        accent: resolvedAccent,
         startMs: now,
         gestureMs: dur,
         totalMs,
@@ -733,7 +1100,7 @@ export const AiGestureOverlay = forwardRef<
     },
     clear: () => {
       gesturesRef.current = []
-      cursorRef.current = null
+      operatorRef.current = null
       const canvas = canvasRef.current
       if (canvas) {
         const ctx = canvas.getContext('2d')

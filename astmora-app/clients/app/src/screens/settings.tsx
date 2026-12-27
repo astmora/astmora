@@ -4,6 +4,8 @@ import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
   ChevronRight,
   Cpu,
+  CreditCard,
+  Info,
   KeyRound,
   MessagesSquare,
   Monitor,
@@ -16,6 +18,7 @@ import {
   Sun,
 } from 'lucide-react'
 
+import { BillingPlanCard } from '@/components/billing-plan-card'
 import { ChannelsManager } from '@/components/channels-manager'
 import { ClientManager } from '@/components/client-manager'
 import { ComputeShareCard } from '@/components/compute-share-card'
@@ -33,7 +36,11 @@ import { Separator } from '@/components/ui/separator'
 import { SettingsGroup, SettingsListRow, SettingsRow } from '@/components/ui/settings-rows'
 import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 import { WebAccessCard } from '@/components/web-access-card'
-import { AppUpdateCard } from '@/components/update-manager'
+import {
+  AboutAstmoraSection,
+  DesktopTrayCard,
+  useAvailableUpdate,
+} from '@/components/update-manager'
 import { WebDavCard } from '@/components/files/WebDavCard'
 import { VaultStorageCard } from '@/components/library/VaultStorageCard'
 import {
@@ -56,6 +63,12 @@ const SETTINGS_TABS: Array<{
     label: SETTINGS_TAB_LABELS.devices,
     desc: '多设备添加与切换接入、在线终端与工作客户端',
     icon: MonitorSmartphone,
+  },
+  {
+    id: 'billing',
+    label: SETTINGS_TAB_LABELS.billing,
+    desc: '个人版方案梯度、全免费/订阅模式状态、设备配额与模型额度',
+    icon: CreditCard,
   },
   {
     id: 'network',
@@ -90,7 +103,7 @@ const SETTINGS_TABS: Array<{
   {
     id: 'general',
     label: SETTINGS_TAB_LABELS.general,
-    desc: '悬浮机器人、主题配色、软件更新与插件能力',
+    desc: '悬浮机器人、主题配色与插件能力',
     icon: Sun,
   },
   {
@@ -98,6 +111,12 @@ const SETTINGS_TABS: Array<{
     label: SETTINGS_TAB_LABELS.advanced,
     desc: '服务端环境变量、代理与 .env 导入导出',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'about',
+    label: SETTINGS_TAB_LABELS.about,
+    desc: '版本信息、软件更新检查与发布中心',
+    icon: Info,
   },
 ]
 
@@ -121,6 +140,7 @@ export function Settings() {
   const navigate = useNavigate()
   const { open: sidebarOpen } = useSidebar()
   const activeTab: SettingsTab = searchTab ?? DEFAULT_SETTINGS_TAB
+  const availableUpdate = useAvailableUpdate()
 
   const pluginsQuery = useQuery({
     queryKey: ['plugins'],
@@ -171,6 +191,12 @@ export function Settings() {
             >
               <Icon size={13} strokeWidth={1.6} />
               <span>{item.label}</span>
+              {item.id === 'about' && availableUpdate ? (
+                <span
+                  aria-label="发现新版本"
+                  className="size-1.5 shrink-0 rounded-full bg-amber-500"
+                />
+              ) : null}
             </button>
           )
         })}
@@ -211,6 +237,12 @@ export function Settings() {
                   >
                     <Icon size={13.5} strokeWidth={1.6} className="shrink-0" />
                     <span className="truncate">{item.label}</span>
+                    {item.id === 'about' && availableUpdate ? (
+                      <span
+                        aria-label="发现新版本"
+                        className="ms-auto size-1.5 shrink-0 rounded-full bg-amber-500"
+                      />
+                    ) : null}
                   </button>
                 )
               })}
@@ -225,7 +257,7 @@ export function Settings() {
             >
               <span className="inline-flex min-w-0 items-center gap-2">
                 <Puzzle size={13} strokeWidth={1.6} className="shrink-0" />
-                <span className="truncate">插件与能力</span>
+                <span className="truncate">能力中心</span>
               </span>
               {pluginSummary && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
@@ -281,6 +313,8 @@ export function Settings() {
                 </div>
               )}
 
+              {activeTab === 'billing' && <BillingPlanCard />}
+
               {activeTab === 'network' && <NetworkManagementPanel />}
 
               {activeTab === 'host' && (
@@ -323,7 +357,7 @@ export function Settings() {
                 <div className="space-y-6">
                   <DesktopPetCard />
                   <AppearanceSection />
-                  <AppUpdateCard />
+                  <DesktopTrayCard />
                   <SettingsGroup
                     title="插件与扩展"
                     description="管理插件、官方市场与角色模板。"
@@ -332,8 +366,8 @@ export function Settings() {
                     <SettingsListRow
                       to="/plugins"
                       icon={<Puzzle size={16} strokeWidth={1.6} />}
-                      title="插件与能力"
-                      description="统一管理 Skill 插件、角色模板、官方插件市场与外部服务。"
+                      title="能力中心"
+                      description="统一管理智能体技能、系统扩展、角色模板、能力市场与 MCP 服务（带界面微应用请前往应用中心）。"
                       badge={
                         pluginSummary ? (
                           <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
@@ -347,6 +381,8 @@ export function Settings() {
               )}
 
               {activeTab === 'advanced' && <ConfigCenter />}
+
+              {activeTab === 'about' && <AboutAstmoraSection />}
             </div>
           </div>
         </section>

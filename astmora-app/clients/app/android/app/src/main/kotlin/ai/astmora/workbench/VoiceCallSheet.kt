@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -122,12 +123,19 @@ internal fun VoiceCallSheet(
 
     val storedVoice = remember { readPreferredVoice(context) }
     val storedMode = remember { readPreferredMode(context) }
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
+    val effectiveAgentName = if (agentId == INTELLIGENCE_HUB_AGENT_ID || agentName == "傻妞" || agentName == "智能中枢") {
+        robotProfile.persona.shortBadge
+    } else {
+        agentName
+    }
+    val initialVoiceName = storedVoice.ifBlank { robotProfile.ttsVoice.ifBlank { "Dylan" } }
 
     var snap by remember {
         mutableStateOf(
             HubVoiceCallSnapshot(
                 mode = storedMode,
-                voice = storedVoice.ifBlank { "vivian" },
+                voice = initialVoiceName,
             ),
         )
     }
@@ -144,7 +152,7 @@ internal fun VoiceCallSheet(
             context = context,
             agentId = agentId.ifBlank { INTELLIGENCE_HUB_AGENT_ID },
             sessionId = sessionId.ifBlank { "main" },
-            initialVoice = storedVoice.ifBlank { "vivian" },
+            initialVoice = initialVoiceName,
             language = "zh",
             initialMode = storedMode,
             continuousVad = true,
@@ -196,16 +204,24 @@ internal fun VoiceCallSheet(
     val statusText = when {
         !snap.connected -> "正在建立语音通道…"
         snap.state == HubVoiceCallState.Listening ->
-            if (snap.mode == HubVoiceCallMode.Manual) "正在聆听，点击光球结束发送" else "正在聆听…"
+            if (snap.mode == HubVoiceCallMode.Manual) "正在聆听，点击机器人结束发送" else "正在聆听…"
         snap.state == HubVoiceCallState.Transcribing -> "正在精准转写…"
-        snap.state == HubVoiceCallState.Thinking -> snap.activeToolLabel.ifBlank { "${agentName}正在思考…" }
+        snap.state == HubVoiceCallState.Thinking -> snap.activeToolLabel.ifBlank { "${effectiveAgentName}正在思考…" }
         snap.state == HubVoiceCallState.Speaking -> "正在语音回复 · 开口或点击可随时打断"
         snap.state == HubVoiceCallState.Interrupted -> "已打断，请继续说"
         snap.state == HubVoiceCallState.Closed -> "语音通话已断开"
         snap.micMuted -> "麦克风已静音"
         !snap.micActive -> "麦克风未就绪，可使用下方文字对话"
-        snap.mode == HubVoiceCallMode.Manual -> "点击光球或下方按钮开始说话"
+        snap.mode == HubVoiceCallMode.Manual -> "点击机器人或下方按钮开始说话"
         else -> "免提监听中，直接开口对话"
+    }
+
+    val coreMood = when (snap.state) {
+        HubVoiceCallState.Listening -> AstmoraCoreMood.Listening
+        HubVoiceCallState.Speaking -> AstmoraCoreMood.Speaking
+        HubVoiceCallState.Thinking, HubVoiceCallState.Transcribing -> AstmoraCoreMood.Thinking
+        HubVoiceCallState.Closed -> AstmoraCoreMood.Stopped
+        else -> AstmoraCoreMood.Standby
     }
 
     val asrReady = audioStatus?.asrAvailable ?: snap.asrConfigured
@@ -234,25 +250,16 @@ internal fun VoiceCallSheet(
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp, vertical = 14.dp),
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.brand.copy(alpha = 0.14f)),
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_audio_lines),
-                        contentDescription = null,
-                        tint = colors.brandBright,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Spacer(modifier = Modifier.width(10.dp))
+                AstmoraCoreAvatar(
+                    mood = coreMood,
+                    rms = smoothEnergy,
+                    modifier = Modifier.size(width = 34.dp, height = 42.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "$agentName · 语音对话",
+                            text = "$effectiveAgentName · 语音对话",
                             color = colors.foreground,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -592,7 +599,7 @@ internal fun VoiceCallSheet(
                 )
             }
 
-            // Central living breathing voice orb
+            // Central Living Hoodie Robot voice stage (unified boy/girl persona)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -600,16 +607,10 @@ internal fun VoiceCallSheet(
                     .weight(0.95f),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    val orbColorPrimary = when (snap.state) {
-                        HubVoiceCallState.Listening -> colors.brandBright
-                        HubVoiceCallState.Speaking -> Color(0xFF0D9488)
-                        HubVoiceCallState.Thinking, HubVoiceCallState.Transcribing -> colors.brand
-                        else -> colors.brand.copy(alpha = 0.85f)
-                    }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(176.dp)
+                            .size(width = 176.dp, height = 204.dp)
                             .bouncyClickable(pressedScale = 0.94f) {
                                 haptics.tick()
                                 when (snap.state) {
@@ -619,67 +620,15 @@ internal fun VoiceCallSheet(
                                 }
                             },
                     ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val baseRadius = size.minDimension * 0.30f
-                            val outerRadius = baseRadius * (1.18f + smoothEnergy * 0.58f)
-                            val midRadius = baseRadius * (1.06f + smoothEnergy * 0.30f)
-                            drawCircle(
-                                color = orbColorPrimary.copy(alpha = 0.14f + smoothEnergy * 0.12f),
-                                radius = outerRadius,
-                            )
-                            drawCircle(
-                                color = orbColorPrimary.copy(alpha = 0.24f + smoothEnergy * 0.14f),
-                                radius = midRadius,
-                            )
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(100.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(orbColorPrimary, colors.brand),
-                                    ),
-                                ),
-                        ) {
-                            when (snap.state) {
-                                HubVoiceCallState.Thinking, HubVoiceCallState.Transcribing -> {
-                                    CircularProgressIndicator(
-                                        color = colors.onBrand,
-                                        strokeWidth = 2.5.dp,
-                                        modifier = Modifier.size(30.dp),
-                                    )
-                                }
-                                HubVoiceCallState.Speaking -> {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_audio_lines),
-                                        contentDescription = "语音播报中",
-                                        tint = colors.onBrand,
-                                        modifier = Modifier.size(34.dp),
-                                    )
-                                }
-                                HubVoiceCallState.Listening -> {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_mic),
-                                        contentDescription = "聆听中",
-                                        tint = colors.onBrand,
-                                        modifier = Modifier.size(32.dp),
-                                    )
-                                }
-                                else -> {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_sparkles),
-                                        contentDescription = "待命",
-                                        tint = colors.onBrand,
-                                        modifier = Modifier.size(30.dp),
-                                    )
-                                }
-                            }
-                        }
+                        AstmoraCoreAvatar(
+                            mood = coreMood,
+                            rms = smoothEnergy,
+                            animate = true,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = statusText,
                         color = colors.foreground,

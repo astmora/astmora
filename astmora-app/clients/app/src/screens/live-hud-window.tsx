@@ -1008,13 +1008,18 @@ export function LiveHudWindowScreen() {
         const t = Date.now()
         const spokenMs = t - asrStartedAtRef.current
         const silenceMs = t - asrLastVoiceAtRef.current
-        if (asrSpokenRef.current && spokenMs >= 900 && silenceMs >= 1250) {
+        const hasPartial = asrPartialRef.current.trim().length > 0
+        if (
+          asrSpokenRef.current &&
+          ((hasPartial && spokenMs >= 550 && silenceMs >= 620) ||
+            (!hasPartial && spokenMs >= 800 && silenceMs >= 920))
+        ) {
           void finishServerAsrAndSubmit()
         } else if (!asrSpokenRef.current && spokenMs >= 9000) {
           stopMicCapture()
           setFeedback({ ok: true, text: '未检测到人声，已停止收音' })
         }
-      }, 220)
+      }, 100)
 
       setMicActive(true)
       setFeedback({ ok: true, text: '正在聆听，说完自动发送（或再点麦结束）…' })
@@ -1240,7 +1245,7 @@ export function LiveHudWindowScreen() {
             className="flex shrink-0 cursor-grab items-center gap-1.5 active:cursor-grabbing"
           >
             <GripVertical className="h-3.5 w-3.5 text-slate-500/80" />
-            <AstmoraRobotAvatar mood={hudMood} size={32} />
+            <AstmoraRobotAvatar mood={hudMood} variant="head" size={32} />
           </div>
 
           <input
@@ -1492,7 +1497,7 @@ export function LiveHudWindowScreen() {
               ) : (
                 <div key={turn.id} className="flex items-start gap-2">
                   <div className="mt-0.5 shrink-0">
-                    <AstmoraRobotAvatar mood={turn.ok === false ? 'stopped' : 'background'} size={22} />
+                    <AstmoraRobotAvatar mood={turn.ok === false ? 'stopped' : 'background'} variant="head" size={22} />
                   </div>
                   <div
                     className={`group relative max-w-[84%] rounded-2xl rounded-tl-sm border px-3 py-1.5 text-xs leading-relaxed whitespace-pre-wrap select-text ${
@@ -1540,7 +1545,7 @@ export function LiveHudWindowScreen() {
 
             {busy && (
               <div className="flex items-center gap-2 text-[11px] text-sky-300/85">
-                <AstmoraRobotAvatar mood="thinking" size={22} />
+                <AstmoraRobotAvatar mood="thinking" variant="head" size={22} />
                 <span className="animate-pulse">Astmora 正在组织回复…</span>
               </div>
             )}

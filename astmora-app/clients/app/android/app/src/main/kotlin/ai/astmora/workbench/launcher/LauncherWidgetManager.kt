@@ -7,9 +7,16 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Bundle
+import android.util.LruCache
+import android.util.SizeF
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -46,7 +53,45 @@ internal class LauncherWidgetManager(context: Context) {
         AppWidgetManager.getInstance(appContext)
     }.getOrNull()
     private val appWidgetHost: AppWidgetHost = AppWidgetHost(appContext, HOST_ID)
+    private val previewCache = LruCache<String, ImageBitmap>(48)
     private var listening = false
+
+    fun getCachedWidgetPreview(provider: AppWidgetProviderInfo): ImageBitmap? =
+        previewCache.get(provider.provider?.flattenToShortString().orEmpty())
+
+    /**
+     * Loads the official visual preview image for an Android AppWidget asynchronously on Dispatchers.IO,
+     * downscaled safely to max 480px so the Widget Picker shows true visual cards with low RAM cost.
+     */
+    suspend fun loadWidgetPreview(context: Context, provider: AppWidgetProviderInfo): ImageBitmap? {
+        val key = provider.provider?.flattenToShortString().orEmpty()
+        if (key.isEmpty()) return null
+        previewCache.get(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val densityDpi = context.resources.displayMetrics.densityDpi
+            val drawable = runCatching {
+                provider.loadPreviewImage(context, densityDpi)
+            }.getOrNull() ?: return@withContext null
+            val rawW = drawable.intrinsicWidth.takeIf { it > 0 } ?: 420
+            val rawH = drawable.intrinsicHeight.takeIf { it > 0 } ?: 220
+            val maxDim = 480f
+            val scale = minOf(1f, maxDim / maxOf(rawW, rawH).toFloat())
+            val targetW = (rawW * scale).toInt().coerceIn(80, 480)
+            val targetH = (rawH * scale).toInt().coerceIn(56, 360)
+            val bmp = if (drawable is BitmapDrawable && drawable.bitmap != null && scale >= 0.99f) {
+                drawable.bitmap
+            } else {
+                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).also { out ->
+                    val canvas = Canvas(out)
+                    drawable.setBounds(0, 0, targetW, targetH)
+                    drawable.draw(canvas)
+                }
+            }
+            val img = bmp.asImageBitmap()
+            previewCache.put(key, img)
+            img
+        }
+    }
 
     fun startListening() {
         if (listening) return
@@ -143,15 +188,38 @@ internal class LauncherWidgetManager(context: Context) {
         return runCatching {
             val view = appWidgetHost.createView(context, appWidgetId, info)
             view.setAppWidget(appWidgetId, info)
-            val options = Bundle().apply {
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp)
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp)
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp)
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp)
-            }
-            view.updateAppWidgetOptions(options)
+            // Remove legacy Android default widget host padding so modern Material You / ColorOS
+            // widgets render cleanly edge-to-edge without double margins or nested frames.
+            view.setPadding(0, 0, 0, 0)
+            applyWidgetSize(view, widthDp, heightDp)
             view
         }.getOrNull()
+    }
+
+    fun applyWidgetSize(
+        view: AppWidgetHostView,
+        widthDp: Int,
+        heightDp: Int,
+    ) {
+        val safeW = widthDp.coerceAtLeast(120)
+        val safeH = heightDp.coerceAtLeast(64)
+        val options = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, safeW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, safeW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, safeH)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, safeH)
+            putInt(
+                AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
+                AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN,
+            )
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                view.updateAppWidgetSize(options, listOf(SizeF(safeW.toFloat(), safeH.toFloat())))
+            } else {
+                view.updateAppWidgetOptions(options)
+            }
+        }
     }
 
     suspend fun loadAvailableWidgets(context: Context): List<AvailableWidgetItem> = withContext(Dispatchers.IO) {

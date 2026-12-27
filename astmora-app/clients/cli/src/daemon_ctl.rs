@@ -44,6 +44,113 @@ fn is_systemd_service_active() -> bool {
     false
 }
 
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_LAUNCHD_LABEL: &str = "ai.astmora.daemon";
+
+#[cfg(target_os = "macos")]
+fn macos_launchd_domain() -> String {
+    let uid = unsafe { libc::geteuid() };
+    format!("gui/{uid}")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launchd_plist_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("无法定位用户 HOME 目录")?;
+    Ok(home
+        .join("Library/LaunchAgents")
+        .join(format!("{MACOS_LAUNCHD_LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn is_launchd_service_active() -> bool {
+    let target = format!("{}/{MACOS_LAUNCHD_LABEL}", macos_launchd_domain());
+    Command::new("launchctl")
+        .args(["print", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_launchd_service_active() -> bool {
+    false
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn render_launchd_plist(
+    exe: &Path,
+    home: &Path,
+    bind: Option<&str>,
+    workdir: &Path,
+    log_path: &Path,
+) -> String {
+    let mut args = vec![
+        exe.display().to_string(),
+        "serve".to_owned(),
+        "--home".to_owned(),
+        home.display().to_string(),
+    ];
+    if let Some(b) = bind.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--bind".to_owned());
+        args.push(b.to_owned());
+    }
+    let args_xml = args
+        .iter()
+        .map(|a| format!("        <string>{}</string>", xml_escape(a)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wd_xml = xml_escape(&workdir.display().to_string());
+    let log_xml = xml_escape(&log_path.display().to_string());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "    <key>Label</key>\n",
+            "    <string>{label}</string>\n",
+            "    <key>ProgramArguments</key>\n",
+            "    <array>\n",
+            "{args_xml}\n",
+            "    </array>\n",
+            "    <key>WorkingDirectory</key>\n",
+            "    <string>{wd_xml}</string>\n",
+            "    <key>RunAtLoad</key>\n",
+            "    <true/>\n",
+            "    <key>KeepAlive</key>\n",
+            "    <dict>\n",
+            "        <key>SuccessfulExit</key>\n",
+            "        <false/>\n",
+            "    </dict>\n",
+            "    <key>ProcessType</key>\n",
+            "    <string>Interactive</string>\n",
+            "    <key>StandardOutPath</key>\n",
+            "    <string>{log_xml}</string>\n",
+            "    <key>StandardErrorPath</key>\n",
+            "    <string>{log_xml}</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        ),
+        label = MACOS_LAUNCHD_LABEL,
+        args_xml = args_xml,
+        wd_xml = wd_xml,
+        log_xml = log_xml,
+    )
+}
+
 fn read_pid(home: &Path) -> Option<u32> {
     let raw = fs::read_to_string(pid_file(home)).ok()?;
     raw.trim().parse::<u32>().ok().filter(|&p| p > 0)
@@ -172,6 +279,20 @@ pub async fn run_daemon(home: &Path, base: &str, action: DaemonAction) -> Result
                     }
                     println!("已重启 astmora-server.service");
                     return Ok(());
+                }
+            }
+            if is_launchd_service_active() {
+                #[cfg(target_os = "macos")]
+                {
+                    let target = format!("{}/{MACOS_LAUNCHD_LABEL}", macos_launchd_domain());
+                    let status = Command::new("launchctl")
+                        .args(["kickstart", "-k", &target])
+                        .status()
+                        .map_err(|e| format!("重启 launchd 服务失败：{e}"))?;
+                    if status.success() {
+                        println!("已重启 launchd 服务 {MACOS_LAUNCHD_LABEL}");
+                        return Ok(());
+                    }
                 }
             }
             let _ = daemon_stop(home);
@@ -316,6 +437,21 @@ fn daemon_stop(home: &Path) -> Result<(), String> {
             }
         }
     }
+    if is_launchd_service_active() {
+        #[cfg(target_os = "macos")]
+        {
+            let target = format!("{}/{MACOS_LAUNCHD_LABEL}", macos_launchd_domain());
+            let status = Command::new("launchctl")
+                .args(["bootout", &target])
+                .status()
+                .map_err(|e| format!("停止 launchd 服务失败：{e}"))?;
+            if status.success() {
+                let _ = fs::remove_file(pid_file(home));
+                println!("已停止 launchd 服务 {MACOS_LAUNCHD_LABEL}");
+                return Ok(());
+            }
+        }
+    }
 
     let Some(pid) = read_pid(home) else {
         println!("未找到运行中的本地 Daemon (无 pidfile)");
@@ -340,6 +476,7 @@ async fn daemon_status(home: &Path, base: &str, json_out: bool) -> Result<(), St
 
     let pid = read_pid(home).filter(|&p| is_pid_alive(p));
     let systemd = is_systemd_service_active();
+    let launchd = is_launchd_service_active();
 
     let info_res = client.get(format!("{clean}/api/daemon/info")).send().await;
     let info: Option<DaemonInfoView> = match info_res {
@@ -363,6 +500,7 @@ async fn daemon_status(home: &Path, base: &str, json_out: bool) -> Result<(), St
                 "running": info.is_some(),
                 "pid": pid,
                 "systemd_active": systemd,
+                "launchd_active": launchd,
                 "daemon": info,
                 "web_access": web,
             }))
@@ -379,8 +517,15 @@ async fn daemon_status(home: &Path, base: &str, json_out: bool) -> Result<(), St
         return Ok(());
     };
 
+    let service_label = if systemd {
+        "systemd:active"
+    } else if launchd {
+        "launchd:active"
+    } else {
+        "manual"
+    };
     println!(
-        "Astmora Daemon：运行中\n  名称：{} ({})\n  版本：{} ({}/{})\n  监听：{}  PID：{}  Systemd：{}\n  工作区：{}",
+        "Astmora Daemon：运行中\n  名称：{} ({})\n  版本：{} ({}/{})\n  监听：{}  PID：{}  服务管理：{}\n  工作区：{}",
         info.name,
         info.daemon_id,
         info.version,
@@ -388,7 +533,7 @@ async fn daemon_status(home: &Path, base: &str, json_out: bool) -> Result<(), St
         info.arch,
         info.bind_addr,
         pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-        if systemd { "active" } else { "no" },
+        service_label,
         info.workspace_root,
     );
     println!(
@@ -535,7 +680,71 @@ fn daemon_install(home: &Path, bind: Option<String>, _workspace: Option<PathBuf>
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn daemon_install(home: &Path, bind: Option<String>, workspace: Option<PathBuf>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("定位可执行文件失败：{e}"))?;
+    let plist_path = macos_launchd_plist_path()?;
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败：{e}"))?;
+    }
+    fs::create_dir_all(home).map_err(|e| format!("创建目录 {} 失败：{e}", home.display()))?;
+    let workdir = workspace
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| home.to_path_buf()));
+    let log_path = log_file(home);
+    let plist_xml = render_launchd_plist(&exe, home, bind.as_deref(), &workdir, &log_path);
+    fs::write(&plist_path, plist_xml)
+        .map_err(|e| format!("写入 LaunchAgent 配置 {} 失败：{e}", plist_path.display()))?;
+
+    let domain = macos_launchd_domain();
+    let service_target = format!("{domain}/{MACOS_LAUNCHD_LABEL}");
+    let _ = Command::new("launchctl")
+        .args(["bootout", &service_target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let plist_str = plist_path.to_string_lossy().to_string();
+    let bootstrap_ok = Command::new("launchctl")
+        .args(["bootstrap", &domain, &plist_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if bootstrap_ok {
+        let _ = Command::new("launchctl")
+            .args(["kickstart", "-k", &service_target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        println!(
+            "已安装并启动 macOS LaunchAgent 开机自启服务：{}\n  日志：{}",
+            plist_path.display(),
+            log_path.display()
+        );
+        return Ok(());
+    }
+
+    let legacy_ok = Command::new("launchctl")
+        .args(["load", "-w", &plist_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if legacy_ok {
+        println!(
+            "已安装并加载 macOS LaunchAgent 服务：{}\n  日志：{}",
+            plist_path.display(),
+            log_path.display()
+        );
+    } else {
+        println!(
+            "已写入 LaunchAgent 配置文件 {}，但当前非图形会话未能立即 bootstrap；下次登录 macOS 桌面后将自动启动，也可直接运行 `astmora daemon start`。",
+            plist_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn daemon_install(_home: &Path, _bind: Option<String>, _workspace: Option<PathBuf>) -> Result<(), String> {
     Err("当前系统暂不支持 daemon install，请直接使用 `astmora daemon start`".into())
 }
@@ -574,7 +783,30 @@ fn daemon_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn daemon_uninstall() -> Result<(), String> {
+    let plist_path = macos_launchd_plist_path()?;
+    let service_target = format!("{}/{MACOS_LAUNCHD_LABEL}", macos_launchd_domain());
+    let _ = Command::new("launchctl")
+        .args(["bootout", &service_target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if plist_path.is_file() {
+        let plist_str = plist_path.to_string_lossy().to_string();
+        let _ = Command::new("launchctl")
+            .args(["unload", "-w", &plist_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(&plist_path)
+            .map_err(|e| format!("删除 LaunchAgent 配置 {} 失败：{e}", plist_path.display()))?;
+    }
+    println!("已卸载 macOS LaunchAgent 服务：{MACOS_LAUNCHD_LABEL}");
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn daemon_uninstall() -> Result<(), String> {
     Err("当前系统暂不支持 daemon uninstall".into())
 }
@@ -1173,5 +1405,29 @@ pub fn run_mode(home: &Path, next_mode: Option<crate::cli::ConnectionMode>) -> R
             }
             Ok(())
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_launchd_plist_contains_escaped_args_and_keepalive() {
+        let xml = render_launchd_plist(
+            Path::new("/Applications/Astmora.app/Contents/MacOS/astmora"),
+            Path::new("/Users/a&b/.astmora"),
+            Some("0.0.0.0:8000"),
+            Path::new("/Users/a&b/Work <1>"),
+            Path::new("/Users/a&b/.astmora/daemon.log"),
+        );
+        assert!(xml.contains("<string>ai.astmora.daemon</string>"));
+        assert!(xml.contains("<string>/Applications/Astmora.app/Contents/MacOS/astmora</string>"));
+        assert!(xml.contains("<string>--bind</string>\n        <string>0.0.0.0:8000</string>"));
+        assert!(xml.contains("/Users/a&amp;b/.astmora"));
+        assert!(xml.contains("/Users/a&amp;b/Work &lt;1&gt;"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(xml.contains("<key>KeepAlive</key>"));
     }
 }

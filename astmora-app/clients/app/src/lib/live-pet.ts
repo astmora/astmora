@@ -6,6 +6,8 @@ export type PetAction =
   | 'open_workbench'
   | 'toggle_pip'
   | 'toggle_live_hud'
+  | 'expand_wing'
+  | 'collapse_wing'
   | 'screenshot'
   | 'emergency_stop'
   | 'menu'

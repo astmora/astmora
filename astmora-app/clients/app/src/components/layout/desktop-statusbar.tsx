@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   Activity,
@@ -45,7 +45,6 @@ import { openCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { openDecisionModal } from '@/components/decision-modal'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
 import { fetchPlugins } from '@/components/plugins/api'
-import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
 import {
   triggerUpdateCheckDialog,
   UPDATE_AVAILABLE_EVENT,
@@ -62,7 +61,6 @@ import {
 import { useActivePageContext } from '@/lib/page-context'
 import {
   buildSidebarNavItems,
-  makeSidebarEntryKey,
   useSidebarEmbedPoolState,
   type SidebarPluginNavItem,
 } from '@/lib/sidebar-nav'
@@ -87,9 +85,11 @@ import {
 import {
   activeSpaceSummary,
   fetchMeshStatus,
+  healActiveMeshTunnelIfStale,
   listMeshNodes,
   listSavedHosts,
   pingMeshNode,
+  resolveActiveMeshTarget,
   SPACE_SWITCHED_EVENT,
   switchToLocalSpace,
   switchToMeshNode,
@@ -190,6 +190,7 @@ function ContributionButton({ item }: { item: StatusBarContribution }) {
 export function DesktopStatusBar() {
   const visible = useStatusBarVisible()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const [availableUpdate, setAvailableUpdate] = useState<DesktopUpdateCheck | null>(null)
   const [devicesOpen, setDevicesOpen] = useState(false)
   const [activeSpace, setActiveSpace] = useState(() => activeSpaceSummary())
@@ -202,7 +203,6 @@ export function DesktopStatusBar() {
   const [pingingNodeId, setPingingNodeId] = useState('')
   const [switchingKey, setSwitchingKey] = useState('')
   const [runsOpen, setRunsOpen] = useState(false)
-  const [navModalOpen, setNavModalOpen] = useState(false)
   const devicesRef = useRef<HTMLDivElement | null>(null)
   const runsRef = useRef<HTMLDivElement | null>(null)
   const launcherRef = useRef<HTMLDivElement | null>(null)
@@ -348,10 +348,24 @@ export function DesktopStatusBar() {
     queryKey: ['statusbar-mesh'],
     queryFn: () => fetchMeshStatus().catch(() => null),
     enabled: visible,
-    refetchInterval: 30_000,
-    staleTime: 20_000,
+    refetchInterval: (query) => (query.state.data?.status === 'ready' ? 30_000 : 2_000),
+    staleTime: 2_000,
     retry: false,
   })
+  const prevMeshReadyRef = useRef(false)
+  useEffect(() => {
+    const isReady = meshQuery.data?.status === 'ready'
+    if (isReady && !prevMeshReadyRef.current) {
+      prevMeshReadyRef.current = true
+      void queryClient.invalidateQueries({ queryKey: ['statusbar-compute-share'] })
+      void queryClient.invalidateQueries({ queryKey: ['mesh-agents'] })
+      if (resolveActiveMeshTarget()) {
+        void healActiveMeshTunnelIfStale({ probeTimeoutMs: 1500, notify: true })
+      }
+    } else if (!isReady) {
+      prevMeshReadyRef.current = false
+    }
+  }, [meshQuery.data?.status, queryClient])
   const computeShareQuery = useQuery({
     queryKey: ['statusbar-compute-share'],
     queryFn: () => getComputeShare().catch(() => null),
@@ -680,7 +694,11 @@ export function DesktopStatusBar() {
           >
             <span
               className={`size-1.5 shrink-0 rounded-full ${
-                meshSummary.online ? 'bg-status-online' : 'bg-muted-foreground/40'
+                meshSummary.online
+                  ? 'bg-status-online'
+                  : meshSummary.tone === 'warn'
+                    ? 'animate-pulse bg-amber-400'
+                    : 'bg-muted-foreground/40'
               }`}
               aria-hidden
             />
@@ -1131,27 +1149,27 @@ export function DesktopStatusBar() {
                 </button>
               </div>
 
-              {/* Embedded / Nav Plugin UIs */}
+              {/* Embedded / Workbench Apps */}
               <div className="border-b border-border/80 px-3 py-2">
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-[10.5px] font-medium text-muted-foreground">
-                    已挂载 UI 应用
+                    已固定工作台应用
                   </span>
                   <button
                     type="button"
                     onClick={() => {
                       setUiLauncherOpen(false)
-                      setNavModalOpen(true)
+                      void navigate({ to: '/apps', search: { view: 'store' } })
                     }}
                     className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
                   >
                     <Plus size={10.5} />
-                    <span>新建</span>
+                    <span>应用商店</span>
                   </button>
                 </div>
                 {quickNavItems.length === 0 ? (
                   <p className="py-1 text-[11px] text-muted-foreground">
-                    暂无外挂 UI 应用，点击右上角「新建」即可挂载。
+                    暂无已固定应用，点击右上角「应用商店」安装或前往应用中心固定。
                   </p>
                 ) : (
                   <div className="max-h-40 space-y-1 overflow-y-auto">
@@ -1285,20 +1303,6 @@ export function DesktopStatusBar() {
           <span className="font-mono text-[10px]">{isMac ? '⌘K' : 'Ctrl+K'}</span>
         </button>
       </div>
-
-      <NavPluginModal
-        open={navModalOpen}
-        onClose={() => setNavModalOpen(false)}
-        onCreated={(plugin) => {
-          setNavModalOpen(false)
-          if (plugin.status.nav_entry?.open_mode === 'embed') {
-            void navigate({
-              to: '/ext',
-              search: { id: makeSidebarEntryKey('plugin', plugin.manifest.id) },
-            })
-          }
-        }}
-      />
     </footer>
   )
 }

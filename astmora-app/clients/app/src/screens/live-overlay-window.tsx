@@ -5,6 +5,10 @@ import {
   type AiGestureOverlayHandle,
   type AiGesturePayload,
 } from '@/components/ai-gesture-overlay'
+import {
+  applyRemoteRobotProfile,
+  type RobotProfileState,
+} from '@/lib/robot-profile'
 import { websocketUrl } from '@/server-base'
 
 type LiveControlState = {
@@ -91,14 +95,19 @@ export function LiveOverlayWindowScreen() {
             activeOverlays?: AiGesturePayload[]
             gesture?: AiGesturePayload
             overlay?: AiGesturePayload
+            robotProfile?: Partial<RobotProfileState>
+            profile?: Partial<RobotProfileState>
           }
           if (msg.type === 'init') {
             if (msg.controlState) setControlState(msg.controlState)
+            if (msg.robotProfile) applyRemoteRobotProfile(msg.robotProfile)
             if (Array.isArray(msg.activeOverlays)) {
               for (const ov of msg.activeOverlays) {
                 overlayRef.current?.pushGesture(ov)
               }
             }
+          } else if (msg.type === 'robot_profile' && msg.profile) {
+            applyRemoteRobotProfile(msg.profile)
           } else if (msg.type === 'takeover_changed' && msg.controlState) {
             setControlState(msg.controlState)
           } else if (msg.type === 'ai_gesture' && msg.gesture) {

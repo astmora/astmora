@@ -845,6 +845,17 @@ button.native-ripple-button {
   height: 0;
 }
 
+/* Prevent WebKitGTK from drawing a phantom horizontal scrollbar on soft-wrapped textareas
+ * (including empty chat composers) when custom ::-webkit-scrollbar rules are active. */
+textarea:not([wrap='off']) {
+  overflow-x: hidden;
+}
+
+textarea:not([wrap='off'])::-webkit-scrollbar:horizontal {
+  display: none;
+  height: 0;
+}
+
 /* Execution boxes draw their own thumb. The platform bar stays hidden. */
 .cap-scroll {
   scrollbar-width: none;

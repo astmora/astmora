@@ -1,4 +1,4 @@
-import { activeRuntimeBaseUrl, apiUrl, isLoopbackUrl, isTauriDesktop } from '@/server-base'
+import { activeRuntimeBaseUrl, apiUrl, appendActiveDeviceToken, isLoopbackUrl, isTauriDesktop } from '@/server-base'
 
 export type AppKind = 'web' | 'local' | 'route' | 'agent'
 export type AppOpenMode = 'embed' | 'external'
@@ -243,7 +243,7 @@ export function normalizeWebUrl(raw: string): string {
 export function appFaviconUrl(targetUrl: string): string {
   const normalized = normalizeWebUrl(targetUrl)
   if (!/^https?:\/\//i.test(normalized)) return ''
-  return apiUrl(`/api/apps/favicon?url=${encodeURIComponent(normalized)}`)
+  return appendActiveDeviceToken(apiUrl(`/api/apps/favicon?url=${encodeURIComponent(normalized)}`))
 }
 
 export function extractDisplayHost(rawUrl: string): string {

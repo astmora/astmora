@@ -120,6 +120,8 @@ export function GlobalPluginHostController() {
         ev.event_type === 'plugin.runtime_changed'
       ) {
         void queryClient.invalidateQueries({ queryKey: ['plugins'] })
+        void queryClient.invalidateQueries({ queryKey: ['workbench-apps'] })
+        void queryClient.invalidateQueries({ queryKey: ['app-store'] })
       }
       if (ev.event_type === 'plugin.credentials_changed') {
         void queryClient.invalidateQueries({ queryKey: ['credentials'] })

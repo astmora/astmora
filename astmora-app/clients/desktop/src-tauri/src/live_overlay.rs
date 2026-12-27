@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use serde_json::{json, Value};
 use tauri::{
@@ -10,6 +10,12 @@ use crate::percent_encode_query;
 
 pub const LIVE_OVERLAY_LABEL: &str = "live-overlay";
 pub const LIVE_HUD_LABEL: &str = "live-hud";
+
+static LIVE_HUD_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn live_hud_lock() -> &'static tokio::sync::Mutex<()> {
+    LIVE_HUD_OP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 const HUD_LOGICAL_WIDTH: f64 = 660.0;
 const HUD_LOGICAL_HEIGHT: f64 = 104.0;
@@ -204,9 +210,19 @@ fn ensure_live_hud_window(
             .map_err(|e| format!("设置 Live HUD 图标失败：{e}"))?;
     }
 
-    let win = builder
-        .build()
-        .map_err(|e| format!("创建 Live HUD 悬浮窗失败：{e}"))?;
+    let win = match builder.build() {
+        Ok(win) => win,
+        Err(err) => {
+            // Defensive recovery if a racing caller created `live-hud` in the meantime.
+            if let Some(existing) = app.get_webview_window(LIVE_HUD_LABEL) {
+                let _ = existing.show();
+                let _ = existing.unminimize();
+                let _ = existing.set_focus();
+                return Ok(());
+            }
+            return Err(format!("创建 Live HUD 悬浮窗失败：{err}"));
+        }
+    };
 
     if let Some(ref m) = monitor {
         let area = m.work_area();
@@ -232,6 +248,7 @@ pub async fn open_live_session(
     device_id: Option<String>,
     mode: Option<String>,
 ) -> Result<Value, String> {
+    let _guard = live_hud_lock().lock().await;
     let dev = device_id
         .as_deref()
         .map(str::trim)
@@ -294,6 +311,7 @@ pub async fn trigger_live_voice(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn close_live_session(app: AppHandle) -> Result<(), String> {
+    let _guard = live_hud_lock().lock().await;
     if let Some(hud) = app.get_webview_window(LIVE_HUD_LABEL) {
         let _ = hud.hide();
     }
@@ -305,14 +323,22 @@ pub async fn close_live_session(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn toggle_live_hud(app: AppHandle) -> Result<bool, String> {
+    let _guard = live_hud_lock().lock().await;
     let visible = app
         .get_webview_window(LIVE_HUD_LABEL)
         .is_some_and(|w| w.is_visible().unwrap_or(false));
     if visible {
-        close_live_session(app).await?;
+        if let Some(hud) = app.get_webview_window(LIVE_HUD_LABEL) {
+            let _ = hud.hide();
+        }
+        if let Some(overlay) = app.get_webview_window(LIVE_OVERLAY_LABEL) {
+            let _ = overlay.hide();
+        }
         Ok(false)
     } else {
-        open_live_session(app, None, None).await?;
+        #[cfg(not(target_os = "linux"))]
+        ensure_live_overlay_window(&app, "local")?;
+        ensure_live_hud_window(&app, "local", None)?;
         Ok(true)
     }
 }

@@ -2,10 +2,13 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import './index.css'
+import { hydrateDesktopEnvironment } from '@/server-base'
 import { PetWindowScreen } from '@/screens/pet-window'
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <PetWindowScreen />
-  </StrictMode>,
-)
+void hydrateDesktopEnvironment().finally(() => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <PetWindowScreen />
+    </StrictMode>,
+  )
+})

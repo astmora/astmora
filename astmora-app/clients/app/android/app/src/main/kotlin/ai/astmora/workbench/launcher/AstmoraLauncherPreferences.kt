@@ -16,10 +16,32 @@ internal enum class LauncherBackdropStyle(val key: String, val label: String) {
     }
 }
 
+internal enum class LauncherBadgeStyle(val key: String, val label: String) {
+    Count("count", "数字角标"),
+    Dot("dot", "极简红点"),
+    Hidden("hidden", "关闭");
+
+    companion object {
+        fun fromKey(raw: String?): LauncherBadgeStyle =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Count
+    }
+}
+
+internal enum class LauncherSwipeDownAction(val key: String, val label: String) {
+    Notifications("notifications", "通知栏"),
+    Search("search", "全局搜索"),
+    Disabled("disabled", "关闭");
+
+    companion object {
+        fun fromKey(raw: String?): LauncherSwipeDownAction =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Notifications
+    }
+}
+
 internal enum class LauncherWidgetSize(val key: String, val label: String, val heightDp: Int) {
-    Compact("compact", "紧凑", 124),
-    Medium("medium", "标准", 204),
-    Tall("tall", "宽大", 316);
+    Compact("compact", "紧凑", 96),
+    Medium("medium", "标准", 172),
+    Tall("tall", "宽大", 272);
 
     fun next(): LauncherWidgetSize = when (this) {
         Compact -> Medium
@@ -52,7 +74,13 @@ internal data class LauncherConfig(
     val keepScreenOnCharging: Boolean = false,
     val doubleTapToLock: Boolean = true,
     val swipeDownNotifications: Boolean = true,
+    val swipeDownAction: LauncherSwipeDownAction = LauncherSwipeDownAction.Notifications,
     val showDockLabels: Boolean = false,
+    val showHomeLabels: Boolean = true,
+    val showHomeClock: Boolean = true,
+    val gridColumns: Int = 4,
+    val badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
+    val dockPageCount: Int = 2,
     val homeAppsInitialized: Boolean = false,
     val homeApps: List<String> = emptyList(),
     val hiddenPackages: Set<String> = emptySet(),
@@ -69,7 +97,13 @@ internal object AstmoraLauncherPreferences {
     private const val KEY_KEEP_SCREEN_ON_CHARGING = "keep_screen_on_charging"
     private const val KEY_DOUBLE_TAP_LOCK = "double_tap_lock"
     private const val KEY_SWIPE_DOWN_NOTIFICATIONS = "swipe_down_notifications"
+    private const val KEY_SWIPE_DOWN_ACTION = "swipe_down_action"
     private const val KEY_SHOW_DOCK_LABELS = "show_dock_labels"
+    private const val KEY_SHOW_HOME_LABELS = "show_home_labels"
+    private const val KEY_SHOW_HOME_CLOCK = "show_home_clock"
+    private const val KEY_GRID_COLUMNS = "grid_columns"
+    private const val KEY_BADGE_STYLE = "badge_style"
+    private const val KEY_DOCK_PAGE_COUNT = "dock_page_count"
     private const val KEY_HOME_APPS_INIT = "home_apps_initialized"
     private const val KEY_HOME_APPS = "home_apps"
     private const val KEY_HIDDEN_APPS = "hidden_apps"
@@ -104,7 +138,19 @@ internal object AstmoraLauncherPreferences {
             keepScreenOnCharging = sp.getBoolean(KEY_KEEP_SCREEN_ON_CHARGING, false),
             doubleTapToLock = sp.getBoolean(KEY_DOUBLE_TAP_LOCK, true),
             swipeDownNotifications = sp.getBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, true),
+            swipeDownAction = sp.getString(KEY_SWIPE_DOWN_ACTION, null)?.let {
+                LauncherSwipeDownAction.fromKey(it)
+            } ?: if (sp.getBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, true)) {
+                LauncherSwipeDownAction.Notifications
+            } else {
+                LauncherSwipeDownAction.Disabled
+            },
             showDockLabels = sp.getBoolean(KEY_SHOW_DOCK_LABELS, false),
+            showHomeLabels = sp.getBoolean(KEY_SHOW_HOME_LABELS, true),
+            showHomeClock = sp.getBoolean(KEY_SHOW_HOME_CLOCK, true),
+            gridColumns = sp.getInt(KEY_GRID_COLUMNS, 4).coerceIn(4, 5),
+            badgeStyle = LauncherBadgeStyle.fromKey(sp.getString(KEY_BADGE_STYLE, null)),
+            dockPageCount = sp.getInt(KEY_DOCK_PAGE_COUNT, 2).coerceIn(1, 4),
             homeAppsInitialized = sp.getBoolean(KEY_HOME_APPS_INIT, false),
             homeApps = parseLines(sp.getString(KEY_HOME_APPS, "")),
             hiddenPackages = parseLines(sp.getString(KEY_HIDDEN_APPS, "")).toSet(),
@@ -137,19 +183,92 @@ internal object AstmoraLauncherPreferences {
     }
 
     fun setSwipeDownNotifications(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, enabled).apply()
+        prefs(context).edit()
+            .putBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, enabled)
+            .putString(
+                KEY_SWIPE_DOWN_ACTION,
+                if (enabled) LauncherSwipeDownAction.Notifications.key else LauncherSwipeDownAction.Disabled.key,
+            )
+            .apply()
+    }
+
+    fun setSwipeDownAction(context: Context, action: LauncherSwipeDownAction) {
+        prefs(context).edit()
+            .putString(KEY_SWIPE_DOWN_ACTION, action.key)
+            .putBoolean(KEY_SWIPE_DOWN_NOTIFICATIONS, action == LauncherSwipeDownAction.Notifications)
+            .apply()
     }
 
     fun setShowDockLabels(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SHOW_DOCK_LABELS, enabled).apply()
     }
 
+    fun setShowHomeLabels(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_HOME_LABELS, enabled).apply()
+    }
+
+    fun setShowHomeClock(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_HOME_CLOCK, enabled).apply()
+    }
+
+    fun setGridColumns(context: Context, columns: Int) {
+        prefs(context).edit().putInt(KEY_GRID_COLUMNS, columns.coerceIn(4, 5)).apply()
+    }
+
+    fun setBadgeStyle(context: Context, style: LauncherBadgeStyle) {
+        prefs(context).edit().putString(KEY_BADGE_STYLE, style.key).apply()
+    }
+
+    fun setDockPageCount(context: Context, pages: Int) {
+        prefs(context).edit().putInt(KEY_DOCK_PAGE_COUNT, pages.coerceIn(1, 4)).apply()
+    }
+
+    fun reorderFolder(context: Context, folderId: String, targetIndex: Int) {
+        val current = read(context).folders
+        val idx = current.indexOfFirst { it.id == folderId }
+        if (idx < 0) return
+        val out = current.toMutableList()
+        val moved = out.removeAt(idx)
+        out.add(targetIndex.coerceIn(0, out.size), moved)
+        saveFolders(context, out)
+    }
+
     fun saveHomeApps(context: Context, packages: List<String>) {
-        val cleaned = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(24)
+        val cleaned = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(28)
         prefs(context).edit()
             .putBoolean(KEY_HOME_APPS_INIT, true)
             .putString(KEY_HOME_APPS, cleaned.joinToString("\n"))
             .apply()
+    }
+
+    fun placeHomeAppAt(
+        context: Context,
+        packageName: String,
+        targetIndex: Int,
+        currentVisibleGridPackages: List<String>,
+    ): List<String> {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return currentVisibleGridPackages
+        unhidePackage(context, pkg)
+        val cfg = read(context)
+        val base = if (cfg.homeAppsInitialized) cfg.homeApps else currentVisibleGridPackages
+        val updated = insertOrMovePackageAt(base, pkg, targetIndex, maxCount = 28)
+        saveHomeApps(context, updated)
+        return updated
+    }
+
+    fun removeHomeApp(
+        context: Context,
+        packageName: String,
+        currentVisibleGridPackages: List<String>,
+    ): List<String> {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return currentVisibleGridPackages
+        val cfg = read(context)
+        val base = if (cfg.homeAppsInitialized) cfg.homeApps else currentVisibleGridPackages
+        val updated = base.filterNot { it == pkg }
+        saveHomeApps(context, updated)
+        return updated
     }
 
     fun toggleHomeApp(
@@ -240,6 +359,24 @@ internal object AstmoraLauncherPreferences {
         }
         saveWidgets(context, updated)
         return nextSize
+    }
+
+    internal fun insertOrMovePackageAt(
+        items: List<String>,
+        packageName: String,
+        targetIndex: Int,
+        maxCount: Int = 28,
+    ): List<String> {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return items
+        val out = items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().toMutableList()
+        val oldIdx = out.indexOf(pkg)
+        if (oldIdx >= 0) {
+            out.removeAt(oldIdx)
+        }
+        val insertIdx = targetIndex.coerceIn(0, out.size)
+        out.add(insertIdx, pkg)
+        return if (out.size > maxCount) out.take(maxCount) else out
     }
 
     internal fun reorderPackage(items: List<String>, target: String, delta: Int): List<String> {
