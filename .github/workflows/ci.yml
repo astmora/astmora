@@ -85,6 +85,8 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: astmora-app/clients/app/pnpm-lock.yaml
+      - name: Verify Cross-Client API Contracts (Server <-> Web & Android)
+        run: python3 deploy/scripts/check_api_contracts.py
       - name: Build & test Workbench Web UI
         run: |
           cd astmora-app/clients/app
