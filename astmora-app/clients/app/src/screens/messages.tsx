@@ -99,7 +99,6 @@ import {
   setVirtualScreenTarget,
   startVirtualScreen,
 } from '@/lib/virtual-screen-store'
-import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import {
   createContext,
   forwardRef,
@@ -5341,7 +5340,6 @@ export function Messages() {
           </Dialog>
 
           <div className="flex min-h-0 min-w-0 flex-1">
-          <BlocksThemeProvider theme={blocksTheme}>
           <ChatActionReplyContext.Provider value={sendActionReply}>
           <ChatFileLinkContext.Provider value={fileLinkHandler}>
           <div className={activeFileTab ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
@@ -5711,7 +5709,6 @@ export function Messages() {
           </div>
           </ChatFileLinkContext.Provider>
           </ChatActionReplyContext.Provider>
-          </BlocksThemeProvider>
           {activeFileTab ? (
             <WorkspaceFileTabPane
               tab={activeFileTab}

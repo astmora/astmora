@@ -1,17 +1,20 @@
 import { Code2, Eye } from 'lucide-react'
-import { chatTheme, Markdown, type MarkdownTheme } from 'reachat'
-import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import remarkGfm from 'remark-gfm'
 import { useMemo, useState, type ReactNode } from 'react'
 
 import { CALLOUT_META, extractCallout } from '@/components/chat-markdown-body'
 import { createMarkdownCodeComponents } from '@/components/markdown-code'
+import {
+  DEFAULT_MARKDOWN_THEME,
+  StyledMarkdown as Markdown,
+  type MarkdownTheme,
+} from '@/components/styled-markdown'
 
 const REMARK_PLUGINS = [remarkGfm]
 const REHYPE_PLUGINS: [] = []
 
 const DOC_MARKDOWN_THEME: MarkdownTheme = {
-  ...chatTheme.messages.message.markdown,
+  ...DEFAULT_MARKDOWN_THEME,
   p: 'mb-2.5 text-[13.5px] leading-[1.7] text-foreground/92 whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
   a: 'text-link underline underline-offset-3 [overflow-wrap:anywhere]',
   inlineCode:
@@ -101,20 +104,18 @@ export function MarkdownDoc({
   }
 
   return (
-    <BlocksThemeProvider theme={blocksTheme}>
-      <div
-        className={`markdown-preview min-w-0 text-foreground ${maxHeightClass ? `${maxHeightClass} overflow-y-auto` : ''}`}
+    <div
+      className={`markdown-preview min-w-0 text-foreground ${maxHeightClass ? `${maxHeightClass} overflow-y-auto` : ''}`}
+    >
+      <Markdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        theme={DOC_MARKDOWN_THEME}
+        customComponents={components}
       >
-        <Markdown
-          remarkPlugins={REMARK_PLUGINS}
-          rehypePlugins={REHYPE_PLUGINS}
-          theme={DOC_MARKDOWN_THEME}
-          customComponents={components}
-        >
-          {content}
-        </Markdown>
-      </div>
-    </BlocksThemeProvider>
+        {content}
+      </Markdown>
+    </div>
   )
 }
 

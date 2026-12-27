@@ -170,7 +170,7 @@ export default defineConfig(({ mode }) => {
               { name: 'vendor-tanstack', test: /node_modules[\\/]@tanstack[\\/]/, priority: 25 },
               { name: 'vendor-xterm', test: /node_modules[\\/]@xterm[\\/]/, priority: 25 },
               { name: 'vendor-three', test: /node_modules[\\/]three[\\/]/, priority: 25 },
-              { name: 'vendor-markdown-ui', test: /node_modules[\\/](reachat|reablocks|reaviz|react-markdown|remark-|rehype-|refractor|prism|katex|d3-|motion|framer-motion)[\\/]/, priority: 20 },
+              { name: 'vendor-markdown', test: /node_modules[\\/](react-markdown|remark-|rehype-|unified|mdast-|hast-|micromark|unist-)[\\/]/, priority: 20 },
               { name: 'vendor-radix-icons', test: /node_modules[\\/](@radix-ui|lucide-react|cmdk)[\\/]/, priority: 15 },
             ],
           },

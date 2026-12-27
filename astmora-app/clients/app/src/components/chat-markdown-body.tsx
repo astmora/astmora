@@ -1,5 +1,4 @@
 import { AlertTriangle, Info, Lightbulb, ShieldAlert, Sparkles } from 'lucide-react'
-import { chatTheme, Markdown, type MarkdownTheme } from 'reachat'
 import remarkGfm from 'remark-gfm'
 import {
   Children,
@@ -12,6 +11,11 @@ import {
 } from 'react'
 
 import { createMarkdownCodeComponents, SubtleFileIcon } from '@/components/markdown-code'
+import {
+  DEFAULT_MARKDOWN_THEME,
+  StyledMarkdown as Markdown,
+  type MarkdownTheme,
+} from '@/components/styled-markdown'
 import {
   linkifyBareWorkspacePaths,
   parseWorkspacePathTarget,
@@ -93,7 +97,7 @@ export function extractCallout(children: ReactNode): { kind: string; content: Re
 }
 
 export function buildChatMarkdownTheme(mine: boolean): MarkdownTheme {
-  const base = chatTheme.messages.message.markdown
+  const base = DEFAULT_MARKDOWN_THEME
   return {
     ...base,
     p: mine

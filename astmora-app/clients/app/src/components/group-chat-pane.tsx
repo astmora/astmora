@@ -41,7 +41,6 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import {
   useCallback,
   useEffect,
@@ -2315,8 +2314,7 @@ export function GroupChatPane({
   const DesktopHeaderTag = embeddedInDock ? 'div' : 'header'
 
   return (
-    <BlocksThemeProvider theme={blocksTheme}>
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
         {/* Mobile Header */}
         <PhoneBar
           navigation={
@@ -4728,6 +4726,5 @@ export function GroupChatPane({
           agents={groupAgents}
         />
       </section>
-    </BlocksThemeProvider>
   )
 }

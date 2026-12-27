@@ -3,7 +3,6 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 @source '../index.html';
-@source '../node_modules/reachat';
 
 /* Astmora Workbench theme tokens & syntax colors */
 :root {

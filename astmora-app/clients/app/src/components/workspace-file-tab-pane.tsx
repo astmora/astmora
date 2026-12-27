@@ -10,8 +10,6 @@ import {
   SquarePen,
   WrapText,
 } from 'lucide-react'
-import { chatTheme, Markdown, type MarkdownTheme } from 'reachat'
-import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import remarkGfm from 'remark-gfm'
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
@@ -20,6 +18,11 @@ import {
   createMarkdownCodeComponents,
   TokenRuns,
 } from '@/components/markdown-code'
+import {
+  DEFAULT_MARKDOWN_THEME,
+  StyledMarkdown as Markdown,
+  type MarkdownTheme,
+} from '@/components/styled-markdown'
 import { ViewerHost, type TextPayload } from '@/components/files/viewers/ViewerHost'
 import { saveTextFileApi } from '@/lib/file-ops'
 import { highlightCode, languageFromPath } from '@/lib/highlight'
@@ -135,7 +138,7 @@ function EntryIcon({ name, kind }: { name: string; kind: 'file' | 'directory' })
 const markdownRemarkPlugins = [remarkGfm]
 const markdownRehypePlugins: [] = []
 const tabMarkdownTheme: MarkdownTheme = {
-  ...chatTheme.messages.message.markdown,
+  ...DEFAULT_MARKDOWN_THEME,
   p: 'mb-3 leading-6 whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
   a: 'text-link hover:underline [overflow-wrap:anywhere]',
   inlineCode: 'rounded-[5px] bg-code-bg px-1.5 py-[1px] font-mono text-[0.88em] [overflow-wrap:anywhere]',
@@ -694,18 +697,16 @@ export function WorkspaceFileTabPane({
     }
     if (isMarkdown && mode === 'preview') {
       return (
-        <BlocksThemeProvider theme={blocksTheme}>
-          <div className="markdown-preview mx-auto max-w-3xl px-6 py-5 text-[14.5px] leading-relaxed text-foreground">
-            <Markdown
-              remarkPlugins={markdownRemarkPlugins}
-              rehypePlugins={markdownRehypePlugins}
-              theme={tabMarkdownTheme}
-              customComponents={markdownComponents}
-            >
-              {payload.content}
-            </Markdown>
-          </div>
-        </BlocksThemeProvider>
+        <div className="markdown-preview mx-auto max-w-3xl px-6 py-5 text-[14.5px] leading-relaxed text-foreground">
+          <Markdown
+            remarkPlugins={markdownRemarkPlugins}
+            rehypePlugins={markdownRehypePlugins}
+            theme={tabMarkdownTheme}
+            customComponents={markdownComponents}
+          >
+            {payload.content}
+          </Markdown>
+        </div>
       )
     }
     return (

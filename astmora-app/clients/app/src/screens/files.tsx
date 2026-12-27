@@ -69,8 +69,6 @@ import {
   Upload,
   type LucideIcon,
 } from 'lucide-react'
-import { chatTheme, Markdown, type MarkdownTheme } from 'reachat'
-import { ThemeProvider as BlocksThemeProvider, theme as blocksTheme } from 'reablocks'
 import remarkGfm from 'remark-gfm'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -84,6 +82,11 @@ import {
   type FileDialogState,
 } from '@/components/file-context-menu'
 import { createMarkdownCodeComponents } from '@/components/markdown-code'
+import {
+  DEFAULT_MARKDOWN_THEME,
+  StyledMarkdown as Markdown,
+  type MarkdownTheme,
+} from '@/components/styled-markdown'
 import { PhoneBar } from '@/components/phone-bar'
 import { Separator } from '@/components/ui/separator'
 import { SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
@@ -510,7 +513,7 @@ async function copyText(value: string) {
 const markdownRemarkPlugins = [remarkGfm]
 const markdownRehypePlugins: [] = []
 const fileMarkdownTheme: MarkdownTheme = {
-  ...chatTheme.messages.message.markdown,
+  ...DEFAULT_MARKDOWN_THEME,
   p: 'mb-3 leading-6 whitespace-pre-wrap [overflow-wrap:anywhere] last:mb-0',
   a: 'text-link underline [overflow-wrap:anywhere]',
   inlineCode: 'rounded bg-muted px-1 py-0.5 font-mono text-[0.92em] [overflow-wrap:anywhere]',
@@ -611,20 +614,18 @@ function MarkdownPreview({
   )
   if (!content.trim()) return <p className="min-h-0 flex-1 p-4 text-sm text-muted-foreground">（空文件）</p>
   return (
-    <BlocksThemeProvider theme={blocksTheme}>
-      <div className="markdown-preview min-h-0 min-w-0 flex-1 overflow-auto px-6 py-5 text-sm text-foreground">
-        <div className="max-w-4xl">
-          <Markdown
-            remarkPlugins={markdownRemarkPlugins}
-            rehypePlugins={markdownRehypePlugins}
-            theme={fileMarkdownTheme}
-            customComponents={components}
-          >
-            {content}
-          </Markdown>
-        </div>
+    <div className="markdown-preview min-h-0 min-w-0 flex-1 overflow-auto px-6 py-5 text-sm text-foreground">
+      <div className="max-w-4xl">
+        <Markdown
+          remarkPlugins={markdownRemarkPlugins}
+          rehypePlugins={markdownRehypePlugins}
+          theme={fileMarkdownTheme}
+          customComponents={components}
+        >
+          {content}
+        </Markdown>
       </div>
-    </BlocksThemeProvider>
+    </div>
   )
 }
 
