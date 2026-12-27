@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:22-slim AS web-builder
+WORKDIR /src/astmora-app/clients/app
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+COPY astmora-app/clients/app/package.json astmora-app/clients/app/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY astmora-app/clients/app/ ./
+RUN pnpm run build
+
+FROM rust:1.88-slim-bookworm AS server-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+COPY astmora-core/ ./astmora-core/
+COPY astmora-acp/ ./astmora-acp/
+COPY astmora-mesh/ ./astmora-mesh/
+COPY astmora-control/ ./astmora-control/
+COPY astmora-app-spec/ ./astmora-app-spec/
+COPY astmora-plugin-spec/ ./astmora-plugin-spec/
+COPY astmora-tui-kit/ ./astmora-tui-kit/
+COPY astmora-app/server/ ./astmora-app/server/
+COPY --from=web-builder /src/astmora-app/clients/app/dist ./astmora-app/clients/app/dist
+WORKDIR /src/astmora-app/server
+# Headless container server with embedded Web UI (no X11/desktop GUI hooks required)
+RUN touch build.rs && cargo build --release --no-default-features --features embed-web --bin astmora-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /var/lib/astmora astmora
+WORKDIR /var/lib/astmora/workspace
+COPY --from=server-builder /src/astmora-app/server/target/release/astmora-server /usr/local/bin/astmora-server
+RUN chown -R astmora:astmora /var/lib/astmora
+USER astmora
+
+ENV ASTMORA_NEXT_BIND=0.0.0.0:8000 \
+    ASTMORA_WEB_ACCESS=1 \
+    ASTMORA_WEB_PORT=3000 \
+    ASTMORA_ROOT=/var/lib/astmora/workspace
+
+EXPOSE 8000/tcp 3000/tcp
+VOLUME ["/var/lib/astmora/workspace", "/var/lib/astmora/.config/astmora"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/ready >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/astmora-server"]

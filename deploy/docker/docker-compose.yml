@@ -1,0 +1,66 @@
+services:
+  astmora-hub:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.hub
+    image: astmora/hub:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    ports:
+      - "${ASTMORA_HUB_HTTP_PORT:-16880}:16880/tcp"
+      - "${ASTMORA_HUB_RELAY_PORT:-16881}:16881/tcp"
+      - "${ASTMORA_HUB_QAD_PORT:-16882}:16882/udp"
+    environment:
+      ASTMORA_HUB_EDITION: ${ASTMORA_HUB_EDITION:-personal_saas}
+      ASTMORA_HUB_BILLING_MODE: ${ASTMORA_HUB_BILLING_MODE:-free_all}
+      ASTMORA_HUB_FREE_ALL_PLAN: ${ASTMORA_HUB_FREE_ALL_PLAN:-max}
+      ASTMORA_HUB_SELF_SERVE_CHECKOUT: ${ASTMORA_HUB_SELF_SERVE_CHECKOUT:-0}
+      ASTMORA_HUB_ADMIN_KEY: ${ASTMORA_HUB_ADMIN_KEY:?Set ASTMORA_HUB_ADMIN_KEY in .env}
+      ASTMORA_HUB_PUBLIC_URL: ${ASTMORA_HUB_PUBLIC_URL:-http://127.0.0.1:16880}
+      ASTMORA_HUB_PUBLIC_RELAY_URL: ${ASTMORA_HUB_PUBLIC_RELAY_URL:-http://127.0.0.1:16881}
+      ASTMORA_HUB_PUBLIC_DOMAIN: ${ASTMORA_HUB_PUBLIC_DOMAIN:-astmora.ai}
+      ASTMORA_HUB_CORS_ORIGINS: ${ASTMORA_HUB_CORS_ORIGINS:-}
+      ASTMORA_HUB_ALLOW_REGISTER: ${ASTMORA_HUB_ALLOW_REGISTER:-true}
+      ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL: ${ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL:-false}
+    volumes:
+      - hub_data:/var/lib/astmora-hub/data
+
+  astmora-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.server
+    image: astmora/server:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    depends_on:
+      astmora-hub:
+        condition: service_healthy
+    ports:
+      - "${ASTMORA_API_PORT:-8000}:8000/tcp"
+      - "${ASTMORA_WEB_PORT:-3000}:3000/tcp"
+    environment:
+      ASTMORA_HUB_URL: ${ASTMORA_SERVER_HUB_URL:-http://astmora-hub:16880}
+      ASTMORA_REQUIRE_AUTH: ${ASTMORA_REQUIRE_AUTH:-1}
+      ASTMORA_CORS_ORIGINS: ${ASTMORA_CORS_ORIGINS:-}
+      ASTMORA_LLM_PROTOCOL: ${ASTMORA_LLM_PROTOCOL:-openai_chat}
+      ASTMORA_LLM_ENDPOINT: ${ASTMORA_LLM_ENDPOINT:-}
+      ASTMORA_LLM_MODEL: ${ASTMORA_LLM_MODEL:-}
+      ASTMORA_LLM_API_KEY: ${ASTMORA_LLM_API_KEY:-}
+    volumes:
+      - server_workspace:/var/lib/astmora/workspace
+      - server_config:/var/lib/astmora/.config/astmora
+
+volumes:
+  hub_data:
+  server_workspace:
+  server_config:

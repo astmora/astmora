@@ -1,0 +1,144 @@
+name: Astmora CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-mesh-hub:
+    name: Rust (astmora-mesh + astmora-hub + Hub Web)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            astmora-mesh -> target
+            astmora-hub -> target
+      - name: Build Hub Web Admin Console
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: astmora-hub/web/pnpm-lock.yaml
+      - run: cd astmora-hub/web && pnpm install --frozen-lockfile && pnpm run build
+      - name: Test astmora-mesh
+        run: cd astmora-mesh && cargo test --lib
+      - name: Test astmora-hub
+        run: cd astmora-hub && cargo test
+
+  rust-core-and-libs:
+    name: Rust (core + acp + specs + hands + node + tui-kit + pm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            astmora-core -> target
+            astmora-acp -> target
+            astmora-app-spec -> target
+            astmora-plugin-spec -> target
+            astmora-tui-kit -> target
+            astmora-hands -> target
+            astmora-node -> target
+            astmora-pm -> target
+      - name: Check astmora-core minimal library
+        run: cd astmora-core && cargo check --lib --no-default-features
+      - name: Test astmora-core
+        run: cd astmora-core && cargo test --lib
+      - name: Test astmora-acp
+        run: cd astmora-acp && cargo test
+      - name: Test spec, TUI, hands, node, and PM crates
+        run: |
+          (cd astmora-app-spec && cargo test)
+          (cd astmora-plugin-spec && cargo test)
+          (cd astmora-tui-kit && cargo test)
+          (cd astmora-hands && cargo test)
+          (cd astmora-node && cargo test)
+          (cd astmora-pm && cargo test)
+
+  web-sdk-and-server:
+    name: Web UI + SDKs + astmora-server + CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: astmora-app/clients/app/pnpm-lock.yaml
+      - name: Build & test Workbench Web UI
+        run: |
+          cd astmora-app/clients/app
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm test
+      - name: Test Plugin SDK (Node + Python)
+        run: |
+          cd packages/astmora-plugin-sdk
+          node --test sdk.test.mjs
+          python3 -m unittest test_python_sdk.py
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            astmora-app/server -> target
+            astmora-app/clients/cli -> target
+      - name: Test astmora-server (headless + embed-web)
+        run: |
+          cd astmora-app/server
+          cargo test --no-default-features --features embed-web --lib
+          cargo test --no-default-features --features embed-web --test daemon_pairing --test mesh_security_e2e
+      - name: Test astmora-cli
+        run: cd astmora-app/clients/cli && cargo test
+
+  android-jvm-tests:
+    name: Android JVM Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android JVM unit tests
+        run: cd astmora-app/clients/app/android && ./gradlew testDebugUnitTest --no-daemon
+
+  docker-build-check:
+    name: Docker Build Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build astmora-hub container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.hub
+          push: false
+          load: false
+      - name: Build astmora-server container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.server
+          push: false
+          load: false

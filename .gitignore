@@ -35,10 +35,14 @@
 !.env.example
 *.key
 *.pem
+*.p12
+*.pfx
 *.jks
 *.keystore
+*.vault.key*
 /astmora-app/clients/app/android/local.properties
 /astmora-app/clients/app/android/debug-signing.properties
+/astmora-app/clients/app/android/keystore.properties
 
 # Rust / Node / Python / Android build artifacts
 **/target/
@@ -46,6 +50,7 @@
 /dist-packages/
 /astmora-app/dist/
 /astmora-app/clients/app/dist/
+/astmora-hub/web/dist/
 /astmora-app/clients/app/android/build/
 /astmora-app/clients/app/android/app/build/
 /astmora-app/clients/app/android/.gradle/
@@ -55,11 +60,24 @@
 *.pyc
 .venv/
 
-# Databases, logs, and OS files
+# Databases, logs, spreadsheets, ad-hoc root captures, and OS files
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 *.log
+*.bak
+*.xlsx
+*.xls
+*.csv
+/_ai/
+/[0-9]*-*.png
+/[0-9]*-*.jpg
+/[0-9]*-*.jpeg
+/[0-9]*-*.webp
 .DS_Store
 Thumbs.db
 

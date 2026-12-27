@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:22-slim AS hub-web-builder
+WORKDIR /src/astmora-hub/web
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+COPY astmora-hub/web/package.json astmora-hub/web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY astmora-hub/web/ ./
+RUN pnpm run build
+
+FROM rust:1.88-slim-bookworm AS hub-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY astmora-mesh/ ./astmora-mesh/
+COPY astmora-hub/ ./astmora-hub/
+COPY --from=hub-web-builder /src/astmora-hub/web/dist ./astmora-hub/web/dist
+WORKDIR /src/astmora-hub
+RUN touch build.rs && cargo build --release --bin astmora-hub
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /var/lib/astmora-hub astmora
+WORKDIR /var/lib/astmora-hub
+COPY --from=hub-builder /src/astmora-hub/target/release/astmora-hub /usr/local/bin/astmora-hub
+RUN chown -R astmora:astmora /var/lib/astmora-hub
+USER astmora
+
+ENV ASTMORA_HUB_HTTP_BIND=0.0.0.0:16880 \
+    ASTMORA_HUB_RELAY_BIND=0.0.0.0:16881 \
+    ASTMORA_HUB_DB=/var/lib/astmora-hub/data/astmora-hub.db \
+    ASTMORA_HUB_EDITION=personal_saas \
+    ASTMORA_HUB_BILLING_MODE=free_all
+
+EXPOSE 16880/tcp 16881/tcp 16882/udp
+VOLUME ["/var/lib/astmora-hub/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:16880/ready >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/astmora-hub"]
