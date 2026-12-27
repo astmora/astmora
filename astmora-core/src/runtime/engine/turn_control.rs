@@ -424,6 +424,12 @@ impl Runtime {
                     self.sessions
                         .load_or_create_hub_mind(&agent.id, &session_id)
                         .await?
+                } else if crate::domain::is_mesh_ask_session_id(&session_id) {
+                    // One-shot cross-device Q&A sessions are materialized on first turn
+                    // instead of 500-ing with SessionNotFound.
+                    self.sessions
+                        .get_or_create_mesh_ask(&agent.id, &session_id)
+                        .await?
                 } else {
                     self.sessions.get(&agent.id, &session_id).await?
                 };

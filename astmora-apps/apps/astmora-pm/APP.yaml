@@ -1,0 +1,118 @@
+schema_version: 1
+id: astmora-pm
+name: Astmora 项目管理
+version: 1.0.0
+category: engineering
+tags:
+- pm
+- project
+- kanban
+- gantt
+- milestone
+- qa
+- engineering
+license: Apache-2.0
+authors:
+- astmora-official
+icon: folder-kanban
+description: 官方统一 AI 协同项目管理系统应用：提供多项目研发看板、列表、甘特时间线、里程碑、QA 测试用例、统计分析、Skill + CLI 协同命令与智能体双向任务派发回调。由 Astmora 通用应用运行时自动托管。
+contributes:
+  commands:
+  - id: open-pm
+    title: 打开项目管理
+    category: 项目管理
+    description: 进入全屏研发看板、甘特图与测试用例工作台
+    icon: folder-kanban
+    action:
+      type: open_ui
+  - id: open-pm-panel
+    title: 在右侧工作台打开项目管理
+    category: 项目管理
+    description: 与当前对话并行查看、筛选与派发研发工单
+    icon: folder-kanban
+    action:
+      type: open_panel
+      target: pm
+  slash_commands:
+  - name: pm
+    title: 项目管理助手
+    description: 通过 `astmora app call astmora-pm` 查询项目进度、创建需求/Bug 或更新工单状态
+    arg_hint: <查询或任务描述>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 astmora-pm 的 SKILL.md，通过 `astmora app call astmora-pm <method>` 处理以下项目管理请求：{{args}}
+  workbench_panels:
+  - id: pm
+    title: 项目管理
+    icon: folder-kanban
+    url: ${runtime.proxy_url}/ui
+    default_width: 560
+  status_bar:
+  - id: pm-quick
+    side: right
+    priority: 80
+    label: 项目管理
+    title: 在右侧工作台打开 Astmora 项目管理
+    tone: default
+    command: open-pm-panel
+  composer_actions:
+  - id: pm-panel
+    label: 项目管理
+    title: 在右侧工作台打开项目管理协作
+    icon: folder-kanban
+    command: open-pm-panel
+runtime:
+  kind: http_service
+  command: python3
+  args:
+  - scripts/launch.py
+  health_path: /health
+  rpc_path: /rpc
+  ui_path: /ui
+  auto_start: true
+  timeout_secs: 15
+agent:
+  guide: SKILL.md
+  cli:
+    name: astmora-pm
+    summary: astmora app call astmora-pm <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  network_domains:
+  - 127.0.0.1
+  - localhost
+  filesystem_write: plugin_data_only
+  exec_scripts: true
+config_schema:
+- key: bin_path
+  label: 可执行文件路径（可选）
+  field_type: text
+  required: false
+  secret: false
+  placeholder: 留空自动从 PATH 或本机编译目录查找 astmora-pm
+  help: 若 astmora-pm 二进制不在 PATH 中，可填写其绝对路径
+- key: default_agent
+  label: 默认派发智能体 ID
+  field_type: text
+  required: false
+  secret: false
+  default_value: intelligence-hub
+  placeholder: intelligence-hub
+  help: 在项目管理界面点击「派发给 Agent」时默认目标智能体
+- key: seed_demo
+  label: 空库时初始化演示项目数据
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: true
+  help: 首次启动且数据库无项目时自动生成示例研发项目
+- key: event_secret
+  label: 双向事件签名密钥（可选，加密存入 Vault）
+  field_type: secret
+  required: false
+  secret: true
+  placeholder: 留空则不启用 HMAC 验签
+compatibility:
+  min_core_version: 0.1.0

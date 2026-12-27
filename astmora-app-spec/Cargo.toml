@@ -1,0 +1,12 @@
+[package]
+name = "astmora-app-spec"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/astmora/astmora"
+description = "Canonical APP.yaml manifest schema for standalone Astmora Workbench Apps (independent from headless agent skills)"
+
+[dependencies]
+astmora-plugin-spec = { path = "../astmora-plugin-spec" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -171,6 +171,12 @@ pub fn is_hub_mind_session_id(session_id: &str) -> bool {
     HubBrainRole::from_session_id(session_id).is_some()
 }
 
+/// One-shot ephemeral cross-device Q&A sessions minted by the mesh `rpc_ask_agent`
+/// handler (`mesh-ask-` prefix + sanitized chain-id fragment).
+pub fn is_mesh_ask_session_id(session_id: &str) -> bool {
+    session_id.trim().starts_with("mesh-ask-")
+}
+
 /// Single source of truth for identifying system introspection & maintenance sessions
 /// (fixed/retired hub brains, `mind-*`, `bg-*`, `compact-*`, `evolve-*`, and Triad windows).
 /// Intentionally keeps `fork-*` outside this set so business/specialist work forks remain visible
@@ -580,6 +586,42 @@ impl HotSession {
         }
     }
 
+    /// Ephemeral same-account mesh Q&A session (`mesh-ask-*`): Background-kind so it
+    /// stays out of chat-facing session lists, marked `background` for lifecycle
+    /// cleanup (no historical transcript is meant to persist).
+    pub fn new_mesh_ask(agent_id: impl Into<String>, session_id: &str) -> Self {
+        let now = Utc::now();
+        Self {
+            id: session_id.trim().to_owned(),
+            agent_id: agent_id.into(),
+            kind: SessionKind::Background,
+            engine: SessionEngine::Api,
+            model: None,
+            target_device: None,
+            acp_device: None,
+            acp_host_device: None,
+            acp_session_id: None,
+            acp_pending_sync_seqs: Vec::new(),
+            acp_synced_guide_hash: None,
+            acp_mode: None,
+            acp_model: None,
+            acp_usage: None,
+            parent_session_id: None,
+            goal: None,
+            cwd: None,
+            capability: None,
+            background: true,
+            keep_open: false,
+            status: SessionStatus::Active,
+            summary: None,
+            watermark_seq: 0,
+            activated_tool_groups: Vec::new(),
+            entries: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     /// Resolve the active execution engine for this session (falling back to the agent's default
     /// engine on `Main` sessions when the session itself hasn't pinned a specific engine).
     pub fn effective_engine(&self, agent_default_engine: &SessionEngine) -> SessionEngine {
@@ -859,6 +901,34 @@ impl SessionStore {
         }
         let raw = std::fs::read_to_string(&path)?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// One-shot ephemeral sessions (`mesh-ask-*`) created on demand for synchronous
+    /// cross-device Q&A: first access materializes the session file, later accesses
+    /// load it. Restricted to the `mesh-ask-` prefix so long-lived user/business
+    /// sessions never silently auto-spawn from a stray id.
+    pub async fn get_or_create_mesh_ask(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        if !is_mesh_ask_session_id(session_id) {
+            return Err(DomainError::InvalidInput(format!(
+                "get_or_create_mesh_ask only accepts `mesh-ask-*` session ids, got `{session_id}`"
+            )));
+        }
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        let session = HotSession::new_mesh_ask(agent_id, session_id);
+        atomic_write_json(&path, &session)?;
+        Ok(session)
     }
 
     pub async fn create(&self, session: &HotSession) -> Result<(), DomainError> {

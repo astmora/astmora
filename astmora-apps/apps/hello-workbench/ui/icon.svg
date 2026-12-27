@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="64" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <rect width="128" height="64" rx="28" fill="url(#shine)"/>
+  <path d="M32 30H96C98.2 30 100 31.8 100 34V74L76 98H32C29.8 98 28 96.2 28 94V34C28 31.8 29.8 30 32 30Z" fill="#ffffff" fill-opacity="0.95"/>
+  <path d="M76 98V78C76 75.8 77.8 74 80 74H100L76 98Z" fill="#fed7aa"/>
+  <rect x="41" y="45" width="38" height="6.5" rx="3.25" fill="#f97316"/>
+  <rect x="41" y="59" width="28" height="6.5" rx="3.25" fill="#fb923c" fill-opacity="0.75"/>
+  <path d="M51 75L53 80.5L58.5 82.5L53 84.5L51 90L49 84.5L43.5 82.5L49 80.5L51 75Z" fill="#f59e0b"/>
+</svg>

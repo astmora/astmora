@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>脚本 RPC 工具箱</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--astmora-bg);
+      color: var(--astmora-fg);
+      font-size: 13px;
+    }
+    .grid { max-width: 780px; margin: 0 auto; display: grid; gap: 14px; }
+    .card {
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--astmora-card);
+      border: 1px solid var(--astmora-border);
+      display: grid;
+      gap: 10px;
+    }
+    h2 { margin: 0; font-size: 14.5px; }
+    .muted { color: var(--astmora-muted-fg); font-size: 12px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-bg);
+      color: var(--astmora-fg);
+      font-size: 12.5px;
+      font-family: inherit;
+    }
+    textarea { min-height: 68px; resize: vertical; }
+    button {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-panel);
+      color: var(--astmora-fg);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.primary {
+      border: 0;
+      background: var(--astmora-brand);
+      color: #fff;
+      font-weight: 500;
+    }
+    pre {
+      margin: 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--astmora-code-bg);
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .snip {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--astmora-panel);
+      border: 1px solid var(--astmora-border);
+      display: grid;
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <div>
+          <h2>按需脚本 RPC 状态</h2>
+          <div class="muted" id="pingText">点击探测后端 scripts/rpc.py（支持 Vault 密钥自动注入）</div>
+        </div>
+        <button id="pingBtn" class="primary">Ping 后端</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>SHA-256 / Vault HMAC 签名</h2>
+      <div class="row">
+        <input id="hashInput" placeholder="输入任意文本计算哈希（配置 Vault 密钥后自动生成 HMAC）…" style="flex:1;" />
+        <button id="hashBtn" class="primary">计算</button>
+      </div>
+      <pre id="hashOut">等待输入…</pre>
+    </div>
+
+    <div class="card">
+      <h2>私有目录片段库（存储在插件独立 data_dir）</h2>
+      <input id="snipTitle" placeholder="片段标题（如：常用排查命令）" />
+      <textarea id="snipBody" placeholder="片段内容…"></textarea>
+      <div class="row">
+        <button id="saveSnipBtn" class="primary">保存片段</button>
+        <button id="reloadSnipBtn">刷新列表</button>
+      </div>
+      <div id="snipList" style="display:grid;gap:8px;"></div>
+    </div>
+  </div>
+
+  <script>
+    const pingText = document.getElementById('pingText');
+    const hashOut = document.getElementById('hashOut');
+    const snipList = document.getElementById('snipList');
+
+    async function doPing() {
+      try {
+        const res = await window.astmora.rpc.call('ping', {});
+        pingText.textContent = res.message || JSON.stringify(res);
+        window.astmora.ui.toast('后端脚本 RPC 响应正常', 'success');
+      } catch (e) {
+        pingText.textContent = '调用失败：' + (e.message || e);
+      }
+    }
+
+    async function doHash() {
+      const text = document.getElementById('hashInput').value;
+      try {
+        const res = await window.astmora.rpc.call('hash_text', { text });
+        hashOut.textContent = JSON.stringify(res, null, 2);
+      } catch (e) {
+        hashOut.textContent = '错误：' + (e.message || e);
+      }
+    }
+
+    async function loadSnippets() {
+      try {
+        const res = await window.astmora.rpc.call('list_snippets', {});
+        const items = (res && res.snippets) || [];
+        snipList.innerHTML = '';
+        if (!items.length) {
+          snipList.innerHTML = '<div class="muted">暂无保存的片段</div>';
+          return;
+        }
+        items.forEach((s) => {
+          const box = document.createElement('div');
+          box.className = 'snip';
+          const head = document.createElement('div');
+          head.className = 'row';
+          head.style.justifyContent = 'space-between';
+          head.style.alignItems = 'center';
+          const title = document.createElement('strong');
+          title.textContent = s.title + ' (' + s.id + ')';
+          const btns = document.createElement('div');
+          btns.className = 'row';
+
+          const ins = document.createElement('button');
+          ins.textContent = '插入对话';
+          ins.onclick = () => window.astmora.chat.insertContext(s.body);
+
+          const del = document.createElement('button');
+          del.textContent = '删除';
+          del.onclick = async () => {
+            await window.astmora.rpc.call('delete_snippet', { id: s.id });
+            await loadSnippets();
+          };
+          btns.append(ins, del);
+          head.append(title, btns);
+
+          const pre = document.createElement('pre');
+          pre.textContent = s.body;
+          box.append(head, pre);
+          snipList.appendChild(box);
+        });
+      } catch (e) {
+        snipList.innerHTML = '<div class="muted">加载失败：' + (e.message || e) + '</div>';
+      }
+    }
+
+    document.getElementById('pingBtn').onclick = doPing;
+    document.getElementById('hashBtn').onclick = doHash;
+    document.getElementById('reloadSnipBtn').onclick = loadSnippets;
+    document.getElementById('saveSnipBtn').onclick = async () => {
+      const title = document.getElementById('snipTitle').value.trim();
+      const body = document.getElementById('snipBody').value.trim();
+      if (!title || !body) {
+        window.astmora.ui.toast('请填写标题和内容', 'warning');
+        return;
+      }
+      await window.astmora.rpc.call('save_snippet', { title, body });
+      document.getElementById('snipTitle').value = '';
+      document.getElementById('snipBody').value = '';
+      window.astmora.ui.toast('已保存到插件私有数据目录', 'success');
+      await loadSnippets();
+    };
+
+    doPing();
+    loadSnippets();
+  </script>
+</body>
+</html>

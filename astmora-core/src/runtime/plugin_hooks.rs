@@ -278,6 +278,7 @@ async fn run_plugin_hook_script(
         _ => Command::new(&canon_script),
     };
 
+    crate::runtime::tools::scrub_sensitive_host_env_tokio(&mut cmd);
     cmd.current_dir(&canon_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

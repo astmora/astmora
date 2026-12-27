@@ -2,11 +2,12 @@
   "schema_version": 2,
   "repo_name": "astmora-plugin-examples",
   "tap_name": "examples",
-  "generated_at": "2026-12-15T01:41:54Z",
+  "generated_at": "2026-12-26T15:14:05Z",
   "plugins": {
     "guard-hook-policy": {
       "name": "安全守卫与脱敏钩子（Guard 示例）",
       "latest": "1.0.0",
+      "kind": "extension",
       "category": "operations",
       "tags": [
         "example",
@@ -31,11 +32,13 @@
           "tree_sha256": "sha256:ce35d4f4a954cbdc2b7b37bc1f89989a81f780d5b7b6fc665b1ca3e17f21c2a5",
           "trained_targets": []
         }
-      }
+      },
+      "icon": "shield"
     },
     "hello-workbench": {
       "name": "灵感便签（原生零 iframe 示例）",
       "latest": "1.1.0",
+      "kind": "app",
       "category": "engineering",
       "tags": [
         "example",
@@ -56,11 +59,13 @@
           "tree_sha256": "sha256:6e3cc6d11f2eba4a0345a038793f228456f5d96f9293d0d6804a7ae514377c6d",
           "trained_targets": []
         }
-      }
+      },
+      "icon": "sparkles"
     },
     "managed-http-service": {
       "name": "团队书签库（托管全栈服务示例）",
       "latest": "1.0.0",
+      "kind": "app",
       "category": "engineering",
       "tags": [
         "example",
@@ -96,11 +101,13 @@
           "tree_sha256": "sha256:94a90f06524ef0823c79dbf5a8fbdc5f7b90557a321a97b13c073d6c1636959e",
           "trained_targets": []
         }
-      }
+      },
+      "icon": "bookmark"
     },
     "script-rpc-toolkit": {
       "name": "脚本 RPC 工具箱（按需后端示例）",
       "latest": "1.0.0",
+      "kind": "app",
       "category": "engineering",
       "tags": [
         "example",
@@ -144,7 +151,8 @@
           "tree_sha256": "sha256:26f518d79442fcd9bccc27eaf5caad4c97e6d659d8a0faa6b06d9673a4e16a6d",
           "trained_targets": []
         }
-      }
+      },
+      "icon": "wrench"
     }
   },
   "blueprints": {}

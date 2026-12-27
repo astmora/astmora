@@ -1,0 +1,28 @@
+{
+  "name": "@astmora/app-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency official SDK for Astmora Workbench Apps (APP.yaml · Native Zero-Iframe ESM UI + Managed L1/L2 Backends + Agent Bridge MCP).",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./server/node": {
+      "types": "./server/node.d.ts",
+      "import": "./server/node.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "server/node.mjs",
+    "server/node.d.ts",
+    "server/python_sdk.py",
+    "README.md"
+  ],
+  "license": "Apache-2.0"
+}

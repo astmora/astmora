@@ -667,8 +667,8 @@ mod fallback_sandbox {
             return SandboxStatus {
                 backend: "windows-job-object+policy".to_owned(),
                 abi_version: None,
-                enforced: true,
-                note: Some("Win32 Job Object process containment + canonical path/PowerShell policy active".into()),
+                enforced: false,
+                note: Some("Win32 Job Object process containment + canonical path/PowerShell policy active (OS filesystem/network sandbox not enforced on Windows)".into()),
             };
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

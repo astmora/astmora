@@ -660,6 +660,30 @@ pub fn list_mcp_servers(paths: &DataPaths) -> Result<Vec<McpServerSpec>, DomainE
     Ok(map.into_values().collect())
 }
 
+/// Removes a standalone MCP server from `.data/hub/mcp_servers.json`.
+/// Refuses to delete entries automatically managed by an installed App or Skill (`plugin_id.is_some()`).
+pub fn remove_mcp_server(paths: &DataPaths, id: &str) -> Result<bool, DomainError> {
+    validate_id(id)?;
+    let hub_mcp_path = paths.data_dir().join("hub").join("mcp_servers.json");
+    if !hub_mcp_path.is_file() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(&hub_mcp_path)?;
+    let mut map: BTreeMap<String, McpServerSpec> =
+        serde_json::from_str(&raw).map_err(DomainError::Json)?;
+    let Some(existing) = map.get(id) else {
+        return Ok(false);
+    };
+    if let Some(ref owner_id) = existing.plugin_id {
+        return Err(DomainError::InvalidInput(format!(
+            "MCP 服务 `{id}` 由应用或技能 `{owner_id}` 自动托管，请前往对应应用/技能停用或卸载"
+        )));
+    }
+    map.remove(id);
+    atomic_write_json(&hub_mcp_path, &map)?;
+    Ok(true)
+}
+
 fn validate_script_filename(raw: &str) -> Result<String, DomainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()

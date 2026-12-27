@@ -1,0 +1,13 @@
+schema_version: 1
+skill_id: astmora-pm
+version: 1.0.0
+origin: native
+base_sha256: sha256:31ed2e05a33244561971e4a1d6c56493b33d16f13e56eb8b83fe97116b0304ad
+audit:
+  status: passed
+  auditor: intelligence-hub
+  audited_at: '2026-12-13T00:00:00Z'
+  static_scan_version: '1.0'
+  risk_level: low
+  findings_count: 0
+stale_trained_policy: fallback_generic

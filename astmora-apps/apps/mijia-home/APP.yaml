@@ -1,0 +1,168 @@
+schema_version: 1
+id: mijia-home
+name: 米家智能家居
+version: 1.0.0
+category: life
+tags:
+- mijia
+- xiaomi
+- miot
+- smart-home
+- iot
+- home
+- skill-cli
+license: Apache-2.0
+authors:
+- astmora-official
+icon: home
+description: 零依赖米家（Mi Home / MIoT）智能家居全栈应用：支持应用内米家 App 扫码登录与 Token 自动续期、多家庭/房间设备发现、MIoT-Spec
+  规格自动解析、原生零 iframe 控制面板（一键开关/调光调温/场景执行/耗材监控）以及 11 个 Skill + CLI 智能体控制命令。
+ui:
+  url: ''
+  ui_module: ui/entry.mjs
+  title: 米家家居
+  icon: home
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#00b894'
+  bridge_scopes:
+  - rpc
+  - storage
+  - chat:compose
+  - ui:statusbar
+contributes:
+  commands:
+  - id: open-mijia-home
+    title: 打开米家智能家居控制台
+    category: 米家家居
+    description: 进入全屏米家设备管理、扫码登录、场景执行与耗材监控面板
+    icon: home
+    action:
+      type: open_ui
+  - id: open-mijia-panel
+    title: 在右侧工作台打开米家快捷面板
+    category: 米家家居
+    description: 边和智能体对话边控制米家设备开关与手动场景
+    icon: home
+    action:
+      type: open_panel
+      target: mijia-quick
+  slash_commands:
+  - name: mijia
+    title: 米家智能家居助手
+    description: 让智能体通过 `astmora app call mijia-home` 查询设备状态、控制开关调温或执行场景
+    arg_hint: <设备控制、状态查询或场景指令>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 mijia-home 的 SKILL.md，然后通过 `astmora app call mijia-home <method>` 处理以下米家智能家居请求（先确认登录与目标设备，涉及门锁/安防类敏感操作先向用户确认）：{{args}}
+  workbench_panels:
+  - id: mijia-quick
+    title: 米家家居
+    icon: home
+    ui_module: ui/panel.mjs
+    default_width: 420
+    bridge_scopes:
+    - rpc
+    - storage
+    - chat:compose
+    - ui:statusbar
+  status_bar:
+  - id: mijia-quick-pill
+    side: right
+    priority: 75
+    label: 米家
+    title: 在右侧工作台打开米家快捷面板
+    tone: default
+    command: open-mijia-panel
+  composer_actions:
+  - id: mijia-panel-btn
+    label: 米家
+    title: 打开米家快捷控制面板
+    icon: home
+    command: open-mijia-panel
+runtime:
+  kind: http_service
+  command: python3
+  args:
+  - scripts/server.py
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 20
+agent:
+  guide: SKILL.md
+  cli:
+    name: mijia-home
+    summary: astmora app call mijia-home <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  exec_scripts: true
+  filesystem_write: plugin_data_only
+  network_domains:
+  - 127.0.0.1
+  - localhost
+  - account.xiaomi.com
+  - '*.lp.account.xiaomi.com'
+  - lp.account.xiaomi.com
+  - sts.api.io.mi.com
+  - api.mijia.tech
+  - api.io.mi.com
+  - '*.api.io.mi.com'
+  - miot-spec.org
+  - '*.xiaomi.com'
+  - '*.mi.com'
+config_schema:
+- key: region
+  label: 米家服务器区域
+  field_type: select
+  required: false
+  secret: false
+  default_value: cn
+  options:
+  - value: cn
+    label: 中国大陆 (cn · 默认)
+  - value: sg
+    label: 新加坡 (sg)
+  - value: de
+    label: 德国/欧洲 (de)
+  - value: us
+    label: 美国 (us)
+  - value: ru
+    label: 俄罗斯 (ru)
+  - value: i2
+    label: 印度 (i2)
+  - value: tw
+    label: 中国台湾 (tw)
+  help: 请与米家 App 绑定的账号区域保持一致
+- key: locale
+  label: 接口语言区域
+  field_type: text
+  required: false
+  secret: false
+  default_value: zh_CN
+  placeholder: zh_CN
+  help: 用于小米账号登录与设备信息语言偏好（例如 zh_CN / en_US）
+- key: cache_ttl_secs
+  label: 设备列表缓存时长（秒）
+  field_type: text
+  required: false
+  secret: false
+  default_value: '30'
+  placeholder: '30'
+  help: 减少重复拉取家庭与设备列表的云端请求频率
+- key: include_shared
+  label: 包含他人共享给我的设备
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: true
+  help: 开启后同步拉取米家共享设备列表
+compatibility:
+  min_core_version: 0.1.0

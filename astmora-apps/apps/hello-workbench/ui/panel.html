@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>便签侧边面板</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--astmora-bg);
+      color: var(--astmora-fg);
+      font-size: 12.5px;
+    }
+    .ctx {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--astmora-panel);
+      border: 1px solid var(--astmora-border);
+      color: var(--astmora-muted-fg);
+      font-size: 11px;
+      margin-bottom: 10px;
+      line-height: 1.5;
+    }
+    .ctx code { color: var(--astmora-fg); }
+    .row { display: flex; gap: 6px; margin-bottom: 10px; }
+    input {
+      flex: 1;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-card);
+      color: var(--astmora-fg);
+      font-size: 12px;
+    }
+    button {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--astmora-border-accent);
+      background: var(--astmora-panel);
+      color: var(--astmora-fg);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    button.primary {
+      border: 0;
+      background: var(--astmora-brand);
+      color: #fff;
+    }
+    .item {
+      padding: 9px 10px;
+      border-radius: 8px;
+      background: var(--astmora-card);
+      border: 1px solid var(--astmora-border);
+      margin-bottom: 8px;
+    }
+    .item-actions { display: flex; gap: 6px; margin-top: 6px; }
+    .item-actions button { height: 24px; padding: 0 8px; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <div class="ctx" id="ctxBox">正在读取当前对话上下文…</div>
+  <div class="row">
+    <input id="quickInput" placeholder="速记一条（与全屏视图实时同步）…" />
+    <button id="quickAdd" class="primary">记录</button>
+  </div>
+  <div id="items"></div>
+
+  <script>
+    const KEY = 'notes';
+    const ctxBox = document.getElementById('ctxBox');
+    const itemsEl = document.getElementById('items');
+    const inputEl = document.getElementById('quickInput');
+    let notes = [];
+    let version = 0;
+
+    function renderContext(ctx) {
+      const agent = (ctx && ctx.agentId) || '未选择';
+      const file = (ctx && ctx.activeFilePath) || '无';
+      ctxBox.innerHTML = '当前 Agent：<code>' + agent + '</code> · 活跃文件：<code>' + file + '</code>';
+    }
+
+    function render() {
+      itemsEl.innerHTML = '';
+      if (!notes.length) {
+        itemsEl.innerHTML = '<p style="color:var(--astmora-muted-fg);text-align:center;margin:20px 0;">暂无便签</p>';
+        return;
+      }
+      notes.forEach((n) => {
+        const el = document.createElement('div');
+        el.className = 'item';
+        const txt = document.createElement('div');
+        txt.textContent = n.text;
+        const bar = document.createElement('div');
+        bar.className = 'item-actions';
+
+        const ins = document.createElement('button');
+        ins.textContent = '插入草稿';
+        ins.onclick = () => window.astmora.chat.insertContext(n.text);
+
+        const snd = document.createElement('button');
+        snd.className = 'primary';
+        snd.textContent = '直接发送';
+        snd.onclick = () => window.astmora.chat.send(n.text);
+
+        bar.append(ins, snd);
+        el.append(txt, bar);
+        itemsEl.appendChild(el);
+      });
+    }
+
+    async function load() {
+      const entry = await window.astmora.storage.get(KEY);
+      notes = entry && Array.isArray(entry.value) ? entry.value : [];
+      version = entry ? entry.version : 0;
+      render();
+    }
+
+    async function quickAdd() {
+      const text = inputEl.value.trim();
+      if (!text) return;
+      notes.unshift({ id: 'n_' + Date.now(), text, createdAt: new Date().toLocaleTimeString() });
+      inputEl.value = '';
+      const saved = await window.astmora.storage.set(KEY, notes, { expectedVersion: version });
+      version = saved.version;
+      render();
+    }
+
+    document.getElementById('quickAdd').onclick = quickAdd;
+    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') quickAdd(); });
+
+    renderContext(window.astmora.context.get());
+    window.astmora.context.onChange(renderContext);
+    window.astmora.events.on('plugin.data_changed', (payload) => {
+      if (payload && payload.key === KEY && payload.version !== version) load();
+    });
+    load();
+  </script>
+</body>
+</html>

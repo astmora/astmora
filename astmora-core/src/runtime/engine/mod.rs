@@ -1114,7 +1114,9 @@ impl Runtime {
     }
 
     /// Same as `deliver_proactive_assistant_message`, but skips delivery (`Ok(None)`) when the
-    /// target session is currently mid-turn so organic outreach never interleaves with active chat.
+    /// target session is currently mid-turn or ends with an unanswered `user` entry (such as an
+    /// unconsumed `[Background Fork Completed]` callback or interrupted user turn), so organic
+    /// outreach never interleaves with active chat or hijacks a pending turn as its reply.
     pub async fn deliver_proactive_assistant_message_if_idle(
         &self,
         agent_id: &str,
@@ -1133,9 +1135,24 @@ impl Runtime {
                 if self.is_session_active(agent_id, session_id) {
                     Ok(None)
                 } else {
-                    self.deliver_proactive_assistant_message_locked(agent_id, session_id, trimmed)
+                    let session = if session_id == MAIN_SESSION_ID {
+                        self.sessions.load_or_create_main(agent_id).await?
+                    } else {
+                        self.sessions.get(agent_id, session_id).await?
+                    };
+                    if session
+                        .entries
+                        .last()
+                        .is_some_and(|e| e.role == MessageRole::User)
+                    {
+                        Ok(None)
+                    } else {
+                        self.deliver_proactive_assistant_message_to_session(
+                            agent_id, &session, trimmed,
+                        )
                         .await
                         .map(Some)
+                    }
                 }
             }
             Err(_) => Ok(None),
@@ -1155,20 +1172,33 @@ impl Runtime {
         } else {
             self.sessions.get(agent_id, session_id).await?
         };
+        self.deliver_proactive_assistant_message_to_session(agent_id, &session, trimmed)
+            .await
+    }
+
+    async fn deliver_proactive_assistant_message_to_session(
+        &self,
+        agent_id: &str,
+        session: &HotSession,
+        trimmed: &str,
+    ) -> Result<i64, DomainError> {
         let now = Utc::now();
-        let seq = self.archive.append(&NewHistoryEntry {
-            agent_id,
-            session_id: &session.id,
-            session_kind: session.kind,
-            role: MessageRole::Assistant,
-            content: trimmed,
-            thinking: None,
-            tool_calls: &[],
-            tool_call_id: None,
-            tool_name: None,
-            tool_path: None,
-            created_at: now,
-        })?;
+        let seq = self.archive.append_with_origin(
+            &NewHistoryEntry {
+                agent_id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                role: MessageRole::Assistant,
+                content: trimmed,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            },
+            Some("proactive"),
+        )?;
         let entry = SessionEntry {
             seq,
             role: MessageRole::Assistant,

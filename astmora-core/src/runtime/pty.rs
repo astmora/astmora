@@ -202,6 +202,7 @@ mod unix_pty {
         } else {
             tokio::process::Command::new("bash")
         };
+        crate::runtime::tools::scrub_sensitive_host_env_tokio(&mut cmd);
         if let Some(script) = command.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("-lc").arg(script);
         } else {

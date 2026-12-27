@@ -1,0 +1,13 @@
+schema_version: 1
+skill_id: mijia-home
+version: 1.0.0
+origin: native
+base_sha256: sha256:0398d8bf96594f8f83fadd14b9dd6cbf5e517c2fd3a99d87552aad2bff70d73f
+audit:
+  status: passed
+  auditor: intelligence-hub
+  audited_at: '2026-12-22T00:00:00Z'
+  static_scan_version: '1.0'
+  risk_level: low
+  findings_count: 0
+stale_trained_policy: fallback_generic

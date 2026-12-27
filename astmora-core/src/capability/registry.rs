@@ -574,6 +574,10 @@ impl CapabilityRegistry {
         self.root.join("skills")
     }
 
+    pub fn apps_dir(&self) -> PathBuf {
+        self.root.join("apps")
+    }
+
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join("plugins")
     }
@@ -676,13 +680,21 @@ impl CapabilityRegistry {
         let Some(plugin_dir) = self
             .all_roots()
             .into_iter()
-            .map(|r| r.join("plugins").join(plugin_id))
-            .find(|d| d.join("SKILL.md").is_file() || d.join("PLUGIN.yaml").is_file())
+            .flat_map(|r| [r.join("apps").join(plugin_id), r.join("plugins").join(plugin_id)])
+            .find(|d| {
+                d.join("APP.yaml").is_file()
+                    || d.join("SKILL.md").is_file()
+                    || d.join("PLUGIN.yaml").is_file()
+            })
         else {
             return Ok(None);
         };
 
-        let meta_path = plugin_dir.join("PLUGIN.yaml");
+        let meta_path = if plugin_dir.join("APP.yaml").is_file() {
+            plugin_dir.join("APP.yaml")
+        } else {
+            plugin_dir.join("PLUGIN.yaml")
+        };
         let parsed_yaml: AtomicPluginYaml = if meta_path.is_file() {
             let raw = std::fs::read_to_string(&meta_path)?;
             serde_yaml_ng::from_str(&raw)
@@ -785,6 +797,9 @@ impl CapabilityRegistry {
     pub fn list_plugin_skills(&self) -> Result<Vec<SkillDoc>, DomainError> {
         let mut by_id: BTreeMap<String, SkillDoc> = BTreeMap::new();
         for root in self.all_roots() {
+            for doc in load_skills_in_dir(&root.join("apps"))? {
+                by_id.entry(doc.id.clone()).or_insert(doc);
+            }
             for doc in load_skills_in_dir(&root.join("plugins"))? {
                 by_id.entry(doc.id.clone()).or_insert(doc);
             }
@@ -795,6 +810,10 @@ impl CapabilityRegistry {
     pub fn load_plugin_skill(&self, skill_id: &str) -> Result<Option<SkillDoc>, DomainError> {
         crate::domain::validate_id(skill_id)?;
         for root in self.all_roots() {
+            let a_path = root.join("apps").join(skill_id).join("SKILL.md");
+            if a_path.is_file() {
+                return Ok(Some(parse_skill_file(skill_id, &a_path)?));
+            }
             let p_path = root.join("plugins").join(skill_id).join("SKILL.md");
             if p_path.is_file() {
                 return Ok(Some(parse_skill_file(skill_id, &p_path)?));

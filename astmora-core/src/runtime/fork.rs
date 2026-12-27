@@ -1667,6 +1667,50 @@ impl Runtime {
             }
         };
 
+        // read_only degradation handoff: persist a zero-diagnosis replay spec to shared memory
+        // so the next writable window can apply the fork's reconnaissance without re-dispatch.
+        let mut summary_text = summary_text;
+        if read_only {
+            let worktree_path = self.worktrees.worktree_root_for_session(&sid);
+            let scope = Self::shared_memory_scope(&agent.id, &parent_session_id, None);
+            let note = format_read_only_handoff_note(
+                &sid,
+                &goal,
+                worktree_path.as_deref(),
+                &cwd,
+                &summary_text,
+            );
+            let handoff_key = format!("read_only_handoff:{sid}");
+            match self.shared_memory.upsert_fact(
+                &scope,
+                &handoff_key,
+                &note,
+                &sid,
+                false,
+            ) {
+                Ok(_) => {
+                    summary_text.push_str(&format!(
+                        "\n[read_only 接力单已写入 shared_memory key={handoff_key}；下一读写窗口可直接读取施工]"
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(%err, agent_id = %agent.id, %parent_session_id, "failed to persist read_only handoff note");
+                }
+            }
+        }
+        // Sibling worktree reconciliation: an honest caveat that this session's conclusions do
+        // not cover other in-flight/dirty worktrees on the same repo root.
+        if read_only || self.worktrees.worktree_root_for_session(&sid).is_some() {
+            let drafts = self.worktrees.scan_sibling_worktree_drafts(&sid);
+            if !drafts.is_empty() {
+                summary_text.push_str(&format!(
+                    "\n[对账] 同仓另有 {} 个 worktree 残留/在途：{}（本会话『零命中』结论不覆盖这些树，接手前请核对）",
+                    drafts.len(),
+                    drafts.join("; ")
+                ));
+            }
+        }
+
         let effective_merge_mode = self
             .finalize_fork_merge(
                 &agent,
@@ -1709,12 +1753,19 @@ impl Runtime {
             finished_at,
         };
         if effective_merge_mode == BranchMergeMode::Silent && ok {
-            if let Err(err) = self
-                .inject_callback_batch_entry(&agent.id, &parent_session_id, &[item], None, true)
-                .await
+            // Serialize with the parent's active turn lock so a fast silent fork never interleaves
+            // a `[Background Fork Completed]` user entry into the middle of an in-flight `tool -> assistant` turn.
+            let turn_lock = self.session_turn_lock(&agent.id, &parent_session_id);
             {
-                tracing::warn!(%err, agent_id = %agent.id, %parent_session_id, "failed silent branch merge fold");
+                let _turn_guard = turn_lock.lock().await;
+                if let Err(err) = self
+                    .inject_callback_batch_entry(&agent.id, &parent_session_id, &[item], None, true)
+                    .await
+                {
+                    tracing::warn!(%err, agent_id = %agent.id, %parent_session_id, "failed silent branch merge fold");
+                }
             }
+            self.cleanup_turn_lock_if_idle(&agent.id, &parent_session_id, &turn_lock);
             return;
         }
         self.enqueue_parent_callback(&agent.id, &parent_session_id, item);
@@ -2229,18 +2280,21 @@ impl Runtime {
             .unwrap_or_default();
         let promote_memory = explicit.as_ref().is_some_and(|e| e.promote_memory);
 
-        let effective_merge_mode =
-            if matches!(
-                status,
-                BranchMergeStatus::Failed | BranchMergeStatus::WaitingDecision
-            ) {
-                BranchMergeMode::Report
-            } else {
-                explicit
-                    .as_ref()
-                    .and_then(|e| e.merge_mode)
-                    .unwrap_or(default_merge_mode)
-            };
+        // A child fork may escalate a silent fork to `report`, and failure / waiting_decision
+        // always force `report`, but a child must NEVER downgrade a parent-requested `report`
+        // fork back to `silent` (which would swallow the completion callback the user is waiting on).
+        let effective_merge_mode = if matches!(
+            status,
+            BranchMergeStatus::Failed | BranchMergeStatus::WaitingDecision
+        ) || default_merge_mode == BranchMergeMode::Report
+        {
+            BranchMergeMode::Report
+        } else {
+            explicit
+                .as_ref()
+                .and_then(|e| e.merge_mode)
+                .unwrap_or(default_merge_mode)
+        };
 
         if !agent.is_hub {
             return effective_merge_mode;
@@ -2504,19 +2558,22 @@ impl Runtime {
         };
         let message = format_fork_callback_message_for(parent_session_id, batch);
         let now = Utc::now();
-        let seq = self.archive.append(&NewHistoryEntry {
-            agent_id,
-            session_id: &session.id,
-            session_kind: session.kind,
-            role: MessageRole::User,
-            content: &message,
-            thinking: None,
-            tool_calls: &[],
-            tool_call_id: None,
-            tool_name: None,
-            tool_path: None,
-            created_at: now,
-        })?;
+        let seq = self.archive.append_with_origin(
+            &NewHistoryEntry {
+                agent_id,
+                session_id: &session.id,
+                session_kind: session.kind,
+                role: MessageRole::User,
+                content: &message,
+                thinking: None,
+                tool_calls: &[],
+                tool_call_id: None,
+                tool_name: None,
+                tool_path: None,
+                created_at: now,
+            },
+            Some("fork_callback"),
+        )?;
         let callback_entries = vec![SessionEntry {
             seq,
             role: MessageRole::User,
@@ -3985,14 +4042,72 @@ fn build_cold_hydrated_context(
     (summary_opt, tail_entries)
 }
 
+/// Build a zero-diagnosis handoff note for a read_only-degraded fork, so the next writable
+/// window can replay the patch spec directly instead of re-running the whole recon round.
+pub(super) fn format_read_only_handoff_note(
+    fork_sid: &str,
+    goal: &str,
+    worktree_path: Option<&std::path::Path>,
+    cwd_fallback: &std::path::Path,
+    summary_anchors: &str,
+) -> String {
+    let mut note = String::new();
+    note.push_str(&format!("# [read_only 降级接力单 {fork_sid}]\n"));
+    note.push_str(
+        "## 状态：本 fork 写侧通道被 read_only 闸门拦截（write/edit/apply_patch/bash 写命令全拒），零源码落盘。\n",
+    );
+    note.push_str(&format!(
+        "## 施工路径（零诊断成本，可直放补丁）\n{}\n",
+        worktree_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| cwd_fallback.display().to_string())
+    ));
+    note.push_str("## 补丁规格（goal 原文，勿重侦察）\n");
+    note.push_str(goal.trim());
+    note.push('\n');
+    if !summary_anchors.trim().is_empty() {
+        note.push_str("## 已核验锚点（本轮只读侦察提炼）\n");
+        note.push_str(summary_anchors.trim());
+        note.push('\n');
+    }
+    note.push_str(
+        "## 指引：下一读写窗口直接在上述路径重放本规格施工（勿整轮重派重诊断），完成后回写本接力单状态。\n",
+    );
+    note
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        durable_fact_prefix_hit, format_fork_callback_message_for, resolve_async_callback_session,
-        PendingForkCallback,
+        durable_fact_prefix_hit, format_fork_callback_message_for, format_read_only_handoff_note,
+        resolve_async_callback_session, PendingForkCallback,
     };
     use crate::domain::{BRAIN_OPS_SESSION_ID, HUB_AGENT_ID, MAIN_SESSION_ID};
     use chrono::Utc;
+
+    #[test]
+    fn format_read_only_handoff_note_embeds_worktree_goal_and_fallback() {
+        let goal = "在 worktree 中实现 fb_7a1399ac9297 三项改进：security.rs 豁免、fork.rs 接力单、worktree.rs 对账。";
+        let wt = std::path::Path::new("/repo/.astmora/worktrees/fork-398580fa");
+        let note = format_read_only_handoff_note("fork-398580fa", goal, Some(wt), std::path::Path::new("/fallback/cwd"), "锚点A L919-931");
+        assert!(note.contains("fork-398580fa"));
+        assert!(note.contains("接力单"));
+        assert!(note.contains("worktrees/fork-398580fa"));
+        assert!(note.contains(goal));
+        assert!(note.contains("锚点A L919-931"));
+        assert!(!note.contains("/fallback/cwd"));
+
+        let note_fallback = format_read_only_handoff_note(
+            "fork-x",
+            goal,
+            None,
+            std::path::Path::new("/fallback/cwd"),
+            "",
+        );
+        assert!(note_fallback.contains("/fallback/cwd"));
+        assert!(note_fallback.contains(goal));
+        assert!(!note_fallback.contains("已核验锚点"));
+    }
 
     fn delegation_callback() -> PendingForkCallback {
         PendingForkCallback {

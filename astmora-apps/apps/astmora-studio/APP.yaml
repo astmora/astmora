@@ -1,0 +1,146 @@
+schema_version: 1
+id: astmora-studio
+name: 项目管理 Studio
+version: 2.1.1
+category: product
+tags:
+- pm
+- project
+- studio
+- prd
+- canvas
+- kanban
+- sprint
+- qa
+- apifox
+license: Apache-2.0
+authors:
+- astmora-official
+icon: folder-kanban
+description: 纯本地全流程产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，免编译、免装库、一键安装即用）：集成项目总览、需求收件箱、结构化
+  PRD 审批、交互活原型画布 Canvas、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽图、API 集合与 Mock 网关、4 层 QA 与自动化测试以及
+  41 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。
+ui:
+  url: ${runtime.proxy_url}/
+  title: 项目管理
+  icon: folder-kanban
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#20744a'
+contributes:
+  commands:
+  - id: open-studio
+    title: 打开项目管理 Studio
+    category: 项目管理
+    description: 进入全屏本地产研工作台（PRD / 活原型画布 / 工作项 / 冲刺 / API / QA）
+    icon: folder-kanban
+    action:
+      type: open_ui
+  - id: open-studio-panel
+    title: 在右侧工作台打开项目管理
+    category: 项目管理
+    description: 边和智能体对话边查看 PRD、画布、工作项与测试进度
+    icon: folder-kanban
+    action:
+      type: open_panel
+      target: studio
+  slash_commands:
+  - name: pm
+    title: 项目管理助手
+    description: 通过 `astmora app call astmora-studio` 管理项目、PRD、原型画布、工作项与 QA
+    arg_hint: <需求 / 任务 / 查询描述>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 astmora-studio 的 SKILL.md，通过 `astmora app call astmora-studio <method>`（先 `studio_list_projects` 确认目标项目）处理以下项目管理请求：{{args}}
+  - name: studio
+    title: 产研工作台协作助手
+    description: 在 Astmora Studio 中编写 PRD、生成活原型屏幕、拆解 Story 或执行 QA 回归
+    arg_hint: <产研协作任务>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 astmora-studio 的 SKILL.md，通过 `astmora app call astmora-studio <method>` 完成以下产研协作任务：{{args}}
+  - name: prd
+    title: PRD 规范与体检助手
+    description: 编写、审批或体检结构化 PRD 块并自动派生测试用例
+    arg_hint: <功能需求或迭代说明>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call astmora-studio` 的 `studio_list_prd_blocks` / `studio_upsert_prd_block` / `studio_audit_prd` / `studio_generate_test_cases_from_prd` 处理：{{args}}
+  workbench_panels:
+  - id: studio
+    title: 项目管理
+    icon: folder-kanban
+    url: ${runtime.proxy_url}/?embed=1
+    default_width: 680
+  status_bar:
+  - id: studio-quick
+    side: right
+    priority: 80
+    label: 项目管理
+    title: 在右侧工作台打开项目管理 Studio
+    tone: default
+    command: open-studio-panel
+  composer_actions:
+  - id: studio-panel
+    label: 项目管理
+    title: 在右侧工作台打开项目管理 Studio
+    icon: folder-kanban
+    command: open-studio-panel
+runtime:
+  kind: http_service
+  command: node
+  args:
+  - scripts/server.mjs
+  - --port
+  - ${PORT}
+  - --data-dir
+  - ${DATA_DIR}
+  - --static-dir
+  - ${PLUGIN_DIR}/ui
+  health_path: /api/health
+  rpc_path: /api/rpc
+  auto_start: true
+  timeout_secs: 25
+agent:
+  guide: SKILL.md
+  cli:
+    name: astmora-studio
+    summary: astmora app call astmora-studio <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  network_domains:
+  - '*'
+  filesystem_write: plugin_data_only
+  exec_scripts: true
+config_schema:
+- key: seed_demo
+  label: 空库时初始化示范项目
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: false
+  help: 首次安装且本地数据库为空时是否自动生成示例项目（默认关闭，保持空白工作台）
+- key: nav_title
+  label: 导航显示名称
+  field_type: text
+  required: false
+  secret: false
+  default_value: 项目管理
+  placeholder: 留空默认显示「项目管理」
+- key: nav_show_in_sidebar
+  label: 显示在左侧导航栏
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: true
+- key: nav_app_chrome
+  label: 纯净应用模式（默认隐藏顶部地址栏）
+  field_type: boolean
+  required: false
+  secret: false
+  default_value: true
+compatibility:
+  min_core_version: 0.1.0

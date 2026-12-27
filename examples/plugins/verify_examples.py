@@ -65,13 +65,24 @@ def build_registry() -> dict:
         pid = str(meta.get("id") or pdir.name).strip()
         version = str(meta.get("version") or "1.0.0").strip()
         tree_sha = compute_tree_sha256(pdir)
-        plugins_map[pid] = {
+        caps = meta.get("capabilities") or []
+        raw_kind = str(meta.get("kind") or "").strip().lower()
+        if raw_kind in ("app", "skill", "extension"):
+            kind = raw_kind
+        elif "ui" in caps or meta.get("nav_entry") or (isinstance(meta.get("runtime"), dict) and meta["runtime"].get("ui_path")):
+            kind = "app"
+        elif "guard" in caps or "channel" in caps:
+            kind = "extension"
+        else:
+            kind = "skill"
+        entry = {
             "name": meta.get("name") or pid,
             "latest": version,
+            "kind": kind,
             "category": meta.get("category") or "engineering",
             "tags": meta.get("tags") or [],
             "description": meta.get("description") or "",
-            "capabilities": meta.get("capabilities") or [],
+            "capabilities": caps,
             "required_tools": meta.get("required_tools") or [],
             "config_schema": meta.get("config_schema") or [],
             "has_adapter": bool(meta.get("runtime")),
@@ -83,6 +94,9 @@ def build_registry() -> dict:
                 }
             },
         }
+        if meta.get("icon"):
+            entry["icon"] = str(meta.get("icon")).strip()
+        plugins_map[pid] = entry
     return {
         "schema_version": 2,
         "repo_name": "astmora-plugin-examples",

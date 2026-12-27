@@ -1,0 +1,146 @@
+schema_version: 1
+id: ops-studio
+name: 运维工作台 (SSH · SQL · Redis · ES)
+version: 1.1.1
+category: ops
+tags:
+- ops
+- ssh
+- sftp
+- database
+- mysql
+- postgres
+- sqlite
+- redis
+- elasticsearch
+- sql
+- vault
+license: Apache-2.0
+authors:
+- astmora-official
+icon: server
+description: MoraLink 专业级一体化运维与数据工作台（单文件 JS，免编译、免安装依赖）：同屏集成 SSH 交互终端/SFTP/集群批量运维、MySQL/PostgreSQL/SQLite、Redis
+  与 Elasticsearch，100% 跟随 Astmora 明暗与品牌主题，支持分组与彩色标签筛选、SOCKS5 代理与 SSH 跳板机穿透，全部凭据加密托管在
+  Astmora 凭证库（Vault）。
+ui:
+  url: ''
+  html_entry: ui/index.html
+  title: 运维工作台
+  icon: server
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+  accent_color: '#16774e'
+  bridge_scopes:
+  - rpc
+  - storage
+  - credentials:read
+  - credentials:write
+  - mesh:read
+  - chat:compose
+  - ui:statusbar
+contributes:
+  commands:
+  - id: open-ops-studio
+    title: 打开运维工作台 (SSH · SQL · Redis · ES)
+    category: 运维
+    description: 进入全屏 SSH 终端 / SFTP / MySQL / PostgreSQL / SQLite / Redis / Elasticsearch
+      一体化运维工作台
+    icon: server
+    action:
+      type: open_ui
+  - id: open-ops-panel
+    title: 在右侧工作台打开运维工作台
+    category: 运维
+    description: 边和智能体对话边操作服务器终端、查库、查 Redis 与 ES
+    icon: server
+    action:
+      type: open_panel
+      target: ops-studio
+  slash_commands:
+  - name: ops
+    title: 一体化运维排查助手
+    description: 让智能体通过 `astmora app call ops-studio` 排查服务器、数据库、Redis 或 Elasticsearch
+    arg_hint: <排查目标或问题>
+    action:
+      type: run_prompt
+      prompt: 请先阅读 ops-studio 的 SKILL.md，通过 `astmora app call ops-studio <method>`（先 `ops_list_assets` 确认凭证 ID，严禁执行破坏性删除/停服命令）完成以下运维或数据排查：{{args}}
+  - name: ssh
+    title: SSH 主机巡检助手
+    description: 让智能体通过 `astmora app call ops-studio` 安全巡检主机状态或查看日志
+    arg_hint: <目标主机与排查任务>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call ops-studio` 的 SSH/SFTP 方法（先 `ops_list_assets` 确认主机凭证 ID，仅使用只读巡检命令）处理：{{args}}
+  - name: db
+    title: 数据库查询助手
+    description: 让智能体通过 `astmora app call ops-studio` 查看表结构或分析 SQL 数据
+    arg_hint: <要查询或分析的数据问题>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call ops-studio` 的 `ops_list_assets` / `db_list_tables` / `db_query` 处理以下数据库请求：{{args}}
+  - name: redis
+    title: Redis 缓存排查助手
+    description: 让智能体使用安全 `redis_scan` / `redis_exec` 排查 Redis 缓存状态
+    arg_hint: <要排查的缓存 Key 或问题>
+    action:
+      type: run_prompt
+      prompt: 请通过 `astmora app call ops-studio` 的 `redis_scan` / `redis_exec`（禁止阻塞命令）排查：{{args}}
+  workbench_panels:
+  - id: ops-studio
+    title: 运维工作台
+    icon: server
+    html_entry: ui/index.html
+    default_width: 640
+    bridge_scopes:
+    - rpc
+    - storage
+    - credentials:read
+    - credentials:write
+    - mesh:read
+    - chat:compose
+    - ui:statusbar
+  status_bar:
+  - id: ops-quick
+    side: right
+    priority: 78
+    label: 运维工作台
+    title: 在右侧打开运维工作台 (SSH / SQL / Redis / ES)
+    tone: default
+    command: open-ops-panel
+  composer_actions:
+  - id: ops-panel
+    label: 运维
+    title: 打开右侧运维工作台协作
+    icon: server
+    command: open-ops-panel
+runtime:
+  kind: http_service
+  command: node
+  args:
+  - scripts/server.mjs
+  - --port
+  - ${PORT}
+  health_path: /health
+  rpc_path: /rpc
+  auto_start: true
+  timeout_secs: 30
+agent:
+  guide: SKILL.md
+  cli:
+    name: ops-studio
+    summary: astmora app call ops-studio <method> [--json '{...}']
+  required_tools:
+  - read
+  - bash
+permissions:
+  network_domains:
+  - '*'
+  filesystem_write: none
+  exec_scripts: true
+  credential_kinds:
+  - database
+  - basic_auth
+  - ssh_key
+compatibility:
+  min_core_version: 0.1.0

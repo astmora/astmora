@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS chat_history (
     tool_call_id     TEXT,
     tool_name        TEXT,
     tool_path        TEXT,
-    created_at       TEXT NOT NULL
+    created_at       TEXT NOT NULL,
+    origin           TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_history_session
@@ -259,6 +260,10 @@ pub struct HistoryRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_path: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Optional provenance marker distinguishing out-of-band entries (`proactive`, `fork_callback`,
+    /// `voice_fast`) from normal interactive user/assistant turns (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,6 +318,7 @@ impl ArchiveStore {
             guard
                 .execute_batch(ARCHIVE_SCHEMA_SQL)
                 .map_err(|e| DomainError::Storage(format!("init archive schema: {e}")))?;
+            ensure_chat_history_migrations(&guard)?;
         }
         Ok(Self { conn })
     }
@@ -326,6 +332,7 @@ impl ArchiveStore {
         .map_err(|e| DomainError::Storage(format!("pragma archive sqlite: {e}")))?;
         conn.execute_batch(ARCHIVE_SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init archive schema: {e}")))?;
+        ensure_chat_history_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -333,16 +340,35 @@ impl ArchiveStore {
 
     /// Append one immutable chat/tool entry and return its monotonic `seq`.
     pub fn append(&self, entry: &NewHistoryEntry<'_>) -> Result<i64, DomainError> {
-        let mut seqs = self.append_batch(std::slice::from_ref(entry))?;
+        self.append_with_origin(entry, None)
+    }
+
+    /// Append one immutable chat/tool entry with an explicit provenance `origin` tag (e.g.
+    /// `"proactive"`, `"fork_callback"`, `"voice_fast"`) and return its monotonic `seq`.
+    pub fn append_with_origin(
+        &self,
+        entry: &NewHistoryEntry<'_>,
+        origin: Option<&str>,
+    ) -> Result<i64, DomainError> {
+        let mut seqs = self.append_batch_with_origin(std::slice::from_ref(entry), origin)?;
         Ok(seqs.pop().unwrap_or(0))
     }
 
     /// Append a batch of immutable chat/tool entries inside a single SQLite transaction
     /// (preparing statements once and committing once) and return their monotonic `seq`s in order.
     pub fn append_batch(&self, entries: &[NewHistoryEntry<'_>]) -> Result<Vec<i64>, DomainError> {
+        self.append_batch_with_origin(entries, None)
+    }
+
+    pub fn append_batch_with_origin(
+        &self,
+        entries: &[NewHistoryEntry<'_>],
+        origin: Option<&str>,
+    ) -> Result<Vec<i64>, DomainError> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
+        let clean_origin = origin.map(str::trim).filter(|s| !s.is_empty());
         // Pre-serialize JSON/timestamps and tokenize FTS outside the SQLite mutex so the write
         // lock is held strictly for the prepared INSERT statements.
         let mut prepared = Vec::with_capacity(entries.len());
@@ -376,8 +402,8 @@ impl ArchiveStore {
                 .prepare_cached(
                     "INSERT INTO chat_history (
                         agent_id, session_id, session_kind, role, content, thinking,
-                        tool_calls_json, tool_call_id, tool_name, tool_path, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )
                 .map_err(|e| DomainError::Storage(format!("prepare chat_history insert: {e}")))?;
             let mut insert_fts = tx
@@ -403,6 +429,7 @@ impl ArchiveStore {
                         entry.tool_name,
                         entry.tool_path,
                         created_at,
+                        clean_origin,
                     ])
                     .map_err(|e| DomainError::Storage(format!("insert chat_history: {e}")))?;
                 let seq = tx.last_insert_rowid();
@@ -468,7 +495,7 @@ impl ArchiveStore {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
         conn.query_row(
             "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                    tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                    tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
              FROM chat_history WHERE seq = ?1",
             params![seq],
             row_to_history,
@@ -493,7 +520,7 @@ impl ArchiveStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
                          FROM chat_history
                          WHERE agent_id = ?1 AND session_id = ?2 AND seq < ?3
                          ORDER BY seq DESC LIMIT ?4",
@@ -510,7 +537,7 @@ impl ArchiveStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
                          FROM chat_history
                          WHERE agent_id = ?1 AND session_id = ?2
                          ORDER BY seq DESC LIMIT ?3",
@@ -527,7 +554,7 @@ impl ArchiveStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
                          FROM chat_history
                          WHERE agent_id = ?1 AND seq < ?2
                          ORDER BY seq DESC LIMIT ?3",
@@ -544,7 +571,7 @@ impl ArchiveStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                                tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
                          FROM chat_history
                          WHERE agent_id = ?1
                          ORDER BY seq DESC LIMIT ?2",
@@ -574,7 +601,7 @@ impl ArchiveStore {
         let mut stmt = conn
             .prepare(
                 "SELECT seq, agent_id, session_id, session_kind, role, content, thinking,
-                        tool_calls_json, tool_call_id, tool_name, tool_path, created_at
+                        tool_calls_json, tool_call_id, tool_name, tool_path, created_at, origin
                  FROM chat_history
                  WHERE agent_id = ?1 AND session_id = ?2 AND seq > ?3 AND seq <= ?4
                  ORDER BY seq ASC",
@@ -608,7 +635,7 @@ impl ArchiveStore {
         let conn = self.conn.lock().expect("archive sqlite mutex poisoned");
         let mut sql = String::from(
             "SELECT h.seq, h.agent_id, h.session_id, h.session_kind, h.role, h.content, h.thinking,
-                    h.tool_calls_json, h.tool_call_id, h.tool_name, h.tool_path, h.created_at
+                    h.tool_calls_json, h.tool_call_id, h.tool_name, h.tool_path, h.created_at, h.origin
              FROM chat_history_fts f
              JOIN chat_history h ON h.seq = f.seq
              WHERE chat_history_fts MATCH ?1",
@@ -2558,6 +2585,22 @@ fn session_kind_str(kind: SessionKind) -> &'static str {
     }
 }
 
+fn ensure_chat_history_migrations(conn: &Connection) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(chat_history)")
+        .map_err(|e| DomainError::Storage(format!("inspect chat_history columns: {e}")))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| DomainError::Storage(format!("query chat_history columns: {e}")))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == "origin") {
+        conn.execute("ALTER TABLE chat_history ADD COLUMN origin TEXT", [])
+            .map_err(|e| DomainError::Storage(format!("migrate chat_history.origin: {e}")))?;
+    }
+    Ok(())
+}
+
 fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
     let tool_calls_raw: Option<String> = row.get(7)?;
     let tool_calls = tool_calls_raw
@@ -2567,6 +2610,7 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
     let created_at = DateTime::parse_from_rfc3339(&created_raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
+    let origin: Option<String> = row.get(12).ok().flatten().filter(|s: &String| !s.trim().is_empty());
     Ok(HistoryRow {
         seq: row.get(0)?,
         agent_id: row.get(1)?,
@@ -2580,6 +2624,7 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
         tool_name: row.get(9)?,
         tool_path: row.get(10)?,
         created_at,
+        origin,
     })
 }
 

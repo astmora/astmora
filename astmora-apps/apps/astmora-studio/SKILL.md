@@ -1,0 +1,51 @@
+---
+name: astmora-studio
+description: "纯本地全流程产研项目管理工作台（PRD / 活原型画布 / 工作项 / Cycles / Modules / Intake / API & Mock / 4层 QA）。通过 `astmora app call astmora-studio <method>` CLI 操作 41 个产研协同方法。"
+tools:
+  - read
+  - bash
+---
+
+# 项目管理 Studio (`astmora-studio` · Skill + CLI)
+
+本应用由 Astmora 本地自动托管运行（零外部依赖、纯本地 SQLite WAL + FTS5），提供 **41 个 `studio_*` 产研协同方法**，通过统一 CLI（`astmora app call astmora-studio <method>`）操作，并与工作台界面实时同步。
+
+## 快速上手
+
+```bash
+# 查看全部 41 个方法及参数定义
+astmora app methods astmora-studio
+
+# 列出全部项目
+astmora app call astmora-studio studio_list_projects
+
+# 查看单个项目详情 / 迭代 / 工作项
+astmora app call astmora-studio studio_get_project --project_id <pid>
+astmora app call astmora-studio studio_list_work_items --project_id <pid>
+
+# 编写 PRD 块 / 体检 / 全库 FTS5 检索
+astmora app call astmora-studio studio_upsert_prd_block --json '{"project_id":"<pid>","type":"feature","title":"...","content":"..."}'
+astmora app call astmora-studio studio_audit_prd --project_id <pid>
+astmora app call astmora-studio studio_search --json '{"project_id":"<pid>","query":"关键词"}'
+```
+
+> 提示：方法名支持省略 `studio_` 前缀（如 `list_projects` 与 `studio_list_projects` 等价），复杂参数建议用 `--json '{...}'` 传入。
+
+## 核心工作流
+
+1. **先确认项目与迭代上下文**：
+   - `studio_list_projects` 获取全部项目（支持 Studio `project_id` 或绑定的 `astmoraProjectId`）。
+   - `studio_get_project` 或 `studio_list_epics` 获取当前项目的 Design Tokens、PRD、画布屏幕与研发任务。
+2. **结构化 PRD 与规范体检**：
+   - `studio_upsert_prd_block` 编写 `feature` / `rule` / `edge_case` / `acceptance` 块；更新已有块会自动将下游画布与 Story 标记为 `stale`。
+   - `studio_audit_prd` 执行确定性 PRD 规范体检；`studio_create_snapshot` 冻结基线快照。
+3. **交互活原型画布（Canvas）**：
+   - `studio_upsert_screen` 生成或更新带自包含 `htmlCode` 的可交互原型屏，`studio_upsert_edge` 连线，`studio_update_tokens` 全项目一键换肤。
+   - `studio_add_pin` / `studio_resolve_pin` 进行定位批注闭环。
+4. **敏捷研发与工作项（WorkItems / Cycles / Modules / Intake）**：
+   - `studio_list_work_items` / `studio_upsert_work_item` / `studio_link_work_items` 管理 `story` / `bug` / `task` / `sub_item`。
+   - `studio_create_intake` / `studio_triage_intake` 管理需求收件箱分诊；`studio_upsert_cycle` 与 `studio_upsert_module` 规划冲刺和模块。
+5. **QA 回归、全文检索与 AI 回滚**：
+   - `studio_generate_test_cases_from_prd`、`studio_create_test_run`、`studio_record_test_result`、`studio_upsert_bug`、`studio_create_release` 完成测试与发布门禁。
+   - `studio_search` 做全库 FTS5 检索；如需撤销某次批量操作，调用 `studio_undo_agent_run`。
+   - `studio_export_handoff_markdown` 一键导出完整研发交付 Spec。

@@ -148,7 +148,7 @@ impl ProviderHealth {
             return 0;
         };
         let elapsed = (Utc::now() - opened_at).to_std().unwrap_or_default();
-        (CIRCUIT_COOLDOWN - elapsed).as_secs().max(0) as i64
+        CIRCUIT_COOLDOWN.saturating_sub(elapsed).as_secs() as i64
     }
 }
 

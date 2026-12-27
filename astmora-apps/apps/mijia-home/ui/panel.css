@@ -1,0 +1,309 @@
+/* 米家智能家居 · 右侧工作台快捷面板样式（严格限定在 .p-mijia-home-panel-* 作用域） */
+
+.p-mijia-home-panel-root {
+  box-sizing: border-box;
+  height: 100%;
+  overflow-y: auto;
+  padding: 14px;
+  background: var(--astmora-bg);
+  color: var(--astmora-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.p-mijia-home-panel-root *,
+.p-mijia-home-panel-root *::before,
+.p-mijia-home-panel-root *::after {
+  box-sizing: border-box;
+}
+
+.p-mijia-home-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, #00b894 14%, transparent) 0%, transparent 60%),
+    var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-panel-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.p-mijia-home-panel-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #00b894 0%, #059669 100%);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.p-mijia-home-panel-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.p-mijia-home-panel-sub {
+  font-size: 11px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-panel-env {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.p-mijia-home-panel-kpi {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  font-size: 11.5px;
+  color: var(--astmora-muted-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.p-mijia-home-panel-kpi-v {
+  font-weight: 650;
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-panel-card {
+  padding: 14px;
+  border-radius: 13px;
+  background: var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p-mijia-home-panel-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.p-mijia-home-panel-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.p-mijia-home-panel-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--astmora-muted-fg);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.p-mijia-home-panel-input {
+  width: 100%;
+  height: 31px;
+  padding: 0 10px 0 29px;
+  border-radius: 9px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-card);
+  color: var(--astmora-fg);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.p-mijia-home-panel-input:focus {
+  border-color: var(--astmora-brand, #00b894);
+}
+
+.p-mijia-home-panel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-panel);
+  color: var(--astmora-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.p-mijia-home-panel-btn:hover:not(:disabled) {
+  border-color: var(--astmora-brand, #00b894);
+}
+
+.p-mijia-home-panel-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.p-mijia-home-panel-btn-primary {
+  border: 0;
+  background: linear-gradient(135deg, #00b894 0%, #059669 100%);
+  color: #ffffff;
+}
+
+.p-mijia-home-panel-pwr {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-panel);
+  color: var(--astmora-muted-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.16s ease;
+}
+
+.p-mijia-home-panel-pwr-on {
+  border-color: transparent;
+  background: linear-gradient(135deg, #00b894 0%, #059669 100%);
+  color: #ffffff;
+  box-shadow: 0 3px 9px rgba(0, 184, 148, 0.34);
+}
+
+.p-mijia-home-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.p-mijia-home-panel-item {
+  padding: 9px 10px;
+  border-radius: 11px;
+  background: var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  transition: border-color 0.15s ease;
+}
+
+.p-mijia-home-panel-item:hover {
+  border-color: var(--astmora-border-accent, var(--astmora-brand));
+}
+
+.p-mijia-home-panel-item-on {
+  border-color: color-mix(in srgb, #00b894 42%, var(--astmora-border));
+  background: color-mix(in srgb, #00b894 6%, var(--astmora-card));
+}
+
+.p-mijia-home-panel-item-off {
+  opacity: 0.65;
+}
+
+.p-mijia-home-panel-cat {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--astmora-muted);
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-panel-item-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.p-mijia-home-panel-item-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p-mijia-home-panel-item-sub {
+  font-size: 11px;
+  color: var(--astmora-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p-mijia-home-panel-scenes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.p-mijia-home-panel-scene-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-card);
+  color: var(--astmora-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.p-mijia-home-panel-scene-btn:hover:not(:disabled) {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.p-mijia-home-panel-section {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--astmora-muted-fg);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  margin-top: 2px;
+}
+
+.p-mijia-home-panel-qr {
+  width: 184px;
+  height: 184px;
+  margin: 6px auto;
+  padding: 10px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 184, 148, 0.35);
+  display: block;
+}
+
+.p-mijia-home-panel-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--astmora-muted-fg);
+  border-radius: 11px;
+  border: 1px dashed var(--astmora-border);
+}

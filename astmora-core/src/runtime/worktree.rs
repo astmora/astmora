@@ -274,6 +274,36 @@ impl WorktreeManager {
             .find(|r| r.id == needle || r.session_id == needle || r.branch == needle)
     }
 
+    /// Pure index reconciliation: one-line status lines for every OTHER tracked worktree that
+    /// shares this session's repo root (no git subprocess, no side effects). Lets a fork's
+    /// "zero findings" conclusion carry an honest "but N sibling worktrees are still in flight"
+    /// caveat before anyone merges or reuses the repo.
+    pub fn scan_sibling_worktree_drafts(&self, session_id: &str) -> Vec<String> {
+        let needle = session_id.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let _guard = self.lock.lock().expect("worktree mutex poisoned");
+        let records = self.load_unlocked();
+        let repo_root = records
+            .iter()
+            .find(|r| r.session_id == needle)
+            .map(|r| r.repo_root.clone());
+        let Some(repo_root) = repo_root else {
+            return Vec::new();
+        };
+        records
+            .into_iter()
+            .filter(|r| r.session_id != needle && r.repo_root == repo_root)
+            .map(|r| {
+                format!(
+                    "{} ({}, {:?}, {} 个变更文件, {})",
+                    r.id, r.branch, r.status, r.changed_files.len(), r.path.display()
+                )
+            })
+            .collect()
+    }
+
     /// Called when a Fork finishes: auto-removes zero-change worktrees, or checkpoints dirty
     /// edits as a local commit on the isolated `astmora/<id>` branch and marks `ReadyForReview`
     /// with up-to-date diff stats (never touching `main` and never running `git push`).
@@ -1074,5 +1104,41 @@ mod tests {
         assert!(repo.join("fix.rs").is_file());
         assert!(!repo.join("target/debug/bin").exists());
         assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn scan_sibling_worktree_drafts_scopes_to_same_repo() {
+        let dir = tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+
+        let mgr = WorktreeManager::new(&data);
+        let _wa1 = mgr.create(&repo_a, "hub", "fork-a1", "goal a1").unwrap();
+        let _wa2 = mgr.create(&repo_a, "hub", "fork-a2", "goal a2").unwrap();
+        let _wb1 = mgr.create(&repo_b, "hub", "fork-b1", "goal b1").unwrap();
+
+        let drafts = mgr.scan_sibling_worktree_drafts("fork-a1");
+        assert_eq!(
+            drafts.len(),
+            1,
+            "expected only the sibling in the same repo, got {drafts:?}"
+        );
+        assert!(drafts[0].contains("fork-a2"));
+        assert!(drafts[0].contains("个变更文件"));
+
+        assert!(
+            mgr.scan_sibling_worktree_drafts("fork-b1").is_empty(),
+            "repo-b has a single worktree, no siblings"
+        );
+        assert!(
+            mgr.scan_sibling_worktree_drafts("unknown-session").is_empty(),
+            "unknown session has no repo anchor, returns empty"
+        );
+        assert!(mgr.scan_sibling_worktree_drafts("").is_empty());
     }
 }

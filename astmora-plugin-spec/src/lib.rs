@@ -1,9 +1,92 @@
-//! Canonical schema definitions for Astmora `PLUGIN.yaml` permissions, dependencies,
+//! Canonical schema definitions for Astmora `PLUGIN.yaml` package kind, permissions, dependencies,
 //! declarative MCP servers, managed runtimes, brain scopes, and workbench UI contribution points.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+/// Canonical product-level classification for every Astmora ecosystem package (`PLUGIN.yaml`).
+///
+/// Underlying packaging, Zero-Trust scanning, P2P module sync, and managed runtimes stay unified,
+/// while the UI presents clear mental models:
+/// - `app`: Human-facing workbench mini-app (with optional backend, MCP tools, and `SKILL.md`).
+/// - `skill`: Headless agent skill (`SKILL.md` + optional deterministic scripts).
+/// - `extension`: Headless host extension (security guard hook, channel adapter, or standalone MCP/service connector).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    App,
+    #[default]
+    Skill,
+    Extension,
+}
+
+impl PluginKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Skill => "skill",
+            Self::Extension => "extension",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "app" | "workbench_app" | "mini_app" => Some(Self::App),
+            "skill" => Some(Self::Skill),
+            "extension" | "ext" | "guard" | "connector" | "channel" => Some(Self::Extension),
+            _ => None,
+        }
+    }
+
+    pub fn is_app(self) -> bool {
+        matches!(self, Self::App)
+    }
+
+    pub fn is_capability(self) -> bool {
+        !self.is_app()
+    }
+}
+
+/// Canonical single-source derivation of [`PluginKind`] for backward compatibility with manifests
+/// and marketplace entries that omit an explicit `kind` field.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PluginKindInferenceInput {
+    pub explicit: Option<PluginKind>,
+    pub has_ui_capability: bool,
+    pub has_nav_entry: bool,
+    pub has_native_ui: bool,
+    pub has_bundled_ui: bool,
+    pub has_runtime_ui_path: bool,
+    pub has_guard_capability: bool,
+    pub has_channel_capability: bool,
+    pub has_remote_service: bool,
+    pub has_skill_doc: bool,
+    pub has_adapter: bool,
+    pub declared_mcp_count: usize,
+}
+
+pub fn infer_plugin_kind(input: PluginKindInferenceInput) -> PluginKind {
+    if let Some(explicit) = input.explicit {
+        return explicit;
+    }
+    if input.has_ui_capability
+        || input.has_nav_entry
+        || input.has_native_ui
+        || input.has_bundled_ui
+        || input.has_runtime_ui_path
+    {
+        return PluginKind::App;
+    }
+    if input.has_guard_capability
+        || input.has_channel_capability
+        || input.has_remote_service
+        || (!input.has_skill_doc && (input.has_adapter || input.declared_mcp_count > 0))
+    {
+        return PluginKind::Extension;
+    }
+    PluginKind::Skill
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PluginPermissions {
@@ -358,5 +441,71 @@ mod tests {
         assert!(empty.is_empty());
         assert!(PluginBrainScope::BackBrain.matches_session(true));
         assert!(!PluginBrainScope::BackBrain.matches_session(false));
+    }
+
+    #[test]
+    fn plugin_kind_inference_and_roundtrip() {
+        assert_eq!(PluginKind::parse("app"), Some(PluginKind::App));
+        assert_eq!(PluginKind::parse("skill"), Some(PluginKind::Skill));
+        assert_eq!(PluginKind::parse("extension"), Some(PluginKind::Extension));
+        assert_eq!(
+            serde_json::to_string(&PluginKind::App).unwrap(),
+            "\"app\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PluginKind>("\"extension\"").unwrap(),
+            PluginKind::Extension
+        );
+
+        // UI / nav / native / bundled / runtime ui_path -> App
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                has_ui_capability: true,
+                has_skill_doc: true,
+                declared_mcp_count: 1,
+                ..Default::default()
+            }),
+            PluginKind::App
+        );
+        // Guard / Channel / External remote service -> Extension
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                has_guard_capability: true,
+                has_skill_doc: true,
+                ..Default::default()
+            }),
+            PluginKind::Extension
+        );
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                has_channel_capability: true,
+                ..Default::default()
+            }),
+            PluginKind::Extension
+        );
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                has_remote_service: true,
+                ..Default::default()
+            }),
+            PluginKind::Extension
+        );
+        // Headless SKILL.md -> Skill
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                has_skill_doc: true,
+                ..Default::default()
+            }),
+            PluginKind::Skill
+        );
+        // Explicit override always wins
+        assert_eq!(
+            infer_plugin_kind(PluginKindInferenceInput {
+                explicit: Some(PluginKind::Extension),
+                has_ui_capability: true,
+                ..Default::default()
+            }),
+            PluginKind::Extension
+        );
     }
 }

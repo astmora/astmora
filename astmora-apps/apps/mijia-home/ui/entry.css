@@ -1,0 +1,1470 @@
+/* 米家智能家居 · HyperOS × Matt8707 × Bubble-Card 旗舰 Bento 中控台样式
+ * 所有选择器严格限定在 .p-mijia-home-* 作用域，100% 跟随 --astmora-* 明暗主题
+ */
+
+.p-mijia-home-root {
+  box-sizing: border-box;
+  position: relative;
+  height: 100%;
+  overflow-y: auto;
+  padding: 20px 26px 88px;
+  background:
+    radial-gradient(60% 45% at 12% 0%, color-mix(in srgb, #10b981 9%, transparent) 0%, transparent 70%),
+    radial-gradient(45% 40% at 88% 12%, color-mix(in srgb, #0ea5e9 7%, transparent) 0%, transparent 72%),
+    var(--astmora-bg);
+  color: var(--astmora-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.p-mijia-home-root *,
+.p-mijia-home-root *::before,
+.p-mijia-home-root *::after {
+  box-sizing: border-box;
+}
+
+/* ── Main Matt8707 Two-Column Command Shell ───────────────────────────── */
+.p-mijia-home-shell {
+  max-width: 1680px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 296px minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+
+@media (min-width: 1700px) {
+  .p-mijia-home-shell {
+    grid-template-columns: 320px minmax(0, 1fr);
+    gap: 26px;
+  }
+}
+
+@media (max-width: 1060px) {
+  .p-mijia-home-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+}
+
+/* ── Left Ambient Rail (Clock + Climate + Scenes + AI) ────────────────── */
+.p-mijia-home-rail {
+  position: sticky;
+  top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+@media (max-width: 1060px) {
+  .p-mijia-home-rail {
+    position: static;
+  }
+}
+
+.p-mijia-home-rail-card {
+  padding: 20px;
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--astmora-card) 86%, transparent);
+  border: 1px solid var(--astmora-border);
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.p-mijia-home-clock-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.p-mijia-home-clock-time {
+  font-size: 46px;
+  font-weight: 300;
+  line-height: 1.05;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-clock-date {
+  font-size: 12.5px;
+  color: var(--astmora-muted-fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.p-mijia-home-climate-hero {
+  padding: 16px;
+  border-radius: 17px;
+  background:
+    radial-gradient(120% 130% at 100% 0%, color-mix(in srgb, #10b981 18%, transparent) 0%, transparent 65%),
+    var(--astmora-panel);
+  border: 1px solid color-mix(in srgb, #10b981 20%, var(--astmora-border));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.p-mijia-home-climate-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.p-mijia-home-climate-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.p-mijia-home-climate-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-climate-num {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-climate-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid var(--astmora-border);
+  font-size: 11.5px;
+  color: var(--astmora-muted-fg);
+}
+
+/* Rail Scene Launchpad */
+.p-mijia-home-rail-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-scene-stack {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.p-mijia-home-scene-stack-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.p-mijia-home-scene-cue {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(245, 158, 11, 0.85);
+  flex-shrink: 0;
+}
+
+.p-mijia-home-rail-alert {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  background: rgba(245, 158, 11, 0.09);
+  color: #f59e0b;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.p-mijia-home-rail-alert:hover {
+  border-color: rgba(245, 158, 11, 0.62);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.p-mijia-home-rail-alert-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--astmora-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.p-mijia-home-rail-alert-sub {
+  font-size: 11px;
+  color: #f59e0b;
+}
+
+.p-mijia-home-scene-tile {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 15px;
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(245, 158, 11, 0.14) 0%, transparent 70%),
+    var(--astmora-panel);
+  color: var(--astmora-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.p-mijia-home-scene-tile:hover:not(:disabled) {
+  border-color: rgba(245, 158, 11, 0.65);
+  box-shadow: 0 4px 16px rgba(245, 158, 11, 0.16);
+  transform: translateY(-1px);
+}
+
+.p-mijia-home-scene-tile:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.p-mijia-home-scene-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.p-mijia-home-rail-tools {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+
+/* ── Right Main Stage ─────────────────────────────────────────────────── */
+.p-mijia-home-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  min-width: 0;
+}
+
+.p-mijia-home-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.p-mijia-home-tab-bar {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  gap: 2px;
+}
+
+.p-mijia-home-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--astmora-muted-fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.p-mijia-home-tab:hover {
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-tab-active {
+  background: var(--astmora-card);
+  color: var(--astmora-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.p-mijia-home-tab-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--astmora-muted);
+  color: var(--astmora-muted-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.p-mijia-home-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.p-mijia-home-room-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── Pills, Dots, Buttons, Inputs ─────────────────────────────────────── */
+.p-mijia-home-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--astmora-muted);
+  color: var(--astmora-muted-fg);
+  border: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-pill-ok {
+  background: rgba(16, 185, 129, 0.13);
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.p-mijia-home-pill-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.p-mijia-home-pill-danger {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--astmora-destructive, #ef4444);
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+.p-mijia-home-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--astmora-muted-fg);
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.p-mijia-home-dot-online {
+  background: var(--astmora-status-online, #10b981);
+  opacity: 1;
+  box-shadow: 0 0 0 2.5px rgba(16, 185, 129, 0.22);
+}
+
+.p-mijia-home-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--astmora-border);
+  background: var(--astmora-card);
+  color: var(--astmora-muted-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.p-mijia-home-chip:hover {
+  border-color: var(--astmora-border-accent, #10b981);
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-chip-active {
+  border-color: color-mix(in srgb, #10b981 55%, transparent);
+  background: color-mix(in srgb, #10b981 14%, var(--astmora-card));
+  color: var(--astmora-fg);
+  font-weight: 600;
+}
+
+.p-mijia-home-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-panel);
+  color: var(--astmora-fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.p-mijia-home-btn:hover:not(:disabled) {
+  border-color: #10b981;
+  background: var(--astmora-accent, var(--astmora-muted));
+}
+
+.p-mijia-home-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.p-mijia-home-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.p-mijia-home-btn-primary {
+  border: 0;
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(16, 185, 129, 0.24);
+}
+
+.p-mijia-home-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #16c78c 0%, #06a774 100%);
+  border: 0;
+}
+
+.p-mijia-home-btn-warn {
+  border: 0;
+  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  color: #ffffff;
+}
+
+.p-mijia-home-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-btn-ghost:hover:not(:disabled) {
+  background: var(--astmora-muted);
+  color: var(--astmora-fg);
+  border-color: transparent;
+}
+
+.p-mijia-home-btn-danger {
+  color: var(--astmora-destructive, #ef4444);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.p-mijia-home-btn-danger:hover:not(:disabled) {
+  border-color: var(--astmora-destructive, #ef4444);
+  background: rgba(239, 68, 68, 0.09);
+}
+
+.p-mijia-home-btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.p-mijia-home-btn-icon {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 9px;
+}
+
+.p-mijia-home-more-btn {
+  background: color-mix(in srgb, var(--astmora-panel) 72%, transparent);
+  border-color: var(--astmora-border);
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-more-btn:hover:not(:disabled) {
+  border-color: var(--astmora-border-accent, #10b981);
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.p-mijia-home-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--astmora-muted-fg);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.p-mijia-home-input,
+.p-mijia-home-select {
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-card);
+  color: var(--astmora-fg);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.p-mijia-home-input-search {
+  padding-left: 30px;
+  width: 210px;
+}
+
+.p-mijia-home-input:focus,
+.p-mijia-home-select:focus {
+  border-color: #10b981;
+  box-shadow: 0 0 0 2.5px rgba(16, 185, 129, 0.18);
+}
+
+/* ── Bento Interactive Device Grid ────────────────────────────────────── */
+.p-mijia-home-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 15px;
+}
+
+@media (max-width: 820px) {
+  .p-mijia-home-bento-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.p-mijia-home-bento {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--astmora-card) 92%, transparent);
+  border: 1px solid var(--astmora-border);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.15s ease;
+}
+
+.p-mijia-home-bento:hover {
+  border-color: var(--astmora-border-accent, var(--astmora-border));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.09);
+}
+
+/* Ambient glowing card tints */
+.p-mijia-home-bento-sky {
+  background:
+    radial-gradient(110% 100% at 0% 0%, rgba(14, 165, 233, 0.11) 0%, transparent 58%),
+    var(--astmora-card);
+}
+
+.p-mijia-home-bento-sky-on {
+  background:
+    radial-gradient(120% 110% at 100% 0%, rgba(14, 165, 233, 0.22) 0%, transparent 62%),
+    radial-gradient(90% 90% at 0% 100%, rgba(16, 185, 129, 0.12) 0%, transparent 60%),
+    var(--astmora-card);
+  border-color: rgba(14, 165, 233, 0.45);
+  box-shadow: 0 8px 26px rgba(14, 165, 233, 0.12);
+}
+
+.p-mijia-home-bento-violet {
+  background:
+    radial-gradient(110% 100% at 0% 0%, rgba(139, 92, 246, 0.12) 0%, transparent 58%),
+    var(--astmora-card);
+}
+
+.p-mijia-home-bento-orange {
+  background:
+    radial-gradient(110% 100% at 0% 0%, rgba(249, 115, 22, 0.11) 0%, transparent 58%),
+    var(--astmora-card);
+}
+
+.p-mijia-home-bento-amber-on {
+  background:
+    radial-gradient(120% 110% at 100% 0%, rgba(245, 158, 11, 0.22) 0%, transparent 64%),
+    var(--astmora-card);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.p-mijia-home-bento-emerald {
+  background:
+    radial-gradient(110% 100% at 0% 0%, rgba(16, 185, 129, 0.10) 0%, transparent 58%),
+    var(--astmora-card);
+}
+
+.p-mijia-home-bento-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.p-mijia-home-bento-id {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.p-mijia-home-cat-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--astmora-muted);
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-cat-badge-sm {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+
+.p-mijia-home-tone-amber { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+.p-mijia-home-tone-sky { background: rgba(14, 165, 233, 0.16); color: #0ea5e9; }
+.p-mijia-home-tone-emerald { background: rgba(16, 185, 129, 0.16); color: #10b981; }
+.p-mijia-home-tone-violet { background: rgba(139, 92, 246, 0.16); color: #a78bfa; }
+.p-mijia-home-tone-orange { background: rgba(249, 115, 22, 0.16); color: #fb923c; }
+.p-mijia-home-tone-rose { background: rgba(244, 63, 94, 0.16); color: #fb7185; }
+.p-mijia-home-tone-teal { background: rgba(20, 184, 166, 0.16); color: #2dd4bf; }
+.p-mijia-home-tone-slate { background: var(--astmora-muted); color: var(--astmora-muted-fg); }
+
+@keyframes p-mijia-home-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.p-mijia-home-fan-spinning {
+  animation: p-mijia-home-spin 2.4s linear infinite;
+}
+
+.p-mijia-home-fan-spinning-fast {
+  animation: p-mijia-home-spin 0.95s linear infinite;
+}
+
+.p-mijia-home-bento-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--astmora-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p-mijia-home-bento-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-bento-head-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Tactile Big Power Button */
+.p-mijia-home-power-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-panel);
+  color: var(--astmora-muted-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.p-mijia-home-power-btn:hover:not(:disabled) {
+  border-color: #10b981;
+  color: #10b981;
+}
+
+.p-mijia-home-power-btn-on {
+  border-color: transparent;
+  background: linear-gradient(135deg, #10b981 0%, #0ea5e9 100%);
+  color: #ffffff;
+  box-shadow: 0 5px 16px rgba(16, 185, 129, 0.38);
+}
+
+.p-mijia-home-power-btn-amber-on {
+  border-color: transparent;
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  color: #ffffff;
+  box-shadow: 0 5px 16px rgba(245, 158, 11, 0.38);
+}
+
+/* ── Inline Bento Controls (HyperOS Segmented Bars & Bubble Sliders) ─── */
+.p-mijia-home-bento-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.p-mijia-home-seg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.p-mijia-home-seg-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--astmora-muted-fg);
+  flex-shrink: 0;
+  min-width: 46px;
+}
+
+.p-mijia-home-seg-track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  flex: 1;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  gap: 3px;
+}
+
+.p-mijia-home-seg-btn {
+  height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--astmora-muted-fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.p-mijia-home-seg-btn:hover:not(:disabled) {
+  color: var(--astmora-fg);
+  background: color-mix(in srgb, var(--astmora-muted) 75%, transparent);
+}
+
+.p-mijia-home-seg-btn-active {
+  background: color-mix(in srgb, #0ea5e9 22%, var(--astmora-card));
+  color: var(--astmora-fg);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.p-mijia-home-bento-standby .p-mijia-home-seg-btn-active {
+  background: color-mix(in srgb, var(--astmora-muted) 88%, #0ea5e9 12%);
+  color: var(--astmora-fg);
+  border: 1px solid color-mix(in srgb, #0ea5e9 22%, var(--astmora-border));
+  box-shadow: none;
+}
+
+.p-mijia-home-toggle-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: auto;
+}
+
+.p-mijia-home-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--astmora-border);
+  background: var(--astmora-panel);
+  color: var(--astmora-muted-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.p-mijia-home-toggle-pill:hover:not(:disabled) {
+  border-color: var(--astmora-border-accent, #10b981);
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-toggle-pill-on {
+  border-color: color-mix(in srgb, #10b981 48%, transparent);
+  background: color-mix(in srgb, #10b981 16%, var(--astmora-panel));
+  color: #10b981;
+  font-weight: 600;
+}
+
+.p-mijia-home-toggle-pill-violet {
+  border-color: rgba(139, 92, 246, 0.48);
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  font-weight: 600;
+}
+
+/* Bubble-Card Style Full-Width Interactive Fill Bar */
+.p-mijia-home-bubble-slider {
+  position: relative;
+  height: 40px;
+  border-radius: 13px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  padding: 0 13px;
+}
+
+.p-mijia-home-bubble-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(90deg, rgba(139, 92, 246, 0.30), rgba(167, 139, 250, 0.46));
+  pointer-events: none;
+  transition: width 0.08s ease;
+}
+
+.p-mijia-home-bubble-fill-muted {
+  background: linear-gradient(90deg, rgba(148, 163, 184, 0.18), rgba(139, 92, 246, 0.22));
+}
+
+.p-mijia-home-bubble-fill-amber {
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.28), rgba(251, 191, 36, 0.44));
+}
+
+.p-mijia-home-bubble-overlay {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.p-mijia-home-bubble-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
+  z-index: 2;
+}
+
+/* Media Transport Bar (Speaker Card) */
+.p-mijia-home-media-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 13px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-media-btn {
+  flex: 1;
+  height: 32px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--astmora-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.p-mijia-home-media-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, #8b5cf6 18%, var(--astmora-card));
+  color: #a78bfa;
+}
+
+.p-mijia-home-media-btn-play {
+  background: rgba(139, 92, 246, 0.22);
+  color: #c4b5fd;
+}
+
+.p-mijia-home-media-btn-pill {
+  flex: 1.35;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.p-mijia-home-media-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--astmora-border);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.p-mijia-home-net-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.p-mijia-home-net-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 11px;
+  border-radius: 11px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  font-size: 11px;
+}
+
+.p-mijia-home-net-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--astmora-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p-mijia-home-net-val-ok {
+  color: #10b981;
+}
+
+.p-mijia-home-net-cell-warn {
+  background: rgba(245, 158, 11, 0.09);
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
+.p-mijia-home-net-val-warn {
+  color: #f59e0b;
+}
+
+.p-mijia-home-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.p-mijia-home-voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+}
+
+/* Feeder Portion Stepper */
+.p-mijia-home-feed-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.p-mijia-home-step-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-card);
+  color: var(--astmora-fg);
+  font-size: 15px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.p-mijia-home-step-val {
+  min-width: 42px;
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Generic Router / Sensor Bento Status Box */
+.p-mijia-home-info-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.p-mijia-home-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.p-mijia-home-stat-k {
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-stat-v {
+  font-weight: 650;
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-stat-chip-warn {
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.p-mijia-home-stat-chip-warn .p-mijia-home-stat-v {
+  color: #f59e0b;
+}
+
+/* ── Offline Devices Compact Strip ────────────────────────────────────── */
+.p-mijia-home-group-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.p-mijia-home-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-offline-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  gap: 9px;
+}
+
+.p-mijia-home-offline-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--astmora-card) 68%, transparent);
+  border: 1px solid var(--astmora-border);
+  opacity: 0.65;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.p-mijia-home-offline-card:hover {
+  opacity: 0.94;
+  border-color: var(--astmora-border-accent, var(--astmora-border));
+}
+
+.p-mijia-home-offline-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+/* ── Slide-Over Frosted Glass Inspector Drawer ────────────────────────── */
+.p-mijia-home-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(4px);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.p-mijia-home-drawer {
+  width: min(440px, 92vw);
+  height: 100%;
+  overflow-y: auto;
+  padding: 20px 20px 96px;
+  background: color-mix(in srgb, var(--astmora-card) 94%, transparent);
+  backdrop-filter: blur(22px);
+  border-left: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.p-mijia-home-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-prop-card {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.p-mijia-home-prop-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.p-mijia-home-prop-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--astmora-fg);
+}
+
+.p-mijia-home-prop-key {
+  font-size: 11px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-val-badge {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  background: var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.p-mijia-home-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
+  height: 22px;
+  padding: 2.5px;
+  border-radius: 999px;
+  border: 1px solid var(--astmora-border-accent, var(--astmora-border));
+  background: var(--astmora-muted);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+  flex-shrink: 0;
+}
+
+.p-mijia-home-switch-on {
+  background: #10b981;
+  border-color: #10b981;
+}
+
+.p-mijia-home-switch-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #ffffff;
+  transform: translateX(0);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.p-mijia-home-switch-on .p-mijia-home-switch-thumb {
+  transform: translateX(18px);
+}
+
+.p-mijia-home-slider {
+  width: 100%;
+  height: 5px;
+  accent-color: #10b981;
+  cursor: pointer;
+}
+
+.p-mijia-home-slider-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-enum-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.p-mijia-home-action-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.p-mijia-home-action-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 10px 6px;
+  border-radius: 11px;
+  border: 1px solid var(--astmora-border);
+  background: var(--astmora-panel);
+  color: var(--astmora-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.p-mijia-home-action-tile:hover:not(:disabled) {
+  border-color: #10b981;
+  background: color-mix(in srgb, #10b981 12%, var(--astmora-panel));
+}
+
+.p-mijia-home-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.p-mijia-home-telemetry-tile {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+}
+
+.p-mijia-home-telemetry-val {
+  margin-top: 2px;
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.p-mijia-home-details {
+  border-radius: 11px;
+  border: 1px solid var(--astmora-border);
+  background: color-mix(in srgb, var(--astmora-panel) 55%, transparent);
+  padding: 9px 11px;
+}
+
+.p-mijia-home-details-summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-details-body {
+  margin-top: 8px;
+}
+
+.p-mijia-home-warn-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: #f59e0b;
+  font-size: 11.5px;
+}
+
+/* ── Auth Onboarding & Empty States ───────────────────────────────────── */
+.p-mijia-home-auth-card {
+  max-width: 600px;
+  width: 100%;
+  margin: 32px auto;
+  padding: 32px 28px;
+  border-radius: 22px;
+  background:
+    radial-gradient(90% 80% at 50% 0%, rgba(16, 185, 129, 0.14) 0%, transparent 65%),
+    var(--astmora-card);
+  border: 1px solid var(--astmora-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+}
+
+.p-mijia-home-auth-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.p-mijia-home-auth-step {
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--astmora-muted-fg);
+}
+
+.p-mijia-home-auth-step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+  font-weight: 700;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.p-mijia-home-qr-frame {
+  padding: 14px;
+  border-radius: 18px;
+  background: #ffffff;
+  border: 2px solid rgba(16, 185, 129, 0.35);
+}
+
+.p-mijia-home-qr-img {
+  width: 210px;
+  height: 210px;
+  display: block;
+  image-rendering: pixelated;
+}
+
+.p-mijia-home-qr-url {
+  width: 100%;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  font-size: 11px;
+  color: var(--astmora-muted-fg);
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.p-mijia-home-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--astmora-muted);
+  overflow: hidden;
+}
+
+.p-mijia-home-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981, #059669);
+}
+
+.p-mijia-home-progress-low {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+
+.p-mijia-home-progress-crit {
+  background: linear-gradient(90deg, #ef4444, #f87171);
+}
+
+.p-mijia-home-empty {
+  padding: 36px 20px;
+  text-align: center;
+  border-radius: 18px;
+  background: var(--astmora-card);
+  border: 1px dashed var(--astmora-border);
+  color: var(--astmora-muted-fg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+@keyframes p-mijia-home-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 0.8; }
+}
+
+.p-mijia-home-skeleton {
+  height: 168px;
+  border-radius: 22px;
+  background: var(--astmora-panel);
+  border: 1px solid var(--astmora-border);
+  animation: p-mijia-home-pulse 1.4s ease-in-out infinite;
+}

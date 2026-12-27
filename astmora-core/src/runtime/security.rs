@@ -687,6 +687,51 @@ pub fn evaluate_tool_security(
                         summary: format!("read {}", canon.display()),
                     };
                 }
+                if policy.protect_runtime_data && is_protected_runtime_data(&canon, &data_canon) {
+                    return GuardVerdict::Deny {
+                        risk: RiskLevel::Critical,
+                        reason: format!(
+                            "blocked reading protected runtime database/state `{}` under `{}` policy",
+                            canon.display(),
+                            policy.mode
+                        ),
+                        summary: format!("read {}", canon.display()),
+                    };
+                }
+            }
+            GuardVerdict::Allow { sandbox: None }
+        }
+        "grep" | "glob" => {
+            if let Some(raw_path) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resolved = resolve_path(raw_path, base_cwd);
+                let canon = canonicalize_for_guard(&resolved);
+                if policy.protect_sensitive_paths && is_sensitive_credential_path(&canon) {
+                    return GuardVerdict::Deny {
+                        risk: RiskLevel::Critical,
+                        reason: format!(
+                            "blocked scanning sensitive credential path `{}` under `{}` policy",
+                            canon.display(),
+                            policy.mode
+                        ),
+                        summary: format!("{tool_name} {}", canon.display()),
+                    };
+                }
+                if policy.protect_runtime_data && is_protected_runtime_data(&canon, &data_canon) {
+                    return GuardVerdict::Deny {
+                        risk: RiskLevel::Critical,
+                        reason: format!(
+                            "blocked scanning protected runtime data `{}` under `{}` policy",
+                            canon.display(),
+                            policy.mode
+                        ),
+                        summary: format!("{tool_name} {}", canon.display()),
+                    };
+                }
             }
             GuardVerdict::Allow { sandbox: None }
         }
@@ -916,7 +961,16 @@ fn evaluate_write_paths(
     data_canon: &Path,
     extra_canons: &[PathBuf],
 ) -> GuardVerdict {
-    if policy.mode == PermissionMode::ReadOnly {
+    // ReadOnly mode blocks writes, except when every touched path lives inside an
+    // explicitly exempted extra writable root (ASTMORA_EXTRA_WRITABLE_DIRS) — the
+    // sanctioned escape hatch for read_only handoff/forensics drop zones. Such writes
+    // still flow through protect_runtime_data / protect_sensitive_paths below.
+    let all_within_exempt_roots = !paths.is_empty()
+        && paths.iter().all(|p| {
+            let canon = canonicalize_for_guard(p);
+            extra_canons.iter().any(|root| canon.starts_with(root))
+        });
+    if policy.mode == PermissionMode::ReadOnly && !all_within_exempt_roots {
         let preview = paths
             .iter()
             .take(3)
@@ -3855,5 +3909,58 @@ mod tests {
         assert!(!parse_env_bool(Some("false")));
         assert!(!parse_env_bool(Some("")));
         assert!(!parse_env_bool(None));
+    }
+
+    #[test]
+    fn readonly_write_to_extra_writable_root_is_exempted() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        let exempt = tmp.path().join("handoff-drop");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&exempt).unwrap();
+
+        let mut policy = SecurityPolicy::read_only();
+        policy.extra_writable_roots.push(exempt.clone());
+
+        let handoff_note = exempt.join("handoff.md");
+        assert!(matches!(
+            evaluate_tool_security(
+                &policy,
+                "write",
+                &json!({"path": handoff_note.to_string_lossy(), "content": "handoff"}),
+                &ws,
+                &ws,
+                &data
+            ),
+            GuardVerdict::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn readonly_write_outside_without_exemption_still_denied() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = ws.join(".data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let ro = SecurityPolicy::read_only();
+        let target = tmp.path().join("other-target.txt");
+
+        match evaluate_tool_security(
+            &ro,
+            "write",
+            &json!({"path": target.to_string_lossy(), "content": "x"}),
+            &ws,
+            &ws,
+            &data,
+        ) {
+            GuardVerdict::Deny { reason, .. } => {
+                assert!(reason.contains("read_only"), "reason: {reason}");
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
     }
 }

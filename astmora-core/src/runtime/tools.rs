@@ -223,6 +223,59 @@ fn infer_workspace_root_from_cwd(base_cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn is_sensitive_host_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "ASTMORA_TOKEN"
+            | "ASTMORA_LLM_API_KEY"
+            | "ASTMORA_VAULT_MASTER_KEY"
+            | "ASTMORA_HUB_ADMIN_KEY"
+            | "ASTMORA_HUB_ACCESS_KEY"
+            | "ASTMORA_DATABASE_URL"
+            | "ASTMORA_AGENT_DATABASE_URL"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "DEEPSEEK_API_KEY"
+            | "GEMINI_API_KEY"
+            | "GOOGLE_API_KEY"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+    ) {
+        return true;
+    }
+    if upper.starts_with("ASTMORA_")
+        && (upper.contains("KEY")
+            || upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASS"))
+    {
+        return true;
+    }
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_REFRESH_TOKEN")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_AUTH_TOKEN")
+}
+
+pub(crate) fn scrub_sensitive_host_env_tokio(cmd: &mut tokio::process::Command) {
+    for (k, _) in std::env::vars() {
+        if is_sensitive_host_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 pub fn resolve_path(raw: &str, base_cwd: &Path) -> PathBuf {
     let trimmed = raw.trim();
     let p = Path::new(trimmed);
@@ -1214,6 +1267,7 @@ pub async fn execute_bash_streaming(
     } else {
         tokio::process::Command::new("bash")
     };
+    scrub_sensitive_host_env_tokio(&mut cmd);
     cmd.arg("-lc")
         .arg(command)
         .current_dir(&cwd)

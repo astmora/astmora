@@ -13,12 +13,23 @@ use super::error::DomainError;
 /// `ScheduleStore`, and `CollabStore`.
 pub type SharedSqlite = Arc<Mutex<Connection>>;
 
+const SHARED_SCHEMA_USER_VERSION: i64 = 1;
+
 const SHARED_PRAGMAS: &str = "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
 ";
+
+fn ensure_schema_version(conn: &Connection) {
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if ver < SHARED_SCHEMA_USER_VERSION {
+        let _ = conn.pragma_update(None, "user_version", SHARED_SCHEMA_USER_VERSION);
+    }
+}
 
 pub fn open_shared_sqlite(path: &Path) -> Result<SharedSqlite, DomainError> {
     if let Some(parent) = path.parent() {
@@ -30,6 +41,7 @@ pub fn open_shared_sqlite(path: &Path) -> Result<SharedSqlite, DomainError> {
         .map_err(|e| DomainError::Storage(format!("open shared sqlite {}: {e}", path.display())))?;
     conn.execute_batch(SHARED_PRAGMAS)
         .map_err(|e| DomainError::Storage(format!("configure shared sqlite pragmas: {e}")))?;
+    ensure_schema_version(&conn);
     Ok(Arc::new(Mutex::new(conn)))
 }
 
@@ -38,6 +50,7 @@ pub fn open_shared_in_memory() -> Result<SharedSqlite, DomainError> {
         .map_err(|e| DomainError::Storage(format!("open in-memory shared sqlite: {e}")))?;
     conn.execute_batch(SHARED_PRAGMAS)
         .map_err(|e| DomainError::Storage(format!("configure in-memory sqlite pragmas: {e}")))?;
+    ensure_schema_version(&conn);
     Ok(Arc::new(Mutex::new(conn)))
 }
 

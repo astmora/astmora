@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "store_name": "Astmora 官方应用商店",
+  "repo_name": "astmora-apps",
+  "repo_url": "https://github.com/astmora/astmora-apps",
+  "generated_at": "2026-12-26T17:51:54Z",
+  "git_commit": "d17cb76120dddf31ff3251a011b65b59e1ea38dc",
+  "apps": {
+    "astmora-pm": {
+      "name": "Astmora 项目管理",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "pm",
+        "project",
+        "kanban",
+        "gantt",
+        "milestone",
+        "qa",
+        "engineering"
+      ],
+      "description": "官方统一 AI 协同项目管理系统应用：提供多项目研发看板、列表、甘特时间线、里程碑、QA 测试用例、统计分析、Skill + CLI 协同命令与智能体双向任务派发回调。由 Astmora 通用应用运行时自动托管。",
+      "license": "Apache-2.0",
+      "has_native_ui": false,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/astmora-pm/v1.0.0",
+          "path": "apps/astmora-pm",
+          "tree_sha256": "sha256:cdfa6cf3e32d0ddc71fe28aa26820e87a6ecdf54eecf32d534a45454e210c451",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "folder-kanban",
+      "icon_file": "ui/icon.svg"
+    },
+    "astmora-studio": {
+      "name": "项目管理 Studio",
+      "latest": "2.1.1",
+      "category": "product",
+      "tags": [
+        "pm",
+        "project",
+        "studio",
+        "prd",
+        "canvas",
+        "kanban",
+        "sprint",
+        "qa",
+        "apifox"
+      ],
+      "description": "纯本地全流程产研项目管理工作台（零依赖 Node.js + SQLite WAL/FTS5，免编译、免装库、一键安装即用）：集成项目总览、需求收件箱、结构化 PRD 审批、交互活原型画布 Canvas、多视图工作项看板/表格/日历/甘特、Cycles 冲刺燃尽图、API 集合与 Mock 网关、4 层 QA 与自动化测试以及 41 个 Skill + CLI 智能体协同命令，100% 跟随 Astmora 明暗主题。",
+      "license": "Apache-2.0",
+      "has_native_ui": false,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "http_service",
+      "versions": {
+        "2.1.1": {
+          "git_tag": "apps/astmora-studio/v2.1.1",
+          "path": "apps/astmora-studio",
+          "tree_sha256": "sha256:a24e5ea5fd5959f6a1c802e96aca2a4b397ab37c299371975ccafb3033fa288b",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "folder-kanban",
+      "icon_file": "ui/icon.svg",
+      "accent_color": "#20744a"
+    },
+    "hello-workbench": {
+      "name": "灵感便签（原生零 iframe 示例）",
+      "latest": "1.1.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "native-esm",
+        "ui",
+        "notes"
+      ],
+      "description": "开发者入门示例",
+      "license": "Apache-2.0",
+      "has_native_ui": true,
+      "has_agent_bridge": false,
+      "has_config_schema": false,
+      "runtime_kind": "",
+      "versions": {
+        "1.1.0": {
+          "git_tag": "apps/hello-workbench/v1.1.0",
+          "path": "apps/hello-workbench",
+          "tree_sha256": "sha256:aebcce64333fce7fddd08de71703a64171fa1652dbe6962729f6b22132a321a6",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "sparkles",
+      "icon_file": "ui/icon.svg",
+      "accent_color": "#20744a"
+    },
+    "managed-http-service": {
+      "name": "团队书签库（托管全栈服务示例）",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "http-service",
+        "skill-cli",
+        "sqlite",
+        "fullstack"
+      ],
+      "description": "开发者全栈示例",
+      "license": "Apache-2.0",
+      "has_native_ui": false,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/managed-http-service/v1.0.0",
+          "path": "apps/managed-http-service",
+          "tree_sha256": "sha256:f4456f38c33f63e6baabd221ac4c9820d60fb6c950a55eba454e8e293095eb85",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "bookmark",
+      "icon_file": "ui/icon.svg"
+    },
+    "mijia-home": {
+      "name": "米家智能家居",
+      "latest": "1.0.0",
+      "category": "life",
+      "tags": [
+        "mijia",
+        "xiaomi",
+        "miot",
+        "smart-home",
+        "iot",
+        "home",
+        "skill-cli"
+      ],
+      "description": "零依赖米家（Mi Home / MIoT）智能家居全栈应用：支持应用内米家 App 扫码登录与 Token 自动续期、多家庭/房间设备发现、MIoT-Spec 规格自动解析、原生零 iframe 控制面板（一键开关/调光调温/场景执行/耗材监控）以及 11 个 Skill + CLI 智能体控制命令。",
+      "license": "Apache-2.0",
+      "has_native_ui": true,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/mijia-home/v1.0.0",
+          "path": "apps/mijia-home",
+          "tree_sha256": "sha256:3fec3798b8f16ace977a29ad95aaf1b0869a6e9380f322e3537f852150f34e72",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "home",
+      "icon_file": "ui/icon.svg",
+      "accent_color": "#00b894"
+    },
+    "ops-studio": {
+      "name": "运维工作台 (SSH · SQL · Redis · ES)",
+      "latest": "1.1.1",
+      "category": "ops",
+      "tags": [
+        "ops",
+        "ssh",
+        "sftp",
+        "database",
+        "mysql",
+        "postgres",
+        "sqlite",
+        "redis",
+        "elasticsearch",
+        "sql",
+        "vault"
+      ],
+      "description": "MoraLink 专业级一体化运维与数据工作台（单文件 JS，免编译、免安装依赖）：同屏集成 SSH 交互终端/SFTP/集群批量运维、MySQL/PostgreSQL/SQLite、Redis 与 Elasticsearch，100% 跟随 Astmora 明暗与品牌主题，支持分组与彩色标签筛选、SOCKS5 代理与 SSH 跳板机穿透，全部凭据加密托管在 Astmora 凭证库（Vault）。",
+      "license": "Apache-2.0",
+      "has_native_ui": false,
+      "has_agent_bridge": true,
+      "has_config_schema": false,
+      "runtime_kind": "http_service",
+      "versions": {
+        "1.1.1": {
+          "git_tag": "apps/ops-studio/v1.1.1",
+          "path": "apps/ops-studio",
+          "tree_sha256": "sha256:9cfe16e38a2aeb275671e0dde188f1078c3c03957471715b305d81016b42b2b9",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "server",
+      "icon_file": "ui/icon.svg",
+      "accent_color": "#16774e"
+    },
+    "script-rpc-toolkit": {
+      "name": "脚本 RPC 工具箱（按需后端示例）",
+      "latest": "1.0.0",
+      "category": "engineering",
+      "tags": [
+        "example",
+        "rpc",
+        "vault",
+        "scripts"
+      ],
+      "description": "开发者进阶示例",
+      "license": "Apache-2.0",
+      "has_native_ui": false,
+      "has_agent_bridge": true,
+      "has_config_schema": true,
+      "runtime_kind": "script_rpc",
+      "versions": {
+        "1.0.0": {
+          "git_tag": "apps/script-rpc-toolkit/v1.0.0",
+          "path": "apps/script-rpc-toolkit",
+          "tree_sha256": "sha256:57b5fd66d8ff9f79da093e6fde371dba5acee26dad19132acf3ec6c183b6ab44",
+          "min_core_version": "0.1.0"
+        }
+      },
+      "icon": "wrench",
+      "icon_file": "ui/icon.svg"
+    }
+  }
+}

@@ -1294,7 +1294,7 @@ fn def_branch_merge() -> ToolDefinition {
             "properties": {
                 "summary": { "type": "string", "description": "Concise 2-6 sentence structured takeaway of what was discovered, changed, or verified." },
                 "status": { "type": "string", "enum": ["done", "failed", "waiting_decision"], "description": "Branch outcome status (default 'done')." },
-                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "Override merge delivery: 'silent' folds quietly into parent context (0 extra LLM turns), 'report' triggers an idle parent briefing (forced on failure)." },
+                "merge_mode": { "type": "string", "enum": ["silent", "report"], "description": "Optional merge delivery hint: 'report' triggers an idle parent briefing (always enforced on failure/waiting_decision or when the parent opened the fork with merge_mode='report'); 'silent' only folds quietly when the parent opened the fork in silent mode." },
                 "artifacts": { "type": "array", "items": { "type": "string" }, "description": "Modified files, verified commands, endpoints, or output artifact paths." },
                 "facts": {
                     "type": "array",

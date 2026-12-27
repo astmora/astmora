@@ -1,0 +1,13 @@
+schema_version: 2.1.0
+skill_id: astmora-studio
+version: 2.1.1
+origin: native
+base_sha256: sha256:0438a770d84c609827764e9c4e5a5b5b7909a7e4614d171c972763a3b7faece9
+audit:
+  status: passed
+  auditor: intelligence-hub
+  audited_at: '2026-12-13T00:00:00Z'
+  static_scan_version: '1.0'
+  risk_level: low
+  findings_count: 0
+stale_trained_policy: fallback_generic
