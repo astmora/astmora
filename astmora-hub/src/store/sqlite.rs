@@ -3809,6 +3809,214 @@ impl HubStore for SqliteHubStore {
         })
         .await
     }
+
+    async fn install_enterprise_license(
+        &self,
+        signed: &astmora_mesh::proto::SignedEnterpriseLicense,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.install_enterprise_license_impl(signed, now).await
+    }
+
+    async fn get_active_enterprise_license(
+        &self,
+    ) -> Result<Option<astmora_mesh::proto::SignedEnterpriseLicense>, StoreError> {
+        self.get_active_enterprise_license_impl().await
+    }
+
+    async fn delete_enterprise_license(&self) -> Result<bool, StoreError> {
+        self.delete_enterprise_license_impl().await
+    }
+
+    async fn update_account_password_and_revoke_sessions(
+        &self,
+        account_id: &str,
+        new_password_hash: &str,
+    ) -> Result<(), StoreError> {
+        let aid = account_id.trim().to_owned();
+        let hash = new_password_hash.to_owned();
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let updated = tx
+                .execute(
+                    "UPDATE accounts SET password_hash = ?2, auth_kind = 'password' WHERE id = ?1",
+                    params![aid, hash],
+                )
+                .map_err(map_sqlite_err)?;
+            if updated == 0 {
+                return Err(StoreError::NotFound("account not found".into()));
+            }
+            tx.execute("DELETE FROM account_sessions WHERE account_id = ?1", params![aid])
+                .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn export_account_data(
+        &self,
+        account_id: &str,
+    ) -> Result<serde_json::Value, StoreError> {
+        let aid = account_id.trim().to_owned();
+        self.run(move |conn| {
+            let profile: serde_json::Value = conn
+                .query_row(
+                    "SELECT id, handle, auth_kind, email, email_verified_at, display_name, avatar_url, created_at, disabled_at
+                     FROM accounts WHERE id = ?1",
+                    params![aid],
+                    |r| {
+                        Ok(serde_json::json!({
+                            "id": r.get::<_, String>(0)?,
+                            "handle": r.get::<_, String>(1)?,
+                            "auth_kind": r.get::<_, String>(2)?,
+                            "email": r.get::<_, Option<String>>(3)?,
+                            "email_verified_at": r.get::<_, Option<String>>(4)?,
+                            "display_name": r.get::<_, Option<String>>(5)?,
+                            "avatar_url": r.get::<_, Option<String>>(6)?,
+                            "created_at": r.get::<_, String>(7)?,
+                            "disabled_at": r.get::<_, Option<String>>(8)?,
+                        }))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| StoreError::NotFound("account not found".into()))?;
+
+            let mut id_stmt = conn
+                .prepare(
+                    "SELECT provider, provider_user_id, email, display_name, created_at
+                     FROM account_identities WHERE account_id = ?1",
+                )
+                .map_err(map_sqlite_err)?;
+            let identities: Vec<serde_json::Value> = id_stmt
+                .query_map(params![aid], |r| {
+                    Ok(serde_json::json!({
+                        "provider": r.get::<_, String>(0)?,
+                        "provider_user_id": r.get::<_, String>(1)?,
+                        "email": r.get::<_, Option<String>>(2)?,
+                        "display_name": r.get::<_, Option<String>>(3)?,
+                        "created_at": r.get::<_, String>(4)?,
+                    }))
+                })
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?;
+
+            let mut dev_stmt = conn
+                .prepare(
+                    "SELECT node_id, name, mesh_ip, os, arch, app_version, revoked_at, created_at, last_seen_at
+                     FROM devices WHERE account_id = ?1",
+                )
+                .map_err(map_sqlite_err)?;
+            let devices: Vec<serde_json::Value> = dev_stmt
+                .query_map(params![aid], |r| {
+                    Ok(serde_json::json!({
+                        "node_id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "mesh_ip": r.get::<_, Option<String>>(2)?,
+                        "os": r.get::<_, String>(3)?,
+                        "arch": r.get::<_, String>(4)?,
+                        "app_version": r.get::<_, String>(5)?,
+                        "revoked_at": r.get::<_, Option<String>>(6)?,
+                        "created_at": r.get::<_, String>(7)?,
+                        "last_seen_at": r.get::<_, String>(8)?,
+                    }))
+                })
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?;
+
+            let subscription: Option<serde_json::Value> = conn
+                .query_row(
+                    "SELECT plan_id, status, source, current_period_start, current_period_end, cancel_at_period_end, updated_at
+                     FROM account_subscriptions WHERE account_id = ?1",
+                    params![aid],
+                    |r| {
+                        Ok(serde_json::json!({
+                            "plan_id": r.get::<_, String>(0)?,
+                            "status": r.get::<_, String>(1)?,
+                            "source": r.get::<_, String>(2)?,
+                            "current_period_start": r.get::<_, Option<String>>(3)?,
+                            "current_period_end": r.get::<_, Option<String>>(4)?,
+                            "cancel_at_period_end": r.get::<_, i64>(5)? != 0,
+                            "updated_at": r.get::<_, String>(6)?,
+                        }))
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+
+            let mut cred_stmt = conn
+                .prepare(
+                    "SELECT id, delta, balance_after, reason, ref_id, created_at
+                     FROM billing_credit_ledger WHERE account_id = ?1
+                     ORDER BY created_at DESC LIMIT 200",
+                )
+                .map_err(map_sqlite_err)?;
+            let credit_ledger: Vec<serde_json::Value> = cred_stmt
+                .query_map(params![aid], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "delta": r.get::<_, i64>(1)?,
+                        "balance_after": r.get::<_, i64>(2)?,
+                        "reason": r.get::<_, String>(3)?,
+                        "ref_id": r.get::<_, Option<String>>(4)?,
+                        "created_at": r.get::<_, String>(5)?,
+                    }))
+                })
+                .map_err(map_sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?;
+
+            Ok(serde_json::json!({
+                "schema_version": 1,
+                "exported_at": Utc::now().to_rfc3339(),
+                "account": profile,
+                "oauth_identities": identities,
+                "devices": devices,
+                "subscription": subscription,
+                "credit_ledger": credit_ledger,
+            }))
+        })
+        .await
+    }
+
+    async fn delete_account_self(&self, account_id: &str) -> Result<Vec<String>, StoreError> {
+        let aid = account_id.trim().to_owned();
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let node_ids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT node_id FROM devices WHERE account_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![aid], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)?
+            };
+            // Clean up owned resources referencing this account or its devices before deleting account.
+            let _ = tx.execute("DELETE FROM domain_routes WHERE account_id = ?1", params![aid]);
+            let _ = tx.execute("DELETE FROM pair_invites WHERE issuer_account_id = ?1", params![aid]);
+            let _ = tx.execute("DELETE FROM groups WHERE owner_account_id = ?1", params![aid]);
+            let _ = tx.execute("DELETE FROM mesh_groups WHERE owner_account_id = ?1", params![aid]);
+            for nid in &node_ids {
+                let _ = tx.execute("DELETE FROM group_members WHERE node_id = ?1", params![nid]);
+                let _ = tx.execute("DELETE FROM mesh_group_members WHERE node_id = ?1", params![nid]);
+                let _ = tx.execute("DELETE FROM peer_grants WHERE grantor_node_id = ?1 OR grantee_node_id = ?1", params![nid]);
+                let _ = tx.execute("DELETE FROM device_endpoints WHERE node_id = ?1", params![nid]);
+            }
+            let deleted = tx
+                .execute("DELETE FROM accounts WHERE id = ?1", params![aid])
+                .map_err(map_sqlite_err)?;
+            if deleted == 0 {
+                return Err(StoreError::NotFound("account not found".into()));
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(node_ids)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

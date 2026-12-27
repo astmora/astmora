@@ -953,4 +953,84 @@ impl SqliteHubStore {
         })
         .await
     }
+
+    pub(super) async fn install_enterprise_license_impl(
+        &self,
+        signed: &astmora_mesh::proto::SignedEnterpriseLicense,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let lic = signed.license.clone();
+        let sig = signed.signature.clone();
+        let raw_payload = serde_json::to_string(signed)
+            .map_err(|e| StoreError::Storage(format!("serialize license: {e}")))?;
+        let features_json = serde_json::to_string(&lic.features)
+            .map_err(|e| StoreError::Storage(format!("serialize license features: {e}")))?;
+        let issued_str = chrono::DateTime::<Utc>::from_timestamp(lic.issued_at, 0)
+            .unwrap_or(now)
+            .to_rfc3339();
+        let expires_str = chrono::DateTime::<Utc>::from_timestamp(lic.expires_at, 0)
+            .unwrap_or(now)
+            .to_rfc3339();
+        let installed_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute("DELETE FROM enterprise_licenses", [])
+                .map_err(map_sqlite_err)?;
+            tx.execute(
+                "INSERT INTO enterprise_licenses (
+                    id, org_name, edition, max_seats, max_devices, features_json,
+                    issued_at, expires_at, signature, raw_payload, installed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    lic.id,
+                    lic.org_name,
+                    lic.edition.as_str(),
+                    lic.max_seats as i64,
+                    lic.max_devices as i64,
+                    features_json,
+                    issued_str,
+                    expires_str,
+                    sig,
+                    raw_payload,
+                    installed_str,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn get_active_enterprise_license_impl(
+        &self,
+    ) -> Result<Option<astmora_mesh::proto::SignedEnterpriseLicense>, StoreError> {
+        self.run(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT raw_payload FROM enterprise_licenses ORDER BY installed_at DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(json_str) = raw else {
+                return Ok(None);
+            };
+            let parsed = serde_json::from_str(&json_str)
+                .map_err(|e| StoreError::Storage(format!("invalid stored enterprise license: {e}")))?;
+            Ok(Some(parsed))
+        })
+        .await
+    }
+
+    pub(super) async fn delete_enterprise_license_impl(&self) -> Result<bool, StoreError> {
+        self.run(move |conn| {
+            let n = conn
+                .execute("DELETE FROM enterprise_licenses", [])
+                .map_err(map_sqlite_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
 }

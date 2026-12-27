@@ -89,12 +89,21 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "astmora_hub=info,iroh_relay=warn".into()),
-        )
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "astmora_hub=info,iroh_relay=warn".into());
+    let use_json_logs = std::env::var("ASTMORA_LOG_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    if use_json_logs {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     let args = Args::parse();
     if !args.public_domain_base.trim().is_empty() {

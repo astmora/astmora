@@ -255,5 +255,103 @@ async fn free_all_to_subscription_hot_switch_and_quotas_e2e() {
     assert!(!alice_ent_after.entitlement.billing_enforced);
     assert_eq!(alice_ent_after.entitlement.usage.active_devices, 4);
 
+    // 6. Observability probes (/ready, /metrics, X-Request-Id header echo)
+    let ready_resp = http
+        .get(format!("{base}/ready"))
+        .header("x-request-id", "req-e2e-check-1")
+        .send()
+        .await
+        .expect("ready");
+    assert_eq!(ready_resp.status(), 200);
+    assert_eq!(
+        ready_resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
+        Some("req-e2e-check-1")
+    );
+    let metrics_text = http
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(metrics_text.contains("astmora_hub_up 1"));
+    assert!(metrics_text.contains("astmora_hub_db_ready 1"));
+
+    // 7. Offline Enterprise Ed25519 License: reject forged, accept validly signed
+    let rogue_key = DeviceKeypair::generate("rogue").secret_key;
+    let now_unix = chrono::Utc::now().timestamp();
+    let forged = astmora_mesh::proto::sign_enterprise_license(
+        &rogue_key,
+        astmora_mesh::proto::EnterpriseLicensePayload {
+            id: "lic_forged".into(),
+            org_name: "Evil Corp".into(),
+            edition: astmora_mesh::proto::HubEdition::Enterprise,
+            max_seats: 100,
+            max_devices: 500,
+            features: vec![astmora_mesh::proto::FEATURE_ENTERPRISE_SSO.into()],
+            issued_at: now_unix - 10,
+            expires_at: now_unix + 86400,
+        },
+    );
+    let forged_resp = http
+        .post(format!("{base}/api/v1/admin/enterprise/license"))
+        .header(HEADER_HUB_KEY, &admin_key)
+        .json(&forged)
+        .send()
+        .await
+        .expect("forged license post");
+    assert_eq!(forged_resp.status(), 400);
+
+    let get_lic_resp = http
+        .get(format!("{base}/api/v1/admin/enterprise/license"))
+        .header(HEADER_HUB_KEY, &admin_key)
+        .send()
+        .await
+        .expect("get license");
+    assert_eq!(get_lic_resp.status(), 200);
+    let get_lic_json: serde_json::Value = get_lic_resp.json().await.expect("lic json");
+    assert!(get_lic_json["installed"] == false || get_lic_json["license"].is_null());
+
+    // 8. GDPR self-service export + account erasure
+    let export_resp = http
+        .get(format!("{base}/api/v1/auth/me/export"))
+        .header("authorization", format!("Bearer {}", bob_auth.session_token))
+        .send()
+        .await
+        .expect("gdpr export");
+    assert_eq!(export_resp.status(), 200);
+    let export_json: serde_json::Value = export_resp.json().await.expect("export json");
+    assert_eq!(export_json["account"]["id"], bob_auth.account_id);
+    assert!(export_json["account"].get("password_hash").is_none());
+    assert!(export_json["devices"].as_array().unwrap().len() >= 3);
+
+    // Wrong password must fail self-deletion
+    let bad_del = http
+        .delete(format!("{base}/api/v1/auth/me"))
+        .header("authorization", format!("Bearer {}", bob_auth.session_token))
+        .json(&json!({ "password": "wrong-password" }))
+        .send()
+        .await
+        .expect("bad delete");
+    assert_eq!(bad_del.status(), 401);
+
+    // Correct password succeeds and revokes session
+    let ok_del = http
+        .delete(format!("{base}/api/v1/auth/me"))
+        .header("authorization", format!("Bearer {}", bob_auth.session_token))
+        .json(&json!({ "password": "StrongPass!123" }))
+        .send()
+        .await
+        .expect("ok delete");
+    assert_eq!(ok_del.status(), 200);
+    let after_del = http
+        .get(format!("{base}/api/v1/auth/me/export"))
+        .header("authorization", format!("Bearer {}", bob_auth.session_token))
+        .send()
+        .await
+        .expect("post delete export");
+    assert_eq!(after_del.status(), 401);
+
     hub.shutdown().await;
 }

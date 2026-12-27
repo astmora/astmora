@@ -2081,6 +2081,152 @@ pub fn verify_entitlement_token(
 }
 
 // ============================================================================
+// Offline Ed25519 Enterprise License & Artifact Supply-Chain Verification
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterpriseLicensePayload {
+    pub id: String,
+    pub org_name: String,
+    #[serde(default)]
+    pub edition: HubEdition,
+    /// `0` = unlimited seats.
+    #[serde(default)]
+    pub max_seats: u32,
+    /// `0` = unlimited devices.
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Unix timestamp (seconds).
+    pub issued_at: i64,
+    /// Unix timestamp (seconds).
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedEnterpriseLicense {
+    pub license: EnterpriseLicensePayload,
+    /// Ed25519 public key (`EndpointId` string) of the license issuer.
+    pub issuer_key: String,
+    /// Base64URL-no-pad Ed25519 signature over canonical license payload bytes.
+    pub signature: String,
+}
+
+pub fn canonical_enterprise_license_bytes(lic: &EnterpriseLicensePayload) -> Vec<u8> {
+    let mut feats = lic.features.clone();
+    feats.sort();
+    feats.dedup();
+    let feats_joined = feats
+        .iter()
+        .map(|f| format!("{}:{}", f.len(), f))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "astmora-enterprise-license-v1\n{}:{}\n{}:{}\n{}\n{},{}\n{}\n{}\n{}",
+        lic.id.len(),
+        lic.id,
+        lic.org_name.len(),
+        lic.org_name,
+        lic.edition.as_str(),
+        lic.max_seats,
+        lic.max_devices,
+        feats_joined,
+        lic.issued_at,
+        lic.expires_at,
+    )
+    .into_bytes()
+}
+
+pub fn sign_enterprise_license(
+    issuer_key: &SecretKey,
+    license: EnterpriseLicensePayload,
+) -> SignedEnterpriseLicense {
+    let bytes = canonical_enterprise_license_bytes(&license);
+    let sig = issuer_key.sign(&bytes);
+    SignedEnterpriseLicense {
+        license,
+        issuer_key: issuer_key.public().to_string(),
+        signature: B64_URL.encode(sig.to_bytes()),
+    }
+}
+
+pub fn verify_enterprise_license(
+    expected_issuer: &EndpointId,
+    signed: &SignedEnterpriseLicense,
+    now_unix: i64,
+) -> Result<(), ProtoError> {
+    if signed.issuer_key.trim() != expected_issuer.to_string() {
+        return Err(ProtoError::SignatureVerificationFailed);
+    }
+    if signed.license.expires_at < now_unix {
+        return Err(ProtoError::SignatureVerificationFailed);
+    }
+    let raw = B64_URL
+        .decode(signed.signature.trim())
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig_bytes: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let bytes = canonical_enterprise_license_bytes(&signed.license);
+    expected_issuer
+        .verify(&bytes, &sig)
+        .map_err(|_| ProtoError::SignatureVerificationFailed)
+}
+
+/// Canonical domain-separated Ed25519 digest bytes for supply-chain verification
+/// (self-updater binaries, App Store packages, and Plugin Market bundles).
+fn canonical_artifact_digest_bytes(domain: &str, subject: &str, sha256_hex: &str) -> Vec<u8> {
+    let dom = domain.trim();
+    let sub = subject.trim();
+    let digest = sha256_hex.trim().to_ascii_lowercase();
+    format!(
+        "astmora-artifact-sig-v1\n{}:{}\n{}:{}\n{}:{}",
+        dom.len(),
+        dom,
+        sub.len(),
+        sub,
+        digest.len(),
+        digest,
+    )
+    .into_bytes()
+}
+
+pub fn sign_artifact_digest(
+    signing_key: &SecretKey,
+    domain: &str,
+    subject: &str,
+    sha256_hex: &str,
+) -> String {
+    let bytes = canonical_artifact_digest_bytes(domain, subject, sha256_hex);
+    let sig = signing_key.sign(&bytes);
+    B64_URL.encode(sig.to_bytes())
+}
+
+pub fn verify_artifact_digest(
+    verifying_key: &EndpointId,
+    domain: &str,
+    subject: &str,
+    sha256_hex: &str,
+    sig_b64: &str,
+) -> Result<(), ProtoError> {
+    let trimmed = sig_b64.trim();
+    let raw = B64_URL
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig_bytes: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let bytes = canonical_artifact_digest_bytes(domain, subject, sha256_hex);
+    verifying_key
+        .verify(&bytes, &sig)
+        .map_err(|_| ProtoError::SignatureVerificationFailed)
+}
+
+// ============================================================================
 // Wildcard Public Domain Ingress Routes (`<slug>.astmora.ai`)
 // ============================================================================
 
@@ -2551,5 +2697,35 @@ mod tests {
         assert_eq!(parsed.edition, HubEdition::PersonalSaas);
         assert_eq!(parsed.billing.billing_mode, BillingMode::FreeAll);
         assert!(!parsed.billing.subscriptions_enabled);
+    }
+
+    #[test]
+    fn enterprise_license_and_artifact_digest_sign_verify_and_reject_tamper() {
+        let issuer_sk = SecretKey::generate();
+        let other_sk = SecretKey::generate();
+        let now = 1_798_200_000i64;
+        let lic = EnterpriseLicensePayload {
+            id: "lic_acme_01".into(),
+            org_name: "Acme Corp".into(),
+            edition: HubEdition::Enterprise,
+            max_seats: 200,
+            max_devices: 1000,
+            features: vec![FEATURE_ENTERPRISE_SSO.into(), FEATURE_ENTERPRISE_RBAC.into()],
+            issued_at: now - 60,
+            expires_at: now + 3600,
+        };
+        let signed = sign_enterprise_license(&issuer_sk, lic);
+        verify_enterprise_license(&issuer_sk.public(), &signed, now).unwrap();
+        assert!(verify_enterprise_license(&other_sk.public(), &signed, now).is_err());
+        assert!(verify_enterprise_license(&issuer_sk.public(), &signed, now + 7200).is_err());
+
+        let mut tampered = signed.clone();
+        tampered.license.max_seats = 9999;
+        assert!(verify_enterprise_license(&issuer_sk.public(), &tampered, now).is_err());
+
+        let sig = sign_artifact_digest(&issuer_sk, "astmora-app-store", "astmora-pm@1.0.0", "deadbeef");
+        verify_artifact_digest(&issuer_sk.public(), "astmora-app-store", "astmora-pm@1.0.0", "DEADBEEF", &sig).unwrap();
+        assert!(verify_artifact_digest(&issuer_sk.public(), "astmora-app-store", "astmora-pm@1.0.1", "deadbeef", &sig).is_err());
+        assert!(verify_artifact_digest(&other_sk.public(), "astmora-app-store", "astmora-pm@1.0.0", "deadbeef", &sig).is_err());
     }
 }

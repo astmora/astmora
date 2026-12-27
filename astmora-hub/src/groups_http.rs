@@ -862,6 +862,36 @@ pub(crate) async fn upload_group_file(
             "account has been disabled",
         ));
     }
+    let (effective_max_bytes, is_plan_capped, plan_name) =
+        crate::billing_http::resolve_effective_max_file_bytes(&state, &precheck_dev.account_id)
+            .await;
+    if let Some(cl) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if cl > effective_max_bytes {
+            if is_plan_capped {
+                return Err(ApiError::with_payload(
+                    StatusCode::PAYMENT_REQUIRED,
+                    format!(
+                        "当前套餐（{plan_name}）单文件上限为 {} MB，请升级套餐后重试",
+                        effective_max_bytes / (1024 * 1024)
+                    ),
+                    json!({
+                        "error": "plan_quota_exceeded",
+                        "quota": "max_file_bytes",
+                        "limit": effective_max_bytes,
+                        "plan_name": plan_name,
+                    }),
+                ));
+            }
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file body exceeds limit of {effective_max_bytes} bytes"),
+            ));
+        }
+    }
     let precheck_now = Utc::now();
     let precheck_member = state
         .store
@@ -875,7 +905,7 @@ pub(crate) async fn upload_group_file(
         ));
     }
 
-    let bytes = axum::body::to_bytes(req.into_body(), max_bytes)
+    let bytes = axum::body::to_bytes(req.into_body(), effective_max_bytes)
         .await
         .map_err(|e| {
             ApiError::new(

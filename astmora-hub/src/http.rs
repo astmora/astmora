@@ -238,6 +238,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/register", post(register_account))
         .route("/api/v1/auth/login", post(login_account))
         .route("/api/v1/auth/logout", post(logout_account))
+        .route("/api/v1/auth/password/reset", post(reset_password_with_email_code))
+        .route("/api/v1/auth/me/export", get(export_my_account_data))
+        .route("/api/v1/auth/me", axum::routing::delete(delete_my_account))
         .route("/api/v1/auth/email/send-code", post(send_email_code))
         .route("/api/v1/auth/email/login", post(login_with_email_code))
         .route(
@@ -525,8 +528,37 @@ pub fn build_router(state: AppState) -> Router {
             get(billing_http::admin_list_account_credits)
                 .post(billing_http::admin_adjust_account_credits),
         )
+        .route(
+            "/api/v1/admin/enterprise/license",
+            get(billing_http::admin_get_enterprise_license)
+                .post(billing_http::admin_install_enterprise_license)
+                .delete(billing_http::admin_delete_enterprise_license),
+        )
+        .layer(axum::middleware::from_fn(request_id_middleware))
         .layer(billing_http::build_hub_cors_layer())
         .with_state(state)
+}
+
+async fn request_id_middleware(
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut resp = next.run(req).await;
+    if let Ok(val) = axum::http::HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-request-id"),
+            val,
+        );
+    }
+    resp
 }
 
 async fn health() -> Json<Value> {
@@ -1299,6 +1331,156 @@ async fn logout_account(
         state.store.delete_session(&sha256_hex(&tok)).await?;
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ResetPasswordRequest {
+    email: String,
+    code: String,
+    new_password: String,
+}
+
+async fn reset_password_with_email_code(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(body): Json<ResetPasswordRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .invite_rate_limiter
+        .check_limit("auth_password_reset", &client_ip, 15)?;
+    let email = normalize_email(&body.email)?;
+    let code = normalize_email_code(&body.code)?;
+    if body.new_password.len() < 6 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 6 characters",
+        ));
+    }
+    if body.new_password.len() > MAX_PASSWORD_BYTES {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("password must be at most {MAX_PASSWORD_BYTES} bytes"),
+        ));
+    }
+    let code_hash = hash_email_code(&email, &code);
+    let verified = state
+        .store
+        .verify_and_consume_email_code(
+            &email,
+            None,
+            &code_hash,
+            Utc::now(),
+            EMAIL_CODE_MAX_ATTEMPTS,
+        )
+        .await?;
+    if !verified {
+        state
+            .invite_rate_limiter
+            .record_failure("auth_password_reset", &client_ip);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "邮箱验证码无效或已过期，请重新获取",
+        ));
+    }
+    let acc = state
+        .store
+        .get_account_by_handle_or_email(&email)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "未找到该邮箱对应的账号"))?;
+    let pw_hash = hash_password_blocking(body.new_password).await?;
+    state
+        .store
+        .update_account_password_and_revoke_sessions(&acc.id, &pw_hash)
+        .await?;
+    state
+        .invite_rate_limiter
+        .clear("auth_password_reset", &client_ip);
+    let _ = state
+        .store
+        .write_audit_log(None, "account.password_reset", &acc.id, json!({ "email": email }))
+        .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn export_my_account_data(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let acc = authenticate_session(state.store.as_ref(), &headers).await?;
+    let exported = state.store.export_account_data(&acc.id).await?;
+    let body = serde_json::to_string_pretty(&exported).unwrap_or_else(|_| "{}".into());
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"astmora-account-export.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DeleteAccountRequest {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    confirm_handle: Option<String>,
+}
+
+async fn delete_my_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<DeleteAccountRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authenticate_session(state.store.as_ref(), &headers).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+
+    // Require re-verification before irreversible erasure: password for password accounts,
+    // or explicit handle confirmation for OAuth/email-code accounts.
+    if !acc.password_hash.trim().is_empty() {
+        let supplied = req.password.unwrap_or_default();
+        if supplied.is_empty() || !verify_password_blocking(supplied, acc.password_hash.clone()).await
+        {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "注销账号需要验证当前密码",
+            ));
+        }
+    } else if let Some(ref confirm) = req.confirm_handle {
+        if !confirm.trim().eq_ignore_ascii_case(&acc.handle) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "确认用户名不匹配",
+            ));
+        }
+    }
+
+    let revoked_nodes = state.store.delete_account_self(&acc.id).await?;
+    for nid in &revoked_nodes {
+        state.bell_hub.broadcast_revocation(nid);
+        state.bell_hub.disconnect_node(nid);
+    }
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "account.self_delete",
+            &acc.id,
+            json!({ "revoked_nodes": revoked_nodes.len() }),
+        )
+        .await;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted_account_id": acc.id,
+        "revoked_devices": revoked_nodes.len(),
+    })))
 }
 
 pub(crate) fn path_and_query_from_req(req: &Request) -> String {

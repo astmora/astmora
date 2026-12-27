@@ -204,23 +204,82 @@ pub async fn resolve_account_entitlement(
 
     let issued_at = now.timestamp();
     let expires_at = (now + Duration::seconds(ENTITLEMENT_TTL_SECS)).timestamp();
+
+    // If a valid, non-expired offline Enterprise License is installed, unlock its enterprise limits & features.
+    let mut edition = cfg.edition;
+    let mut limits = effective_plan.limits;
+    let mut features = effective_plan.features;
+    let mut plan_id = effective_plan.id.clone();
+    let mut plan_name = effective_plan.name.clone();
+    let mut effective_enforced = billing_enforced;
+
+    if let Ok(Some(signed_lic)) = state.store.get_active_enterprise_license().await {
+        let issuer = resolve_license_issuer_key(state);
+        if astmora_mesh::proto::verify_enterprise_license(&issuer, &signed_lic, issued_at).is_ok() {
+            edition = signed_lic.license.edition;
+            plan_id = astmora_mesh::proto::PLAN_ENTERPRISE.to_owned();
+            plan_name = format!("企业私有化版 ({})", signed_lic.license.org_name);
+            effective_enforced = false;
+            limits.max_devices = signed_lic.license.max_devices;
+            limits.max_groups = 0;
+            limits.max_mesh_groups = 0;
+            limits.max_domain_routes = 0;
+            if !signed_lic.license.features.is_empty() {
+                features = signed_lic.license.features;
+            }
+        }
+    }
+
     let snapshot = EntitlementSnapshot {
         account_id: account_id.to_owned(),
-        edition: cfg.edition,
+        edition,
         billing_mode: cfg.billing_mode,
-        billing_enforced,
+        billing_enforced: effective_enforced,
         assigned_plan_id: sub.plan_id.clone(),
-        effective_plan_id: effective_plan.id.clone(),
-        effective_plan_name: effective_plan.name.clone(),
+        effective_plan_id: plan_id,
+        effective_plan_name: plan_name,
         subscription: sub,
-        limits: effective_plan.limits,
+        limits,
         usage,
-        features: effective_plan.features,
+        features,
         notice: cfg.notice,
         issued_at,
         expires_at,
     };
     Ok(sign_entitlement_snapshot(&state.signing_key, snapshot))
+}
+
+fn resolve_license_issuer_key(state: &AppState) -> astmora_mesh::EndpointId {
+    if let Ok(raw) = std::env::var("ASTMORA_HUB_LICENSE_ISSUER_PUBKEY") {
+        let trimmed = raw.trim();
+        if let Ok(id) = trimmed.parse::<astmora_mesh::EndpointId>() {
+            return id;
+        }
+    }
+    state.signing_key.public()
+}
+
+/// Resolves the effective max file upload size (in bytes) for `account_id`:
+/// - In `free_all` mode (or when plan sets `max_file_bytes == 0`): uses global `state.max_file_bytes`.
+/// - In `subscription` mode: clamps to `min(state.max_file_bytes, plan.limits.max_file_bytes)`
+///   and returns `(effective_limit, is_plan_capped, plan_name)`.
+pub async fn resolve_effective_max_file_bytes(
+    state: &AppState,
+    account_id: &str,
+) -> (usize, bool, String) {
+    let global_max = state.max_file_bytes;
+    let Ok(tok) = resolve_account_entitlement(state, account_id).await else {
+        return (global_max, false, String::new());
+    };
+    if !tok.entitlement.billing_enforced {
+        return (global_max, false, tok.entitlement.effective_plan_name);
+    }
+    let plan_max = tok.entitlement.limits.max_file_bytes as usize;
+    if plan_max > 0 && plan_max < global_max {
+        (plan_max, true, tok.entitlement.effective_plan_name)
+    } else {
+        (global_max, false, tok.entitlement.effective_plan_name)
+    }
 }
 
 /// Checks whether `account_id` is allowed to create one more resource of `kind`.
@@ -631,4 +690,89 @@ pub async fn admin_list_account_credits(
         .list_account_credit_ledger(&account_id, query.limit.unwrap_or(50))
         .await?;
     Ok(Json(json!({ "entries": entries })))
+}
+
+pub async fn admin_get_enterprise_license(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let now = Utc::now().timestamp();
+    let issuer = resolve_license_issuer_key(&state);
+    let stored = state.store.get_active_enterprise_license().await?;
+    let valid = stored
+        .as_ref()
+        .is_some_and(|s| astmora_mesh::proto::verify_enterprise_license(&issuer, s, now).is_ok());
+    Ok(Json(json!({
+        "installed": stored.is_some(),
+        "valid": valid,
+        "expected_issuer_key": issuer.to_string(),
+        "license": stored,
+    })))
+}
+
+pub async fn admin_install_enterprise_license(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(signed): Json<astmora_mesh::proto::SignedEnterpriseLicense>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let now = Utc::now();
+    let issuer = resolve_license_issuer_key(&state);
+    astmora_mesh::proto::verify_enterprise_license(&issuer, &signed, now.timestamp()).map_err(
+        |_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "企业授权证书验签失败或已过期（请检查签发公钥与有效期）",
+            )
+        },
+    )?;
+    state
+        .store
+        .install_enterprise_license(&signed, now)
+        .await?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.enterprise_license.install",
+            &signed.license.id,
+            json!({
+                "org_name": signed.license.org_name,
+                "max_seats": signed.license.max_seats,
+                "max_devices": signed.license.max_devices,
+                "expires_at": signed.license.expires_at,
+            }),
+        )
+        .await;
+    if let Ok(nodes) = state.store.list_online_node_ids(now).await {
+        broadcast_entitlement_changed(&state, &nodes, "enterprise_license_installed");
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "valid": true,
+        "license": signed,
+    })))
+}
+
+pub async fn admin_delete_enterprise_license(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let removed = state.store.delete_enterprise_license().await?;
+    if removed {
+        let now = Utc::now();
+        let _ = state
+            .store
+            .write_audit_log(None, "admin.enterprise_license.delete", "active", json!({}))
+            .await;
+        if let Ok(nodes) = state.store.list_online_node_ids(now).await {
+            broadcast_entitlement_changed(&state, &nodes, "enterprise_license_removed");
+        }
+    }
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }

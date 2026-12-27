@@ -965,4 +965,36 @@ pub trait HubStore: Send + Sync {
 
     /// Online consistent SQLite snapshot via `VACUUM INTO` (for operational backups / DR).
     async fn backup_to(&self, dest: &std::path::Path) -> Result<(), StoreError>;
+
+    /// Installs or replaces the active offline-verified Enterprise License.
+    async fn install_enterprise_license(
+        &self,
+        signed: &astmora_mesh::proto::SignedEnterpriseLicense,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Loads the most recently installed Enterprise License (if any).
+    async fn get_active_enterprise_license(
+        &self,
+    ) -> Result<Option<astmora_mesh::proto::SignedEnterpriseLicense>, StoreError>;
+
+    /// Removes all installed Enterprise Licenses.
+    async fn delete_enterprise_license(&self) -> Result<bool, StoreError>;
+
+    /// Updates an account's password hash and revokes all existing sessions.
+    async fn update_account_password_and_revoke_sessions(
+        &self,
+        account_id: &str,
+        new_password_hash: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Exports non-secret personal data for GDPR portability (`GET /api/v1/auth/me/export`).
+    async fn export_account_data(
+        &self,
+        account_id: &str,
+    ) -> Result<serde_json::Value, StoreError>;
+
+    /// Permanently deletes an account and cascades sessions/devices/owned spaces (`DELETE /api/v1/auth/me`).
+    /// Returns the list of revoked `node_id`s so callers can disconnect active sockets.
+    async fn delete_account_self(&self, account_id: &str) -> Result<Vec<String>, StoreError>;
 }
