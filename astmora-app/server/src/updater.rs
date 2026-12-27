@@ -181,6 +181,8 @@ pub struct UpdateCheckReport {
     pub filename: String,
     pub size_bytes: i64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_ed25519: Option<String>,
     pub download_url: String,
 }
 
@@ -224,6 +226,56 @@ fn hex_digest(hasher: Sha256) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// Optional fail-closed Ed25519 supply-chain verification for self-updater artifacts.
+/// When `ASTMORA_UPDATE_PUBKEY` is configured (an `EndpointId` / Ed25519 verifying key),
+/// every downloaded release artifact MUST carry a valid `sig_ed25519` signature matching
+/// `domain = "astmora-release"`, `subject = "{app_slug}:{platform}:{version_code}"`, and `sha256`.
+fn verify_release_signature_if_configured(
+    app_slug: &str,
+    platform: &str,
+    version_code: i64,
+    sha256_hex: &str,
+    sig_ed25519: Option<&str>,
+) -> Result<(), String> {
+    let pubkey_raw = std::env::var("ASTMORA_UPDATE_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    verify_release_signature_with_key(
+        pubkey_raw.as_deref(),
+        app_slug,
+        platform,
+        version_code,
+        sha256_hex,
+        sig_ed25519,
+    )
+}
+
+pub(crate) fn verify_release_signature_with_key(
+    pubkey_raw: Option<&str>,
+    app_slug: &str,
+    platform: &str,
+    version_code: i64,
+    sha256_hex: &str,
+    sig_ed25519: Option<&str>,
+) -> Result<(), String> {
+    let Some(pk_str) = pubkey_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let vk = pk_str
+        .parse::<astmora_mesh::EndpointId>()
+        .map_err(|e| format!("invalid ASTMORA_UPDATE_PUBKEY: {e}"))?;
+    let sig = sig_ed25519
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "release manifest missing required Ed25519 signature (`sig_ed25519`) while ASTMORA_UPDATE_PUBKEY is enforced".to_owned()
+        })?;
+    let subject = format!("{app_slug}:{platform}:{version_code}");
+    astmora_mesh::proto::verify_artifact_digest(&vk, "astmora-release", &subject, sha256_hex, sig)
+        .map_err(|_| "Ed25519 release signature verification failed".to_owned())
 }
 
 /// Strict origin comparison (scheme + case-insensitive host + effective port).
@@ -861,6 +913,7 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
             filename: String::new(),
             size_bytes: 0,
             sha256: String::new(),
+            sig_ed25519: None,
             download_url: String::new(),
         });
     }
@@ -915,6 +968,12 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let sig_ed25519 = val
+        .get("sig_ed25519")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let raw_dl = val
         .get("download_url")
         .and_then(Value::as_str)
@@ -945,6 +1004,7 @@ pub async fn check_for_update(cfg: &SelfUpdateConfig) -> Result<UpdateCheckRepor
         filename,
         size_bytes,
         sha256,
+        sig_ed25519,
         download_url,
     })
 }
@@ -1091,6 +1151,13 @@ async fn apply_update_with_limit(
             manifest.sha256, computed_sha
         ));
     }
+    verify_release_signature_if_configured(
+        &cfg.app_slug,
+        &cfg.platform,
+        manifest.version_code,
+        &computed_sha,
+        manifest.sig_ed25519.as_deref(),
+    )?;
 
     let src_db = app_db_path.to_path_buf();
     let backups_dir = cfg.slots_dir.join("backups");
@@ -1927,5 +1994,51 @@ mod tests {
         assert!(err.contains("unsafe path traversal"), "unexpected: {err}");
         assert!(!slots_dir.join("current").exists());
         assert!(find_temp_files(&slots_dir).is_empty());
+    }
+
+    #[test]
+    fn ed25519_release_signature_enforces_fail_closed_when_pubkey_configured() {
+        let sk = astmora_mesh::identity::DeviceKeypair::generate("release-signer").secret_key;
+        let pk_str = sk.public().to_string();
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sig = astmora_mesh::proto::sign_artifact_digest(
+            &sk,
+            "astmora-release",
+            "astmora:linux-x86_64:2026122701",
+            sha,
+        );
+        // No pubkey configured -> backward-compatible pass
+        verify_release_signature_with_key(None, "astmora", "linux-x86_64", 2026122701, sha, None)
+            .expect("no pubkey passes");
+        // Valid signature passes
+        verify_release_signature_with_key(
+            Some(&pk_str),
+            "astmora",
+            "linux-x86_64",
+            2026122701,
+            sha,
+            Some(&sig),
+        )
+        .expect("valid sig passes");
+        // Missing signature fails closed
+        assert!(verify_release_signature_with_key(
+            Some(&pk_str),
+            "astmora",
+            "linux-x86_64",
+            2026122701,
+            sha,
+            None,
+        )
+        .is_err());
+        // Tampered digest fails
+        assert!(verify_release_signature_with_key(
+            Some(&pk_str),
+            "astmora",
+            "linux-x86_64",
+            2026122701,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            Some(&sig),
+        )
+        .is_err());
     }
 }

@@ -362,3 +362,23 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
     }
     next.run(req).await
 }
+
+/// Propagates or mints an ASCII `X-Request-Id` correlation header on every HTTP response.
+pub async fn request_id_middleware(req: Request, next: Next) -> Response {
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut resp = next.run(req).await;
+    if let Ok(val) = axum::http::HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-request-id"),
+            val,
+        );
+    }
+    resp
+}

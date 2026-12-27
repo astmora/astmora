@@ -466,6 +466,53 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .register_tool_provider(mesh_agents.tool_provider());
     let entitlement = crate::entitlement::EntitlementManager::new(mesh.clone(), state.config.clone());
     Router::new()
+        .merge(system_and_browser_routes())
+        .merge(mesh_and_compute_routes())
+        .merge(group_chat_routes())
+        .merge(credentials_and_autonomy_routes())
+        .merge(plugin_and_sync_routes())
+        .merge(control_and_live_routes())
+        .merge(channels_devices_and_ota_routes())
+        .merge(llm_and_agent_routes())
+        .merge(files_schedules_and_ops_routes())
+        .with_state(state.clone())
+        // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
+        .nest("/api/library", library_engine.router())
+        // Sun-Panel / KodCloud-inspired Apps Launchpad + Independent Workbench Apps & App Store (/api/apps/*)
+        .nest(
+            "/api/apps",
+            apps_engine
+                .router()
+                .merge(workbench_apps::workbench_apps_router(state.clone())),
+        )
+        .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
+        .layer(axum::middleware::from_fn(daemon::request_id_middleware))
+        .layer(Extension(browser_mgr))
+        .layer(Extension(state.bus.clone()))
+        .layer(Extension(replay_hub))
+        .layer(Extension(plugin_registry))
+        .layer(Extension(app_store_manager))
+        .layer(Extension(plugin_data_store))
+        .layer(Extension(sync_service))
+        .layer(Extension(web_access))
+        .layer(Extension(daemon))
+        .layer(Extension(mesh))
+        .layer(Extension(mesh_agents))
+        .layer(Extension(groups))
+        .layer(Extension(group_voice))
+        .layer(Extension(wecom))
+        .layer(Extension(channels))
+        .layer(Extension(file_workbench))
+        .layer(Extension(library_state))
+        .layer(Extension(hub_control))
+        .layer(Extension(autonomy_kernel))
+        .layer(Extension(trigger_engine))
+        .layer(Extension(entitlement))
+        .layer(crate::entitlement::build_server_cors_layer())
+}
+
+fn system_and_browser_routes() -> Router<AppState> {
+    Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/metrics", get(prometheus_metrics))
@@ -604,6 +651,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         // Dual-Edition Billing & Entitlements (Personal SaaS Free-All / Subscription Switch)
         .route("/api/billing/status", get(billing::get_billing_status))
         .route("/api/billing/checkout", post(billing::post_billing_checkout))
+}
+
+fn mesh_and_compute_routes() -> Router<AppState> {
+    Router::new()
         // Astmora Mesh (TUN-less QUIC P2P + Hub Directory & Relay)
         .route("/api/mesh/status", get(mesh::get_mesh_status))
         .route("/api/mesh/hub/connect", post(mesh::hub_connect))
@@ -801,6 +852,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/compute-share/proxy/{node_id}/{provider_id}/{*rest}",
             post(crate::compute_share::proxy_forward),
         )
+}
+
+fn group_chat_routes() -> Router<AppState> {
+    Router::new()
         // End-to-End Encrypted Group Chat & Collaboration Groups (local + same-owner/paired multi-device)
         .route(
             "/api/groups",
@@ -929,6 +984,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/groups/{id}/files/{file_id}/preview",
             get(groups::get_file_preview),
         )
+}
+
+fn credentials_and_autonomy_routes() -> Router<AppState> {
+    Router::new()
         // Encrypted External-System Credential Vault, Interactive Fill Prompts & Audit Logs
         .route(
             "/api/credentials",
@@ -1187,6 +1246,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/queues/{id}/cancel",
             post(crate::autonomy::http::cancel_queue_job),
         )
+}
+
+fn plugin_and_sync_routes() -> Router<AppState> {
+    Router::new()
         .route("/api/plugins/market", get(plugins::list_market))
         .route("/api/plugins/market/sync", post(plugins::sync_market))
         .route(
@@ -1320,6 +1383,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
                 .put(plugins::put_plugin_data)
                 .delete(plugins::delete_plugin_data),
         )
+}
+
+fn control_and_live_routes() -> Router<AppState> {
+    Router::new()
         // Native Astmora Control (cross-device hardware H.264 streaming & remote input over /astmora/control/1)
         .route("/api/control/devices", get(control::list_devices))
         .route(
@@ -1462,6 +1529,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/live-control/text-screen/stream",
             get(live_control::stream_text_screen),
         )
+}
+
+fn channels_devices_and_ota_routes() -> Router<AppState> {
+    Router::new()
         // WeChat OpeniLink configurable binding table (open_id <-> agent_id <-> device)
         .route(
             "/api/openilink/bindings",
@@ -1628,6 +1699,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             get(install::android_update_manifest),
         )
         .route("/install/astmora.apk", get(install::android_apk_download))
+}
+
+fn llm_and_agent_routes() -> Router<AppState> {
+    Router::new()
         // LLM API & ACP routes (mounted from http::llm)
         .route("/api/llm/catalog", get(llm::catalog))
         .route(
@@ -1806,6 +1881,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         )
         .route("/api/agent/{id}/rewind", post(rewind_agent_checkpoint))
         .route("/api/agent/{id}/rewind/undo", post(undo_agent_rewind))
+}
+
+fn files_schedules_and_ops_routes() -> Router<AppState> {
+    Router::new()
         // Sandboxed workspace file browser/editor/upload/trash/crud routes for the workbench UI
         .route("/api/files", get(files::list_files))
         .route("/api/files/preview", get(files::preview_file))
@@ -2031,39 +2110,6 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(system_updates::rollback_system_update),
         )
         .route("/api/system/trace-diagnose", get(get_trace_diagnose))
-        .with_state(state.clone())
-        // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
-        .nest("/api/library", library_engine.router())
-        // Sun-Panel / KodCloud-inspired Apps Launchpad + Independent Workbench Apps & App Store (/api/apps/*)
-        .nest(
-            "/api/apps",
-            apps_engine
-                .router()
-                .merge(workbench_apps::workbench_apps_router(state.clone())),
-        )
-        .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
-        .layer(Extension(browser_mgr))
-        .layer(Extension(state.bus.clone()))
-        .layer(Extension(replay_hub))
-        .layer(Extension(plugin_registry))
-        .layer(Extension(app_store_manager))
-        .layer(Extension(plugin_data_store))
-        .layer(Extension(sync_service))
-        .layer(Extension(web_access))
-        .layer(Extension(daemon))
-        .layer(Extension(mesh))
-        .layer(Extension(mesh_agents))
-        .layer(Extension(groups))
-        .layer(Extension(group_voice))
-        .layer(Extension(wecom))
-        .layer(Extension(channels))
-        .layer(Extension(file_workbench))
-        .layer(Extension(library_state))
-        .layer(Extension(hub_control))
-        .layer(Extension(autonomy_kernel))
-        .layer(Extension(trigger_engine))
-        .layer(Extension(entitlement))
-        .layer(crate::entitlement::build_server_cors_layer())
 }
 
 #[derive(Debug, Deserialize)]

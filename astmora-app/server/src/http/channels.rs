@@ -111,8 +111,13 @@ pub async fn get_channel(
 
 pub async fn create_channel(
     Extension(channels): Extension<ChannelManager>,
+    Extension(entitlement): Extension<crate::entitlement::EntitlementManager>,
     Json(body): Json<UpsertChannelBody>,
 ) -> Result<Json<Value>, ApiError> {
+    entitlement
+        .check_feature(astmora_mesh::proto::FEATURE_IM_CHANNELS)
+        .await
+        .map_err(|msg| ApiError::new(StatusCode::PAYMENT_REQUIRED, msg))?;
     let kind_raw = body
         .kind
         .as_deref()

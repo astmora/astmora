@@ -395,13 +395,16 @@ fn default_schema_v2() -> u32 {
 
 #[derive(Clone, Debug, Deserialize)]
 struct RegistryVersionEntry {
-    #[allow(dead_code)]
     #[serde(default)]
     git_tag: Option<String>,
     #[serde(default)]
     path: String,
     #[serde(default)]
     tree_sha256: Option<String>,
+    #[serde(default)]
+    sig_ed25519: Option<String>,
+    #[serde(default)]
+    min_core_version: Option<String>,
     #[serde(default)]
     trained_targets: Vec<serde_json::Value>,
 }
@@ -1577,19 +1580,61 @@ impl PluginMarketManager {
         let (ver_entry, version) =
             resolve_version_entry("插件", plugin_id, &entry.latest, &entry.versions, version)?;
 
-        let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
-        let stage = tempfile::tempdir().map_err(|e| format!("创建临时校验目录失败: {e}"))?;
-        copy_dir_filtered(&src_dir, stage.path())?;
+        if let Some(min_core) = ver_entry
+            .min_core_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let current_core = env!("CARGO_PKG_VERSION");
+            if !crate::apps::store_market::semver_satisfies_min(current_core, min_core) {
+                return Err(format!(
+                    "插件 `{plugin_id}@{version}` 需要核心版本 >= {min_core}，当前版本为 {current_core}"
+                ));
+            }
+        }
 
+        let stage = tempfile::tempdir().map_err(|e| format!("创建临时校验目录失败: {e}"))?;
+        if let Some(tag) = ver_entry
+            .git_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if repo_root.join(".git").exists()
+                && crate::apps::store_market::try_stage_from_git_tag(
+                    &repo_root,
+                    tag,
+                    &ver_entry.path,
+                    stage.path(),
+                )?
+            {
+                // Staged cleanly from the pinned git_tag snapshot.
+            } else {
+                let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
+                copy_dir_filtered(&src_dir, stage.path())?;
+            }
+        } else {
+            let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
+            copy_dir_filtered(&src_dir, stage.path())?;
+        }
+
+        let actual_sha = compute_tree_sha256(stage.path())
+            .map_err(|e| format!("计算插件 SHA-256 失败: {e}"))?;
         if let Some(expected_sha) = ver_entry.tree_sha256.as_deref() {
-            let actual_sha = compute_tree_sha256(stage.path())
-                .map_err(|e| format!("计算插件 SHA-256 失败: {e}"))?;
             if actual_sha != expected_sha {
                 return Err(format!(
                     "插件 `{plugin_id}` SHA-256 校验失败: 期望 {expected_sha}, 实际 {actual_sha}"
                 ));
             }
         }
+        crate::apps::store_market::verify_store_package_signature_if_configured(
+            "astmora-plugin-market",
+            plugin_id,
+            &version,
+            &actual_sha,
+            ver_entry.sig_ed25519.as_deref(),
+        )?;
 
         let scan =
             static_scan_pack(stage.path()).map_err(|e| format!("执行插件安全扫描失败: {e}"))?;
@@ -2476,6 +2521,8 @@ mod tests {
                     git_tag: None,
                     path: path.to_string(),
                     tree_sha256: None,
+                    min_core_version: None,
+                    sig_ed25519: None,
                     trained_targets: Vec::new(),
                 },
             );

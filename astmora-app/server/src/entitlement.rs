@@ -242,14 +242,33 @@ impl EntitlementManager {
     }
 
     /// Reusable feature gate check:
+    /// - Standalone/unpaired local nodes (when no subscription enforcement has been cached):
+    ///   fast-path `Ok(())` without making an outbound network probe.
     /// - In `free_all` mode (or before Hub subscription enforcement is enabled): always allows.
     /// - In `subscription` mode: verifies the signed entitlement grants `feature`.
     pub async fn check_feature(&self, feature: &str) -> Result<(), String> {
+        if self.mesh.active_hub_client().await.is_err() {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.persisted.billing.billing_mode == BillingMode::FreeAll
+                || !guard.persisted.billing.subscriptions_enabled
+            {
+                return Ok(());
+            }
+        }
         let status = self.status(false).await;
-        if status.billing.billing_mode == BillingMode::FreeAll || !status.billing.subscriptions_enabled {
+        Self::check_feature_against_view(&status, feature)
+    }
+
+    pub(crate) fn check_feature_against_view(
+        status: &BillingStatusView,
+        feature: &str,
+    ) -> Result<(), String> {
+        if status.billing.billing_mode == BillingMode::FreeAll
+            || !status.billing.subscriptions_enabled
+        {
             return Ok(());
         }
-        let Some(ent) = status.entitlement else {
+        let Some(ent) = status.entitlement.as_ref() else {
             return Err("无法获取已签名的账号订阅权益，请先登录 Astmora Hub".to_owned());
         };
         if !ent.billing_enforced || ent.has_feature(feature) {
@@ -501,5 +520,68 @@ mod tests {
         let stale_view = EntitlementManager::project_view(&stale, false, Some("offline".into()));
         assert!(!stale_view.signature_verified);
         assert!(stale_view.entitlement.is_none());
+    }
+
+    #[test]
+    fn check_feature_allows_free_all_and_enforces_subscription_feature_list() {
+        use astmora_mesh::proto::FEATURE_IM_CHANNELS;
+
+        let now = Utc::now().timestamp();
+        let sk = DeviceKeypair::generate("test-hub").secret_key;
+
+        // FreeAll mode: always allowed even if feature list is empty
+        let free_all_view = BillingStatusView {
+            hub_url: "https://hub.astmora.ai".into(),
+            hub_reachable: true,
+            edition: HubEdition::PersonalSaas,
+            billing: BillingPublicInfo {
+                billing_mode: BillingMode::FreeAll,
+                subscriptions_enabled: false,
+                ..BillingPublicInfo::default()
+            },
+            plans: vec![],
+            entitlement: None,
+            signature_verified: false,
+            offline_grace_active: false,
+            cached_at: None,
+            error: None,
+        };
+        assert!(
+            EntitlementManager::check_feature_against_view(&free_all_view, FEATURE_IM_CHANNELS)
+                .is_ok()
+        );
+
+        // Subscription mode without feature -> blocked
+        let snap_free = EntitlementSnapshot {
+            account_id: "acc_free".into(),
+            edition: HubEdition::PersonalSaas,
+            billing_mode: BillingMode::Subscription,
+            billing_enforced: true,
+            assigned_plan_id: PLAN_FREE.into(),
+            effective_plan_id: PLAN_FREE.into(),
+            effective_plan_name: "免费版".into(),
+            subscription: AccountSubscriptionDto::default(),
+            limits: PlanLimitsDto::default(),
+            usage: AccountUsageSummaryDto::default(),
+            features: vec![FEATURE_REMOTE_CONTROL.into()],
+            notice: None,
+            issued_at: now - 10,
+            expires_at: now + 3600,
+        };
+        let _tok = sign_entitlement_snapshot(&sk, snap_free.clone());
+        let mut sub_view = free_all_view.clone();
+        sub_view.billing.billing_mode = BillingMode::Subscription;
+        sub_view.billing.subscriptions_enabled = true;
+        sub_view.entitlement = Some(snap_free);
+        sub_view.signature_verified = true;
+
+        assert!(
+            EntitlementManager::check_feature_against_view(&sub_view, FEATURE_REMOTE_CONTROL)
+                .is_ok()
+        );
+        let err =
+            EntitlementManager::check_feature_against_view(&sub_view, FEATURE_IM_CHANNELS)
+                .expect_err("free plan without im_channels must be denied in subscription mode");
+        assert!(err.contains(FEATURE_IM_CHANNELS));
     }
 }

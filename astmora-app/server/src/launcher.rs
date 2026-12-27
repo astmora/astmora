@@ -337,12 +337,21 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     } else {
         "astmora_server=info,astmora_core=info,tower_http=info"
     };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| default_filter.into()),
-        )
-        .try_init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default_filter.into());
+    let use_json_logs = std::env::var("ASTMORA_LOG_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    if use_json_logs {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .try_init();
+    }
 
     let bind = opts
         .bind

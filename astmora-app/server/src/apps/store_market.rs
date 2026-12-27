@@ -137,13 +137,13 @@ fn default_app_registry_schema() -> u32 {
 
 #[derive(Clone, Debug, Deserialize)]
 struct AppRegistryVersionEntry {
-    #[allow(dead_code)]
     #[serde(default)]
     git_tag: Option<String>,
     path: String,
     #[serde(default)]
     tree_sha256: Option<String>,
-    #[allow(dead_code)]
+    #[serde(default)]
+    sig_ed25519: Option<String>,
     #[serde(default)]
     min_core_version: Option<String>,
 }
@@ -900,19 +900,56 @@ impl AppStoreManager {
         let (ver_entry, version) =
             resolve_app_version_entry(app_id, &entry.latest, &entry.versions, version)?;
 
-        let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
-        let stage = tempfile::tempdir().map_err(|e| format!("创建临时校验目录失败: {e}"))?;
-        copy_dir_filtered(&src_dir, stage.path())?;
+        if let Some(min_core) = ver_entry
+            .min_core_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let current_core = env!("CARGO_PKG_VERSION");
+            if !semver_satisfies_min(current_core, min_core) {
+                return Err(format!(
+                    "应用 `{app_id}@{version}` 需要核心版本 >= {min_core}，当前版本为 {current_core}"
+                ));
+            }
+        }
 
+        let stage = tempfile::tempdir().map_err(|e| format!("创建临时校验目录失败: {e}"))?;
+        if let Some(tag) = ver_entry
+            .git_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if repo_root.join(".git").exists()
+                && try_stage_from_git_tag(&repo_root, tag, &ver_entry.path, stage.path())?
+            {
+                // Staged cleanly from the pinned git_tag snapshot.
+            } else {
+                let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
+                copy_dir_filtered(&src_dir, stage.path())?;
+            }
+        } else {
+            let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
+            copy_dir_filtered(&src_dir, stage.path())?;
+        }
+
+        let actual_sha = compute_tree_sha256(stage.path())
+            .map_err(|e| format!("计算应用 SHA-256 失败: {e}"))?;
         if let Some(expected_sha) = ver_entry.tree_sha256.as_deref() {
-            let actual_sha = compute_tree_sha256(stage.path())
-                .map_err(|e| format!("计算应用 SHA-256 失败: {e}"))?;
             if actual_sha != expected_sha {
                 return Err(format!(
                     "应用 `{app_id}` SHA-256 校验失败: 期望 {expected_sha}, 实际 {actual_sha}"
                 ));
             }
         }
+        verify_store_package_signature_if_configured(
+            "astmora-app-store",
+            app_id,
+            &version,
+            &actual_sha,
+            ver_entry.sig_ed25519.as_deref(),
+        )?;
 
         let scan =
             static_scan_pack(stage.path()).map_err(|e| format!("执行应用安全扫描失败: {e}"))?;
@@ -1499,4 +1536,190 @@ permissions:
         );
         assert!(!store_dir.join("apps/evil-app").exists());
     }
+
+    #[test]
+    fn semver_min_and_ed25519_store_signature_checks_work() {
+        assert!(semver_satisfies_min("0.1.0", "0.1.0"));
+        assert!(semver_satisfies_min("0.2.0", "0.1.9"));
+        assert!(semver_satisfies_min("1.0.0", "0.9.9"));
+        assert!(!semver_satisfies_min("0.1.0", "0.2.0"));
+        assert!(!semver_satisfies_min("0.1.0", "1.0.0"));
+
+        let sk = astmora_mesh::identity::DeviceKeypair::generate("store-publisher").secret_key;
+        let pk_str = sk.public().to_string();
+        let sig = astmora_mesh::proto::sign_artifact_digest(
+            &sk,
+            "astmora-app-store",
+            "astmora-pm@1.0.0",
+            "sha256:abcdef",
+        );
+        verify_store_package_signature_with_key(
+            Some(&pk_str),
+            "astmora-app-store",
+            "astmora-pm",
+            "1.0.0",
+            "sha256:abcdef",
+            Some(&sig),
+        )
+        .expect("valid signature passes");
+        assert!(
+            verify_store_package_signature_with_key(
+                Some(&pk_str),
+                "astmora-app-store",
+                "astmora-pm",
+                "1.0.0",
+                "sha256:abcdef",
+                None,
+            )
+            .is_err(),
+            "missing sig must fail closed when pubkey configured"
+        );
+        assert!(
+            verify_store_package_signature_with_key(
+                Some(&pk_str),
+                "astmora-app-store",
+                "astmora-pm",
+                "1.0.0",
+                "sha256:tampered",
+                Some(&sig),
+            )
+            .is_err(),
+            "tampered digest must fail"
+        );
+    }
+}
+
+/// Parses a `major.minor.patch` SemVer prefix (ignoring optional leading `v` or prerelease suffix)
+/// and returns `true` when `current >= min_required`.
+pub(crate) fn semver_satisfies_min(current: &str, min_required: &str) -> bool {
+    fn parse_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+        let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+        let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    }
+    match (parse_triplet(current), parse_triplet(min_required)) {
+        (Some(cur), Some(min)) => cur >= min,
+        _ => true,
+    }
+}
+
+/// Attempts to stage a specific `git_tag` snapshot of `rel_path` from a git-backed store repo
+/// via `git show`/`git archive` into `dest_dir`, enabling multi-version install and rollback.
+/// Returns `Ok(true)` when the tag exists and was staged, or `Ok(false)` if the tag does not
+/// exist locally (allowing callers to fall back to working tree copy for local directory sources).
+pub(crate) fn try_stage_from_git_tag(
+    repo_root: &Path,
+    tag: &str,
+    rel_path: &str,
+    dest_dir: &Path,
+) -> Result<bool, String> {
+    let trimmed_tag = tag.trim();
+    if trimmed_tag.is_empty()
+        || trimmed_tag.starts_with('-')
+        || trimmed_tag.contains("..")
+        || !trimmed_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(format!("非法的 git_tag 名称: `{trimmed_tag}`"));
+    }
+    let rel_clean = rel_path.trim().trim_matches('/');
+    if rel_clean.is_empty() || rel_clean.contains("..") {
+        return Err(format!("非法的包相对路径: `{rel_path}`"));
+    }
+    // Check whether the tag resolves in this local git clone.
+    let verify = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &format!("refs/tags/{trimmed_tag}")])
+        .output()
+        .map_err(|e| format!("检查 git tag 失败: {e}"))?;
+    if !verify.status.success() {
+        return Ok(false);
+    }
+
+    let tmp_tar = dest_dir.join(".astmora_git_tag_archive.tar");
+    let archive = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["archive", "--format=tar", "-o"])
+        .arg(&tmp_tar)
+        .arg(trimmed_tag)
+        .arg("--")
+        .arg(rel_clean)
+        .output()
+        .map_err(|e| format!("导出 git tag 快照失败: {e}"))?;
+    if !archive.status.success() {
+        let _ = std::fs::remove_file(&tmp_tar);
+        return Ok(false);
+    }
+    let extract_root = tempfile::tempdir().map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let untar = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(&tmp_tar)
+        .arg("-C")
+        .arg(extract_root.path())
+        .output()
+        .map_err(|e| format!("解压 git tag 快照失败: {e}"))?;
+    let _ = std::fs::remove_file(&tmp_tar);
+    if !untar.status.success() {
+        return Err("解压 git tag 包快照失败".to_owned());
+    }
+    let staged_sub = safe_rel_path(extract_root.path(), rel_clean)?;
+    copy_dir_filtered(&staged_sub, dest_dir)?;
+    Ok(true)
+}
+
+/// Optional fail-closed Ed25519 signature check for App Store & Plugin Market packages.
+/// Enforced whenever `ASTMORA_STORE_PUBKEY` is configured in the environment.
+pub(crate) fn verify_store_package_signature_if_configured(
+    domain: &str,
+    pkg_id: &str,
+    version: &str,
+    tree_sha256: &str,
+    sig_ed25519: Option<&str>,
+) -> Result<(), String> {
+    let pubkey_raw = std::env::var("ASTMORA_STORE_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    verify_store_package_signature_with_key(
+        pubkey_raw.as_deref(),
+        domain,
+        pkg_id,
+        version,
+        tree_sha256,
+        sig_ed25519,
+    )
+}
+
+pub(crate) fn verify_store_package_signature_with_key(
+    pubkey_raw: Option<&str>,
+    domain: &str,
+    pkg_id: &str,
+    version: &str,
+    tree_sha256: &str,
+    sig_ed25519: Option<&str>,
+) -> Result<(), String> {
+    let Some(pk_str) = pubkey_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let vk = pk_str
+        .parse::<astmora_mesh::EndpointId>()
+        .map_err(|e| format!("无效的 ASTMORA_STORE_PUBKEY: {e}"))?;
+    let sig = sig_ed25519
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "包 `{pkg_id}@{version}` 缺少必需的 Ed25519 签名（已启用 ASTMORA_STORE_PUBKEY 强制验签）"
+            )
+        })?;
+    let subject = format!("{pkg_id}@{version}");
+    astmora_mesh::proto::verify_artifact_digest(&vk, domain, &subject, tree_sha256, sig)
+        .map_err(|_| format!("包 `{pkg_id}@{version}` Ed25519 签名校验失败"))
 }
