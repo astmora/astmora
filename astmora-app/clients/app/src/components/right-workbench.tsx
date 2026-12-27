@@ -16,6 +16,8 @@ import {
   SquareTerminal,
 } from 'lucide-react'
 import {
+  Suspense,
+  lazy,
   useEffect,
   useMemo,
   useRef,
@@ -25,21 +27,61 @@ import {
   type ReactNode,
 } from 'react'
 
-import { AssistantPanel } from '@/components/assistant-panel'
 import { AppErrorBoundary } from '@/components/error-boundary'
 import { fetchPlugins } from '@/components/plugins/api'
-import { PluginAppFramePane } from '@/components/plugins/plugin-app-frame-pane'
-import { PluginHtmlSandboxPane } from '@/components/plugins/plugin-html-sandbox-pane'
-import { PluginNativeModulePane } from '@/components/plugins/plugin-native-module-pane'
-import { WorkbenchBrowserPane } from '@/components/workbench-browser-pane'
-import { WorkbenchChangesPane, type ChangesSection } from '@/components/workbench-changes-pane'
-import { WorkbenchFilesPane, type WorkbenchFileMutation } from '@/components/workbench-files-pane'
-import { WorkbenchTerminalPane } from '@/components/workbench-terminal-pane'
-import { WorkbenchVirtualScreenPane } from '@/components/workbench-virtual-screen-pane'
+import type { ChangesSection } from '@/components/workbench-changes-pane'
+import type { WorkbenchFileMutation } from '@/components/workbench-files-pane'
 import {
   collectPluginWorkbenchPanels,
   isWorkbenchPluginTabId,
 } from '@/lib/plugin-contributions'
+
+const AssistantPanel = lazy(() =>
+  import('@/components/assistant-panel').then((m) => ({ default: m.AssistantPanel })),
+)
+const PluginAppFramePane = lazy(() =>
+  import('@/components/plugins/plugin-app-frame-pane').then((m) => ({
+    default: m.PluginAppFramePane,
+  })),
+)
+const PluginHtmlSandboxPane = lazy(() =>
+  import('@/components/plugins/plugin-html-sandbox-pane').then((m) => ({
+    default: m.PluginHtmlSandboxPane,
+  })),
+)
+const PluginNativeModulePane = lazy(() =>
+  import('@/components/plugins/plugin-native-module-pane').then((m) => ({
+    default: m.PluginNativeModulePane,
+  })),
+)
+const WorkbenchBrowserPane = lazy(() =>
+  import('@/components/workbench-browser-pane').then((m) => ({ default: m.WorkbenchBrowserPane })),
+)
+const WorkbenchChangesPane = lazy(() =>
+  import('@/components/workbench-changes-pane').then((m) => ({ default: m.WorkbenchChangesPane })),
+)
+const WorkbenchFilesPane = lazy(() =>
+  import('@/components/workbench-files-pane').then((m) => ({ default: m.WorkbenchFilesPane })),
+)
+const WorkbenchTerminalPane = lazy(() =>
+  import('@/components/workbench-terminal-pane').then((m) => ({
+    default: m.WorkbenchTerminalPane,
+  })),
+)
+const WorkbenchVirtualScreenPane = lazy(() =>
+  import('@/components/workbench-virtual-screen-pane').then((m) => ({
+    default: m.WorkbenchVirtualScreenPane,
+  })),
+)
+
+function PaneLoadingFallback({ label }: { label: string }) {
+  return (
+    <div className="flex h-full w-full items-center justify-center gap-2 text-xs text-muted-foreground">
+      <Loader2 size={14} className="animate-spin" />
+      <span>{label}</span>
+    </div>
+  )
+}
 
 export type ProcessBadge = {
   tone: 'goal' | 'soft' | 'hard'
@@ -500,15 +542,17 @@ export function RightWorkbench({
 
       {showAssistantTab && visited.has('assistant') && (
         <div className={effectiveTab === 'assistant' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <AssistantPanel
-            agentId={agentId}
-            coordinatorEnabled={coordinatorEnabled}
-            coordinatorWakeAt={coordinatorWakeAt}
-            visible={effectiveTab === 'assistant'}
-            onOpenCoordinator={() => onOpenCoordinator?.()}
-            onOpenFile={(path) => onSelectFile(path, 'file')}
-            onQuickReply={(text) => onQuickReply?.(text)}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载助理面板…" />}>
+            <AssistantPanel
+              agentId={agentId}
+              coordinatorEnabled={coordinatorEnabled}
+              coordinatorWakeAt={coordinatorWakeAt}
+              visible={effectiveTab === 'assistant'}
+              onOpenCoordinator={() => onOpenCoordinator?.()}
+              onOpenFile={(path) => onSelectFile(path, 'file')}
+              onQuickReply={(text) => onQuickReply?.(text)}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -518,65 +562,75 @@ export function RightWorkbench({
 
       {visited.has('changes') && (
         <div className={effectiveTab === 'changes' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <WorkbenchChangesPane
-            agentId={agentId}
-            sessionId={sessionId}
-            visible={effectiveTab === 'changes'}
-            section={changesSection}
-            onSectionChange={onChangesSectionChange}
-            onRewound={onRewound}
-            onWorktreesChanged={onWorktreesChanged}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载变更面板…" />}>
+            <WorkbenchChangesPane
+              agentId={agentId}
+              sessionId={sessionId}
+              visible={effectiveTab === 'changes'}
+              section={changesSection}
+              onSectionChange={onChangesSectionChange}
+              onRewound={onRewound}
+              onWorktreesChanged={onWorktreesChanged}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.has('terminal') && (
         <div className={effectiveTab === 'terminal' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <WorkbenchTerminalPane
-            agentId={agentId}
-            workspace={workspace}
-            visible={effectiveTab === 'terminal'}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载终端…" />}>
+            <WorkbenchTerminalPane
+              agentId={agentId}
+              workspace={workspace}
+              visible={effectiveTab === 'terminal'}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.has('browser') && (
         <div className={effectiveTab === 'browser' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <WorkbenchBrowserPane
-            agentId={agentId}
-            visible={effectiveTab === 'browser'}
-            onInsertContext={onInsertContext}
-            onQuickReply={onQuickReply}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载内置浏览器…" />}>
+            <WorkbenchBrowserPane
+              agentId={agentId}
+              visible={effectiveTab === 'browser'}
+              onInsertContext={onInsertContext}
+              onQuickReply={onQuickReply}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.has('screen') && (
         <div className={effectiveTab === 'screen' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <WorkbenchVirtualScreenPane
-            agentId={agentId}
-            workClient={workClient}
-            visible={effectiveTab === 'screen'}
-            onInsertContext={onInsertContext}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载隔离屏…" />}>
+            <WorkbenchVirtualScreenPane
+              agentId={agentId}
+              workClient={workClient}
+              visible={effectiveTab === 'screen'}
+              onInsertContext={onInsertContext}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.has('files') && (
         <div className={effectiveTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          <WorkbenchFilesPane
-            agentId={agentId}
-            agentWorkspace={workspace}
-            agentRelRoot={agentRelRoot}
-            workClient={workClient}
-            activeFilePath={activeFilePath}
-            onSelectFile={onSelectFile}
-            onOpenInFilesApp={onOpenInFilesApp}
-            onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-            onFileMutated={onFileMutated}
-            onBindWorkspace={onBindWorkspace}
-            visible={effectiveTab === 'files'}
-          />
+          <Suspense fallback={<PaneLoadingFallback label="正在加载文件面板…" />}>
+            <WorkbenchFilesPane
+              agentId={agentId}
+              agentWorkspace={workspace}
+              agentRelRoot={agentRelRoot}
+              workClient={workClient}
+              activeFilePath={activeFilePath}
+              onSelectFile={onSelectFile}
+              onOpenInFilesApp={onOpenInFilesApp}
+              onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+              onFileMutated={onFileMutated}
+              onBindWorkspace={onBindWorkspace}
+              visible={effectiveTab === 'files'}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -593,45 +647,47 @@ export function RightWorkbench({
               label={panel.title}
               resetKeys={[panel.tabId, panel.uiModule, panel.htmlEntry, panel.url]}
             >
-              {panel.uiModule ? (
-                <PluginNativeModulePane
-                  pluginId={panel.pluginId}
-                  title={panel.title}
-                  version={panel.pluginVersion}
-                  uiModule={panel.uiModule}
-                  compact
-                  hidden={!isActive}
-                  workbenchContext={workbenchCtx}
-                  onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-                  onSendPrompt={onQuickReply}
-                />
-              ) : panel.htmlEntry ? (
-                <PluginHtmlSandboxPane
-                  pluginId={panel.pluginId}
-                  title={panel.title}
-                  version={panel.pluginVersion}
-                  htmlEntry={panel.htmlEntry}
-                  compact
-                  hidden={!isActive}
-                  workbenchContext={workbenchCtx}
-                  onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
-                  onSendPrompt={onQuickReply}
-                />
-              ) : panel.url?.startsWith('/api/plugins/') ? (
-                <PluginAppFramePane
-                  pluginId={panel.pluginId}
-                  title={`${panel.pluginName} · ${panel.title}`}
-                  url={panel.url}
-                  compact
-                  hidden={!isActive}
-                />
-              ) : panel.url ? (
-                <iframe
-                  src={panel.url}
-                  title={`${panel.pluginName} · ${panel.title}`}
-                  className="h-full w-full border-0 bg-background"
-                />
-              ) : null}
+              <Suspense fallback={<PaneLoadingFallback label={`正在加载 ${panel.title}…`} />}>
+                {panel.uiModule ? (
+                  <PluginNativeModulePane
+                    pluginId={panel.pluginId}
+                    title={panel.title}
+                    version={panel.pluginVersion}
+                    uiModule={panel.uiModule}
+                    compact
+                    hidden={!isActive}
+                    workbenchContext={workbenchCtx}
+                    onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                    onSendPrompt={onQuickReply}
+                  />
+                ) : panel.htmlEntry ? (
+                  <PluginHtmlSandboxPane
+                    pluginId={panel.pluginId}
+                    title={panel.title}
+                    version={panel.pluginVersion}
+                    htmlEntry={panel.htmlEntry}
+                    compact
+                    hidden={!isActive}
+                    workbenchContext={workbenchCtx}
+                    onInsertContext={onInsertContext ? (text) => onInsertContext(text) : undefined}
+                    onSendPrompt={onQuickReply}
+                  />
+                ) : panel.url?.startsWith('/api/plugins/') ? (
+                  <PluginAppFramePane
+                    pluginId={panel.pluginId}
+                    title={`${panel.pluginName} · ${panel.title}`}
+                    url={panel.url}
+                    compact
+                    hidden={!isActive}
+                  />
+                ) : panel.url ? (
+                  <iframe
+                    src={panel.url}
+                    title={`${panel.pluginName} · ${panel.title}`}
+                    className="h-full w-full border-0 bg-background"
+                  />
+                ) : null}
+              </Suspense>
             </AppErrorBoundary>
           </div>
         )

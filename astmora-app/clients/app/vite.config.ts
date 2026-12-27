@@ -158,10 +158,22 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       sourcemap: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           main: path.resolve(root, 'index.html'),
           pet: path.resolve(root, 'pet.html'),
+        },
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
+              { name: 'vendor-tanstack', test: /node_modules[\\/]@tanstack[\\/]/, priority: 25 },
+              { name: 'vendor-xterm', test: /node_modules[\\/]@xterm[\\/]/, priority: 25 },
+              { name: 'vendor-three', test: /node_modules[\\/]three[\\/]/, priority: 25 },
+              { name: 'vendor-markdown-ui', test: /node_modules[\\/](reachat|reablocks|reaviz|react-markdown|remark-|rehype-|refractor|prism|katex|d3-|motion|framer-motion)[\\/]/, priority: 20 },
+              { name: 'vendor-radix-icons', test: /node_modules[\\/](@radix-ui|lucide-react|cmdk)[\\/]/, priority: 15 },
+            ],
+          },
         },
       },
     },
