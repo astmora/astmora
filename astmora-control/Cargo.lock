@@ -62,6 +62,7 @@ dependencies = [
  "base64",
  "bytes",
  "capture",
+ "macmedia",
  "media",
  "metrics",
  "serde",
@@ -629,6 +630,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e999beba7b6e8345721bd280141ed958096a2e4abdf74f67ff4ce49b4b54e47a"
 dependencies = [
  "hashbrown 0.12.3",
+]
+
+[[package]]
+name = "macmedia"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -7,7 +7,9 @@ use anyhow::{anyhow, Result};
 use media::{CpuNv12, FrameMeta, GpuFrame};
 use metrics::Clock;
 use session::desktop_bridge::{CapturedBgraFrame, DisplayGeometry, SharedDesktopHub};
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
@@ -133,13 +135,37 @@ pub(crate) struct GdiFallbackCapture {
     fps: u32,
     frame_id: u64,
     dib: PersistentDib,
+    prev_bgra: Vec<u8>,
+    last_bgra_hash: Option<u64>,
     nv12_ring: [Arc<Vec<u8>>; 2],
     nv12_active: usize,
+    nv12_valid: bool,
+    refine_remaining: u8,
     started_on_secure: bool,
     capture_cursor: bool,
     last_emit_at: Option<Instant>,
+    last_fresh_at: Option<Instant>,
     last_desktop_check: Instant,
     last_capture_fresh: bool,
+}
+
+fn fast_bgra_sample_hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 4096 {
+        bytes.hash(&mut h);
+    } else {
+        // Sample 512 evenly-spaced 8-byte words across the entire framebuffer (~4 KB read) so
+        // static frames avoid an 8.3 MB full scan unless the sample matches.
+        let step = ((bytes.len() - 8) / 512).max(8);
+        let mut off = 0usize;
+        while off + 8 <= bytes.len() {
+            h.write(&bytes[off..off + 8]);
+            off += step;
+        }
+        h.write(&bytes[bytes.len() - 8..]);
+    }
+    h.finish()
 }
 
 impl GdiFallbackCapture {
@@ -213,14 +239,19 @@ impl GdiFallbackCapture {
             fps: fps.clamp(1, 60),
             frame_id: 0,
             dib,
+            prev_bgra: Vec::new(),
+            last_bgra_hash: None,
             nv12_ring: [
                 Arc::new(vec![0u8; nv12_len]),
                 Arc::new(vec![0u8; nv12_len]),
             ],
             nv12_active: 0,
+            nv12_valid: false,
+            refine_remaining: 0,
             started_on_secure,
             capture_cursor,
             last_emit_at: None,
+            last_fresh_at: None,
             last_desktop_check: Instant::now(),
             last_capture_fresh: false,
         })
@@ -232,6 +263,7 @@ impl GdiFallbackCapture {
 
     pub fn set_cursor_capture(&mut self, enabled: bool) {
         self.capture_cursor = enabled;
+        self.last_bgra_hash = None;
         self.last_emit_at = None;
     }
     pub fn is_cursor_hidden(&self) -> bool {
@@ -260,6 +292,25 @@ impl GdiFallbackCapture {
 
     pub fn last_capture_fresh(&self) -> bool {
         self.last_capture_fresh
+    }
+
+    pub fn latest_bgra_slice(&self) -> Option<(&[u8], u32, u32)> {
+        if !self.nv12_valid {
+            return None;
+        }
+        let slice = self.dib.as_slice();
+        let expected = (self.dst_w as usize)
+            .saturating_mul(self.dst_h as usize)
+            .saturating_mul(4);
+        if expected == 0 || slice.len() < expected {
+            return None;
+        }
+        Some((&slice[..expected], self.dst_w, self.dst_h))
+    }
+
+    pub fn snapshot_latest_bgra(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.latest_bgra_slice()
+            .map(|(buf, w, h)| (buf.to_vec(), w, h))
     }
 
     fn capture_into_bgra(&mut self) -> Result<()> {
@@ -350,8 +401,19 @@ impl GdiFallbackCapture {
     ) -> Result<Option<(GpuFrame, FrameMeta)>> {
         let period = Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1)));
         if !refresh_pending {
+            let idle_for = self
+                .last_fresh_at
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::ZERO);
+            // Ease GDI BitBlt polling to ~25Hz after 400ms of completely static desktop to cut
+            // Windows CPU usage, snapping immediately back to full fps on the first changed frame.
+            let target_gap = if self.nv12_valid && idle_for >= Duration::from_millis(400) {
+                period.max(Duration::from_millis(40))
+            } else {
+                period
+            };
             if let Some(prev) = self.last_emit_at {
-                let earliest = prev + period;
+                let earliest = prev + target_gap;
                 if Instant::now() < earliest {
                     media::synthetic::wait_until(earliest.min(deadline));
                 }
@@ -378,19 +440,54 @@ impl GdiFallbackCapture {
         }
 
         self.maybe_fulfill_frame_tap();
-        let w = self.dst_w as usize;
-        let h = self.dst_h as usize;
-        let next_slot = if Arc::strong_count(&self.nv12_ring[self.nv12_active]) == 1 {
-            self.nv12_active
-        } else {
-            1 - self.nv12_active
-        };
-        let dst_buf = Arc::make_mut(&mut self.nv12_ring[next_slot]);
-        media::color::xrgb8_to_nv12_bt709(self.dib.as_slice(), w * 4, w, h, dst_buf);
-        self.nv12_active = next_slot;
+        let cur_bgra = self.dib.as_slice();
+        let cur_hash = fast_bgra_sample_hash(cur_bgra);
+        let unchanged = self.nv12_valid
+            && self.last_bgra_hash == Some(cur_hash)
+            && self.prev_bgra.len() == cur_bgra.len()
+            && self.prev_bgra.as_slice() == cur_bgra;
 
-        self.last_capture_fresh = true;
-        self.last_emit_at = Some(Instant::now());
+        if unchanged {
+            self.last_capture_fresh = false;
+            if refresh_pending {
+                // Keepalive or IDR request: reuse cached NV12 without re-running BGRA->NV12.
+                self.last_emit_at = Some(Instant::now());
+            } else if self.refine_remaining > 0
+                && self
+                    .last_fresh_at
+                    .is_some_and(|t| t.elapsed() >= period + Duration::from_millis(6))
+            {
+                self.refine_remaining -= 1;
+                self.last_emit_at = Some(Instant::now());
+            } else {
+                self.last_emit_at = Some(Instant::now());
+                return Ok(None);
+            }
+        } else {
+            if self.prev_bgra.len() != cur_bgra.len() {
+                self.prev_bgra.resize(cur_bgra.len(), 0);
+            }
+            self.prev_bgra.copy_from_slice(cur_bgra);
+            self.last_bgra_hash = Some(cur_hash);
+
+            let w = self.dst_w as usize;
+            let h = self.dst_h as usize;
+            let next_slot = if Arc::strong_count(&self.nv12_ring[self.nv12_active]) == 1 {
+                self.nv12_active
+            } else {
+                1 - self.nv12_active
+            };
+            let dst_buf = Arc::make_mut(&mut self.nv12_ring[next_slot]);
+            media::color::xrgb8_to_nv12_bt709(cur_bgra, w * 4, w, h, dst_buf);
+            self.nv12_active = next_slot;
+            self.nv12_valid = true;
+            self.last_capture_fresh = true;
+            self.refine_remaining = 1;
+            let now = Instant::now();
+            self.last_fresh_at = Some(now);
+            self.last_emit_at = Some(now);
+        }
+
         let id = self.frame_id;
         self.frame_id += 1;
 

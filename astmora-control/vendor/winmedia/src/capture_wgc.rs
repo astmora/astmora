@@ -322,6 +322,7 @@ struct WgcInner {
     nudged_initial_frame: bool,
     refine_remaining: u8,
     last_emit_at: Option<Instant>,
+    last_tail_emit_at: Option<Instant>,
     last_fresh_at: Option<Instant>,
     last_secure_check: Instant,
 }
@@ -439,8 +440,15 @@ impl WgcCapture {
                     eprintln!("[capture] DXGI 桌面复制不可用 ({dxgi_err:#})，继续尝试回退路径");
                 }
             }
-            if is_secure {
-                eprintln!("[capture] 当前位于锁屏/安全桌面 (Winlogon)，回退至 GDI 安全桌面采集模式");
+            if is_secure || is_session_worker {
+                eprintln!(
+                    "[capture] {}，直接回退至 GDI 安全桌面采集模式",
+                    if is_secure {
+                        "当前位于锁屏/安全桌面 (Winlogon)"
+                    } else {
+                        "SYSTEM Session Worker 下 DXGI 不可用（跳过必败的 WGC 探测）"
+                    }
+                );
                 let gdi = crate::capture_gdi::GdiFallbackCapture::open(
                     clock,
                     fps,
@@ -523,6 +531,33 @@ impl WgcCapture {
             CaptureBackend::Wgc(w) => w.last_capture_fresh(),
             CaptureBackend::Dxgi(d) => d.last_capture_fresh(),
             CaptureBackend::Gdi(g) => g.last_capture_fresh(),
+        }
+    }
+
+    /// Borrows the latest tightly-packed 32bpp BGRA desktop frame (zero copy) when available.
+    pub fn latest_bgra_slice(&self) -> Option<(&[u8], u32, u32)> {
+        match &self.backend {
+            CaptureBackend::Wgc(_) => None,
+            CaptureBackend::Dxgi(d) => d.latest_bgra_slice(),
+            CaptureBackend::Gdi(g) => g.latest_bgra_slice(),
+        }
+    }
+
+    /// Takes the 2D DXGI dirty rectangles (`[x, y, w, h]`) for the latest capture, if bounded.
+    pub fn take_last_dirty_rects(&mut self) -> Option<Vec<[u32; 4]>> {
+        match &mut self.backend {
+            CaptureBackend::Dxgi(d) => d.take_last_dirty_rects(),
+            CaptureBackend::Wgc(_) | CaptureBackend::Gdi(_) => None,
+        }
+    }
+
+    /// Returns a tightly-packed 32bpp BGRA copy of the latest captured desktop frame when
+    /// available (DXGI/GDI paths) for asynchronous static lossless RGB 4:4:4 refinement.
+    pub fn snapshot_latest_bgra(&self) -> Option<(Vec<u8>, u32, u32)> {
+        match &self.backend {
+            CaptureBackend::Wgc(_) => None,
+            CaptureBackend::Dxgi(d) => d.snapshot_latest_bgra(),
+            CaptureBackend::Gdi(g) => g.snapshot_latest_bgra(),
         }
     }
 }
@@ -810,6 +845,7 @@ impl WgcInner {
                 nudged_initial_frame: false,
                 refine_remaining: 0,
                 last_emit_at: None,
+                last_tail_emit_at: None,
                 last_fresh_at: None,
                 last_secure_check: Instant::now(),
             })
@@ -1099,18 +1135,30 @@ impl WgcInner {
             }
             capture_fresh = self.pull(80)?;
         }
+        let now_after = Instant::now();
         if capture_fresh {
-            self.last_emit_at = Some(Instant::now());
+            self.last_emit_at = Some(now_after);
+            self.last_tail_emit_at = Some(now_after);
         } else if !self.nv12_valid {
             return Ok(None);
         } else if refresh_pending {
-            self.last_emit_at = Some(Instant::now());
+            self.last_tail_emit_at = Some(now_after);
+        } else if self
+            .last_fresh_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_millis(250))
+            && self
+                .last_tail_emit_at
+                .is_none_or(|t| t.elapsed() >= period)
+        {
+            self.refine_remaining = self.refine_remaining.saturating_sub(1);
+            self.last_tail_emit_at = Some(now_after);
         } else if self.refine_remaining > 0
             && self
                 .last_fresh_at
                 .is_some_and(|t| t.elapsed() >= period + Duration::from_millis(6))
         {
             self.refine_remaining -= 1;
+            self.last_tail_emit_at = Some(now_after);
         } else {
             return Ok(None);
         }

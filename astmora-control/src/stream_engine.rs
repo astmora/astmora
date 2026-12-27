@@ -10,7 +10,7 @@
 use std::collections::{hash_map::DefaultHasher, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex as StdMutex,
 };
 use std::time::{Duration, Instant};
@@ -28,14 +28,15 @@ use crate::desktop_audio;
 use crate::mobile_bridge;
 use crate::proto::{
     AudioPcmFrame, ControlStreamMeta, ControlStreamStart, H264VideoFrame, ImageFallbackFrame,
-    AUDIO_HEADER_BYTES, H264_HEADER_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC,
-    WS_BIN_H264_MAGIC,
+    LosslessRefineFrame, AUDIO_HEADER_BYTES, H264_HEADER_BYTES, VIDEO_FLAG_KEEPALIVE,
+    VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC, WS_BIN_H264_MAGIC,
 };
 
 #[derive(Clone, Debug)]
 pub enum ControlStreamPacket {
     Meta(ControlStreamMeta),
     Video(H264VideoFrame),
+    Refine(LosslessRefineFrame),
     Image(ImageFallbackFrame),
     Audio(AudioPcmFrame),
     Event(Value),
@@ -50,6 +51,7 @@ pub enum ControlStreamCommand {
         quality: Option<u8>,
         max_edge: Option<u32>,
         display_id: Option<i32>,
+        lossless_refine: Option<bool>,
     },
     SetResolution {
         width: u16,
@@ -81,6 +83,7 @@ pub enum VideoTrySendError {
 
 struct VideoQueueState {
     queue: VecDeque<ControlStreamPacket>,
+    refine_queue: VecDeque<ControlStreamPacket>,
     closed: bool,
 }
 
@@ -166,6 +169,33 @@ impl VideoQueueTx {
         Ok(())
     }
 
+    /// Best-effort lower-priority side queue for tiled lossless RGB 4:4:4 refine patches.
+    /// Never blocks or delays live H.264 frames and never collides with the 2-slot delta cap.
+    pub fn try_send_refine(&self, pkt: ControlStreamPacket) -> Result<(), VideoTrySendError> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(VideoTrySendError::Closed);
+        }
+        if guard.refine_queue.len() >= 16 {
+            guard.refine_queue.pop_front();
+        }
+        guard.refine_queue.push_back(pkt);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn clear_refine(&self) {
+        if let Ok(mut guard) = self.inner.0.state.lock() {
+            guard.refine_queue.clear();
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner
             .0
@@ -201,6 +231,9 @@ impl VideoQueueRx {
                 if let Some(pkt) = guard.queue.pop_front() {
                     return Some(pkt);
                 }
+                if let Some(pkt) = guard.refine_queue.pop_front() {
+                    return Some(pkt);
+                }
                 if guard.closed {
                     return None;
                 }
@@ -214,6 +247,7 @@ pub fn video_queue_channel(max_delta_depth: usize) -> (VideoQueueTx, VideoQueueR
     let shared = Arc::new(VideoQueueShared {
         state: StdMutex::new(VideoQueueState {
             queue: VecDeque::with_capacity(max_delta_depth.max(1)),
+            refine_queue: VecDeque::with_capacity(16),
             closed: false,
         }),
         notify: Notify::new(),
@@ -398,6 +432,7 @@ pub struct LocalStreamController {
     target_max_edge: Arc<AtomicU32>,
     target_display_id: Arc<AtomicI32>,
     audio_enabled: Arc<AtomicBool>,
+    lossless_refine_enabled: Arc<AtomicBool>,
     reconfig_notify: Arc<Notify>,
     fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
@@ -434,6 +469,7 @@ impl LocalStreamController {
                 quality,
                 max_edge,
                 display_id,
+                lossless_refine,
             } => {
                 if let Some(f) = fps {
                     self.target_fps.store(f.clamp(1, 120), Ordering::Release);
@@ -452,6 +488,9 @@ impl LocalStreamController {
                 }
                 if let Some(did) = display_id {
                     self.target_display_id.store(did.max(0), Ordering::Release);
+                }
+                if let Some(lr) = lossless_refine {
+                    self.lossless_refine_enabled.store(lr, Ordering::Release);
                 }
                 self.keyframe_req.store(true, Ordering::Release);
                 self.reconfig_notify.notify_one();
@@ -565,6 +604,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
     let target_max_edge = Arc::new(AtomicU32::new(start.max_edge.clamp(480, 3840)));
     let target_display_id = Arc::new(AtomicI32::new(start.display_id.unwrap_or(0).max(0)));
     let audio_enabled = Arc::new(AtomicBool::new(start.audio));
+    let lossless_refine_enabled = Arc::new(AtomicBool::new(start.lossless_refine));
     let reconfig_notify = Arc::new(Notify::new());
     let fast_input_tx: Arc<StdMutex<Option<mpsc::Sender<Value>>>> = Arc::new(StdMutex::new(None));
     let pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>> =
@@ -580,6 +620,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         target_max_edge: target_max_edge.clone(),
         target_display_id: target_display_id.clone(),
         audio_enabled: audio_enabled.clone(),
+        lossless_refine_enabled: lossless_refine_enabled.clone(),
         reconfig_notify: reconfig_notify.clone(),
         fast_input_tx: fast_input_tx.clone(),
         pending_resolution: pending_resolution.clone(),
@@ -597,7 +638,7 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         && !is_mobile
         && cfg!(all(
             feature = "desktop-host",
-            any(target_os = "linux", windows)
+            any(target_os = "linux", windows, target_os = "macos")
         ))
         && start.display_id.unwrap_or(0) == 0;
 
@@ -675,6 +716,8 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
                 keyframe_req.clone(),
                 target_fps.clone(),
                 target_bitrate.clone(),
+                target_max_edge.clone(),
+                lossless_refine_enabled.clone(),
                 pending_resolution.clone(),
             )
             .await;
@@ -905,6 +948,7 @@ async fn run_android_shell_h264_stream(
                         continue;
                     }
                     let keyframe = (payload[1] & VIDEO_FLAG_KEYFRAME) != 0;
+                    let keepalive = (payload[1] & VIDEO_FLAG_KEEPALIVE) != 0;
                     if dropped_since_idr && !keyframe {
                         // Retry keyframe request periodically while discarding P-frames so a
                         // cooldown-deferred or lost KEYFRAME command can never wedge the stream.
@@ -939,6 +983,7 @@ async fn run_android_shell_h264_stream(
                     ]);
                     let frame = H264VideoFrame {
                         keyframe,
+                        keepalive,
                         width,
                         height,
                         pts_us,
@@ -1092,7 +1137,7 @@ async fn run_android_shell_h264_stream(
     Ok(exit_reason)
 }
 
-#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 async fn run_h264_stream(
     start: ControlStreamStart,
@@ -1104,6 +1149,8 @@ async fn run_h264_stream(
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
     target_bitrate: Arc<AtomicU32>,
+    target_max_edge: Arc<AtomicU32>,
+    lossless_refine_enabled: Arc<AtomicBool>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
 ) -> anyhow::Result<()> {
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
@@ -1121,6 +1168,8 @@ async fn run_h264_stream(
                 keyframe_req,
                 target_fps,
                 target_bitrate,
+                target_max_edge,
+                lossless_refine_enabled,
                 pending_resolution,
                 init_tx,
             );
@@ -1322,12 +1371,12 @@ impl Drop for ResolutionGuard {
     }
 }
 
-#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows, target_os = "macos")))]
 fn tx_closed_or_stopped(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Acquire)
 }
 
-#[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+#[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows, target_os = "macos"))))]
 #[allow(clippy::too_many_arguments)]
 async fn run_h264_stream(
     _start: ControlStreamStart,
@@ -1339,19 +1388,21 @@ async fn run_h264_stream(
     _keyframe_req: Arc<AtomicBool>,
     _target_fps: Arc<AtomicU32>,
     _target_bitrate: Arc<AtomicU32>,
+    _target_max_edge: Arc<AtomicU32>,
+    _lossless_refine_enabled: Arc<AtomicBool>,
     _pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("H.264 hardware stream is not supported on this platform")
 }
 
-#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows, target_os = "macos")))]
 enum EmitVideoOutcome {
     Sent,
     DropDeltaRequestIdr,
     Closed,
 }
 
-#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows, target_os = "macos")))]
 fn push_h264_packet(
     video_tx: &VideoQueueTx,
     pacing: &FramePacingTracker,
@@ -1431,6 +1482,8 @@ fn h264_worker_loop(
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
     target_bitrate: Arc<AtomicU32>,
+    _target_max_edge: Arc<AtomicU32>,
+    _lossless_refine_enabled: Arc<AtomicBool>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
     init_tx: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
 ) {
@@ -1979,6 +2032,7 @@ fn h264_worker_loop(
                     let is_idr = au.meta.idr;
                     let h264_frame = H264VideoFrame {
                         keyframe: is_idr,
+                        keepalive: false,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
@@ -2082,6 +2136,8 @@ fn h264_worker_loop(
     keyframe_req: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
     target_bitrate: Arc<AtomicU32>,
+    target_max_edge: Arc<AtomicU32>,
+    lossless_refine_enabled: Arc<AtomicBool>,
     pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
     init_tx: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
 ) {
@@ -2095,8 +2151,6 @@ fn h264_worker_loop(
     winmedia::boost_media_thread_priority();
     let _ = winmedia::ensure_console_session();
     let clock = Clock::shared();
-    let max_w = start.max_edge.clamp(640, 3840);
-    let max_h = max_w.min(2160);
     let explicit_display = start
         .display
         .as_deref()
@@ -2154,6 +2208,9 @@ fn h264_worker_loop(
         }
         let fps = target_fps.load(Ordering::Acquire).clamp(5, 120);
         let bitrate = target_bitrate.load(Ordering::Acquire);
+        let max_w = target_max_edge.load(Ordering::Acquire).clamp(640, 3840);
+        let max_h = max_w.min(2160);
+        let session_opened_at = Instant::now();
 
         let hide_remote_cursor = start.hide_cursor;
         let mut source = match winmedia::WgcCapture::for_display_with_cursor(
@@ -2296,6 +2353,106 @@ fn h264_worker_loop(
         let mut cursor_sensor = hide_remote_cursor.then(winmedia::CursorSensor::new);
         let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
 
+        // Background tiled lossless RGB 4:4:4 progressive refinement worker: divides the desktop
+        // into a 160x120 tile grid (exact divisor of 1080p/2K/4K), tracks per-tile exact RGB
+        // hashes + DXGI dirty rects, keeps animated tiles (floating speed-ball, 1s clock, 60fps
+        // pet) transparently on live hardware H.264 while locking the remaining ~95% static text
+        // & IDE code in pixel-perfect lossless RGB 4:4:4 with zero shimmer.
+        let mut refine_grid = RefineTileGrid::new(u32::from(w), u32::from(h), Instant::now());
+        let failed_refine_tiles: Arc<StdMutex<Vec<(usize, u64)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        // Always spawn the lightweight refine worker when at native 1:1 capture scale so
+        // adaptive quality tiers can smoothly toggle lossless RGB 4:4:4 on/off live without
+        // reopening the H.264 stream.
+        let mut cur_refine_enabled = lossless_refine_enabled.load(Ordering::Acquire);
+        let refine_tx = if u32::from(w) == src_w && u32::from(h) == src_h {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<RefineTileJob>(12);
+            let gens_ref = refine_grid.tile_gens();
+            let failed_ref = Arc::clone(&failed_refine_tiles);
+            let stop_ref = Arc::clone(&stop);
+            let vtx = video_tx.clone();
+            let frame_w = w;
+            let frame_h = h;
+            let _ = std::thread::Builder::new()
+                .name("astmora-win-refine".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let still_valid = || {
+                            job.expected_gens.iter().all(|&(idx, gen)| {
+                                gens_ref
+                                    .get(idx)
+                                    .is_some_and(|a| a.load(Ordering::Acquire) == gen)
+                            })
+                        };
+                        if !still_valid() {
+                            if let Ok(mut f) = failed_ref.lock() {
+                                f.extend_from_slice(&job.expected_gens);
+                            }
+                            continue;
+                        }
+                        match winmedia::snapshot::encode_bgra_to_png_wic(
+                            &job.rect_bgra,
+                            job.rw,
+                            job.rh,
+                        ) {
+                            Ok(png) if png.len() <= 3_500_000 && still_valid() => {
+                                let frame = LosslessRefineFrame::tile_patch(
+                                    frame_w,
+                                    frame_h,
+                                    job.snapshot_seq,
+                                    job.rx as u16,
+                                    job.ry as u16,
+                                    job.rw as u16,
+                                    job.rh as u16,
+                                    &png,
+                                );
+                                if vtx
+                                    .try_send_refine(ControlStreamPacket::Refine(frame))
+                                    .is_err()
+                                {
+                                    if let Ok(mut f) = failed_ref.lock() {
+                                        f.extend_from_slice(&job.expected_gens);
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                if let Ok(mut f) = failed_ref.lock() {
+                                    f.extend_from_slice(&job.expected_gens);
+                                }
+                            }
+                            Err(err) => {
+                                debug!(%err, "tiled lossless PNG refine encode skipped");
+                                if let Ok(mut f) = failed_ref.lock() {
+                                    f.extend_from_slice(&job.expected_gens);
+                                }
+                            }
+                        }
+                    }
+                });
+            Some(tx)
+        } else {
+            None
+        };
+        let mut last_refine_tick = Instant::now();
+        let mut pending_refine_clear_all = false;
+        // Ensure viewer starts with a clean transparent refine overlay on session open/reopen.
+        if refine_tx.is_some() {
+            video_tx.clear_refine();
+            if ctrl_tx
+                .try_send(ControlStreamPacket::Event(json!({
+                    "type": "refine_clear",
+                    "seq": refine_grid.seq(),
+                    "all": true,
+                })))
+                .is_err()
+            {
+                pending_refine_clear_all = true;
+            }
+        }
+
         while !stop.load(Ordering::Acquire) {
             if let Some(ref mut sensor) = cursor_sensor {
                 if last_cursor_poll.elapsed() >= Duration::from_millis(33) {
@@ -2425,6 +2582,38 @@ fn h264_worker_loop(
                     Err(_) => {}
                 }
             }
+            // Adaptive tier live toggle for lossless RGB 4:4:4 tile refinement (T0..T2 on, T3..T4 off).
+            let want_refine = lossless_refine_enabled.load(Ordering::Acquire);
+            if want_refine != cur_refine_enabled {
+                cur_refine_enabled = want_refine;
+                if !cur_refine_enabled {
+                    video_tx.clear_refine();
+                    refine_grid.reset_refined();
+                    let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                        "type": "refine_clear",
+                        "seq": refine_grid.seq(),
+                        "all": true,
+                    })));
+                } else if let Some((bgra, bw, bh)) = source.latest_bgra_slice() {
+                    if bw == u32::from(w) && bh == u32::from(h) {
+                        let _ = refine_grid.update_from_bgra(bgra, bw, bh, None, Instant::now());
+                    }
+                }
+            }
+            // Adaptive tier live capture downscale (e.g., severe weak network T3 1600 / T4 1280):
+            // only reopen when the actual output width changes AND after a 4s anti-thrash guard.
+            if session_opened_at.elapsed() >= Duration::from_secs(4) {
+                let desired_edge = target_max_edge.load(Ordering::Acquire).clamp(640, 3840);
+                let desired_h_lim = desired_edge.min(2160);
+                let scale = (desired_edge.min(src_w) as f64 / src_w as f64)
+                    .min(desired_h_lim.min(src_h) as f64 / src_h as f64)
+                    .min(1.0);
+                let desired_w = (((src_w as f64 * scale) as u32).max(2)) & !1;
+                if desired_w != u32::from(w) {
+                    reopen_needed = true;
+                    break;
+                }
+            }
             if keyframe_req.swap(false, Ordering::AcqRel) {
                 force_idr_remaining = force_idr_remaining.max(2);
             }
@@ -2439,6 +2628,38 @@ fn h264_worker_loop(
             }
             let keepalive = last_sent.elapsed() >= Duration::from_secs(1);
 
+            let maybe_dispatch_refine = |grid: &mut RefineTileGrid,
+                                         src: &winmedia::WgcCapture,
+                                         rtx_opt: &Option<std::sync::mpsc::SyncSender<RefineTileJob>>,
+                                         failed_ref: &Arc<StdMutex<Vec<(usize, u64)>>>,
+                                         last_tick: &mut Instant| {
+                let Some(ref rtx) = rtx_opt else {
+                    return;
+                };
+                if last_tick.elapsed() < Duration::from_millis(120) {
+                    return;
+                }
+                *last_tick = Instant::now();
+                if let Ok(mut failed) = failed_ref.lock() {
+                    if !failed.is_empty() {
+                        grid.requeue_aborted(&failed);
+                        failed.clear();
+                    }
+                }
+                if let Some((bgra, bw, bh)) = src.latest_bgra_slice() {
+                    if bw == u32::from(w) && bh == u32::from(h) {
+                        let jobs = grid.collect_ready_jobs(bgra, bw, bh, Instant::now());
+                        for job in jobs {
+                            let expected = job.expected_gens.clone();
+                            if rtx.try_send(job).is_err() {
+                                grid.requeue_aborted(&expected);
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+
             let (frame, fmeta) = match source
                 .next_frame_with_refresh(
                     next_deadline,
@@ -2449,7 +2670,18 @@ fn h264_worker_loop(
                     next_deadline = Instant::now() + interval;
                     pair
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    if cur_refine_enabled {
+                        maybe_dispatch_refine(
+                            &mut refine_grid,
+                            &source,
+                            &refine_tx,
+                            &failed_refine_tiles,
+                            &mut last_refine_tick,
+                        );
+                    }
+                    continue;
+                }
                 Err(err) => {
                     debug!(%err, "Windows capture switched desktop or resized; reopening seamlessly");
                     reopen_needed = true;
@@ -2459,6 +2691,74 @@ fn h264_worker_loop(
             if source.dims() != (w, h) {
                 reopen_needed = true;
                 break;
+            }
+            if pending_refine_clear_all {
+                if ctrl_tx
+                    .try_send(ControlStreamPacket::Event(json!({
+                        "type": "refine_clear",
+                        "seq": refine_grid.seq(),
+                        "all": true,
+                    })))
+                    .is_ok()
+                {
+                    pending_refine_clear_all = false;
+                }
+            }
+            let is_fresh_frame = source.last_capture_fresh();
+            if is_fresh_frame && cur_refine_enabled && refine_tx.is_some() {
+                let dirty_rects = source.take_last_dirty_rects();
+                if let Some((bgra, bw, bh)) = source.latest_bgra_slice() {
+                    if bw == u32::from(w) && bh == u32::from(h) {
+                        let clear = refine_grid.update_from_bgra(
+                            bgra,
+                            bw,
+                            bh,
+                            dirty_rects.as_deref(),
+                            Instant::now(),
+                        );
+                        match clear {
+                            RefineClearAction::None => {}
+                            RefineClearAction::All(seq) => {
+                                video_tx.clear_refine();
+                                if ctrl_tx
+                                    .try_send(ControlStreamPacket::Event(json!({
+                                        "type": "refine_clear",
+                                        "seq": seq,
+                                        "all": true,
+                                    })))
+                                    .is_err()
+                                {
+                                    pending_refine_clear_all = true;
+                                }
+                            }
+                            RefineClearAction::Rects(seq, rects) => {
+                                if ctrl_tx
+                                    .try_send(ControlStreamPacket::Event(json!({
+                                        "type": "refine_clear",
+                                        "seq": seq,
+                                        "rects": rects,
+                                    })))
+                                    .is_err()
+                                {
+                                    video_tx.clear_refine();
+                                    refine_grid.reset_refined();
+                                    pending_refine_clear_all = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Dispatch settled static tiles even while OTHER tiles animate continuously at 60 FPS
+            // (e.g. desktop pet on DISPLAY2 or floating speed-ball/clock on DISPLAY1).
+            if cur_refine_enabled {
+                maybe_dispatch_refine(
+                    &mut refine_grid,
+                    &source,
+                    &refine_tx,
+                    &failed_refine_tiles,
+                    &mut last_refine_tick,
+                );
             }
             let want_idr = force_idr_remaining > 0 || dropped_since_idr;
             if want_idr {
@@ -2488,6 +2788,7 @@ fn h264_worker_loop(
                     let is_idr = au.meta.idr;
                     let h264_frame = H264VideoFrame {
                         keyframe: is_idr,
+                        keepalive: !is_fresh_frame,
                         width: w,
                         height: h,
                         pts_us: au.meta.pts_us,
@@ -2522,6 +2823,1196 @@ fn h264_worker_loop(
         std::thread::sleep(Duration::from_millis(120));
     }
     stop.store(true, Ordering::Release);
+}
+
+#[cfg(all(feature = "desktop-host", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn h264_worker_loop(
+    start: ControlStreamStart,
+    initial_status: Value,
+    ctrl_tx: mpsc::Sender<ControlStreamPacket>,
+    video_tx: VideoQueueTx,
+    pacing: Arc<FramePacingTracker>,
+    stop: Arc<AtomicBool>,
+    keyframe_req: Arc<AtomicBool>,
+    target_fps: Arc<AtomicU32>,
+    target_bitrate: Arc<AtomicU32>,
+    target_max_edge: Arc<AtomicU32>,
+    lossless_refine_enabled: Arc<AtomicBool>,
+    pending_resolution: Arc<StdMutex<Option<PendingResolutionOp>>>,
+    init_tx: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+) {
+    let mut init_tx = Some(init_tx);
+    let mut reopen_failures: u32 = 0;
+    let mut res_guard = macmedia::MacResolutionGuard::new();
+
+    let orig_display_pref = start
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_owned)
+        .or_else(|| session::desktop_bridge::SharedDesktopHub::global().agent_display());
+    let mut active_display = orig_display_pref.clone();
+
+    if let (Some(tw), Some(th)) = (start.target_width, start.target_height) {
+        if tw >= 640 && th >= 480 {
+            let base_disp = macmedia::resolve_display(active_display.as_deref()).ok();
+            let already_matches = base_disp.as_ref().is_some_and(|d| {
+                let px_w = d.pixel_width.max(d.width);
+                let px_h = d.pixel_height.max(d.height);
+                px_w.abs_diff(u32::from(tw)) <= 32 && px_h.abs_diff(u32::from(th)) <= 32
+            });
+            if !already_matches {
+                let base_id = base_disp.map(|d| d.id).unwrap_or(0);
+                match res_guard.set_resolution(
+                    base_id,
+                    u32::from(tw),
+                    u32::from(th),
+                    start.target_scale_percent,
+                ) {
+                    Ok(applied) => {
+                        info!(
+                            display = %applied.display_name,
+                            logical_w = applied.logical_width,
+                            logical_h = applied.logical_height,
+                            pixel_w = applied.pixel_width,
+                            pixel_h = applied.pixel_height,
+                            is_virtual = applied.is_virtual,
+                            "applied initial macOS local resolution match"
+                        );
+                        active_display = Some(applied.display_name);
+                    }
+                    Err(err) => {
+                        warn!(%err, tw, th, "initial macOS resolution match failed; continuing on native display");
+                    }
+                }
+            }
+        }
+    }
+
+    'session: while !stop.load(Ordering::Acquire) {
+        let session_opened_at = Instant::now();
+        let fps = target_fps.load(Ordering::Acquire).clamp(5, 120);
+        let bitrate = target_bitrate.load(Ordering::Acquire).clamp(400_000, 40_000_000);
+        let raw_max_edge = target_max_edge.load(Ordering::Acquire).clamp(320, 3840);
+        let max_edge = res_guard
+            .target_capture_max_edge()
+            .map_or(raw_max_edge, |cap| raw_max_edge.min(cap));
+        let hide_remote_cursor = start.hide_cursor;
+
+        let pacer = Arc::clone(&pacing);
+        let pacer_fps = Arc::clone(&target_fps);
+        let can_encode: macmedia::CanEncodeFn = Arc::new(move |is_idr: bool| -> bool {
+            let f = pacer_fps.load(Ordering::Acquire).clamp(5, 120);
+            if is_idr {
+                pacer.allow_idr(f)
+            } else {
+                pacer.allow_delta(f)
+            }
+        });
+
+        let stream = match macmedia::MacVideoStream::start_with_pacer(
+            active_display.as_deref(),
+            max_edge,
+            fps,
+            bitrate,
+            hide_remote_cursor,
+            Some(can_encode),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(tx_init) = init_tx.take() {
+                    let _ = tx_init.send(Err(err));
+                    return;
+                }
+                reopen_failures = reopen_failures.saturating_add(1);
+                if reopen_failures >= 8 {
+                    warn!(%err, "macOS ScreenCaptureKit H.264 reopen failed persistently; ending stream");
+                    break 'session;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue 'session;
+            }
+        };
+        reopen_failures = 0;
+
+        let display_name = stream.display.name.clone();
+        static ACTIVE_MACOS_STREAMS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        ACTIVE_MACOS_STREAMS.fetch_add(1, Ordering::AcqRel);
+        session::desktop_bridge::SharedDesktopHub::global()
+            .set_stream_active(true, Some(display_name.clone()));
+        struct MacStreamActiveGuard;
+        impl Drop for MacStreamActiveGuard {
+            fn drop(&mut self) {
+                if ACTIVE_MACOS_STREAMS.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    session::desktop_bridge::SharedDesktopHub::global()
+                        .set_stream_active(false, None);
+                }
+            }
+        }
+        let _stream_active_guard = MacStreamActiveGuard;
+
+        info!(
+            width = stream.width,
+            height = stream.height,
+            src_width = stream.src_width,
+            src_height = stream.src_height,
+            fps,
+            bitrate,
+            display = %display_name,
+            "started macOS ScreenCaptureKit + VideoToolbox H.264 control stream"
+        );
+
+        let live_displays: Value = {
+            let list = macmedia::list_displays();
+            if list.is_empty() {
+                initial_status
+                    .get("displays")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            } else {
+                Value::Array(
+                    list.into_iter()
+                        .map(|d| {
+                            let is_active = d.name.eq_ignore_ascii_case(&display_name);
+                            json!({
+                                "id": d.id,
+                                "name": d.name,
+                                "description": d.description,
+                                "left": d.x,
+                                "top": d.y,
+                                "width": d.width,
+                                "height": d.height,
+                                "hz": d.hz,
+                                "primary": d.primary,
+                                "active": is_active,
+                                "is_virtual": d.is_virtual,
+                            })
+                        })
+                        .collect(),
+                )
+            }
+        };
+
+        let meta_pkt = ControlStreamPacket::Meta(ControlStreamMeta {
+            codec: "h264".to_owned(),
+            width: stream.width,
+            height: stream.height,
+            screen_width: stream.src_width,
+            screen_height: stream.src_height,
+            display: Some(display_name.clone()),
+            display_id: None,
+            backend: "sck+videotoolbox-h264".to_owned(),
+            control_state: serde_json::to_value(
+                session::desktop_bridge::SharedDesktopHub::global().status(),
+            )
+            .ok()
+            .or_else(|| initial_status.get("controlState").cloned())
+            .unwrap_or(Value::Null),
+            displays: live_displays,
+            cursor_hidden: hide_remote_cursor,
+        });
+        if ctrl_tx.blocking_send(meta_pkt).is_err() {
+            if let Some(tx_init) = init_tx.take() {
+                let _ = tx_init.send(Ok(()));
+            }
+            break 'session;
+        }
+        if let Some(tx_init) = init_tx.take() {
+            let _ = tx_init.send(Ok(()));
+        }
+
+        // Dedicated off-critical-path lossless RGB 4:4:4 tiled refinement worker:
+        // runs completely asynchronously from both SCStream capture and H.264 frame forwarding,
+        // sampling the retained native 32BGRA CVPixelBuffer + WindowServer dirty rects and
+        // encoding settled static UI/text tiles via macOS ImageIO PNG.
+        let refine_session_stop = Arc::new(AtomicBool::new(false));
+        let refine_handle = if stream.width >= stream.src_width && stream.height >= stream.src_height {
+            let sampler = stream.frame_sampler();
+            let stop_global = Arc::clone(&stop);
+            let stop_sess = Arc::clone(&refine_session_stop);
+            let refine_enabled = Arc::clone(&lossless_refine_enabled);
+            let r_ctrl_tx = ctrl_tx.clone();
+            let r_video_tx = video_tx.clone();
+            let rw = stream.width;
+            let rh = stream.height;
+            std::thread::Builder::new()
+                .name("astmora-mac-refine".into())
+                .spawn(move || {
+                    if rw == 0 || rh == 0 || rw > u32::from(u16::MAX) || rh > u32::from(u16::MAX) {
+                        return;
+                    }
+                    let mut grid = RefineTileGrid::new(rw, rh, Instant::now());
+                    let mut cur_enabled = refine_enabled.load(Ordering::Acquire);
+                    let mut last_seq: u64 = 0;
+                    let mut last_collect_at = Instant::now();
+                    let mut pending_clear_all = true;
+
+                    r_video_tx.clear_refine();
+                    if r_ctrl_tx
+                        .try_send(ControlStreamPacket::Event(json!({
+                            "type": "refine_clear",
+                            "seq": grid.seq(),
+                            "all": true,
+                        })))
+                        .is_ok()
+                    {
+                        pending_clear_all = false;
+                    }
+
+                    while !stop_global.load(Ordering::Acquire)
+                        && !stop_sess.load(Ordering::Acquire)
+                        && !sampler.is_stopped()
+                        && !r_video_tx.is_closed()
+                    {
+                        let want_refine = refine_enabled.load(Ordering::Acquire);
+                        if want_refine != cur_enabled {
+                            cur_enabled = want_refine;
+                            if !cur_enabled {
+                                r_video_tx.clear_refine();
+                                grid.reset_refined();
+                                last_seq = 0;
+                                pending_clear_all = r_ctrl_tx
+                                    .try_send(ControlStreamPacket::Event(json!({
+                                        "type": "refine_clear",
+                                        "seq": grid.seq(),
+                                        "all": true,
+                                    })))
+                                    .is_err();
+                            }
+                        }
+                        if !cur_enabled {
+                            std::thread::sleep(Duration::from_millis(120));
+                            continue;
+                        }
+                        if pending_clear_all {
+                            if r_ctrl_tx
+                                .try_send(ControlStreamPacket::Event(json!({
+                                    "type": "refine_clear",
+                                    "seq": grid.seq(),
+                                    "all": true,
+                                })))
+                                .is_ok()
+                            {
+                                pending_clear_all = false;
+                            }
+                        }
+
+                        // Pure-CPU dirty-rect metadata invalidation: reads ONLY SCStream's
+                        // WindowServer dirty rects without calling CVPixelBufferLockBaseAddress.
+                        // Eliminates 60Hz synchronous GPU-to-CPU IOSurface DMA readbacks (2 GB/s
+                        // at 4K) during active motion/scrolling while still clearing stale 4:4:4
+                        // overlays within a single 16ms frame.
+                        let ingest_latest = |grid: &mut RefineTileGrid,
+                                             last_seq: &mut u64,
+                                             pending_clear_all: &mut bool| {
+                            let cur_seq = sampler.frame_seq();
+                            if cur_seq == 0 || cur_seq == *last_seq {
+                                return;
+                            }
+                            if let Some(dirty) = sampler.take_dirty_rects() {
+                                *last_seq = dirty.seq;
+                                let clear = grid.mark_dirty_metadata(
+                                    dirty.dirty_rects.as_deref(),
+                                    Instant::now(),
+                                );
+                                match clear {
+                                    RefineClearAction::None => {}
+                                    RefineClearAction::All(seq) => {
+                                        r_video_tx.clear_refine();
+                                        if r_ctrl_tx
+                                            .try_send(ControlStreamPacket::Event(json!({
+                                                "type": "refine_clear",
+                                                "seq": seq,
+                                                "all": true,
+                                            })))
+                                            .is_err()
+                                        {
+                                            *pending_clear_all = true;
+                                        }
+                                    }
+                                    RefineClearAction::Rects(seq, rects) => {
+                                        if r_ctrl_tx
+                                            .try_send(ControlStreamPacket::Event(json!({
+                                                "type": "refine_clear",
+                                                "seq": seq,
+                                                "rects": rects,
+                                            })))
+                                            .is_err()
+                                        {
+                                            r_video_tx.clear_refine();
+                                            grid.reset_refined();
+                                            *pending_clear_all = true;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        ingest_latest(&mut grid, &mut last_seq, &mut pending_clear_all);
+
+                        let now = Instant::now();
+                        if last_seq > 0
+                            && last_collect_at.elapsed() >= Duration::from_millis(80)
+                            && grid.has_pending_ready(now)
+                        {
+                            last_collect_at = now;
+                            // Lock read-only ONLY long enough to extract settled sub-rectangles,
+                            // releasing the CVPixelBuffer before running ImageIO PNG encoding.
+                            let jobs = if let Some(frame) = sampler.lock_latest_bgra(false) {
+                                if frame.width == rw && frame.height == rh {
+                                    grid.collect_ready_jobs_strided(
+                                        frame.bytes(),
+                                        frame.stride,
+                                        rw,
+                                        rh,
+                                        Instant::now(),
+                                    )
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            for job in jobs {
+                                if stop_global.load(Ordering::Acquire)
+                                    || stop_sess.load(Ordering::Acquire)
+                                    || !refine_enabled.load(Ordering::Acquire)
+                                    || r_video_tx.is_closed()
+                                {
+                                    break;
+                                }
+                                match macmedia::encode_bgra_to_png(&job.rect_bgra, job.rw, job.rh) {
+                                    Ok(png) if png.len() <= 3_500_000 => {
+                                        // Re-check for new screen changes before emitting so a
+                                        // stale tile patch never flashes over fresh motion.
+                                        ingest_latest(&mut grid, &mut last_seq, &mut pending_clear_all);
+                                        let gens = grid.tile_gens();
+                                        let still_valid = job.expected_gens.iter().all(|&(idx, gen)| {
+                                            gens.get(idx)
+                                                .is_some_and(|a| a.load(Ordering::Acquire) == gen)
+                                        });
+                                        if still_valid {
+                                            let frame = LosslessRefineFrame::tile_patch(
+                                                rw as u16,
+                                                rh as u16,
+                                                job.snapshot_seq,
+                                                job.rx as u16,
+                                                job.ry as u16,
+                                                job.rw as u16,
+                                                job.rh as u16,
+                                                &png,
+                                            );
+                                            if r_video_tx
+                                                .try_send_refine(ControlStreamPacket::Refine(frame))
+                                                .is_err()
+                                            {
+                                                grid.requeue_aborted(&job.expected_gens);
+                                                break;
+                                            }
+                                        } else {
+                                            grid.requeue_aborted(&job.expected_gens);
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        grid.requeue_aborted(&job.expected_gens);
+                                    }
+                                    Err(err) => {
+                                        debug!(%err, "macOS tiled lossless PNG refine encode skipped");
+                                        grid.requeue_aborted(&job.expected_gens);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Poll at 16ms (1 frame) while refined tiles are active so motion/scroll
+                        // clears stale overlays immediately; relax to 40ms while waiting to settle.
+                        let sleep_ms = if grid.has_refined_tiles() { 16 } else { 40 };
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        let mut cur_fps = fps;
+        let mut cur_bitrate = bitrate;
+        let mut dropped_since_idr = false;
+        let mut last_drop_idr_at = Instant::now() - Duration::from_secs(5);
+        let mut last_idr_sent_at = Instant::now() - Duration::from_secs(5);
+        let mut reopen_needed = false;
+        let mut deferred_res_op: Option<PendingResolutionOp> = None;
+        let active_stream_disp_id = stream.display.id;
+
+        while !stop.load(Ordering::Acquire) {
+            if stream.is_stopped() {
+                reopen_needed = true;
+                break;
+            }
+            let want_fps = target_fps.load(Ordering::Acquire).clamp(5, 120);
+            if want_fps != cur_fps {
+                cur_fps = want_fps;
+                stream.set_fps(cur_fps);
+            }
+            let want_bitrate = target_bitrate.load(Ordering::Acquire).clamp(400_000, 40_000_000);
+            if want_bitrate != cur_bitrate {
+                cur_bitrate = want_bitrate;
+                stream.set_bitrate(cur_bitrate);
+            }
+            let pending_op = pending_resolution.lock().ok().and_then(|mut g| g.take());
+            if let Some(op) = pending_op {
+                // Stop ScreenCaptureKit & VideoToolbox BEFORE mutating WindowServer virtual
+                // displays so display teardown never stalls SCStream stopCapture.
+                deferred_res_op = Some(op);
+                reopen_needed = true;
+                break;
+            }
+            if session_opened_at.elapsed() >= Duration::from_secs(4) {
+                let raw_want_edge = target_max_edge.load(Ordering::Acquire).clamp(320, 3840);
+                let want_edge = res_guard
+                    .target_capture_max_edge()
+                    .map_or(raw_want_edge, |cap| raw_want_edge.min(cap));
+                let (desired_w, desired_h) = macmedia::compute_capture_dims(
+                    stream.src_pixel_width,
+                    stream.src_pixel_height,
+                    want_edge,
+                );
+                if desired_w != stream.width || desired_h != stream.height {
+                    reopen_needed = true;
+                    break;
+                }
+            }
+            if stream.take_channel_dropped() {
+                dropped_since_idr = true;
+                if last_drop_idr_at.elapsed() >= Duration::from_millis(200) {
+                    last_drop_idr_at = Instant::now();
+                    stream.force_keyframe();
+                }
+            }
+            if keyframe_req.swap(false, Ordering::AcqRel)
+                && (dropped_since_idr || last_idr_sent_at.elapsed() >= Duration::from_millis(180))
+            {
+                stream.force_keyframe();
+            }
+
+            match stream.recv_timeout(Duration::from_millis(40)) {
+                Ok(frame) => {
+                    if dropped_since_idr && !frame.keyframe {
+                        if last_drop_idr_at.elapsed() >= Duration::from_millis(250) {
+                            last_drop_idr_at = Instant::now();
+                            stream.force_keyframe();
+                        }
+                        continue;
+                    }
+                    // Pre-encode pacing already gated raw frames before VideoToolbox; post-encode
+                    // only apply the wide circuit-breaker so normal jitter never drops P-frames.
+                    if !frame.keyframe && !pacing.allow_encoded_delta(cur_fps) {
+                        dropped_since_idr = true;
+                        if last_drop_idr_at.elapsed() >= Duration::from_millis(250) {
+                            last_drop_idr_at = Instant::now();
+                            stream.force_keyframe();
+                        }
+                        continue;
+                    }
+                    let is_idr = frame.keyframe;
+                    let h264_frame = H264VideoFrame {
+                        keyframe: is_idr,
+                        keepalive: false,
+                        width: frame.width.min(u32::from(u16::MAX)) as u16,
+                        height: frame.height.min(u32::from(u16::MAX)) as u16,
+                        pts_us: frame.pts_us,
+                        data: frame.data,
+                    };
+                    match push_h264_packet(&video_tx, &pacing, h264_frame) {
+                        EmitVideoOutcome::Sent => {
+                            if is_idr {
+                                dropped_since_idr = false;
+                                last_idr_sent_at = Instant::now();
+                            }
+                        }
+                        EmitVideoOutcome::DropDeltaRequestIdr => {
+                            dropped_since_idr = true;
+                            if last_drop_idr_at.elapsed() >= Duration::from_millis(250) {
+                                last_drop_idr_at = Instant::now();
+                                stream.force_keyframe();
+                            }
+                        }
+                        EmitVideoOutcome::Closed => break 'session,
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    reopen_needed = true;
+                    break;
+                }
+            }
+        }
+
+        refine_session_stop.store(true, Ordering::Release);
+        drop(stream);
+        if let Some(h) = refine_handle {
+            let _ = h.join();
+        }
+
+        if let Some(op) = deferred_res_op.take() {
+            match op {
+                PendingResolutionOp::Set {
+                    width,
+                    height,
+                    scale_percent,
+                } => {
+                    match res_guard.set_resolution(
+                        active_stream_disp_id,
+                        u32::from(width),
+                        u32::from(height),
+                        scale_percent,
+                    ) {
+                        Ok(applied) => {
+                            info!(
+                                display = %applied.display_name,
+                                logical_w = applied.logical_width,
+                                logical_h = applied.logical_height,
+                                pixel_w = applied.pixel_width,
+                                pixel_h = applied.pixel_height,
+                                is_virtual = applied.is_virtual,
+                                "switched macOS display resolution live"
+                            );
+                            active_display = Some(applied.display_name);
+                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                                "type": "notice",
+                                "message": format!(
+                                    "已切换 macOS 分辨率为 {}×{}（逻辑 {}×{}，断开自动恢复）",
+                                    width, height, applied.logical_width, applied.logical_height
+                                ),
+                            })));
+                        }
+                        Err(err) => {
+                            warn!(%err, width, height, "live macOS resolution switch failed");
+                            let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                                "type": "notice",
+                                "message": format!("macOS 分辨率切换失败：{err}"),
+                            })));
+                        }
+                    }
+                }
+                PendingResolutionOp::Restore => {
+                    if res_guard.is_active() {
+                        res_guard.restore();
+                        active_display = orig_display_pref.clone();
+                        let _ = ctrl_tx.try_send(ControlStreamPacket::Event(json!({
+                            "type": "notice",
+                            "message": "已恢复 macOS 原始分辨率",
+                        })));
+                    }
+                }
+            }
+        }
+
+        if !reopen_needed {
+            break 'session;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    stop.store(true, Ordering::Release);
+}
+
+const REFINE_TILE_W: u32 = 160;
+const REFINE_TILE_H: u32 = 120;
+const REFINE_SETTLE_FAST: Duration = Duration::from_millis(360);
+const REFINE_SETTLE_PERIODIC: Duration = Duration::from_millis(1450);
+const REFINE_PERIODIC_WINDOW: Duration = Duration::from_millis(2600);
+const REFINE_FLIP_COOLDOWN: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum RefineClearAction {
+    None,
+    All(u64),
+    Rects(u64, Vec<[u32; 4]>),
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct RefineTileJob {
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    snapshot_seq: u64,
+    expected_gens: Vec<(usize, u64)>,
+    rect_bgra: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RefineTileState {
+    hash: u64,
+    hash_valid: bool,
+    pending_verify: bool,
+    dirty_seq: u64,
+    in_flight_seq: u64,
+    last_dirty_at: Instant,
+    recent_window_start: Instant,
+    recent_dirty_count: u8,
+    refined: bool,
+    refined_at: Instant,
+    cooldown_until: Instant,
+}
+
+impl RefineTileState {
+    fn new(now: Instant) -> Self {
+        Self {
+            hash: 0,
+            hash_valid: false,
+            pending_verify: false,
+            dirty_seq: 0,
+            in_flight_seq: 0,
+            last_dirty_at: now,
+            recent_window_start: now,
+            recent_dirty_count: 0,
+            refined: false,
+            refined_at: now,
+            cooldown_until: now,
+        }
+    }
+}
+
+/// Exact fast 64-bit RGB hash over a 32bpp BGRA rectangle with arbitrary row stride
+/// (supports zero-copy CVPixelBuffer / IOSurface planes; alpha masked out so compositor alpha
+/// noise never causes spurious tile invalidations).
+#[allow(dead_code)]
+fn hash_bgra_tile_strided(
+    bgra: &[u8],
+    row_bytes: usize,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> u64 {
+    let x0 = rx as usize;
+    let y0 = ry as usize;
+    let w = rw as usize;
+    let h = rh as usize;
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325 ^ ((rw as u64) << 16) ^ (rh as u64);
+    const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+    const RGB_MASK_2PX: u64 = 0x00ff_ffff_00ff_ffff;
+    for row in 0..h {
+        let start = (y0 + row) * row_bytes + x0 * 4;
+        let slice = &bgra[start..start + w * 4];
+        let mut chunks = slice.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                & RGB_MASK_2PX;
+            acc = (acc ^ v).wrapping_mul(PRIME);
+            acc ^= acc >> 29;
+        }
+        let rem = chunks.remainder();
+        if rem.len() == 4 {
+            let v = u32::from_le_bytes([rem[0], rem[1], rem[2], 0]) as u64;
+            acc = (acc ^ v).wrapping_mul(PRIME);
+        }
+    }
+    acc
+}
+
+/// Exact fast 64-bit RGB hash over a tightly-packed 32bpp BGRA rectangle.
+#[allow(dead_code)]
+fn hash_bgra_tile(bgra: &[u8], full_w: u32, rx: u32, ry: u32, rw: u32, rh: u32) -> u64 {
+    hash_bgra_tile_strided(bgra, (full_w as usize) * 4, rx, ry, rw, rh)
+}
+
+/// Copies a sub-rectangle `(rx, ry, rw, rh)` out of a 32bpp BGRA frame with arbitrary row stride
+/// into a tightly-packed `rw * 4 * rh` buffer.
+#[allow(dead_code)]
+fn extract_rect_bgra_strided(
+    bgra: &[u8],
+    src_row_bytes: usize,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Vec<u8> {
+    let x0 = rx as usize;
+    let y0 = ry as usize;
+    let w = rw as usize;
+    let h = rh as usize;
+    let dst_row_bytes = w * 4;
+    let mut out = vec![0u8; dst_row_bytes * h];
+    for row in 0..h {
+        let s = (y0 + row) * src_row_bytes + x0 * 4;
+        let d = row * dst_row_bytes;
+        out[d..d + dst_row_bytes].copy_from_slice(&bgra[s..s + dst_row_bytes]);
+    }
+    out
+}
+
+/// Copies a sub-rectangle `(rx, ry, rw, rh)` out of a tightly-packed 32bpp BGRA frame.
+#[allow(dead_code)]
+fn extract_rect_bgra(bgra: &[u8], full_w: u32, rx: u32, ry: u32, rw: u32, rh: u32) -> Vec<u8> {
+    extract_rect_bgra_strided(bgra, (full_w as usize) * 4, rx, ry, rw, rh)
+}
+
+/// Greedily merges contiguous `true` tiles in a `cols x rows` mask into maximal 2D pixel
+/// rectangles `(x, y, w, h, tile_indices)` so static bands encode as 1–5 compact PNGs instead
+/// of 100 tiny tiles.
+#[allow(dead_code)]
+fn merge_tile_mask_to_rects(
+    mask: &[bool],
+    cols: usize,
+    rows: usize,
+    full_w: u32,
+    full_h: u32,
+) -> Vec<(u32, u32, u32, u32, Vec<usize>)> {
+    let mut visited = vec![false; cols * rows];
+    let mut out = Vec::new();
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let idx = ty * cols + tx;
+            if !mask[idx] || visited[idx] {
+                continue;
+            }
+            let mut tx_end = tx + 1;
+            while tx_end < cols {
+                let n = ty * cols + tx_end;
+                if !mask[n] || visited[n] {
+                    break;
+                }
+                tx_end += 1;
+            }
+            let mut ty_end = ty + 1;
+            'grow_y: while ty_end < rows {
+                for cx in tx..tx_end {
+                    let n = ty_end * cols + cx;
+                    if !mask[n] || visited[n] {
+                        break 'grow_y;
+                    }
+                }
+                ty_end += 1;
+            }
+            let mut indices = Vec::with_capacity((tx_end - tx) * (ty_end - ty));
+            for cy in ty..ty_end {
+                for cx in tx..tx_end {
+                    let n = cy * cols + cx;
+                    visited[n] = true;
+                    indices.push(n);
+                }
+            }
+            let rx = (tx as u32) * REFINE_TILE_W;
+            let ry = (ty as u32) * REFINE_TILE_H;
+            let x1 = ((tx_end as u32) * REFINE_TILE_W).min(full_w);
+            let y1 = ((ty_end as u32) * REFINE_TILE_H).min(full_h);
+            if x1 > rx && y1 > ry {
+                out.push((rx, ry, x1 - rx, y1 - ry, indices));
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+struct RefineTileGrid {
+    width: u32,
+    height: u32,
+    cols: usize,
+    rows: usize,
+    seq: u64,
+    tiles: Vec<RefineTileState>,
+    tile_gens: Arc<Vec<AtomicU64>>,
+}
+
+#[allow(dead_code)]
+impl RefineTileGrid {
+    fn new(width: u32, height: u32, now: Instant) -> Self {
+        let cols = width.div_ceil(REFINE_TILE_W).max(1) as usize;
+        let rows = height.div_ceil(REFINE_TILE_H).max(1) as usize;
+        let count = cols * rows;
+        let mut gens = Vec::with_capacity(count);
+        for _ in 0..count {
+            gens.push(AtomicU64::new(0));
+        }
+        Self {
+            width,
+            height,
+            cols,
+            rows,
+            seq: 0,
+            tiles: vec![RefineTileState::new(now); count],
+            tile_gens: Arc::new(gens),
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn tile_gens(&self) -> Arc<Vec<AtomicU64>> {
+        Arc::clone(&self.tile_gens)
+    }
+
+    fn tile_rect(&self, tx: usize, ty: usize) -> (u32, u32, u32, u32) {
+        let rx = (tx as u32) * REFINE_TILE_W;
+        let ry = (ty as u32) * REFINE_TILE_H;
+        let rw = REFINE_TILE_W.min(self.width.saturating_sub(rx));
+        let rh = REFINE_TILE_H.min(self.height.saturating_sub(ry));
+        (rx, ry, rw, rh)
+    }
+
+    fn has_refined_tiles(&self) -> bool {
+        self.tiles.iter().any(|t| t.refined)
+    }
+
+    fn has_pending_ready(&self, now: Instant) -> bool {
+        for tile in &self.tiles {
+            if (!tile.hash_valid && !tile.pending_verify)
+                || tile.refined
+                || tile.in_flight_seq >= tile.dirty_seq
+            {
+                continue;
+            }
+            if now < tile.cooldown_until {
+                continue;
+            }
+            let is_periodic = tile.recent_dirty_count >= 2
+                && now.saturating_duration_since(tile.recent_window_start)
+                    <= REFINE_PERIODIC_WINDOW;
+            let settle = if is_periodic {
+                REFINE_SETTLE_PERIODIC
+            } else {
+                REFINE_SETTLE_FAST
+            };
+            if now.saturating_duration_since(tile.last_dirty_at) >= settle {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks tiles overlapping `dirty_rects` (or the entire frame when `None`) dirty using ONLY
+    /// compositor metadata — zero pixel reads / zero GPU surface locks. Immediately clears any
+    /// overlapping refined tiles so stale 4:4:4 overlays vanish within one frame, deferring
+    /// pixel readback until tiles settle (`has_pending_ready`).
+    fn mark_dirty_metadata(
+        &mut self,
+        dirty_rects: Option<&[[u32; 4]]>,
+        now: Instant,
+    ) -> RefineClearAction {
+        let count = self.tiles.len();
+        let mut scan_mask = vec![false; count];
+        match dirty_rects {
+            Some(rects) if !rects.is_empty() => {
+                for &[x, y, rw, rh] in rects {
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    let tx0 = (x / REFINE_TILE_W) as usize;
+                    let ty0 = (y / REFINE_TILE_H) as usize;
+                    let tx1 = (x.saturating_add(rw).saturating_sub(1) / REFINE_TILE_W) as usize;
+                    let ty1 = (y.saturating_add(rh).saturating_sub(1) / REFINE_TILE_H) as usize;
+                    for ty in ty0..=ty1.min(self.rows - 1) {
+                        for tx in tx0..=tx1.min(self.cols - 1) {
+                            scan_mask[ty * self.cols + tx] = true;
+                        }
+                    }
+                }
+            }
+            _ => {
+                scan_mask.fill(true);
+            }
+        }
+
+        let mut cleared_mask = vec![false; count];
+        let mut cleared_count = 0usize;
+        let mut next_seq: Option<u64> = None;
+
+        for (idx, dirty) in scan_mask.iter().copied().enumerate() {
+            if !dirty {
+                continue;
+            }
+            let seq = *next_seq.get_or_insert_with(|| {
+                self.seq = self.seq.saturating_add(1);
+                self.seq
+            });
+            let tile = &mut self.tiles[idx];
+            tile.pending_verify = true;
+            tile.dirty_seq = seq;
+            tile.last_dirty_at = now;
+            self.tile_gens[idx].store(seq, Ordering::Release);
+            if now.saturating_duration_since(tile.recent_window_start) > REFINE_PERIODIC_WINDOW {
+                tile.recent_window_start = now;
+                tile.recent_dirty_count = 1;
+            } else {
+                tile.recent_dirty_count = tile.recent_dirty_count.saturating_add(1);
+            }
+            if tile.refined {
+                tile.refined = false;
+                cleared_mask[idx] = true;
+                cleared_count += 1;
+                if now.saturating_duration_since(tile.refined_at) < Duration::from_millis(2200) {
+                    tile.cooldown_until = now + REFINE_FLIP_COOLDOWN;
+                }
+            }
+        }
+
+        if cleared_count == 0 {
+            return RefineClearAction::None;
+        }
+        let seq = next_seq.unwrap_or(self.seq);
+        if cleared_count * 5 >= count * 4 {
+            for t in &mut self.tiles {
+                t.refined = false;
+            }
+            return RefineClearAction::All(seq);
+        }
+        let merged = merge_tile_mask_to_rects(
+            &cleared_mask,
+            self.cols,
+            self.rows,
+            self.width,
+            self.height,
+        );
+        let rects = merged
+            .into_iter()
+            .map(|(rx, ry, rw, rh, _)| [rx, ry, rw, rh])
+            .collect();
+        RefineClearAction::Rects(seq, rects)
+    }
+
+    fn update_from_bgra(
+        &mut self,
+        bgra: &[u8],
+        full_w: u32,
+        full_h: u32,
+        dirty_rects: Option<&[[u32; 4]]>,
+        now: Instant,
+    ) -> RefineClearAction {
+        self.update_from_bgra_strided(bgra, (full_w as usize) * 4, full_w, full_h, dirty_rects, now)
+    }
+
+    fn update_from_bgra_strided(
+        &mut self,
+        bgra: &[u8],
+        row_bytes: usize,
+        full_w: u32,
+        full_h: u32,
+        dirty_rects: Option<&[[u32; 4]]>,
+        now: Instant,
+    ) -> RefineClearAction {
+        let min_row_bytes = (full_w as usize).saturating_mul(4);
+        let expected = row_bytes.saturating_mul(full_h as usize);
+        if full_w != self.width
+            || full_h != self.height
+            || min_row_bytes == 0
+            || row_bytes < min_row_bytes
+            || expected == 0
+            || bgra.len() < expected
+        {
+            return RefineClearAction::None;
+        }
+        let count = self.tiles.len();
+        let mut scan_mask = vec![false; count];
+        match dirty_rects {
+            Some(rects) if !rects.is_empty() => {
+                for &[x, y, rw, rh] in rects {
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    let tx0 = (x / REFINE_TILE_W) as usize;
+                    let ty0 = (y / REFINE_TILE_H) as usize;
+                    let tx1 = (x.saturating_add(rw).saturating_sub(1) / REFINE_TILE_W) as usize;
+                    let ty1 = (y.saturating_add(rh).saturating_sub(1) / REFINE_TILE_H) as usize;
+                    for ty in ty0..=ty1.min(self.rows - 1) {
+                        for tx in tx0..=tx1.min(self.cols - 1) {
+                            scan_mask[ty * self.cols + tx] = true;
+                        }
+                    }
+                }
+            }
+            _ => {
+                scan_mask.fill(true);
+            }
+        }
+
+        let mut cleared_mask = vec![false; count];
+        let mut cleared_count = 0usize;
+        let mut next_seq: Option<u64> = None;
+
+        for ty in 0..self.rows {
+            for tx in 0..self.cols {
+                let idx = ty * self.cols + tx;
+                if !scan_mask[idx] {
+                    continue;
+                }
+                let (rx, ry, rw, rh) = self.tile_rect(tx, ty);
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let h = hash_bgra_tile_strided(bgra, row_bytes, rx, ry, rw, rh);
+                let tile = &mut self.tiles[idx];
+                if !tile.hash_valid || tile.hash != h {
+                    let seq = *next_seq.get_or_insert_with(|| {
+                        self.seq = self.seq.saturating_add(1);
+                        self.seq
+                    });
+                    tile.hash = h;
+                    tile.hash_valid = true;
+                    tile.dirty_seq = seq;
+                    tile.last_dirty_at = now;
+                    self.tile_gens[idx].store(seq, Ordering::Release);
+                    if now.saturating_duration_since(tile.recent_window_start)
+                        > REFINE_PERIODIC_WINDOW
+                    {
+                        tile.recent_window_start = now;
+                        tile.recent_dirty_count = 1;
+                    } else {
+                        tile.recent_dirty_count = tile.recent_dirty_count.saturating_add(1);
+                    }
+                    if tile.refined {
+                        tile.refined = false;
+                        cleared_mask[idx] = true;
+                        cleared_count += 1;
+                        if now.saturating_duration_since(tile.refined_at)
+                            < Duration::from_millis(2200)
+                        {
+                            tile.cooldown_until = now + REFINE_FLIP_COOLDOWN;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cleared_count == 0 {
+            return RefineClearAction::None;
+        }
+        let seq = next_seq.unwrap_or(self.seq);
+        if cleared_count * 5 >= count * 4 {
+            for t in &mut self.tiles {
+                t.refined = false;
+            }
+            return RefineClearAction::All(seq);
+        }
+        let merged = merge_tile_mask_to_rects(
+            &cleared_mask,
+            self.cols,
+            self.rows,
+            self.width,
+            self.height,
+        );
+        let rects = merged
+            .into_iter()
+            .map(|(rx, ry, rw, rh, _)| [rx, ry, rw, rh])
+            .collect();
+        RefineClearAction::Rects(seq, rects)
+    }
+
+    fn collect_ready_jobs(
+        &mut self,
+        bgra: &[u8],
+        full_w: u32,
+        full_h: u32,
+        now: Instant,
+    ) -> Vec<RefineTileJob> {
+        self.collect_ready_jobs_strided(bgra, (full_w as usize) * 4, full_w, full_h, now)
+    }
+
+    fn collect_ready_jobs_strided(
+        &mut self,
+        bgra: &[u8],
+        row_bytes: usize,
+        full_w: u32,
+        full_h: u32,
+        now: Instant,
+    ) -> Vec<RefineTileJob> {
+        let min_row_bytes = (full_w as usize).saturating_mul(4);
+        let expected = row_bytes.saturating_mul(full_h as usize);
+        if full_w != self.width
+            || full_h != self.height
+            || min_row_bytes == 0
+            || row_bytes < min_row_bytes
+            || expected == 0
+            || bgra.len() < expected
+        {
+            return Vec::new();
+        }
+        let mut ready = vec![false; self.tiles.len()];
+        let mut any_ready = false;
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            if (!tile.hash_valid && !tile.pending_verify)
+                || tile.refined
+                || tile.in_flight_seq >= tile.dirty_seq
+            {
+                continue;
+            }
+            if now < tile.cooldown_until {
+                continue;
+            }
+            let is_periodic = tile.recent_dirty_count >= 2
+                && now.saturating_duration_since(tile.recent_window_start)
+                    <= REFINE_PERIODIC_WINDOW;
+            let settle = if is_periodic {
+                REFINE_SETTLE_PERIODIC
+            } else {
+                REFINE_SETTLE_FAST
+            };
+            if now.saturating_duration_since(tile.last_dirty_at) >= settle {
+                ready[idx] = true;
+                any_ready = true;
+            }
+        }
+        if !any_ready {
+            return Vec::new();
+        }
+        let merged =
+            merge_tile_mask_to_rects(&ready, self.cols, self.rows, self.width, self.height);
+        let mut jobs = Vec::with_capacity(merged.len());
+        let snap_seq = self.seq;
+        for (rx, ry, rw, rh, indices) in merged {
+            let mut expected_gens = Vec::with_capacity(indices.len());
+            for idx in indices {
+                let tile = &mut self.tiles[idx];
+                tile.pending_verify = false;
+                tile.refined = true;
+                tile.in_flight_seq = tile.dirty_seq;
+                tile.refined_at = now;
+                expected_gens.push((idx, tile.dirty_seq));
+            }
+            let rect_bgra = extract_rect_bgra_strided(bgra, row_bytes, rx, ry, rw, rh);
+            jobs.push(RefineTileJob {
+                rx,
+                ry,
+                rw,
+                rh,
+                snapshot_seq: snap_seq,
+                expected_gens,
+                rect_bgra,
+            });
+        }
+        jobs
+    }
+
+    fn requeue_aborted(&mut self, aborted: &[(usize, u64)]) {
+        for &(idx, expected_seq) in aborted {
+            if let Some(tile) = self.tiles.get_mut(idx) {
+                if tile.dirty_seq == expected_seq && tile.in_flight_seq == expected_seq {
+                    tile.refined = false;
+                    tile.in_flight_seq = 0;
+                    tile.pending_verify = true;
+                }
+            }
+        }
+    }
+
+    fn reset_refined(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+        for (idx, tile) in self.tiles.iter_mut().enumerate() {
+            tile.refined = false;
+            tile.in_flight_seq = 0;
+            tile.hash_valid = false;
+            tile.pending_verify = false;
+            self.tile_gens[idx].store(self.seq, Ordering::Release);
+        }
+    }
 }
 
 fn fast_image_fingerprint(bytes: &[u8]) -> u64 {
@@ -2678,6 +4169,7 @@ mod tests {
     fn mk_h264(keyframe: bool, pts_us: u64) -> ControlStreamPacket {
         ControlStreamPacket::Video(H264VideoFrame {
             keyframe,
+            keepalive: false,
             width: 1280,
             height: 720,
             pts_us,
@@ -2878,5 +4370,152 @@ mod tests {
             pick_awakened_physical_display(&mixed).as_deref(),
             Some("DP-1")
         );
+    }
+
+    #[test]
+    fn refine_tile_grid_isolates_periodic_widgets_and_merges_static_regions() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut frame = vec![0x20u8; (w * h * 4) as usize];
+        let t0 = Instant::now();
+        let mut grid = RefineTileGrid::new(w, h, t0);
+
+        // Initial desktop populate: all 12x9 tiles hash fresh, none refined yet -> no clear event.
+        assert_eq!(
+            grid.update_from_bgra(&frame, w, h, None, t0),
+            RefineClearAction::None
+        );
+
+        // Simulate 500ms floating speed-ball ticking in top-right tile (col 11, row 0) BEFORE first
+        // fast settle (e.g., at +200ms) -> marks that tile periodic (recent_dirty_count >= 2).
+        frame[(11 * 160) * 4] = 0xAA;
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(
+            grid.update_from_bgra(&frame, w, h, Some(&[[1760, 0, 160, 120]]), t1),
+            RefineClearAction::None
+        );
+
+        // At +400ms: all 107 static tiles settled (>=360ms), while tile (11,0) is periodic and only
+        // 200ms old -> static tiles collapse into exactly 2 clean merged rectangles!
+        let jobs = grid.collect_ready_jobs(&frame, w, h, t0 + Duration::from_millis(400));
+        assert_eq!(jobs.len(), 2, "expected 2 merged rects around top-right widget");
+        let covered_px: u64 = jobs.iter().map(|j| u64::from(j.rw) * u64::from(j.rh)).sum();
+        assert_eq!(
+            covered_px,
+            u64::from(w) * u64::from(h) - u64::from(REFINE_TILE_W) * u64::from(REFINE_TILE_H)
+        );
+
+        // Next 500ms tick of the speed-ball in tile (11,0): tile is already unrefined -> ZERO
+        // refine_clear events emitted (zero shimmer / zero overhead)!
+        frame[(11 * 160) * 4] = 0xBB;
+        let t2 = t0 + Duration::from_millis(700);
+        assert_eq!(
+            grid.update_from_bgra(&frame, w, h, Some(&[[1760, 0, 160, 120]]), t2),
+            RefineClearAction::None
+        );
+
+        // Even if DWM reports a full-screen dirty rect (`None`), only the single modified tile in
+        // col 2, row 3 triggers a targeted refine_clear — all other 106 refined tiles stay locked!
+        let px_off = ((3 * 120 + 5) * w as usize + (2 * 160 + 5)) * 4;
+        frame[px_off] = 0xFF;
+        let t3 = t0 + Duration::from_millis(900);
+        match grid.update_from_bgra(&frame, w, h, None, t3) {
+            RefineClearAction::Rects(_, rects) => {
+                assert_eq!(rects, vec![[320, 360, 160, 120]]);
+            }
+            other => panic!("expected single tile clear, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refine_tile_grid_handles_padded_cvpixelbuffer_stride() {
+        let w = 320u32;
+        let h = 240u32;
+        let stride = (w as usize) * 4 + 64; // 64-byte IOSurface row padding
+        let mut padded = vec![0x33u8; stride * (h as usize)];
+        // Fill padding bytes with changing garbage to prove they never affect tile hashes or extracted pixels.
+        for row in 0..(h as usize) {
+            for p in ((w as usize) * 4)..stride {
+                padded[row * stride + p] = ((row + p) & 0xff) as u8;
+            }
+        }
+        let t0 = Instant::now();
+        let mut grid = RefineTileGrid::new(w, h, t0);
+        assert!(!grid.has_refined_tiles());
+        assert_eq!(
+            grid.update_from_bgra_strided(&padded, stride, w, h, None, t0),
+            RefineClearAction::None
+        );
+        assert!(!grid.has_pending_ready(t0 + Duration::from_millis(100)));
+        assert!(grid.has_pending_ready(t0 + Duration::from_millis(400)));
+        let jobs = grid.collect_ready_jobs_strided(&padded, stride, w, h, t0 + Duration::from_millis(400));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].rect_bgra.len(), (w * h * 4) as usize);
+        assert!(jobs[0].rect_bgra.iter().all(|&b| b == 0x33));
+        assert!(grid.has_refined_tiles());
+
+        // Mutate only padding bytes -> must NOT invalidate any refined tile.
+        padded[(w as usize) * 4 + 7] ^= 0xff;
+        assert_eq!(
+            grid.update_from_bgra_strided(&padded, stride, w, h, None, t0 + Duration::from_millis(500)),
+            RefineClearAction::None
+        );
+    }
+
+    #[test]
+    fn refine_tile_grid_metadata_invalidation_clears_without_pixel_read_and_collects_after_settle() {
+        let w = 320u32;
+        let h = 240u32;
+        let stride = (w as usize) * 4;
+        let frame = vec![0x42u8; stride * (h as usize)];
+        let t0 = Instant::now();
+        let mut grid = RefineTileGrid::new(w, h, t0);
+
+        // Initial full-frame dirty metadata (no pixel buffer needed yet).
+        assert_eq!(grid.mark_dirty_metadata(None, t0), RefineClearAction::None);
+        assert!(!grid.has_pending_ready(t0 + Duration::from_millis(100)));
+        assert!(grid.has_pending_ready(t0 + Duration::from_millis(400)));
+
+        // Single pixel lock after settle emits 1 merged rect covering all 2x2 tiles.
+        let jobs = grid.collect_ready_jobs_strided(&frame, stride, w, h, t0 + Duration::from_millis(400));
+        assert_eq!(jobs.len(), 1);
+        assert!(grid.has_refined_tiles());
+        assert!(!grid.has_pending_ready(t0 + Duration::from_millis(500)));
+
+        // Localized dirty rect immediately clears ONLY the touched tile without reading pixels.
+        match grid.mark_dirty_metadata(Some(&[[0, 0, 100, 80]]), t0 + Duration::from_millis(500)) {
+            RefineClearAction::Rects(_, rects) => assert_eq!(rects, vec![[0, 0, 160, 120]]),
+            other => panic!("expected single tile clear, got {other:?}"),
+        }
+        // Subsequent motion frames in the same tile emit NO duplicate clear events and wait to settle.
+        assert_eq!(
+            grid.mark_dirty_metadata(Some(&[[0, 0, 100, 80]]), t0 + Duration::from_millis(520)),
+            RefineClearAction::None
+        );
+        assert!(!grid.has_pending_ready(t0 + Duration::from_millis(650)));
+        // After periodic settle, ONLY the single touched tile is collected.
+        let jobs2 = grid.collect_ready_jobs_strided(&frame, stride, w, h, t0 + Duration::from_millis(2000));
+        assert_eq!(jobs2.len(), 1);
+        assert_eq!((jobs2[0].rx, jobs2[0].ry, jobs2[0].rw, jobs2[0].rh), (0, 0, 160, 120));
+    }
+
+    #[tokio::test]
+    async fn video_queue_prioritizes_h264_over_refine_side_queue() {
+        let (tx, mut rx) = video_queue_channel(2);
+        let patch = LosslessRefineFrame::tile_patch(1920, 1080, 7, 0, 0, 160, 120, &[1, 2, 3]);
+        assert!(tx
+            .try_send_refine(ControlStreamPacket::Refine(patch.clone()))
+            .is_ok());
+        assert!(tx.try_send_delta(mk_h264(false, 500)).is_ok());
+
+        // Live H.264 delta MUST dequeue ahead of background refine patch!
+        match rx.recv().await {
+            Some(ControlStreamPacket::Video(v)) => assert_eq!(v.pts_us, 500),
+            other => panic!("expected H.264 before refine, got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(ControlStreamPacket::Refine(r)) => assert_eq!(r.pts_us, 7),
+            other => panic!("expected refine patch second, got {other:?}"),
+        }
     }
 }

@@ -95,6 +95,7 @@ pub(crate) struct DxgiDuplCapture {
     scaled_bgra: Vec<u8>,
     dirty_rects: Vec<RECT>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    last_dirty_rects: Option<Vec<[u32; 4]>>,
     nv12_ring: [Arc<Vec<u8>>; 2],
     nv12_active: usize,
     nv12_valid: bool,
@@ -105,6 +106,7 @@ pub(crate) struct DxgiDuplCapture {
     nudged_initial_frame: bool,
     refine_remaining: u8,
     last_emit_at: Option<Instant>,
+    last_tail_emit_at: Option<Instant>,
     last_fresh_at: Option<Instant>,
     opened_desktop: Option<String>,
     last_desktop_check: Instant,
@@ -112,6 +114,7 @@ pub(crate) struct DxgiDuplCapture {
     force_cursor_redraw: bool,
     clean_bgra: Vec<u8>,
     composited_bgra: Vec<u8>,
+    composited_valid: bool,
     pointer_pos: (i32, i32),
     pointer_visible: bool,
     pointer_shape: Vec<u8>,
@@ -339,6 +342,7 @@ impl DxgiDuplCapture {
                 scaled_bgra,
                 dirty_rects: Vec::with_capacity(32),
                 move_rects: Vec::with_capacity(16),
+                last_dirty_rects: None,
                 nv12_ring: [
                     Arc::new(vec![0u8; nv12_len]),
                     Arc::new(vec![0u8; nv12_len]),
@@ -352,6 +356,7 @@ impl DxgiDuplCapture {
                 nudged_initial_frame: false,
                 refine_remaining: 0,
                 last_emit_at: None,
+                last_tail_emit_at: None,
                 last_fresh_at: None,
                 opened_desktop,
                 last_desktop_check: Instant::now(),
@@ -359,6 +364,7 @@ impl DxgiDuplCapture {
                 force_cursor_redraw: false,
                 clean_bgra: Vec::new(),
                 composited_bgra: Vec::new(),
+                composited_valid: false,
                 pointer_pos: (0, 0),
                 pointer_visible: false,
                 pointer_shape: Vec::new(),
@@ -416,6 +422,37 @@ impl DxgiDuplCapture {
 
     pub fn last_capture_fresh(&self) -> bool {
         self.last_capture_fresh
+    }
+
+    /// Borrows the tightly-packed 32bpp BGRA buffer of the latest captured frame at source
+    /// resolution (zero allocation / zero extra GPU readback) for tiled RGB 4:4:4 refinement.
+    pub fn latest_bgra_slice(&self) -> Option<(&[u8], u32, u32)> {
+        let expected = (self.src_w as usize)
+            .saturating_mul(self.src_h as usize)
+            .saturating_mul(4);
+        if expected == 0 {
+            return None;
+        }
+        if self.capture_cursor && self.composited_valid && self.composited_bgra.len() == expected {
+            return Some((&self.composited_bgra, self.src_w, self.src_h));
+        }
+        if self.clean_bgra.len() == expected {
+            return Some((&self.clean_bgra, self.src_w, self.src_h));
+        }
+        None
+    }
+
+    /// Takes the bounded 2D dirty rectangles (`[x, y, w, h]`) reported by DXGI for the latest
+    /// fresh capture, or `None` when a full-frame scan is required.
+    pub fn take_last_dirty_rects(&mut self) -> Option<Vec<[u32; 4]>> {
+        self.last_dirty_rects.take()
+    }
+
+    /// Returns a tightly-packed 32bpp BGRA copy of the latest captured frame at source resolution
+    /// (zero extra GPU readback) for background lossless 4:4:4 static text refinement.
+    pub fn snapshot_latest_bgra(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.latest_bgra_slice()
+            .map(|(buf, w, h)| (buf.to_vec(), w, h))
     }
 
     fn maybe_fulfill_frame_tap(&self, bgra: &[u8], pitch: usize) {
@@ -506,20 +543,38 @@ impl DxgiDuplCapture {
         if move_cnt == 0 && dirty_cnt == 0 {
             return None;
         }
+        let w = self.src_w as i32;
         let h = self.src_h as i32;
         let mut min_y = h;
         let mut max_y = 0i32;
+        let mut rects = Vec::with_capacity(move_cnt + dirty_cnt);
         for m in &self.move_rects[..move_cnt] {
-            min_y = min_y.min(m.DestinationRect.top.clamp(0, h));
-            max_y = max_y.max(m.DestinationRect.bottom.clamp(0, h));
+            let x0 = m.DestinationRect.left.clamp(0, w);
+            let y0 = m.DestinationRect.top.clamp(0, h);
+            let x1 = m.DestinationRect.right.clamp(0, w);
+            let y1 = m.DestinationRect.bottom.clamp(0, h);
+            if x1 > x0 && y1 > y0 {
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                rects.push([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]);
+            }
         }
         for r in &self.dirty_rects[..dirty_cnt] {
-            min_y = min_y.min(r.top.clamp(0, h));
-            max_y = max_y.max(r.bottom.clamp(0, h));
+            let x0 = r.left.clamp(0, w);
+            let y0 = r.top.clamp(0, h);
+            let x1 = r.right.clamp(0, w);
+            let y1 = r.bottom.clamp(0, h);
+            if x1 > x0 && y1 > y0 {
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                rects.push([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]);
+            }
         }
-        if min_y >= max_y {
+        if min_y >= max_y || rects.is_empty() {
+            self.last_dirty_rects = None;
             return None;
         }
+        self.last_dirty_rects = Some(rects);
         Some((min_y as usize, max_y as usize))
     }
 
@@ -565,22 +620,43 @@ impl DxgiDuplCapture {
         self.nv12_active = next_slot;
     }
 
-    fn save_clean_bgra(&mut self, bgra: &[u8], pitch: usize) {
+    fn save_clean_bgra(&mut self, bgra: &[u8], pitch: usize, dirty_rows: Option<(usize, usize)>) {
         let row_bytes = self.src_w as usize * 4;
         let h = self.src_h as usize;
         let total = row_bytes * h;
-        if self.clean_bgra.len() != total {
+        let was_initialized = self.clean_bgra.len() == total;
+        if !was_initialized {
             self.clean_bgra.resize(total, 0);
+            self.composited_valid = false;
         }
+        let (r0, r1) = match (was_initialized, dirty_rows) {
+            (true, Some((a, b))) if a < b && b <= h => (a, b),
+            _ => (0, h),
+        };
         if pitch == row_bytes {
-            self.clean_bgra.copy_from_slice(&bgra[..total]);
+            let start = r0 * row_bytes;
+            let end = r1 * row_bytes;
+            self.clean_bgra[start..end].copy_from_slice(&bgra[start..end]);
         } else {
-            for y in 0..h {
+            for y in r0..r1 {
                 let s = y * pitch;
                 let d = y * row_bytes;
                 self.clean_bgra[d..d + row_bytes].copy_from_slice(&bgra[s..s + row_bytes]);
             }
         }
+    }
+
+    fn copy_clean_rows_to_composited(&mut self, r0: usize, r1: usize) {
+        let row_bytes = self.src_w as usize * 4;
+        let h = self.src_h as usize;
+        let a = r0.min(h);
+        let b = r1.min(h);
+        if a >= b {
+            return;
+        }
+        let start = a * row_bytes;
+        let end = b * row_bytes;
+        self.composited_bgra[start..end].copy_from_slice(&self.clean_bgra[start..end]);
     }
 
     fn current_cursor_row_bounds(&self) -> Option<(usize, usize)> {
@@ -627,10 +703,25 @@ impl DxgiDuplCapture {
             }
         };
         if self.capture_cursor && cur_rows.is_some() {
-            if self.composited_bgra.len() != self.clean_bgra.len() {
+            if !self.composited_valid || self.composited_bgra.len() != self.clean_bgra.len() {
                 self.composited_bgra.resize(self.clean_bgra.len(), 0);
+                self.composited_bgra.copy_from_slice(&self.clean_bgra);
+                self.composited_valid = true;
+            } else {
+                // Only refresh the dirty desktop band and erase the previous cursor band instead
+                // of copying the entire 8.3 MB framebuffer every single frame.
+                match dirty_rows {
+                    Some((r0, r1)) => {
+                        self.copy_clean_rows_to_composited(r0, r1);
+                        if let Some((p0, p1)) = self.prev_cursor_rows {
+                            self.copy_clean_rows_to_composited(p0, p1);
+                        }
+                    }
+                    None => {
+                        self.composited_bgra.copy_from_slice(&self.clean_bgra);
+                    }
+                }
             }
-            self.composited_bgra.copy_from_slice(&self.clean_bgra);
             blend_dxgi_pointer_shape(
                 &mut self.composited_bgra,
                 self.src_w as usize,
@@ -644,9 +735,14 @@ impl DxgiDuplCapture {
             self.composited_bgra = buf;
             self.prev_cursor_rows = cur_rows;
         } else {
+            self.composited_valid = false;
             let buf = std::mem::take(&mut self.clean_bgra);
             self.convert_bgra_to_nv12(&buf, row_bytes, combined_dirty);
-            self.clean_bgra = buf;
+            if self.capture_cursor {
+                self.clean_bgra = buf;
+            } else {
+                self.composited_bgra.clear();
+            }
             self.prev_cursor_rows = None;
         }
     }
@@ -707,6 +803,9 @@ impl DxgiDuplCapture {
                             (Some(r), None) | (None, Some(r)) => Some(r),
                             (None, None) => None,
                         };
+                        self.last_dirty_rects = dirty.map(|(r0, r1)| {
+                            vec![[0, r0 as u32, self.src_w, (r1 - r0) as u32]]
+                        });
                         self.force_cursor_redraw = false;
                         self.emit_from_clean_bgra(dirty);
                         self.last_capture_fresh = true;
@@ -715,7 +814,12 @@ impl DxgiDuplCapture {
                         return Ok(true);
                     }
 
+                    self.last_dirty_rects = None;
                     let dirty_rows = self.dirty_row_bounds(&info);
+                    if self.capture_cursor {
+                        // Cursor compositing may move outside DXGI dirty rects; force row/full scan.
+                        self.last_dirty_rects = None;
+                    }
                     let mut converted = false;
                     if self.in_system_memory {
                         if let Ok(mapped) = self.dupl.MapDesktopSurface() {
@@ -723,8 +827,11 @@ impl DxgiDuplCapture {
                             let bytes = pitch * self.src_h as usize;
                             if !mapped.pBits.is_null() && pitch >= self.src_w as usize * 4 {
                                 let slice = std::slice::from_raw_parts(mapped.pBits, bytes);
+                                // Always maintain incremental `clean_bgra` (only dirty rows copied)
+                                // so background lossless static-frame refinement works in both
+                                // remote-cursor and 0ms local-cursor modes with zero extra GPU reads.
+                                self.save_clean_bgra(slice, pitch, dirty_rows);
                                 if self.capture_cursor || self.prev_cursor_rows.is_some() {
-                                    self.save_clean_bgra(slice, pitch);
                                     self.emit_from_clean_bgra(dirty_rows);
                                 } else {
                                     self.convert_bgra_to_nv12(slice, pitch, dirty_rows);
@@ -764,8 +871,8 @@ impl DxgiDuplCapture {
                             map.pData as *const u8,
                             pitch * self.src_h as usize,
                         );
+                        self.save_clean_bgra(bgra, pitch, dirty_rows);
                         if self.capture_cursor || self.prev_cursor_rows.is_some() {
-                            self.save_clean_bgra(bgra, pitch);
                             self.ctx.Unmap(&self.staging, 0);
                             self.emit_from_clean_bgra(dirty_rows);
                         } else {
@@ -818,10 +925,11 @@ impl DxgiDuplCapture {
         }
 
         let period = Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1)));
-        if !refresh_pending {
-            // Leave comfortable headroom before DWM's 60Hz VSync so we never skip a present tick,
-            // while still throttling 120/144/240Hz displays cleanly to the requested `self.fps`.
-            let min_gap = period.mul_f64(0.65);
+        let recently_active = self.last_fresh_at.is_some_and(|t| t.elapsed() < period);
+        if !refresh_pending && recently_active {
+            // Only apply brief pacing headroom during active continuous motion; never delay
+            // the first active frame waking up from idle or after a P-skip keepalive frame.
+            let min_gap = period.mul_f64(0.35);
             if let Some(prev) = self.last_emit_at {
                 let earliest = prev + min_gap;
                 if Instant::now() < earliest {
@@ -833,7 +941,7 @@ impl DxgiDuplCapture {
         let now = Instant::now();
         let wait_ms = deadline
             .checked_duration_since(now)
-            .map_or(1, |d| ((d.as_micros() + 999) / 1000).clamp(1, 16) as u32);
+            .map_or(4, |d| ((d.as_micros() + 999) / 1000).clamp(4, 16) as u32);
         let mut capture_fresh = self.pull(wait_ms)?;
         if !self.nv12_valid && !capture_fresh && !self.nudged_initial_frame {
             self.nudged_initial_frame = true;
@@ -849,19 +957,34 @@ impl DxgiDuplCapture {
             }
         }
 
+        let now_after = Instant::now();
         if capture_fresh {
-            self.last_emit_at = Some(Instant::now());
+            self.last_emit_at = Some(now_after);
+            self.last_tail_emit_at = Some(now_after);
         } else if !self.nv12_valid {
             return Ok(None);
         } else if refresh_pending {
-            self.last_emit_at = Some(Instant::now());
+            self.last_tail_emit_at = Some(now_after);
+        } else if self
+            .last_fresh_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_millis(250))
+            && self
+                .last_tail_emit_at
+                .is_none_or(|t| t.elapsed() >= period)
+        {
+            // 250ms VFR motion-tail heartbeat: emit lightweight ~1 KB P-skip frames (reusing the
+            // cached NV12 buffer with zero copy/conversion) whenever DWM skips a VSync tick during
+            // mouse hover/typing/dragging so browser MSE pipelines never stall in `WAITING`.
+            // Deliberately does NOT update `last_emit_at` so fresh DWM frames wake with 0ms delay.
+            self.refine_remaining = self.refine_remaining.saturating_sub(1);
+            self.last_tail_emit_at = Some(now_after);
         } else if self.refine_remaining > 0
             && self
                 .last_fresh_at
                 .is_some_and(|t| t.elapsed() >= period + Duration::from_millis(6))
         {
             self.refine_remaining -= 1;
-            self.last_emit_at = Some(Instant::now());
+            self.last_tail_emit_at = Some(now_after);
         } else {
             return Ok(None);
         }
@@ -938,8 +1061,9 @@ impl DxgiDuplCapture {
                             bits.cast::<u8>(),
                             pitch * self.src_h as usize,
                         );
+                        self.last_dirty_rects = None;
+                        self.save_clean_bgra(bgra, pitch, None);
                         if self.capture_cursor {
-                            self.save_clean_bgra(bgra, pitch);
                             self.emit_from_clean_bgra(None);
                         } else {
                             self.convert_bgra_to_nv12(bgra, pitch, None);

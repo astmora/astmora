@@ -169,7 +169,12 @@ pub fn apply_isolated_env(cmd: &mut tokio::process::Command) {
     cmd.env("DISPLAY", display_str())
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")
-        .env("SAL_USE_VCLPLUGIN", "gen");
+        .env("SAL_USE_VCLPLUGIN", "gen")
+        .env("NO_AT_BRIDGE", "0")
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env("GTK_MODULES", "gail:atk-bridge")
+        .env("QT_ACCESSIBILITY", "1")
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
 }
 
 pub fn apply_isolated_std_env(cmd: &mut std::process::Command) {
@@ -192,7 +197,12 @@ pub fn apply_isolated_std_env(cmd: &mut std::process::Command) {
     cmd.env("DISPLAY", display_str())
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")
-        .env("SAL_USE_VCLPLUGIN", "gen");
+        .env("SAL_USE_VCLPLUGIN", "gen")
+        .env("NO_AT_BRIDGE", "0")
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env("GTK_MODULES", "gail:atk-bridge")
+        .env("QT_ACCESSIBILITY", "1")
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
 }
 
 /// Ensures the isolated Xvfb + openbox desktop is running (boots in ~500ms once, 0ms thereafter).
@@ -379,9 +389,12 @@ pub async fn clipboard_get() -> Result<Value, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let bytes = run_iso_cmd("xclip", &["-selection", "clipboard", "-o"], 3)
-            .await
-            .unwrap_or_default();
+        let bytes = match run_iso_cmd("xclip", &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"], 3).await {
+            Ok(b) if !b.is_empty() => b,
+            _ => run_iso_cmd("xclip", &["-selection", "clipboard", "-o"], 3)
+                .await
+                .unwrap_or_default(),
+        };
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(json!({ "ok": true, "text": text, "display": ISOLATED_DISPLAY_NAME }))
     }
@@ -889,6 +902,7 @@ pub async fn spawn_app_in_isolated(argv: &[String]) -> Result<(), String> {
             let _ = std::fs::create_dir_all(&profile);
             extra.extend([
                 "--ozone-platform=x11".to_owned(),
+                "--force-renderer-accessibility".to_owned(),
                 format!("--user-data-dir={}", profile.display()),
                 "--no-first-run".to_owned(),
                 "--no-default-browser-check".to_owned(),
@@ -954,6 +968,11 @@ pub async fn spawn_app_in_isolated(argv: &[String]) -> Result<(), String> {
                 "GDK_BACKEND=x11",
                 "QT_QPA_PLATFORM=xcb",
                 "SAL_USE_VCLPLUGIN=gen",
+                "NO_AT_BRIDGE=0",
+                "ACCESSIBILITY_ENABLED=1",
+                "GTK_MODULES=gail:atk-bridge",
+                "QT_ACCESSIBILITY=1",
+                "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
                 prog,
             ])
             .args(&extra)
@@ -978,6 +997,46 @@ pub async fn spawn_app_in_isolated(argv: &[String]) -> Result<(), String> {
         cmd.spawn()
             .map_err(|e| format!("在隔离桌面启动 {prog} 失败: {e}"))?;
         Ok(())
+    }
+}
+
+/// Returns `(focused_pid, all_visible_pids)` for applications running inside `ISO-X11` (`:99`).
+/// Used to scope Linux AT-SPI2 queries strictly to isolated-screen apps with zero host leakage.
+pub async fn visible_window_pids() -> (Option<u32>, Vec<u32>) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return (None, Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !is_active() {
+            return (None, Vec::new());
+        }
+        let mut pids: Vec<u32> = Vec::new();
+        let focused_pid = run_iso_cmd("xdotool", &["getactivewindow", "getwindowpid"], 2)
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok())
+            .filter(|&p| p > 1);
+        if let Some(fp) = focused_pid {
+            pids.push(fp);
+        }
+        if let Ok(raw) = run_iso_cmd("xdotool", &["search", "--onlyvisible", "--name", "."], 2).await {
+            for wid in String::from_utf8_lossy(&raw).lines().take(20) {
+                let wid = wid.trim();
+                if wid.is_empty() {
+                    continue;
+                }
+                if let Ok(pb) = run_iso_cmd("xdotool", &["getwindowpid", wid], 1).await {
+                    if let Ok(pid) = String::from_utf8_lossy(&pb).trim().parse::<u32>() {
+                        if pid > 1 && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        (focused_pid, pids)
     }
 }
 

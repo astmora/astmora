@@ -56,7 +56,15 @@ pub(crate) fn spawn_desktop_audio_loop(
             {
                 run_windows_loopback_session(&tx, &stop, &audio_enabled, &reconfig_notify).await;
             }
-            #[cfg(not(any(target_os = "linux", all(windows, feature = "desktop-host"))))]
+            #[cfg(all(target_os = "macos", feature = "desktop-host"))]
+            {
+                run_macos_loopback_session(&tx, &stop, &audio_enabled, &reconfig_notify).await;
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                all(windows, feature = "desktop-host"),
+                all(target_os = "macos", feature = "desktop-host")
+            )))]
             {
                 tokio::select! {
                     _ = reconfig_notify.notified() => {}
@@ -121,6 +129,66 @@ async fn run_windows_loopback_session(
             biased;
             _ = &mut worker => {
                 // Capture thread exited (device switch or transient WASAPI error); brief backoff.
+                tokio::select! {
+                    _ = reconfig_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+                }
+                return;
+            }
+            _ = reconfig_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "desktop-host"))]
+async fn run_macos_loopback_session(
+    tx: &mpsc::Sender<ControlStreamPacket>,
+    stop: &Arc<AtomicBool>,
+    audio_enabled: &Arc<AtomicBool>,
+    reconfig_notify: &Arc<Notify>,
+) {
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = session_stop.clone();
+    let worker_tx = tx.clone();
+
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let mut accum = Vec::<u8>::with_capacity(CHUNK_BYTES * 2);
+        let _ = macmedia::capture_system_audio_loopback(&worker_stop, |pcm48| {
+            if worker_stop.load(Ordering::Acquire) || worker_tx.is_closed() {
+                return false;
+            }
+            let aligned = pcm48.len() - (pcm48.len() % 4);
+            if aligned > 0 {
+                accum.extend_from_slice(&pcm48[..aligned]);
+            }
+            while accum.len() >= CHUNK_BYTES {
+                let chunk: Vec<u8> = accum.drain(..CHUNK_BYTES).collect();
+                let frame = AudioPcmFrame {
+                    codec: AUDIO_CODEC_PCM16LE,
+                    channels: AUDIO_CHANNELS,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    pts_us: now_pts_us(),
+                    data: chunk,
+                };
+                match worker_tx.try_send(ControlStreamPacket::Audio(frame)) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                }
+            }
+            true
+        });
+    });
+
+    loop {
+        if stop.load(Ordering::Acquire) || !audio_enabled.load(Ordering::Acquire) || tx.is_closed() {
+            session_stop.store(true, Ordering::Release);
+            let _ = worker.await;
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut worker => {
                 tokio::select! {
                     _ = reconfig_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(600)) => {}

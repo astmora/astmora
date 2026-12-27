@@ -16,8 +16,9 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
-    IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat24bppBGR, IWICBitmapFrameEncode, IWICImagingFactory,
+    WICBitmapEncoderNoCache, WICPngFilterSub,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
@@ -409,6 +410,120 @@ fn encode_bgra_to_jpeg_wic(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<V
         let ptr = GlobalLock(hglobal);
         if ptr.is_null() {
             anyhow::bail!("GlobalLock 失败");
+        }
+        let out = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        let _ = GlobalUnlock(hglobal);
+        Ok(out)
+    }
+}
+
+/// Encodes a tightly-packed 32bpp BGRA desktop frame to a bit-exact lossless 24bpp RGB PNG
+/// via Windows Imaging Component (WIC) using fast Sub filtering. Designed for background
+/// static-frame lossless 4:4:4 text refinement (surpassing YUV 4:2:0 H.264 / RDP AVC444 on
+/// colored UI text and IDE code while adding zero extra dependencies).
+pub fn encode_bgra_to_png_wic(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+    encode_bgra_rect_to_png_wic(bgra, w, h, 0, 0, w, h)
+}
+
+/// Encodes a rectangular sub-region `(rx, ry, rw, rh)` of a tightly-packed 32bpp BGRA buffer
+/// (`full_w x full_h`) to a bit-exact lossless 24bpp RGB PNG via Windows Imaging Component (WIC).
+pub fn encode_bgra_rect_to_png_wic(
+    bgra: &[u8],
+    full_w: u32,
+    full_h: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Result<Vec<u8>> {
+    let fw = full_w as usize;
+    let fh = full_h as usize;
+    let x0 = rx as usize;
+    let y0 = ry as usize;
+    let w = rw as usize;
+    let h = rh as usize;
+    if w == 0 || h == 0 || x0 + w > fw || y0 + h > fh || bgra.len() < fw.saturating_mul(fh).saturating_mul(4) {
+        anyhow::bail!("BGRA 像素区域参数越界或缓冲长度不足");
+    }
+
+    let stride = (w * 3 + 3) & !3;
+    let mut bgr = vec![0u8; stride * h];
+    let full_row_bytes = fw * 4;
+    for y in 0..h {
+        let src_off = (y0 + y) * full_row_bytes + x0 * 4;
+        let src_row = &bgra[src_off..src_off + w * 4];
+        let dst_row = &mut bgr[y * stride..y * stride + w * 3];
+        for x in 0..w {
+            let s = x * 4;
+            let d = x * 3;
+            dst_row[d] = src_row[s];
+            dst_row[d + 1] = src_row[s + 1];
+            dst_row[d + 2] = src_row[s + 2];
+        }
+    }
+
+    let w = rw;
+    let h = rh;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .context("创建 IWICImagingFactory 失败")?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
+            .context("CreateStreamOnHGlobal 失败")?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .context("创建 WIC PNG 编码器失败")?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .context("初始化 WIC PNG 编码器失败")?;
+
+        let mut frame_opt: Option<IWICBitmapFrameEncode> = None;
+        let mut props_opt: Option<IPropertyBag2> = None;
+        encoder
+            .CreateNewFrame(&mut frame_opt, &mut props_opt)
+            .context("CreateNewFrame(PNG) 失败")?;
+        let frame = frame_opt.ok_or_else(|| anyhow!("WIC PNG frame 为空"))?;
+
+        if let Some(ref props) = props_opt {
+            let mut prop_name: Vec<u16> = "FilterOption\0".encode_utf16().collect();
+            let bag = PROPBAG2 {
+                pstrName: PWSTR(prop_name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let filter_val = VARIANT::from(WICPngFilterSub.0 as u8);
+            let _ = props.Write(1, &bag, &filter_val);
+        }
+
+        if let Some(ref props) = props_opt {
+            frame.Initialize(props).context("WIC PNG frame.Initialize")?;
+        } else {
+            frame.Initialize(None).context("WIC PNG frame.Initialize")?;
+        }
+        frame.SetSize(w, h).context("WIC PNG frame.SetSize")?;
+        let mut pixel_format = GUID_WICPixelFormat24bppBGR;
+        frame
+            .SetPixelFormat(&mut pixel_format)
+            .context("WIC PNG frame.SetPixelFormat")?;
+        frame
+            .WritePixels(h, stride as u32, &bgr)
+            .context("WIC PNG frame.WritePixels")?;
+        frame.Commit().context("WIC PNG frame.Commit")?;
+        encoder.Commit().context("WIC PNG encoder.Commit")?;
+
+        let mut stat = STATSTG::default();
+        stream
+            .Stat(&mut stat, STATFLAG_NONAME)
+            .context("IStream.Stat(PNG)")?;
+        let size = usize::try_from(stat.cbSize).context("PNG 大小溢出")?;
+        if size == 0 {
+            anyhow::bail!("WIC PNG 编码结果为空");
+        }
+        let hglobal = GetHGlobalFromStream(&stream).context("GetHGlobalFromStream(PNG)")?;
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            anyhow::bail!("GlobalLock(PNG) 失败");
         }
         let out = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
         let _ = GlobalUnlock(hglobal);

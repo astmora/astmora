@@ -14,11 +14,12 @@ use tracing::debug;
 use crate::desktop::{desktop_status_snapshot, execute_local_action, StreamInputWorker};
 use crate::proto::{
     AudioPcmFrame, ControlProtoError, ControlRpcRequest, ControlRpcResponse, ControlStreamMeta,
-    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, AUDIO_HEADER_BYTES, FRAME_AUDIO_PCM,
-    FRAME_CONTROL_AUTH, FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ, FRAME_RPC_RESP, FRAME_STREAM_CMD,
-    FRAME_STREAM_EVENT, FRAME_STREAM_META, FRAME_STREAM_START, FRAME_VIDEO_H264,
-    H264_HEADER_BYTES, MAX_CONTROL_FRAME_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC,
-    WS_BIN_H264_MAGIC,
+    ControlStreamStart, H264VideoFrame, ImageFallbackFrame, LosslessRefineFrame,
+    AUDIO_HEADER_BYTES, FRAME_AUDIO_PCM, FRAME_CONTROL_AUTH, FRAME_IMAGE_FALLBACK, FRAME_RPC_REQ,
+    FRAME_RPC_RESP, FRAME_STREAM_CMD, FRAME_STREAM_EVENT, FRAME_STREAM_META, FRAME_STREAM_START,
+    FRAME_VIDEO_H264, FRAME_VIDEO_REFINE, H264_HEADER_BYTES, MAX_CONTROL_FRAME_BYTES,
+    REFINE_HEADER_BYTES, VIDEO_FLAG_KEYFRAME, WS_BIN_AUDIO_MAGIC, WS_BIN_H264_MAGIC,
+    WS_BIN_REFINE_MAGIC,
 };
 use crate::stream_engine::{spawn_local_stream, ControlStreamCommand, ControlStreamPacket};
 
@@ -261,6 +262,7 @@ async fn serve_live_control_stream<W, R>(
                                 .and_then(Value::as_u64)
                                 .map(|v| v as u32),
                             display_id: next_display_id,
+                            lossless_refine: val.get("lossless_refine").and_then(Value::as_bool),
                         });
                     }
                     "set_resolution" => {
@@ -443,6 +445,11 @@ async fn write_stream_packet<W: AsyncWrite + Unpin>(
             send.write_all(&wire).await?;
             send.flush().await?;
         }
+        ControlStreamPacket::Refine(frame) => {
+            let wire = frame.encode_control_frame()?;
+            send.write_all(&wire).await?;
+            send.flush().await?;
+        }
         ControlStreamPacket::Image(img) => {
             let raw = img.encode();
             write_control_frame(send, FRAME_IMAGE_FALLBACK, &raw).await?;
@@ -544,6 +551,7 @@ pub enum RawControlStreamPacket {
         pts_us: u64,
         ws_packet: Vec<u8>,
     },
+    RefineRaw(Vec<u8>),
     Image(ImageFallbackFrame),
     AudioRaw(Vec<u8>),
     Event(Value),
@@ -561,6 +569,10 @@ pub async fn recv_stream_packet<R: AsyncRead + Unpin>(
         FRAME_VIDEO_H264 => {
             let frame = H264VideoFrame::decode_ws_packet(&payload)?;
             Ok(ControlStreamPacket::Video(frame))
+        }
+        FRAME_VIDEO_REFINE => {
+            let frame = LosslessRefineFrame::decode_ws_packet(&payload)?;
+            Ok(ControlStreamPacket::Refine(frame))
         }
         FRAME_IMAGE_FALLBACK => {
             let img = ImageFallbackFrame::decode(&payload)?;
@@ -609,6 +621,12 @@ pub async fn recv_raw_stream_packet<R: AsyncRead + Unpin>(
                 pts_us,
                 ws_packet: payload,
             })
+        }
+        FRAME_VIDEO_REFINE => {
+            if payload.len() < REFINE_HEADER_BYTES || payload[0] != WS_BIN_REFINE_MAGIC {
+                return Err(ControlProtoError::InvalidHeader);
+            }
+            Ok(RawControlStreamPacket::RefineRaw(payload))
         }
         FRAME_IMAGE_FALLBACK => {
             let img = ImageFallbackFrame::decode(&payload)?;
@@ -735,6 +753,7 @@ mod tests {
             for seq in 0..frames_to_send {
                 let frame = H264VideoFrame {
                     keyframe: seq % 8 == 0,
+                    keepalive: false,
                     width: 1920,
                     height: 1080,
                     pts_us: u64::from(seq) * 33_333,
@@ -816,6 +835,7 @@ mod tests {
 
         let video = H264VideoFrame {
             keyframe: true,
+            keepalive: false,
             width: 1920,
             height: 1080,
             pts_us: 999_111,

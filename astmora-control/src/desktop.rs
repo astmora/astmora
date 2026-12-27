@@ -1231,7 +1231,7 @@ pub async fn local_device_info() -> ControlDeviceInfo {
         actions: supported_actions_for(platform),
         h264_supported: cfg!(all(
             feature = "desktop-host",
-            any(target_os = "linux", windows)
+            any(target_os = "linux", windows, target_os = "macos")
         )) || is_mobile_platform(platform),
         uia_supported: platform == "windows",
         displays: status.get("displays").cloned().unwrap_or_else(|| json!([])),
@@ -2190,8 +2190,10 @@ pub async fn desktop_status_snapshot() -> Value {
         "ok": true,
         "platform": platform,
         "uiaSupported": platform == "windows",
-        "h264Supported": cfg!(all(feature = "desktop-host", any(target_os = "linux", windows)))
-            || is_mobile_platform(platform),
+        "h264Supported": cfg!(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        )) || is_mobile_platform(platform),
         "controlState": control_state,
         "displays": displays,
         "virtualDisplay": virtual_display,
@@ -2261,7 +2263,44 @@ pub async fn list_local_displays() -> Value {
         }
         return Value::Array(mapped);
     }
-    #[cfg(not(all(feature = "desktop-host", any(windows, target_os = "linux"))))]
+    #[cfg(all(feature = "desktop-host", target_os = "macos"))]
+    {
+        let list = tokio::task::spawn_blocking(macmedia::list_displays)
+            .await
+            .unwrap_or_default();
+        let active_disp = SharedDesktopHub::global().agent_display();
+        let mapped: Vec<Value> = list
+            .into_iter()
+            .map(|d| {
+                let is_active = active_disp
+                    .as_deref()
+                    .map(|sel| {
+                        sel.eq_ignore_ascii_case(&d.name)
+                            || sel == d.id.to_string()
+                            || sel.eq_ignore_ascii_case(&d.description)
+                    })
+                    .unwrap_or(d.primary);
+                json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "description": d.description,
+                    "left": d.x,
+                    "top": d.y,
+                    "width": d.width,
+                    "height": d.height,
+                    "hz": d.hz,
+                    "primary": d.primary,
+                    "active": is_active,
+                    "is_virtual": d.is_virtual,
+                })
+            })
+            .collect();
+        return Value::Array(mapped);
+    }
+    #[cfg(not(all(
+        feature = "desktop-host",
+        any(windows, target_os = "linux", target_os = "macos")
+    )))]
     {
         json!([])
     }
@@ -2296,6 +2335,10 @@ async fn desktop_control(params: &Value) -> Result<Value, String> {
                 {
                     let _ = tokio::task::spawn_blocking(winmedia::desktop::release_all_inputs).await;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = tokio::task::spawn_blocking(macmedia::release_all_inputs).await;
+                }
                 Ok(json!({
                     "ok": true,
                     "mode": "human_takeover",
@@ -2326,7 +2369,11 @@ async fn desktop_control(params: &Value) -> Result<Value, String> {
                 })
                 .await
                 .unwrap_or(false);
-                #[cfg(all(not(windows), not(target_os = "linux")))]
+                #[cfg(all(not(windows), target_os = "macos"))]
+                let released = tokio::task::spawn_blocking(macmedia::release_all_inputs)
+                    .await
+                    .unwrap_or(false);
+                #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
                 let released = true;
                 let virtuals_after = hub.virtual_displays();
                 if virtuals_before != virtuals_after {
@@ -2436,6 +2483,44 @@ pub async fn capture_screen_raw(params: &Value) -> Result<RawScreenCapture, Stri
         });
     }
 
+    #[cfg(all(feature = "desktop-host", target_os = "macos"))]
+    if platform == "macos" {
+        let display = params
+            .get("display")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| SharedDesktopHub::global().agent_display());
+        let max_edge = params
+            .get("max_long_edge")
+            .or_else(|| params.get("maxLongEdge"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1600)
+            .clamp(320, 3840) as u32;
+        let quality = params
+            .get("quality")
+            .and_then(Value::as_u64)
+            .unwrap_or(78)
+            .clamp(30, 95) as u8;
+        if let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+            macmedia::capture_display_jpeg(display.as_deref(), max_edge, quality)
+        })
+        .await
+        {
+            if shot.jpeg_bytes.len() <= 2_500_000 {
+                return Ok(RawScreenCapture {
+                    is_png: false,
+                    bytes: shot.jpeg_bytes,
+                    width: shot.width,
+                    height: shot.height,
+                    screen_width: shot.screen_width,
+                    screen_height: shot.screen_height,
+                    display: Some(shot.display.name),
+                    control_state: serde_json::to_value(SharedDesktopHub::global().status()).ok(),
+                });
+            }
+        }
+    }
+
     let val = capture_screen(platform, params).await?;
     let b64 = val
         .get("image_b64")
@@ -2477,7 +2562,7 @@ async fn capture_screen(platform: &str, params: &Value) -> Result<Value, String>
                 .await
         }
         "windows" => windows_capture(params).await,
-        "macos" => macos_capture().await,
+        "macos" => macos_capture(params).await,
         _ => linux_capture(params).await,
     }
 }
@@ -2574,8 +2659,18 @@ import glob, json, os, shutil, subprocess, sys
 
 app_filter = (os.environ.get("ASTMORA_UI_APP") or "").strip().lower()
 limit = max(10, min(120, int(os.environ.get("ASTMORA_UI_LIMIT") or "60")))
+isolated_mode = (os.environ.get("ASTMORA_UI_ISOLATED") or "").strip() == "1"
+allowed_pids = set()
+for tok in (os.environ.get("ASTMORA_UI_PIDS") or "").split(","):
+    tok = tok.strip()
+    if tok.isdigit():
+        allowed_pids.add(int(tok))
+focused_pid_env = (os.environ.get("ASTMORA_UI_FOCUSED_PID") or "").strip()
+focused_pid = int(focused_pid_env) if focused_pid_env.isdigit() else None
 
 def query_compositor_windows():
+    if isolated_mode:
+        return None, []
     focused = None
     windows = []
     # 1. Niri (Wayland)
@@ -2687,6 +2782,17 @@ def has_state(acc, st):
     except Exception:
         return False
 
+def get_node_text_value(acc, pwd):
+    if pwd:
+        return ""
+    try:
+        cnt = int(Atspi.Text.get_character_count(acc) or 0)
+        if cnt > 0:
+            return (Atspi.Text.get_text(acc, 0, min(cnt, 120)) or "").strip()
+    except Exception:
+        pass
+    return ""
+
 if atspi_available:
     desktop = Atspi.get_desktop(0)
     candidates = []
@@ -2694,6 +2800,13 @@ if atspi_available:
         app = desktop.get_child_at_index(i)
         if app is None:
             continue
+        try:
+            apid = int(app.get_process_id() or 0)
+        except Exception:
+            apid = 0
+        if isolated_mode:
+            if not allowed_pids or apid not in allowed_pids:
+                continue
         aname = (app.get_name() or "").strip()
         if app_filter and app_filter not in aname.lower():
             continue
@@ -2703,39 +2816,66 @@ if atspi_available:
                 continue
             active = has_state(win, Atspi.StateType.ACTIVE)
             visible = has_state(win, Atspi.StateType.VISIBLE) or has_state(win, Atspi.StateType.SHOWING)
-            if not visible and not active:
+            if not visible and not active and not isolated_mode:
                 continue
-            candidates.append((0 if active else 1, aname, win, i, j))
+            prio = 0 if (focused_pid and apid == focused_pid) else (1 if active else 2)
+            candidates.append((prio, aname, win, i, j))
 
     candidates.sort(key=lambda item: item[0])
 
     def walk(node, path, depth):
-        if len(controls) >= limit or depth > 10 or node is None:
+        if len(controls) >= limit or depth > 12 or node is None:
             return
         try:
             role_str = node.get_role_name() or ""
         except Exception:
             role_str = ""
+        role_low = role_str.lower()
         pwd = is_pwd(role_str)
         name = "" if pwd else ((node.get_name() or "").strip())
-        rect = get_rect(node)
+        showing = True if depth == 0 else has_state(node, Atspi.StateType.SHOWING)
+        rect = get_rect(node) if showing else None
+        if rect is not None and (rect[0] + rect[2] <= 0 or rect[1] + rect[3] <= 0):
+            rect = None
         clickable = False
+        actions = []
         try:
             act = node.get_action_iface()
-            clickable = act is not None and act.get_n_actions() > 0
+            if act is not None:
+                n_act = act.get_n_actions()
+                clickable = n_act > 0
+                for ai in range(min(n_act, 4)):
+                    an = (act.get_action_name(ai) or "").strip()
+                    if an:
+                        actions.append(an)
         except Exception:
             pass
-        if rect is not None and (name or clickable) and depth > 0:
+        editable = False
+        try:
+            editable = (node.get_editable_text_iface() is not None) or has_state(node, Atspi.StateType.EDITABLE) or (role_low in ("text", "entry", "password text", "spin button", "combo box"))
+        except Exception:
+            editable = role_low in ("text", "entry", "spin button", "combo box")
+        focused_state = has_state(node, Atspi.StateType.FOCUSED)
+        text_val = get_node_text_value(node, pwd) if (editable or role_low in ("label", "push button", "toggle button", "check box", "radio button", "menu item", "page tab", "link")) else ""
+        display_name = name or (text_val[:48] if text_val and role_low != "text" else "")
+        if rect is not None and (display_name or clickable or editable) and depth > 0:
             x, y, w, h = rect
-            controls.append({
+            entry = {
                 "id": path,
-                "name": name,
+                "name": display_name,
                 "control_type": role_str,
                 "role": role_str,
-                "clickable": clickable,
+                "clickable": clickable or editable,
+                "editable": editable,
+                "focused": focused_state,
                 "redacted": pwd,
                 "bounds": {"left": x, "top": y, "right": x + w, "bottom": y + h},
-            })
+            }
+            if text_val and not pwd:
+                entry["value"] = text_val[:120]
+            if actions:
+                entry["actions"] = actions
+            controls.append(entry)
         if len(controls) >= limit:
             return
         try:
@@ -2761,7 +2901,7 @@ if atspi_available:
 
 print(json.dumps({
     "ok": True,
-    "backend": "linux_atspi",
+    "backend": "isolated_x11_atspi" if isolated_mode else "linux_atspi",
     "window": win_name,
     "app_id": app_id,
     "focused_window": focused_win,
@@ -2786,6 +2926,12 @@ node_id = (os.environ.get("ASTMORA_UI_ID") or "").strip()
 target = (os.environ.get("ASTMORA_UI_TARGET") or "").strip().lower()
 text_val = os.environ.get("ASTMORA_UI_TEXT") or ""
 app_filter = (os.environ.get("ASTMORA_UI_APP") or "").strip().lower()
+isolated_mode = (os.environ.get("ASTMORA_UI_ISOLATED") or "").strip() == "1"
+allowed_pids = set()
+for tok in (os.environ.get("ASTMORA_UI_PIDS") or "").split(","):
+    tok = tok.strip()
+    if tok.isdigit():
+        allowed_pids.add(int(tok))
 
 desktop = Atspi.get_desktop(0)
 
@@ -2793,6 +2939,14 @@ def resolve_by_path(path_str):
     parts = [int(p) for p in path_str.split(".") if p.isdigit()]
     if not parts:
         return None
+    if isolated_mode and parts[0] < desktop.get_child_count():
+        top_app = desktop.get_child_at_index(parts[0])
+        try:
+            apid = int(top_app.get_process_id() or 0) if top_app else 0
+        except Exception:
+            apid = 0
+        if not allowed_pids or apid not in allowed_pids:
+            return None
     cur = desktop
     for idx in parts:
         if cur is None or idx >= cur.get_child_count():
@@ -2801,7 +2955,7 @@ def resolve_by_path(path_str):
     return cur
 
 def find_by_target(node, depth=0):
-    if node is None or depth > 10:
+    if node is None or depth > 12:
         return None
     name = (node.get_name() or "").strip().lower()
     if target and target in name:
@@ -2822,6 +2976,13 @@ if found is None and target:
         app = desktop.get_child_at_index(i)
         if app is None:
             continue
+        if isolated_mode:
+            try:
+                apid = int(app.get_process_id() or 0)
+            except Exception:
+                apid = 0
+            if not allowed_pids or apid not in allowed_pids:
+                continue
         aname = (app.get_name() or "").strip().lower()
         if app_filter and app_filter not in aname:
             continue
@@ -2838,24 +2999,46 @@ if "password" in role_str:
     print(json.dumps({"ok": False, "error": "安全策略禁止自动化操作密码输入框"}))
     sys.exit(0)
 
+backend_name = "isolated_x11_atspi" if isolated_mode else "linux_atspi"
+
 if op in ("click", "press", "tap"):
     act = found.get_action_iface()
     if act is None or act.get_n_actions() == 0:
         print(json.dumps({"ok": False, "error": "该控件不支持无障碍点击动作"}))
         sys.exit(0)
     ok = bool(act.do_action(0))
-    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": op}))
+    print(json.dumps({"ok": ok, "backend": backend_name, "op": op, "node_id": node_id}))
 elif op == "focus":
     comp = found.get_component_iface()
     ok = bool(comp and comp.grab_focus())
-    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": "focus"}))
+    print(json.dumps({"ok": ok, "backend": backend_name, "op": "focus", "node_id": node_id}))
 elif op in ("type", "set_text"):
+    comp = found.get_component_iface()
+    if comp is not None:
+        try:
+            comp.grab_focus()
+        except Exception:
+            pass
     ed = found.get_editable_text_iface()
     if ed is None:
         print(json.dumps({"ok": False, "error": "该控件不支持无障碍文本写入"}))
         sys.exit(0)
-    ok = bool(ed.set_text_contents(text_val))
-    print(json.dumps({"ok": ok, "backend": "linux_atspi", "op": "set_text"}))
+    ok = bool(Atspi.EditableText.set_text_contents(found, text_val))
+    readback = ""
+    try:
+        cnt = int(Atspi.Text.get_character_count(found) or 0)
+        if cnt > 0:
+            readback = Atspi.Text.get_text(found, 0, min(cnt, 256)) or ""
+    except Exception:
+        pass
+    print(json.dumps({
+        "ok": ok,
+        "backend": backend_name,
+        "op": "set_text",
+        "node_id": node_id,
+        "readback": readback,
+        "verified": (readback == text_val) if ok else False,
+    }))
 else:
     print(json.dumps({"ok": False, "error": f"不支持的无障碍操作: {op}"}))
 "#;
@@ -2994,10 +3177,16 @@ if (!found) {
 }
 "#;
 
-async fn linux_atspi_ui_snapshot(params: &Value) -> Result<Value, String> {
+async fn linux_atspi_ui_snapshot_with_scope(
+    params: &Value,
+    isolated: bool,
+    focused_pid: Option<u32>,
+    allowed_pids: &[u32],
+) -> Result<Value, String> {
     let limit = params
         .get("limit")
         .or_else(|| params.get("max_nodes"))
+        .or_else(|| params.get("max_elements"))
         .and_then(Value::as_u64)
         .unwrap_or(60)
         .clamp(10, 120)
@@ -3009,18 +3198,36 @@ async fn linux_atspi_ui_snapshot(params: &Value) -> Result<Value, String> {
             .and_then(Value::as_str),
     )
     .unwrap_or_default();
+    let iso_flag = if isolated { "1" } else { "0" };
+    let pids_csv = allowed_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let focused_str = focused_pid.map(|p| p.to_string()).unwrap_or_default();
     run_ui_helper_script(
         "python3",
         &["-c", LINUX_ATSPI_SNAPSHOT_PY],
         &[
             ("ASTMORA_UI_LIMIT", &limit),
             ("ASTMORA_UI_APP", &app_filter),
+            ("ASTMORA_UI_ISOLATED", iso_flag),
+            ("ASTMORA_UI_PIDS", &pids_csv),
+            ("ASTMORA_UI_FOCUSED_PID", &focused_str),
         ],
     )
     .await
 }
 
-async fn linux_atspi_ui_action(params: &Value) -> Result<Value, String> {
+async fn linux_atspi_ui_snapshot(params: &Value) -> Result<Value, String> {
+    linux_atspi_ui_snapshot_with_scope(params, false, None, &[]).await
+}
+
+async fn linux_atspi_ui_action_with_scope(
+    params: &Value,
+    isolated: bool,
+    allowed_pids: &[u32],
+) -> Result<Value, String> {
     let op = params
         .get("operation")
         .or_else(|| params.get("op"))
@@ -3049,6 +3256,12 @@ async fn linux_atspi_ui_action(params: &Value) -> Result<Value, String> {
             .and_then(Value::as_str),
     )
     .unwrap_or_default();
+    let iso_flag = if isolated { "1" } else { "0" };
+    let pids_csv = allowed_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     run_ui_helper_script(
         "python3",
         &["-c", LINUX_ATSPI_ACTION_PY],
@@ -3058,9 +3271,15 @@ async fn linux_atspi_ui_action(params: &Value) -> Result<Value, String> {
             ("ASTMORA_UI_TARGET", &target),
             ("ASTMORA_UI_TEXT", &text),
             ("ASTMORA_UI_APP", &app_filter),
+            ("ASTMORA_UI_ISOLATED", iso_flag),
+            ("ASTMORA_UI_PIDS", &pids_csv),
         ],
     )
     .await
+}
+
+async fn linux_atspi_ui_action(params: &Value) -> Result<Value, String> {
+    linux_atspi_ui_action_with_scope(params, false, &[]).await
 }
 
 async fn macos_ax_ui_snapshot(params: &Value) -> Result<Value, String> {
@@ -3147,14 +3366,46 @@ async fn desktop_ui_snapshot(platform: &str, params: &Value) -> Result<Value, St
     match platform {
         "linux" => {
             if targets_isolated_display(params) {
-                let win_snap = crate::isolated_x11::snapshot_windows().await;
+                let (win_snap, (focused_pid, pids)) = tokio::join!(
+                    crate::isolated_x11::snapshot_windows(),
+                    crate::isolated_x11::visible_window_pids(),
+                );
+                let mut controls = json!([]);
+                let mut backend = "isolated_x11";
+                let mut app_id = Value::Null;
+                let mut win_name = Value::Null;
+                let mut win_bounds = Value::Null;
+                if !pids.is_empty() {
+                    if let Ok(atspi) =
+                        linux_atspi_ui_snapshot_with_scope(params, true, focused_pid, &pids).await
+                    {
+                        if let Some(arr) = atspi.get("controls").and_then(Value::as_array) {
+                            if !arr.is_empty() {
+                                backend = "isolated_x11_atspi";
+                                controls = Value::Array(arr.clone());
+                            }
+                        }
+                        if let Some(v) = atspi.get("app_id").filter(|v| !v.is_null()) {
+                            app_id = v.clone();
+                        }
+                        if let Some(v) = atspi.get("window").filter(|v| !v.is_null()) {
+                            win_name = v.clone();
+                        }
+                        if let Some(v) = atspi.get("window_bounds").filter(|v| !v.is_null()) {
+                            win_bounds = v.clone();
+                        }
+                    }
+                }
                 return Ok(json!({
                     "ok": true,
-                    "backend": "isolated_x11",
+                    "backend": backend,
                     "display": crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                    "window": win_name,
+                    "app_id": app_id,
+                    "window_bounds": win_bounds,
                     "focused_window": win_snap.get("focused").cloned().unwrap_or(Value::Null),
                     "windows": win_snap.get("windows").cloned().unwrap_or_else(|| json!([])),
-                    "controls": [],
+                    "controls": controls,
                 }));
             }
             linux_atspi_ui_snapshot(params).await
@@ -3177,7 +3428,13 @@ async fn desktop_ui_action(platform: &str, params: &Value) -> Result<Value, Stri
         .map_err(|err| format!("{err:#}"));
     }
     match platform {
-        "linux" => linux_atspi_ui_action(params).await,
+        "linux" => {
+            if targets_isolated_display(params) {
+                let (_, pids) = crate::isolated_x11::visible_window_pids().await;
+                return linux_atspi_ui_action_with_scope(params, true, &pids).await;
+            }
+            linux_atspi_ui_action(params).await
+        }
         "macos" => macos_ax_ui_action(params).await,
         _ => Err(format!("desktop.ui_action is not supported on {platform}")),
     }
@@ -3194,10 +3451,7 @@ async fn clipboard_get(platform: &str) -> Result<Value, String> {
             .await
         }
         "windows" => windows_clip_get().await,
-        "macos" => {
-            let bytes = command_bytes("pbpaste", &[]).await?;
-            Ok(json!({ "text": String::from_utf8_lossy(&bytes).trim().to_string() }))
-        }
+        "macos" => macos_clip_get().await,
         _ => linux_clip_get().await,
     }
 }
@@ -3242,7 +3496,7 @@ fn clipboard_text(params: &Value) -> Result<String, String> {
         .get("text")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing text".to_string())?;
-    if text.len() > 8_000 {
+    if text.len() > 256_000 {
         return Err("clipboard text is too long".to_string());
     }
     Ok(text.to_string())
@@ -3957,14 +4211,30 @@ async fn ydotool_input(params: &Value) -> Result<Value, String> {
 }
 
 async fn linux_clip_get() -> Result<Value, String> {
+    let mut saw_tool = false;
     for (program, args) in [
-        ("wl-paste", &["--no-newline"][..]),
+        ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"][..]),
+        ("wl-paste", &["--no-newline", "--type", "text/plain"][..]),
+        ("xclip", &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"][..]),
         ("xclip", &["-selection", "clipboard", "-o"][..]),
         ("xsel", &["--clipboard", "--output"][..]),
     ] {
-        if let Ok(bytes) = command_bytes(program, args).await {
-            return Ok(json!({ "text": String::from_utf8_lossy(&bytes).trim().to_string() }));
+        match command_bytes(program, args).await {
+            Ok(bytes) => {
+                return Ok(json!({ "text": String::from_utf8_lossy(&bytes).into_owned() }));
+            }
+            Err(err) => {
+                // If the tool exists but clipboard currently holds non-text (e.g. image/png)
+                // or is empty, remember the tool is installed so we return empty text cleanly.
+                let lower = err.to_ascii_lowercase();
+                if !lower.contains("no such file") && !lower.contains("not found") {
+                    saw_tool = true;
+                }
+            }
         }
+    }
+    if saw_tool {
+        return Ok(json!({ "text": "" }));
     }
     Err("需要 wl-paste、xclip 或 xsel 读取剪贴板".to_owned())
 }
@@ -3999,7 +4269,47 @@ async fn linux_clip_set(text: &str) -> Result<Value, String> {
     Err("需要 wl-copy、xclip 或 xsel 写入剪贴板".to_owned())
 }
 
-async fn macos_capture() -> Result<Value, String> {
+async fn macos_capture(params: &Value) -> Result<Value, String> {
+    #[cfg(all(feature = "desktop-host", target_os = "macos"))]
+    {
+        let display = params
+            .get("display")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| SharedDesktopHub::global().agent_display());
+        let max_edge = params
+            .get("max_long_edge")
+            .or_else(|| params.get("maxLongEdge"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1600)
+            .clamp(320, 3840) as u32;
+        let quality = params
+            .get("quality")
+            .and_then(Value::as_u64)
+            .unwrap_or(78)
+            .clamp(30, 95) as u8;
+        if let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+            macmedia::capture_display_jpeg(display.as_deref(), max_edge, quality)
+        })
+        .await
+        {
+            if shot.jpeg_bytes.len() <= 2_500_000 {
+                return Ok(json!({
+                    "ok": true,
+                    "mime": "image/jpeg",
+                    "width": shot.width,
+                    "height": shot.height,
+                    "screen_width": shot.screen_width,
+                    "screen_height": shot.screen_height,
+                    "image_b64": B64.encode(&shot.jpeg_bytes),
+                    "display": shot.display,
+                    "source": "macos_sck",
+                    "controlState": SharedDesktopHub::global().status(),
+                }));
+            }
+        }
+    }
+    let _ = params;
     let path = std::env::temp_dir().join(format!("astmora-ctrl-{}.jpg", Uuid::now_v7().simple()));
     let path_s = path.to_string_lossy().to_string();
     let res = command_bytes("screencapture", &["-t", "jpg", "-x", &path_s]).await;
@@ -4011,6 +4321,30 @@ async fn macos_capture() -> Result<Value, String> {
 
 async fn macos_input(params: &Value) -> Result<Value, String> {
     authorize_desktop_input(params)?;
+    #[cfg(all(feature = "desktop-host", target_os = "macos"))]
+    {
+        let mut owned = params.clone();
+        if owned.get("display").is_none() {
+            if let Some(active) = SharedDesktopHub::global().agent_display() {
+                if let Some(obj) = owned.as_object_mut() {
+                    obj.insert("display".to_owned(), Value::String(active));
+                }
+            }
+        }
+        let native_res = tokio::task::spawn_blocking(move || macmedia::dispatch_input(&owned))
+            .await
+            .map_err(|err| format!("macOS input task failed: {err}"))?;
+        match native_res {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                // If native CGEvent fails on text (e.g. Accessibility not yet granted),
+                // allow AppleScript fallback for plain text only.
+                if params.get("kind").and_then(Value::as_str) != Some("text") {
+                    return Err(format!("{err:#}"));
+                }
+            }
+        }
+    }
     let kind = params
         .get("kind")
         .and_then(Value::as_str)
@@ -4025,14 +4359,29 @@ async fn macos_input(params: &Value) -> Result<Value, String> {
             let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
             format!("tell application \"System Events\" to keystroke \"{escaped}\"")
         }
-        _ => return Err("macOS input currently supports text via AppleScript".to_owned()),
+        _ => return Err("macOS remote input requires desktop-host macmedia support".to_owned()),
     };
     command_bytes("osascript", &["-e", &script]).await?;
     Ok(json!({ "ok": true }))
 }
 
+async fn macos_clip_get() -> Result<Value, String> {
+    let output = tokio::process::Command::new("pbpaste")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .output()
+        .await
+        .map_err(|err| format!("pbpaste: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("pbpaste exited with {}", output.status));
+    }
+    Ok(json!({ "text": String::from_utf8_lossy(&output.stdout).into_owned() }))
+}
+
 async fn macos_clip_set(text: &str) -> Result<Value, String> {
     let mut child = tokio::process::Command::new("pbcopy")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -4147,7 +4496,13 @@ async fn windows_clip_set(text: &str) -> Result<Value, String> {
 }
 
 /// Result of attempting synchronous desktop input execution on the persistent input thread.
-#[cfg_attr(not(all(feature = "desktop-host", any(target_os = "linux", windows))), allow(dead_code))]
+#[cfg_attr(
+    not(all(
+        feature = "desktop-host",
+        any(target_os = "linux", windows, target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 pub(crate) enum SyncInputResult {
     Ok,
     NeedAsyncFallback,
@@ -4184,6 +4539,24 @@ pub(crate) fn execute_stream_input_sync(params: &Value) -> SyncInputResult {
         };
     }
 
+    #[cfg(all(feature = "desktop-host", target_os = "macos"))]
+    if platform == "macos" {
+        if let Err(err) = authorize_desktop_input(&effective_params) {
+            return SyncInputResult::Err(err);
+        }
+        if effective_params.get("display").is_none() {
+            if let Some(active) = SharedDesktopHub::global().agent_display() {
+                if let Some(obj) = effective_params.as_object_mut() {
+                    obj.insert("display".to_owned(), Value::String(active));
+                }
+            }
+        }
+        return match macmedia::dispatch_input(&effective_params) {
+            Ok(_) => SyncInputResult::Ok,
+            Err(err) => SyncInputResult::Err(format!("{err:#}")),
+        };
+    }
+
     let _ = effective_params;
     SyncInputResult::NeedAsyncFallback
 }
@@ -4192,11 +4565,17 @@ pub(crate) fn execute_stream_input_sync(params: &Value) -> SyncInputResult {
 /// Eliminates per-event `tokio::task::spawn_blocking` scheduling overhead at 125Hz mouse tracking
 /// while preserving strict FIFO ordering for discrete actions and coalescing hover moves.
 pub(crate) struct StreamInputWorker {
-    #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+    #[cfg(all(
+        feature = "desktop-host",
+        any(target_os = "linux", windows, target_os = "macos")
+    ))]
     inner: Option<Arc<DesktopInputWorkerState>>,
 }
 
-#[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+#[cfg(all(
+    feature = "desktop-host",
+    any(target_os = "linux", windows, target_os = "macos")
+))]
 struct DesktopInputWorkerState {
     queue: StdMutex<(VecDeque<Value>, Option<Value>, bool)>,
     cv: Condvar,
@@ -4207,9 +4586,12 @@ impl StreamInputWorker {
         ev_tx: tokio::sync::mpsc::Sender<Value>,
         async_fallback_tx: tokio::sync::mpsc::Sender<Value>,
     ) -> Self {
-        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        #[cfg(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        ))]
         {
-            if matches!(host_platform(), "windows" | "linux") {
+            if matches!(host_platform(), "windows" | "linux" | "macos") {
                 let state = Arc::new(DesktopInputWorkerState {
                     queue: StdMutex::new((VecDeque::with_capacity(16), None, false)),
                     cv: Condvar::new(),
@@ -4261,24 +4643,36 @@ impl StreamInputWorker {
         }
         let _ = (ev_tx, async_fallback_tx);
         Self {
-            #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+            #[cfg(all(
+                feature = "desktop-host",
+                any(target_os = "linux", windows, target_os = "macos")
+            ))]
             inner: None,
         }
     }
 
     pub(crate) fn is_native_active(&self) -> bool {
-        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        #[cfg(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        ))]
         {
             self.inner.is_some()
         }
-        #[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
+        #[cfg(not(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        )))]
         {
             false
         }
     }
 
     pub(crate) fn push_discrete(&self, payload: Value) {
-        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        #[cfg(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        ))]
         if let Some(ref inner) = self.inner {
             let mut guard = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.2 {
@@ -4294,7 +4688,10 @@ impl StreamInputWorker {
     }
 
     pub(crate) fn set_latest_move(&self, payload: Value) {
-        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        #[cfg(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        ))]
         if let Some(ref inner) = self.inner {
             let mut guard = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.2 {
@@ -4309,7 +4706,10 @@ impl StreamInputWorker {
 
 impl Drop for StreamInputWorker {
     fn drop(&mut self) {
-        #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
+        #[cfg(all(
+            feature = "desktop-host",
+            any(target_os = "linux", windows, target_os = "macos")
+        ))]
         if let Some(ref inner) = self.inner {
             if let Ok(mut guard) = inner.queue.lock() {
                 guard.2 = true;

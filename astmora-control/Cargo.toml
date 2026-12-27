@@ -15,6 +15,7 @@ desktop-host = [
     "dep:capture",
     "dep:vaapi",
     "dep:winmedia",
+    "dep:macmedia",
 ]
 
 [dependencies]
@@ -39,3 +40,6 @@ vaapi = { path = "vendor/vaapi", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winmedia = { path = "vendor/winmedia", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+macmedia = { path = "vendor/macmedia", optional = true }

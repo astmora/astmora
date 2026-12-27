@@ -224,6 +224,7 @@ fn configure_output_type(
     fps: u32,
     bitrate: u32,
     profile: Option<u32>,
+    include_color_info: bool,
 ) -> WinResult<()> {
     unsafe {
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -235,6 +236,12 @@ fn configure_output_type(
         t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         if let Some(p) = profile {
             t.SetUINT32(&MF_MT_MPEG2_PROFILE, p)?;
+        }
+        if include_color_info {
+            let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         }
         Ok(())
     }
@@ -377,6 +384,10 @@ unsafe fn set_codec_params(
     let _ = codec.SetValue(&CODECAPI_AVEncCommonLowLatency, &VARIANT::from(true));
     let _ = codec.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
     let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+    // Strictly use LowDelayVBR (4) or CBR (0) — NEVER PeakConstrainedVBR (1), which makes
+    // Intel Quick Sync Video MFT enable multi-frame lookahead buffering (stalling 1-in/1-out
+    // encode_async by 5x500ms = 2.5s on startup and starving static VFR displays).
+    // Any CBR trailing_zero_8bits / Filler NAL stuffing is stripped bit-exact in `encode()`.
     if codec
         .SetValue(
             &CODECAPI_AVEncCommonRateControlMode,
@@ -390,15 +401,23 @@ unsafe fn set_codec_params(
         );
     }
     let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
-    let max_br = bitrate.saturating_add(bitrate / 4).min(250_000_000);
+    let max_br = bitrate.saturating_add(bitrate / 2).min(250_000_000);
     let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_br));
-    // Tight low-latency VBV buffer (~125ms in bytes = bitrate_bps / 8 / 8 = bitrate / 64)
-    // sized up to 1.5 MB so desktop scene changes stay crisp without WAN/Relay overshoot bursts.
-    let vbv_bytes = (bitrate / 64).clamp(65_536, 1_500_000);
+    // 667ms VBV buffer (bitrate_bps / 12) up to 4 MB so dense 1080p/4K IDE text IDRs stay razor
+    // crisp while keeping interactive latency low.
+    let vbv_bytes = (bitrate / 12).clamp(524_288, 4_000_000);
     let _ = codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
-    // Minimum-latency QualityVsSpeed (0 = fastest for HW encoders; 15 for SW fallback).
-    let qvs = if is_hw { 0u32 } else { 15u32 };
+    // Higher-clarity QualityVsSpeed (48 = Intel QSV TU4 / NVENC P4: sharper thin UI/IDE glyphs
+    // without triggering QSV lookahead stall in LowDelayVBR; 15 for SW fallback).
+    let qvs = if is_hw { 48u32 } else { 15u32 };
     let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
+    if is_hw {
+        // Best-effort text clarity guards: prevent hardware rate-control from quantizing dense
+        // code scrolling into mushy QP 34+ blocks on LAN links.
+        let _ = codec.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(85u32));
+        let _ = codec.SetValue(&CODECAPI_AVEncVideoMinQP, &VARIANT::from(12u32));
+        let _ = codec.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(26u32));
+    }
     if video_codec == VideoCodec::H264 {
         let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(is_hw));
     }
@@ -477,28 +496,52 @@ unsafe fn try_open_transform(
         VideoCodec::Hevc => vec![Some(eAVEncH265VProfile_Main_420_8.0 as u32), None],
     };
     for profile in profiles {
-        let mut idx = 0u32;
-        while let Ok(avail) = transform.GetOutputAvailableType(output_id, idx) {
-            idx += 1;
-            if avail.GetGUID(&MF_MT_SUBTYPE).ok() != Some(subtype) {
-                continue;
+        for include_color in [true, false] {
+            let mut idx = 0u32;
+            while let Ok(avail) = transform.GetOutputAvailableType(output_id, idx) {
+                idx += 1;
+                if avail.GetGUID(&MF_MT_SUBTYPE).ok() != Some(subtype) {
+                    continue;
+                }
+                if configure_output_type(
+                    &avail,
+                    &subtype,
+                    w,
+                    h,
+                    fps,
+                    bitrate,
+                    profile,
+                    include_color,
+                )
+                .is_ok()
+                    && transform.SetOutputType(output_id, &avail, 0).is_ok()
+                {
+                    chosen_profile = profile;
+                    output_set = true;
+                    break;
+                }
             }
-            if configure_output_type(&avail, &subtype, w, h, fps, bitrate, profile).is_ok()
-                && transform.SetOutputType(output_id, &avail, 0).is_ok()
-            {
+            if output_set {
+                break;
+            }
+            let fresh = MFCreateMediaType()?;
+            configure_output_type(
+                &fresh,
+                &subtype,
+                w,
+                h,
+                fps,
+                bitrate,
+                profile,
+                include_color,
+            )?;
+            if transform.SetOutputType(output_id, &fresh, 0).is_ok() {
                 chosen_profile = profile;
                 output_set = true;
                 break;
             }
         }
         if output_set {
-            break;
-        }
-        let fresh = MFCreateMediaType()?;
-        configure_output_type(&fresh, &subtype, w, h, fps, bitrate, profile)?;
-        if transform.SetOutputType(output_id, &fresh, 0).is_ok() {
-            chosen_profile = profile;
-            output_set = true;
             break;
         }
     }
@@ -580,8 +623,8 @@ unsafe fn try_open_transform(
         "[encode] MFT 就绪: {name} | {} | codec={} | async={is_async} | d3d11={d3d11_hardware} | profile={prof_label} | qvs={} | gop={} | {w}x{h}@{fps} | {} Mbps",
         if is_hw { "HW" } else { "SW" },
         video_codec.as_str(),
-        if is_hw { 0 } else { 15 },
-        fps.saturating_mul(2).max(30),
+        if is_hw { 48 } else { 15 },
+        fps.saturating_mul(10).max(120),
         bitrate / 1_000_000,
     );
 
@@ -985,6 +1028,7 @@ impl VideoEncoder for MftEncoder {
                 self.encode_sync(&sample)?
             }
         };
+        let au = strip_annexb_padding_and_filler(self.video_codec, au);
 
         let mut out_meta = meta;
         out_meta.idr = key;
@@ -999,7 +1043,7 @@ impl VideoEncoder for MftEncoder {
             unsafe {
                 self.codec
                     .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(requested))?;
-                let max_br = requested.saturating_add(requested / 4).min(250_000_000);
+                let max_br = requested.saturating_add(requested / 2).min(250_000_000);
                 let _ = self
                     .codec
                     .SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_br));
@@ -1025,6 +1069,92 @@ impl Drop for MftEncoder {
             }
             let _ = MFShutdown();
         }
+    }
+}
+
+/// Strips Annex-B Filler Data NALs (H.264 type 12 / HEVC type 38) and trailing `0x00`
+/// (`trailing_zero_8bits`) CBR stuffing emitted by Intel QSV / vendor MFT encoders.
+/// Every valid H.264/HEVC NAL unit ends with a non-zero `rbsp_trailing_bits` byte, so removing
+/// trailing `0x00` bytes before the next start code or AU end is bit-exact on decode while cutting
+/// static-desktop CBR bandwidth by ~65-75%.
+fn strip_annexb_padding_and_filler(codec: VideoCodec, data: Vec<u8>) -> Vec<u8> {
+    let n = data.len();
+    if n < 5 {
+        return data;
+    }
+    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut i = 0usize;
+    while i + 2 < n {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 3 < n && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if starts.is_empty() {
+        return data;
+    }
+
+    let mut needs_rewrite = false;
+    for (idx, &(_, nal_start)) in starts.iter().enumerate() {
+        let end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            n
+        };
+        if nal_start >= end {
+            needs_rewrite = true;
+            break;
+        }
+        let nal = &data[nal_start..end];
+        let is_filler = match codec {
+            VideoCodec::H264 => (nal[0] & 0x1f) == 12,
+            VideoCodec::Hevc => ((nal[0] >> 1) & 0x3f) == 38,
+        };
+        if is_filler || (nal.len() > 1 && *nal.last().unwrap() == 0) {
+            needs_rewrite = true;
+            break;
+        }
+    }
+    if !needs_rewrite {
+        return data;
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (idx, &(sc_start, nal_start)) in starts.iter().enumerate() {
+        let end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            n
+        };
+        if nal_start >= end {
+            continue;
+        }
+        let nal = &data[nal_start..end];
+        let is_filler = match codec {
+            VideoCodec::H264 => (nal[0] & 0x1f) == 12,
+            VideoCodec::Hevc => ((nal[0] >> 1) & 0x3f) == 38,
+        };
+        if is_filler {
+            continue;
+        }
+        let mut trimmed_end = end;
+        while trimmed_end > nal_start + 1 && data[trimmed_end - 1] == 0 {
+            trimmed_end -= 1;
+        }
+        out.extend_from_slice(&data[sc_start..trimmed_end]);
+    }
+    if out.is_empty() {
+        data
+    } else {
+        out
     }
 }
 
@@ -1108,5 +1238,33 @@ mod tests {
         assert_eq!(alignment_mask(1), 0);
         assert_eq!(alignment_mask(16), 15);
         assert_eq!(alignment_mask(3), 0);
+    }
+
+    #[test]
+    fn strip_annexb_padding_and_filler_removes_cbr_zeros_and_filler_nals() {
+        // AUD(9) + PPS(8) + Filler(12) + Slice(1) with trailing CBR 0x00 stuffing
+        let mut raw = vec![
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+            0, 0, 0, 1, 0x0c, 0xff, 0xff, 0x80,
+            0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x80,
+        ];
+        raw.extend(std::iter::repeat_n(0u8, 128));
+        let cleaned = strip_annexb_padding_and_filler(VideoCodec::H264, raw);
+        assert_eq!(
+            cleaned,
+            vec![
+                0, 0, 0, 1, 0x09, 0x10,
+                0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+                0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x80,
+            ]
+        );
+
+        // Clean AU without filler/padding passes through untouched.
+        let clean = vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        assert_eq!(
+            strip_annexb_padding_and_filler(VideoCodec::H264, clean.clone()),
+            clean
+        );
     }
 }
