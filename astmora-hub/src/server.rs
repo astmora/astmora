@@ -77,6 +77,7 @@ pub struct HubServer {
     relay: EmbeddedRelay,
     shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
+    wal_task: JoinHandle<()>,
 }
 
 impl HubServer {
@@ -155,6 +156,37 @@ impl HubServer {
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
 
+        let edition = std::env::var("ASTMORA_HUB_EDITION")
+            .ok()
+            .map(|s| astmora_mesh::proto::HubEdition::from_str_lossy(&s))
+            .unwrap_or(astmora_mesh::proto::HubEdition::PersonalSaas);
+        let billing_mode = std::env::var("ASTMORA_HUB_BILLING_MODE")
+            .ok()
+            .map(|s| astmora_mesh::proto::BillingMode::from_str_lossy(&s))
+            .unwrap_or(astmora_mesh::proto::BillingMode::FreeAll);
+        let free_all_effective_plan_id = std::env::var("ASTMORA_HUB_FREE_ALL_PLAN")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| astmora_mesh::proto::PLAN_MAX.to_owned());
+        let self_serve_checkout_enabled = std::env::var("ASTMORA_HUB_SELF_SERVE_CHECKOUT")
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let billing_notice = std::env::var("ASTMORA_HUB_BILLING_NOTICE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let default_billing = astmora_mesh::proto::BillingPublicInfo {
+            edition,
+            billing_mode,
+            subscriptions_enabled: billing_mode == astmora_mesh::proto::BillingMode::Subscription,
+            default_plan_id: astmora_mesh::proto::PLAN_FREE.to_owned(),
+            free_all_effective_plan_id,
+            self_serve_checkout_enabled,
+            notice: billing_notice,
+        };
+
         let app_state = AppState {
             store: store.clone(),
             blobs,
@@ -166,6 +198,7 @@ impl HubServer {
             mailer,
             oauth,
             require_email_register,
+            default_billing,
             relay_url: relay.public_url().to_string(),
             relay_quic_port: relay.quic_addr().map(|a| a.port()),
             relay_quic_cert_der_b64: relay.quic_cert_der_b64().map(str::to_owned),
@@ -201,6 +234,20 @@ impl HubServer {
             .await;
         });
 
+        let wal_store = store.clone();
+        let wal_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick at startup.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Err(err) = wal_store.wal_checkpoint_passive().await {
+                    tracing::warn!(%err, "periodic hub SQLite WAL checkpoint failed");
+                }
+            }
+        });
+
         Ok(Self {
             store,
             http_addr,
@@ -208,6 +255,7 @@ impl HubServer {
             relay,
             shutdown_tx: Some(shutdown_tx),
             http_task,
+            wal_task,
         })
     }
 
@@ -240,11 +288,15 @@ impl HubServer {
     }
 
     pub async fn shutdown(mut self) {
+        self.wal_task.abort();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         let _ = self.http_task.await;
         self.relay.shutdown().await;
+        if let Err(err) = self.store.wal_checkpoint_passive().await {
+            tracing::warn!(%err, "final hub SQLite WAL checkpoint on shutdown failed");
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 import {
   Cpu,
+  CreditCard,
   FileText,
   Globe,
   LayoutDashboard,
@@ -27,6 +28,8 @@ import {
   type AdminMeshGroup,
   type AdminOverview,
   type AdminRelay,
+  type BillingConfig,
+  type BillingPlan,
 } from './api'
 import {
   AccountsPanel,
@@ -34,6 +37,7 @@ import {
   DomainRoutesPanel,
   SessionsPanel,
 } from './components/AccountsRoutesAudit'
+import { BillingPanel } from './components/BillingPanel'
 import { DevicesPanel, GroupsPanel } from './components/DevicesAndGroups'
 import { LoginGate } from './components/LoginGate'
 import { OverviewPanel, RelaysPanel } from './components/OverviewAndRelays'
@@ -44,6 +48,7 @@ const THEME_STORAGE = 'astmora_hub_theme_v1'
 
 type TabId =
   | 'overview'
+  | 'billing'
   | 'relays'
   | 'devices'
   | 'groups'
@@ -103,6 +108,8 @@ export function App() {
   const [logs, setLogs] = useState<AdminAuditLog[]>([])
   const [domainRoutes, setDomainRoutes] = useState<AdminDomainRoute[]>([])
   const [domainBase, setDomainBase] = useState('astmora.ai')
+  const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null)
+  const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([])
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null)
   const [inputState, setInputState] = useState<InputState>(null)
@@ -142,7 +149,7 @@ export function App() {
       if (!keyToUse) return
       if (!silent) setRefreshing(true)
       try {
-        const [ov, rl, dv, gr, ac, cs, au, dr] = await Promise.all([
+        const [ov, rl, dv, gr, ac, cs, au, dr, bl] = await Promise.all([
           adminApi<AdminOverview>(keyToUse, '/api/v1/admin/overview'),
           adminApi<{ relays: AdminRelay[] }>(keyToUse, '/api/v1/admin/relays'),
           adminApi<{ devices: AdminDevice[] }>(keyToUse, '/api/v1/admin/devices'),
@@ -160,6 +167,10 @@ export function App() {
             keyToUse,
             '/api/v1/admin/domain-routes',
           ).catch(() => ({ public_domain_base: 'astmora.ai', routes: [] })),
+          adminApi<{ billing: BillingConfig; plans: BillingPlan[] }>(
+            keyToUse,
+            '/api/v1/admin/billing/config',
+          ).catch(() => ({ billing: null, plans: [] })),
         ])
         setOverview(ov)
         setRelays(rl.relays || [])
@@ -170,6 +181,8 @@ export function App() {
         setLogs(au.logs || [])
         setDomainRoutes(dr.routes || [])
         if (dr.public_domain_base) setDomainBase(dr.public_domain_base)
+        if (bl.billing) setBillingConfig(bl.billing)
+        if (bl.plans) setBillingPlans(bl.plans)
         setLastSync(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       } catch (caught) {
         if (caught instanceof HubApiError && (caught.status === 401 || caught.status === 403)) {
@@ -258,6 +271,7 @@ export function App() {
     count?: number
   }> = [
     { id: 'overview', label: '运行总览', icon: LayoutDashboard },
+    { id: 'billing', label: '订阅与开关', icon: CreditCard },
     { id: 'relays', label: '中继与出口池', icon: Radio, count: relays.length },
     { id: 'devices', label: '设备与虚拟 IP', icon: Cpu, count: devices.length },
     { id: 'groups', label: 'Mesh 分组', icon: Network, count: groups.length },
@@ -669,9 +683,60 @@ export function App() {
             />
           )}
 
+          {tab === 'billing' && (
+            <BillingPanel
+              billing={billingConfig}
+              plans={billingPlans}
+              busy={modalBusy}
+              onSaveConfig={async (patch) => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/billing/config', {
+                    method: 'PUT',
+                    body: JSON.stringify(patch),
+                  })
+                  showToast(
+                    patch.billing_mode === 'subscription'
+                      ? '已切换至【订阅收费模式】，配额门禁即时生效'
+                      : '已切换至【全免费开放模式】，所有个人版权益已解锁',
+                  )
+                })
+              }}
+              onSavePlan={async (planId, patch) => {
+                await runAction(async () => {
+                  await adminApi(
+                    adminKey,
+                    `/api/v1/admin/billing/plans/${encodeURIComponent(planId)}`,
+                    {
+                      method: 'PUT',
+                      body: JSON.stringify(patch),
+                    },
+                  )
+                  showToast(`已更新套餐「${planId}」配置`)
+                })
+              }}
+            />
+          )}
+
           {tab === 'accounts' && (
             <AccountsPanel
               accounts={accounts}
+              plans={billingPlans}
+              onSetPlan={(a, planId) =>
+                void runAction(async () => {
+                  await adminApi(
+                    adminKey,
+                    `/api/v1/admin/accounts/${encodeURIComponent(a.id)}/subscription`,
+                    {
+                      method: 'PUT',
+                      body: JSON.stringify({
+                        plan_id: planId,
+                        duration_days: planId === 'free' ? null : 30,
+                      }),
+                    },
+                  )
+                  showToast(`已将 @${a.handle} 套餐调整为 ${planId}`)
+                })
+              }
               onToggleDisable={(a, disable) => {
                 if (!disable) {
                   void runAction(async () => {

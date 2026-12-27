@@ -68,6 +68,12 @@ pub async fn create_domain_route(
     )
     .await?;
     let body: CreateDomainRouteRequest = parse_json(&body_bytes)?;
+    crate::billing_http::enforce_account_quota(
+        &state,
+        &dev.account_id,
+        crate::billing_http::QuotaKind::DomainRoutes,
+    )
+    .await?;
     let route = state
         .store
         .create_domain_route(

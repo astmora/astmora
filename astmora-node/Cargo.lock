@@ -256,6 +256,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "capture",
+ "macmedia",
  "media",
  "metrics",
  "serde",
@@ -2400,6 +2401,16 @@ name = "mac-addr"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
+
+[[package]]
+name = "macmedia"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "matchers"

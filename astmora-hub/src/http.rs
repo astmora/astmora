@@ -22,7 +22,6 @@ use iroh_base::SecretKey;
 use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::{
@@ -33,6 +32,7 @@ use crate::{
         verify_password_blocking, verify_unregistered_device_signature, AuthError, NonceReplayCache,
         MAX_PASSWORD_BYTES,
     },
+    billing_http,
     blob_store::BlobStore,
     domain_routes_http,
     events::EventBellHub,
@@ -51,6 +51,16 @@ const MAX_RELAY_URL_LEN: usize = 512;
 
 pub struct ClientIp(pub String);
 
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub(crate) fn client_ip_from_extensions(extensions: &axum::http::Extensions) -> String {
     extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -63,6 +73,39 @@ pub(crate) fn client_ip_from_extensions(extensions: &axum::http::Extensions) -> 
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+pub(crate) fn client_ip_from_parts(
+    extensions: &axum::http::Extensions,
+    headers: &HeaderMap,
+) -> String {
+    let direct_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .or_else(|| {
+            extensions
+                .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0.ip())
+        });
+    if let Some(peer) = direct_ip {
+        if is_trusted_proxy_ip(peer) {
+            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+                if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                    if first.parse::<std::net::IpAddr>().is_ok() {
+                        return first.to_owned();
+                    }
+                }
+            }
+            if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+                let trimmed = xri.trim();
+                if trimmed.parse::<std::net::IpAddr>().is_ok() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+        return peer.to_string();
+    }
+    "unknown".to_owned()
+}
+
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
@@ -70,7 +113,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(Self(client_ip_from_extensions(&parts.extensions)))
+        Ok(Self(client_ip_from_parts(&parts.extensions, &parts.headers)))
     }
 }
 
@@ -98,6 +141,7 @@ pub struct AppState {
     pub mailer: Arc<EmailMailer>,
     pub oauth: Arc<OAuthService>,
     pub require_email_register: bool,
+    pub default_billing: astmora_mesh::proto::BillingPublicInfo,
     pub relay_url: String,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_der_b64: Option<String>,
@@ -117,6 +161,7 @@ pub struct AppState {
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    payload: Option<Value>,
 }
 
 impl ApiError {
@@ -124,6 +169,15 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            payload: None,
+        }
+    }
+
+    pub fn with_payload(status: StatusCode, message: impl Into<String>, payload: Value) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            payload: Some(payload),
         }
     }
 }
@@ -154,6 +208,9 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(payload) = self.payload {
+            return (self.status, Json(payload)).into_response();
+        }
         (
             self.status,
             Json(json!({
@@ -172,6 +229,8 @@ pub fn build_router(state: AppState) -> Router {
             get(|| async { axum::response::Redirect::temporary("/admin") }),
         )
         .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(prometheus_metrics))
         .route("/admin", get(admin_http::serve_admin_ui))
         .route("/admin/", get(admin_http::serve_admin_ui))
         .route("/admin/{*path}", get(admin_http::serve_admin_asset))
@@ -432,12 +491,104 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/groups/{group_id}/tasks/{task_id}/review",
             post(groups_http::review_group_task),
         )
-        .layer(CorsLayer::permissive())
+        .route(
+            "/api/v1/billing/plans",
+            get(billing_http::get_public_billing_plans),
+        )
+        .route(
+            "/api/v1/billing/entitlement",
+            get(billing_http::get_account_entitlement),
+        )
+        .route(
+            "/api/v1/billing/checkout",
+            post(billing_http::billing_checkout),
+        )
+        .route(
+            "/api/v1/admin/billing/config",
+            get(billing_http::admin_get_billing_config)
+                .put(billing_http::admin_update_billing_config),
+        )
+        .route(
+            "/api/v1/admin/billing/plans",
+            get(billing_http::admin_list_billing_plans),
+        )
+        .route(
+            "/api/v1/admin/billing/plans/{plan_id}",
+            put(billing_http::admin_upsert_billing_plan),
+        )
+        .route(
+            "/api/v1/admin/accounts/{account_id}/subscription",
+            put(billing_http::admin_set_account_subscription),
+        )
+        .route(
+            "/api/v1/admin/accounts/{account_id}/credits",
+            get(billing_http::admin_list_account_credits)
+                .post(billing_http::admin_adjust_account_credits),
+        )
+        .layer(billing_http::build_hub_cors_layer())
         .with_state(state)
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "astmora-hub" }))
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    match state.store.health_check().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "service": "astmora-hub", "db": "ok" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "service": "astmora-hub",
+                "db": "error",
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let db_ready = if state.store.health_check().await.is_ok() {
+        1
+    } else {
+        0
+    };
+    let online_nodes = state
+        .store
+        .list_online_node_ids(Utc::now())
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let ws_conns = state.bell_hub.active_connection_count();
+    let body = format!(
+        "# HELP astmora_hub_up Whether astmora-hub HTTP server is running.\n\
+         # TYPE astmora_hub_up gauge\n\
+         astmora_hub_up 1\n\
+         # HELP astmora_hub_db_ready Whether SQLite backing store passed health check.\n\
+         # TYPE astmora_hub_db_ready gauge\n\
+         astmora_hub_db_ready {db_ready}\n\
+         # HELP astmora_hub_online_nodes Number of online registered mesh nodes.\n\
+         # TYPE astmora_hub_online_nodes gauge\n\
+         astmora_hub_online_nodes {online_nodes}\n\
+         # HELP astmora_hub_ws_connections Active WebSocket bell connections.\n\
+         # TYPE astmora_hub_ws_connections gauge\n\
+         astmora_hub_ws_connections {ws_conns}\n"
+    );
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
@@ -446,6 +597,7 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         .list_global_relays(Utc::now())
         .await
         .unwrap_or_default();
+    let billing = billing_http::resolve_billing_config(&state).await;
     let auth_providers = AuthProvidersInfo {
         password: true,
         email_code: state.mailer.is_configured(),
@@ -467,6 +619,8 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         hub_signing_key: Some(state.signing_key.public().to_string()),
         extra_relays,
         auth_providers,
+        edition: billing.edition,
+        billing,
     })
 }
 
@@ -677,8 +831,12 @@ async fn send_email_code(
 
 async fn login_with_email_code(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(body): Json<EmailCodeLoginRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    state
+        .invite_rate_limiter
+        .check_limit("auth_email_login", &client_ip, 20)?;
     let email = normalize_email(&body.email)?;
     let code = normalize_email_code(&body.code)?;
     let code_hash = hash_email_code(&email, &code);
@@ -693,11 +851,17 @@ async fn login_with_email_code(
         )
         .await?;
     if !verified {
+        state
+            .invite_rate_limiter
+            .record_failure("auth_email_login", &client_ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "验证码无效或已过期，请重新获取",
         ));
     }
+    state
+        .invite_rate_limiter
+        .clear("auth_email_login", &client_ip);
 
     let preferred_handle = match body
         .handle
@@ -742,6 +906,7 @@ async fn login_with_email_code(
 
 async fn register_account(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(body): Json<RegisterAccountRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
     if !state.allow_register {
@@ -750,6 +915,12 @@ async fn register_account(
             "account registration is disabled on this hub",
         ));
     }
+    state
+        .invite_rate_limiter
+        .check_limit("auth_register", &client_ip, 60)?;
+    state
+        .invite_rate_limiter
+        .record_failure("auth_register", &client_ip);
     if body.password.len() < 6 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -849,8 +1020,12 @@ async fn register_account(
 
 async fn login_account(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(body): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    state
+        .invite_rate_limiter
+        .check_limit("auth_login", &client_ip, 20)?;
     let ident = body.handle.trim().to_ascii_lowercase();
     if ident.is_empty() || ident.len() > 254 {
         return Err(ApiError::new(
@@ -861,31 +1036,35 @@ async fn login_account(
     let acc_opt = state.store.get_account_by_handle_or_email(&ident).await?;
     let Some(acc) = acc_opt else {
         verify_dummy_password_blocking(body.password).await;
+        state
+            .invite_rate_limiter
+            .record_failure("auth_login", &client_ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid credentials",
         ));
     };
-    if acc.auth_kind != "password" || acc.disabled_at.is_some() {
+    if acc.auth_kind != "password" || acc.disabled_at.is_some() || acc.password_hash.trim().is_empty()
+    {
         verify_dummy_password_blocking(body.password).await;
+        state
+            .invite_rate_limiter
+            .record_failure("auth_login", &client_ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid credentials",
-        ));
-    }
-    if acc.password_hash.trim().is_empty() {
-        verify_dummy_password_blocking(body.password).await;
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "该账号未设置密码，请使用邮箱验证码或 Google / GitHub 登录",
         ));
     }
     if !verify_password_blocking(body.password, acc.password_hash.clone()).await {
+        state
+            .invite_rate_limiter
+            .record_failure("auth_login", &client_ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid credentials",
         ));
     }
+    state.invite_rate_limiter.clear("auth_login", &client_ip);
 
     let resp = issue_session_response(state.store.as_ref(), acc).await?;
     Ok(Json(resp))
@@ -893,9 +1072,16 @@ async fn login_account(
 
 async fn oauth_start(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Path(provider_raw): Path<String>,
     body: Option<Json<OAuthStartRequest>>,
 ) -> Result<Json<OAuthStartResponse>, ApiError> {
+    state
+        .invite_rate_limiter
+        .check_limit("auth_oauth_start", &client_ip, 60)?;
+    state
+        .invite_rate_limiter
+        .record_failure("auth_oauth_start", &client_ip);
     let _ = body;
     let provider = OAuthProvider::parse(&provider_raw).map_err(|e| match e {
         OAuthError::UnsupportedProvider(p) => {
@@ -1211,10 +1397,26 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "device name is empty"));
     }
 
+    // Only enforce device quota when adding a *new* active device to this account;
+    // re-registering an existing active device owned by this account always succeeds.
+    let node_id_str = node_id.to_string();
+    let already_active_same_account = matches!(
+        state.store.get_device(&node_id_str).await?,
+        Some(existing) if existing.account_id == account.id && existing.revoked_at.is_none()
+    );
+    if !already_active_same_account {
+        billing_http::enforce_account_quota(
+            &state,
+            &account.id,
+            billing_http::QuotaKind::Devices,
+        )
+        .await?;
+    }
+
     let device = state
         .store
         .upsert_device(UpsertDeviceInput {
-            node_id: node_id.to_string(),
+            node_id: node_id_str,
             account_id: account.id.clone(),
             name: clean_name.chars().take(64).collect(),
             legacy_device_id: body.legacy_device_id,
@@ -1247,6 +1449,13 @@ async fn register_device(State(state): State<AppState>, req: Request) -> Result<
 /// - Brand-new accountless enrollment (e.g. headless `astmora-node --join-code`) requires
 ///   `allow_anonymous_enroll` (+ optional Hub access key).
 async fn enroll_device(State(state): State<AppState>, req: Request) -> Result<Json<DeviceView>, ApiError> {
+    let client_ip = client_ip_from_parts(req.extensions(), req.headers());
+    state
+        .invite_rate_limiter
+        .check_limit("device_enroll", &client_ip, 60)?;
+    state
+        .invite_rate_limiter
+        .record_failure("device_enroll", &client_ip);
     let method = req.method().as_str().to_owned();
     let pq = path_and_query_from_req(&req);
     let headers = req.headers().clone();

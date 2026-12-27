@@ -214,6 +214,12 @@ pub(crate) async fn create_group(
 ) -> Result<Json<GroupView>, ApiError> {
     let (owner, body): (DeviceRecord, CreateGroupRequest) =
         auth_device_with_body(&state, req, 32 * 1024).await?;
+    crate::billing_http::enforce_account_quota(
+        &state,
+        &owner.account_id,
+        crate::billing_http::QuotaKind::Groups,
+    )
+    .await?;
     let group = state.store.create_group(&owner, &body).await?;
     Ok(Json(group))
 }

@@ -1,5 +1,6 @@
 pub mod sqlite;
 mod sqlite_admin;
+mod sqlite_billing;
 mod sqlite_domain_routes;
 mod sqlite_groups;
 mod sqlite_mesh_groups;
@@ -11,9 +12,12 @@ pub use sqlite_admin::{
 pub use sqlite_mesh_groups::{RedeemControlInviteStoreResult, RefreshControlInviteStoreResult};
 
 use astmora_mesh::proto::{
-    AddGroupAgentRequest, AdminCreateMeshGroupRequest, ControlInviteKind, ControlInvitesResponse,
-    ControlSessionView, CreateDomainRouteRequest, CreateGroupRequest, CreateGroupTaskRequest,
-    CreateMeshGroupInviteRequest, CreateMeshGroupRequest, DeviceCapabilitiesDto, DomainRouteView,
+    AccountSubscriptionDto, AccountUsageSummaryDto, AddGroupAgentRequest,
+    AdminAdjustCreditsRequest, AdminCreateMeshGroupRequest, AdminSetAccountSubscriptionRequest,
+    AdminUpdateBillingConfigRequest, AdminUpsertPlanRequest, BillingPlanDto, BillingPublicInfo,
+    ControlInviteKind, ControlInvitesResponse, ControlSessionView, CreateDomainRouteRequest,
+    CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
+    CreateMeshGroupRequest, CreditLedgerEntryDto, DeviceCapabilitiesDto, DomainRouteView,
     GroupAgentView, GroupCatchupResponse, GroupEventView, GroupMemberView, GroupSummaryView,
     GroupTaskView, GroupView, JoinRequestView, MeshGroupInviteView, MeshGroupMemberView,
     MeshGroupRole, MeshGroupView, PairInviteMode, PostGroupEventRequest, PostGroupSummaryRequest,
@@ -885,4 +889,80 @@ pub trait HubStore: Send + Sync {
         base_domain: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<DomainRouteView>, StoreError>;
+
+    // ------------------------------------------------------------------------
+    // Dual-Edition Billing, Plans, Subscriptions & Credit Ledger
+    // ------------------------------------------------------------------------
+
+    async fn get_billing_config(
+        &self,
+        fallback: &BillingPublicInfo,
+    ) -> Result<BillingPublicInfo, StoreError>;
+
+    async fn update_billing_config(
+        &self,
+        fallback: &BillingPublicInfo,
+        req: &AdminUpdateBillingConfigRequest,
+        now: DateTime<Utc>,
+    ) -> Result<BillingPublicInfo, StoreError>;
+
+    async fn list_billing_plans(
+        &self,
+        include_private: bool,
+    ) -> Result<Vec<BillingPlanDto>, StoreError>;
+
+    async fn get_billing_plan(&self, plan_id: &str) -> Result<Option<BillingPlanDto>, StoreError>;
+
+    async fn upsert_billing_plan(
+        &self,
+        plan_id: &str,
+        req: &AdminUpsertPlanRequest,
+        now: DateTime<Utc>,
+    ) -> Result<BillingPlanDto, StoreError>;
+
+    async fn get_account_subscription(
+        &self,
+        account_id: &str,
+        default_plan_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AccountSubscriptionDto, StoreError>;
+
+    async fn set_account_subscription(
+        &self,
+        account_id: &str,
+        req: &AdminSetAccountSubscriptionRequest,
+        now: DateTime<Utc>,
+    ) -> Result<AccountSubscriptionDto, StoreError>;
+
+    async fn get_account_usage_summary(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AccountUsageSummaryDto, StoreError>;
+
+    async fn adjust_account_credits(
+        &self,
+        account_id: &str,
+        req: &AdminAdjustCreditsRequest,
+        now: DateTime<Utc>,
+    ) -> Result<CreditLedgerEntryDto, StoreError>;
+
+    async fn list_account_credit_ledger(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CreditLedgerEntryDto>, StoreError>;
+
+    async fn list_account_node_ids(&self, account_id: &str) -> Result<Vec<String>, StoreError>;
+
+    async fn list_online_node_ids(&self, now: DateTime<Utc>) -> Result<Vec<String>, StoreError>;
+
+    /// Lightweight database liveness probe for `/ready` and `/metrics`.
+    async fn health_check(&self) -> Result<(), StoreError>;
+
+    /// Non-blocking passive WAL checkpoint to prevent unbounded WAL growth under continuous load.
+    async fn wal_checkpoint_passive(&self) -> Result<(), StoreError>;
+
+    /// Online consistent SQLite snapshot via `VACUUM INTO` (for operational backups / DR).
+    async fn backup_to(&self, dest: &std::path::Path) -> Result<(), StoreError>;
 }

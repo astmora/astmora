@@ -22,6 +22,7 @@ import {
   type AdminAuditLog,
   type AdminControlSession,
   type AdminDomainRoute,
+  type BillingPlan,
 } from '../api'
 import { Badge, CopyPill, EmptyState } from './ui'
 
@@ -29,9 +30,13 @@ type AccountFilter = 'password' | 'anonymous' | 'all' | 'disabled'
 
 export function AccountsPanel({
   accounts,
+  plans = [],
+  onSetPlan,
   onToggleDisable,
 }: {
   accounts: AdminAccount[]
+  plans?: BillingPlan[]
+  onSetPlan?: (account: AdminAccount, planId: string) => void
   onToggleDisable: (account: AdminAccount, disabled: boolean) => void
 }) {
   const [filter, setFilter] = useState<AccountFilter>('password')
@@ -104,6 +109,7 @@ export function AccountsPanel({
                 <tr className="border-b border-line bg-subtle/50 text-[11px] font-medium text-fg-muted">
                   <th className="px-4 py-3">账号 / 邮箱</th>
                   <th className="px-4 py-3">类型</th>
+                  <th className="px-4 py-3">订阅套餐</th>
                   <th className="px-4 py-3">状态</th>
                   <th className="px-4 py-3">设备（在线 / 总计）</th>
                   <th className="px-4 py-3">默认分组 ID</th>
@@ -138,6 +144,30 @@ export function AccountsPanel({
                         <Badge tone="jade">正式账号</Badge>
                       ) : (
                         <Badge tone="neutral">匿名主体</Badge>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      {onSetPlan && plans.length > 0 ? (
+                        <select
+                          value={a.plan_id || 'free'}
+                          onChange={(e) => onSetPlan(a, e.target.value)}
+                          className="h-7 rounded-lg border border-line bg-bg px-2 text-[11px] font-medium text-fg outline-none focus:border-brand"
+                        >
+                          {plans.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <Badge tone={a.plan_id && a.plan_id !== 'free' ? 'amber' : 'neutral'}>
+                          {a.plan_id || 'free'}
+                        </Badge>
+                      )}
+                      {typeof a.credits_balance === 'number' && a.credits_balance !== 0 && (
+                        <div className="mt-0.5 font-mono text-[10.5px] text-fg-muted">
+                          额度 {a.credits_balance.toLocaleString()}
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3">

@@ -2,6 +2,7 @@
 
 pub mod admin_http;
 pub mod auth;
+pub mod billing_http;
 pub mod blob_store;
 pub mod domain_routes_http;
 pub mod events;

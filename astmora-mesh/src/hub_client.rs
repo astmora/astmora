@@ -12,28 +12,29 @@ use uuid::Uuid;
 
 use crate::proto::{
     sign_http_request, AddGroupAgentRequest, AdminAddMeshGroupMemberRequest,
-    AdminCreateMeshGroupRequest, AuthRequest,
-    AuthResponse, ClaimGroupTaskRequest, ControlInviteKind, ControlInviteView,
-    ControlInvitesResponse, ControlSessionsResponse, CreateDomainRouteRequest, CreateGroupRequest,
-    CreateGroupTaskRequest, CreateMeshGroupInviteRequest, CreateMeshGroupRequest,
-    CreatePairInviteRequest, CreatePairInviteResponse, DeviceView, DomainRouteListResponse,
-    DomainRouteResolveResponse, DomainRouteView, EmailCodeLoginRequest, GroupAgentView,
-    GroupAgentsResponse, GroupCatchupResponse, GroupEventView, GroupFileView, GroupFilesResponse,
-    GroupListResponse, GroupMemberView, GroupMembersResponse, GroupSummaryView,
-    GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse, JoinGroupRequestBody,
-    JoinMeshGroupRequest, JoinRequestListResponse, JoinRequestView, MeshGroupInviteView,
-    MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole, MeshGroupView, NodeAddrResponse,
-    NodeListResponse, OAuthPollRequest, OAuthPollResponse, OAuthStartRequest, OAuthStartResponse,
-    PatchDeviceRequest, PeerGrantsResponse, PostGroupEventRequest, PostGroupSummaryRequest,
-    PostGroupTypingRequest, PublishRelayRequest, RedeemControlInviteRequest,
-    RedeemControlInviteResponse, RedeemPairInviteRequest, RefreshControlInviteRequest,
-    RegisterAccountRequest, RegisterDeviceRequest, RelayEndpointView, RelayListResponse,
-    RelayPeerAuthorizeResponse, ReviewGroupTaskRequest, ReviewJoinRequestBody,
-    RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse, SignedRequestHeaders,
-    SubmitGroupTaskResultRequest, UpdateControlInviteRequest, UpdateDomainRouteRequest,
-    UpdateEndpointAddrRequest, UpdateGroupAgentRequest, UpdateGroupMemberBody, UpdateGroupRequest,
-    UpdateMeshGroupMemberRequest, UpdateMeshGroupRequest, UploadGroupFileMeta, HEADER_FILE_META,
-    HEADER_HUB_KEY, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    AdminCreateMeshGroupRequest, AuthRequest, AuthResponse, BillingCheckoutRequest,
+    BillingCheckoutResponse, BillingPlansResponse, ClaimGroupTaskRequest, ControlInviteKind,
+    ControlInviteView, ControlInvitesResponse, ControlSessionsResponse, CreateDomainRouteRequest,
+    CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
+    CreateMeshGroupRequest, CreatePairInviteRequest, CreatePairInviteResponse, DeviceView,
+    DomainRouteListResponse, DomainRouteResolveResponse, DomainRouteView, EmailCodeLoginRequest,
+    GroupAgentView, GroupAgentsResponse, GroupCatchupResponse, GroupEventView, GroupFileView,
+    GroupFilesResponse, GroupListResponse, GroupMemberView, GroupMembersResponse,
+    GroupSummaryView, GroupTaskListResponse, GroupTaskView, GroupView, HubInfoResponse,
+    JoinGroupRequestBody, JoinMeshGroupRequest, JoinRequestListResponse, JoinRequestView,
+    MeshGroupInviteView, MeshGroupListResponse, MeshGroupMemberView, MeshGroupRole,
+    MeshGroupView, NodeAddrResponse, NodeListResponse, OAuthPollRequest, OAuthPollResponse,
+    OAuthStartRequest, OAuthStartResponse, PatchDeviceRequest, PeerGrantsResponse,
+    PostGroupEventRequest, PostGroupSummaryRequest, PostGroupTypingRequest, PublishRelayRequest,
+    RedeemControlInviteRequest, RedeemControlInviteResponse, RedeemPairInviteRequest,
+    RefreshControlInviteRequest, RegisterAccountRequest, RegisterDeviceRequest, RelayEndpointView,
+    RelayListResponse, RelayPeerAuthorizeResponse, ReviewGroupTaskRequest, ReviewJoinRequestBody,
+    RevokeDeviceResponse, SendEmailCodeRequest, SendEmailCodeResponse, SignedEntitlementToken,
+    SignedRequestHeaders, SubmitGroupTaskResultRequest, UpdateControlInviteRequest,
+    UpdateDomainRouteRequest, UpdateEndpointAddrRequest, UpdateGroupAgentRequest,
+    UpdateGroupMemberBody, UpdateGroupRequest, UpdateMeshGroupMemberRequest,
+    UpdateMeshGroupRequest, UploadGroupFileMeta, HEADER_FILE_META, HEADER_HUB_KEY, HEADER_NODE_ID,
+    HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 
 #[derive(Debug, Error)]
@@ -1384,6 +1385,49 @@ impl HubClient {
             None,
             false,
             key.as_deref(),
+        )
+        .await
+    }
+
+    // ========================================================================
+    // Billing & Entitlements (Personal SaaS Free-All / Subscription Switch)
+    // ========================================================================
+
+    /// Fetch public billing switch status (`free_all` vs `subscription`) and plan catalog.
+    pub async fn billing_plans(&self) -> Result<BillingPlansResponse, HubClientError> {
+        self.send_unsigned::<(), BillingPlansResponse>(
+            Method::GET,
+            "/api/v1/billing/plans",
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetch the Ed25519-signed entitlement snapshot for the current account/device.
+    /// Sends both device signature and optional session bearer token so enrolled devices can
+    /// refresh entitlements seamlessly even after session cookie rotation.
+    pub async fn billing_entitlement(&self) -> Result<SignedEntitlementToken, HubClientError> {
+        self.send_signed::<(), SignedEntitlementToken>(
+            Method::GET,
+            "/api/v1/billing/entitlement",
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// Initiate a plan checkout / self-serve plan change on the Hub (requires account session).
+    pub async fn billing_checkout(
+        &self,
+        req: &BillingCheckoutRequest,
+    ) -> Result<BillingCheckoutResponse, HubClientError> {
+        let token = self.session_token();
+        self.send_unsigned(
+            Method::POST,
+            "/api/v1/billing/checkout",
+            Some(req),
+            token.as_deref(),
         )
         .await
     }

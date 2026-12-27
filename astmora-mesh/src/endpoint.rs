@@ -61,10 +61,11 @@ pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// QUIC idle timeout. Paired with `QUIC_KEEP_ALIVE_INTERVAL` (5s), 30s gives 6 keepalive
 /// intervals of loss tolerance while cutting silent NAT black-hole detection in half vs 60s.
 pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Battery-friendly QUIC keepalive cadence on Android / Android-chroot hosts (cuts cellular/Wi-Fi
-/// radio wakeups 3x while preserving 4x loss tolerance with a 60s idle timeout).
-pub const MOBILE_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
-pub const MOBILE_QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Mobile QUIC keepalive cadence on Android / Android-chroot hosts. Keep 5s / 30s by default so
+/// Wi-Fi/cellular NAT mappings do not prematurely expire and silent NAT black-holes recover within
+/// 30s instead of stalling for 60s; callers may still override via `ASTMORA_MESH_KEEPALIVE_SECS`.
+pub const MOBILE_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+pub const MOBILE_QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn is_mobile_power_profile() -> bool {
     #[cfg(target_os = "android")]

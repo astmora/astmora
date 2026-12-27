@@ -6,6 +6,40 @@ export type AuthProvidersInfo = {
   require_email_register?: boolean
 }
 
+export type BillingConfig = {
+  edition: 'personal_saas' | 'enterprise'
+  billing_mode: 'free_all' | 'subscription'
+  subscriptions_enabled: boolean
+  default_plan_id: string
+  free_all_effective_plan_id: string
+  self_serve_checkout_enabled: boolean
+  notice?: string | null
+}
+
+export type PlanLimits = {
+  max_devices: number
+  max_groups: number
+  max_mesh_groups: number
+  max_domain_routes: number
+  max_file_bytes: number
+  monthly_credits: number
+}
+
+export type BillingPlan = {
+  id: string
+  edition: 'personal_saas' | 'enterprise'
+  name: string
+  description: string
+  price_monthly_cents: number
+  price_yearly_cents: number
+  currency: string
+  limits: PlanLimits
+  features: string[]
+  sort_order: number
+  is_public: boolean
+  updated_at: string
+}
+
 export type PublicHubInfo = {
   version: string
   relay_url: string
@@ -16,6 +50,8 @@ export type PublicHubInfo = {
   requires_hub_key: boolean
   blob_backend?: string
   auth_providers?: AuthProvidersInfo
+  edition?: 'personal_saas' | 'enterprise'
+  billing?: BillingConfig
 }
 
 export type AdminOverview = {
@@ -28,12 +64,15 @@ export type AdminOverview = {
     allow_register: boolean
     allow_anonymous_enroll: boolean
     addr_ttl_secs: number
+    edition?: 'personal_saas' | 'enterprise'
+    billing?: BillingConfig
     auth_providers?: AuthProvidersInfo
   }
   stats: {
     total_accounts: number
     registered_accounts: number
     disabled_accounts: number
+    paid_accounts?: number
     total_devices: number
     online_devices: number
     revoked_devices: number
@@ -133,6 +172,10 @@ export type AdminAccount = {
   device_count: number
   online_device_count: number
   default_group_id?: string | null
+  plan_id?: string
+  subscription_status?: string
+  subscription_period_end?: string | null
+  credits_balance?: number
 }
 
 export type AdminControlSession = {

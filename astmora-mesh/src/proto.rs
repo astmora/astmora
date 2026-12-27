@@ -36,10 +36,11 @@ pub const ASTMORA_MESH_TUN_PREFIX_LEN: u8 = 24;
 pub const ASTMORA_MESH_TUN_MTU: u16 = 1380;
 pub const ASTMORA_MESH_DEFAULT_TUN_NAME: &str = "astmora0";
 
-/// Returns `true` if `ip` belongs to the Astmora Mesh virtual subnet (`10.123.45.1..=254`).
+/// Returns `true` if `ip` belongs to the Astmora Mesh virtual IPv4 space (`10.123.0.0/16`,
+/// primary subnet `10.123.45.1..=254` with overflow into `10.123.<0..=254>.<1..=254>`).
 pub fn is_astmora_mesh_ip(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, c, d] = ip.octets();
-    a == 10 && b == 123 && c == 45 && (1..=254).contains(&d)
+    a == 10 && b == 123 && c <= 254 && (1..=254).contains(&d)
 }
 
 pub const SCOPE_WORKBENCH: &str = "workbench";
@@ -280,6 +281,359 @@ pub struct HubInfoResponse {
     /// Authentication methods enabled on this Hub (password, email OTP, Google OAuth, GitHub OAuth).
     #[serde(default)]
     pub auth_providers: AuthProvidersInfo,
+    /// Product edition served by this Hub (`personal_saas` or `enterprise`).
+    #[serde(default)]
+    pub edition: HubEdition,
+    /// Commercial & billing switch status (`free_all` vs `subscription`).
+    #[serde(default)]
+    pub billing: BillingPublicInfo,
+}
+
+// ============================================================================
+// Dual-Edition Architecture & Personal SaaS Billing / Entitlement Protocol
+// ============================================================================
+
+/// Product edition operated by an `astmora-hub` deployment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubEdition {
+    /// Personal SaaS & multi-device workbench edition (Free / Pro / Max tiers + Free-All switch).
+    #[default]
+    PersonalSaas,
+    /// Self-hosted or private-cloud Enterprise edition (org RBAC, policy lock, licenses, audit).
+    Enterprise,
+}
+
+impl HubEdition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PersonalSaas => "personal_saas",
+            Self::Enterprise => "enterprise",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "enterprise" | "ent" | "ee" | "team" => Self::Enterprise,
+            _ => Self::PersonalSaas,
+        }
+    }
+}
+
+/// Global monetization switch for Personal SaaS deployments.
+///
+/// - `FreeAll`: Cold-start / public-beta mode. Every authenticated account receives the
+///   capabilities of `free_all_effective_plan_id` (default `"max"`) with zero quota blocking,
+///   while real usage and assigned plans continue to be tracked in the background.
+/// - `Subscription`: Enforces each account's active subscribed plan limits (`free` / `pro` / `max`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    #[default]
+    FreeAll,
+    Subscription,
+}
+
+impl BillingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FreeAll => "free_all",
+            Self::Subscription => "subscription",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subscription" | "sub" | "paid" | "enforced" | "on" | "true" | "1" => {
+                Self::Subscription
+            }
+            _ => Self::FreeAll,
+        }
+    }
+
+    pub fn is_enforced(&self) -> bool {
+        matches!(self, Self::Subscription)
+    }
+}
+
+pub const PLAN_FREE: &str = "free";
+pub const PLAN_PRO: &str = "pro";
+pub const PLAN_MAX: &str = "max";
+pub const PLAN_ENTERPRISE: &str = "enterprise";
+
+pub const FEATURE_MESH_RELAY_FAST: &str = "mesh_relay_fast";
+pub const FEATURE_REMOTE_CONTROL: &str = "remote_control";
+pub const FEATURE_DOMAIN_ROUTES: &str = "domain_routes";
+pub const FEATURE_E2EE_SYNC: &str = "e2ee_sync";
+pub const FEATURE_IM_CHANNELS: &str = "im_channels";
+pub const FEATURE_COMPUTE_SHARE: &str = "compute_share";
+pub const FEATURE_CLOUD_SPACE: &str = "cloud_space";
+pub const FEATURE_ENTERPRISE_RBAC: &str = "enterprise_rbac";
+pub const FEATURE_ENTERPRISE_POLICY_LOCK: &str = "enterprise_policy_lock";
+pub const FEATURE_ENTERPRISE_AUDIT_EXPORT: &str = "enterprise_audit_export";
+pub const FEATURE_ENTERPRISE_SSO: &str = "enterprise_sso";
+
+fn default_plan_id_str() -> String {
+    PLAN_FREE.to_owned()
+}
+
+fn default_free_all_plan_id_str() -> String {
+    PLAN_MAX.to_owned()
+}
+
+/// Public summary of Hub billing mode & switches (exposed in `/api/v1/hub/info` & `/api/v1/billing/plans`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingPublicInfo {
+    #[serde(default)]
+    pub edition: HubEdition,
+    #[serde(default)]
+    pub billing_mode: BillingMode,
+    #[serde(default)]
+    pub subscriptions_enabled: bool,
+    #[serde(default = "default_plan_id_str")]
+    pub default_plan_id: String,
+    #[serde(default = "default_free_all_plan_id_str")]
+    pub free_all_effective_plan_id: String,
+    #[serde(default)]
+    pub self_serve_checkout_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl Default for BillingPublicInfo {
+    fn default() -> Self {
+        Self {
+            edition: HubEdition::PersonalSaas,
+            billing_mode: BillingMode::FreeAll,
+            subscriptions_enabled: false,
+            default_plan_id: PLAN_FREE.to_owned(),
+            free_all_effective_plan_id: PLAN_MAX.to_owned(),
+            self_serve_checkout_enabled: false,
+            notice: None,
+        }
+    }
+}
+
+/// Numeric resource quotas for a plan (`0` means unlimited for count fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLimitsDto {
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub max_groups: u32,
+    #[serde(default)]
+    pub max_mesh_groups: u32,
+    #[serde(default)]
+    pub max_domain_routes: u32,
+    #[serde(default)]
+    pub max_file_bytes: u64,
+    #[serde(default)]
+    pub monthly_credits: i64,
+}
+
+/// Configurable subscription tier definition stored in Hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingPlanDto {
+    pub id: String,
+    #[serde(default)]
+    pub edition: HubEdition,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub price_monthly_cents: i64,
+    #[serde(default)]
+    pub price_yearly_cents: i64,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub limits: PlanLimitsDto,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSubscriptionDto {
+    pub account_id: String,
+    pub plan_id: String,
+    #[serde(default)]
+    pub plan_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_period_end: Option<String>,
+    #[serde(default)]
+    pub cancel_at_period_end: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUsageSummaryDto {
+    #[serde(default)]
+    pub active_devices: u32,
+    #[serde(default)]
+    pub owned_groups: u32,
+    #[serde(default)]
+    pub owned_mesh_groups: u32,
+    #[serde(default)]
+    pub domain_routes: u32,
+    #[serde(default)]
+    pub credits_balance: i64,
+    #[serde(default)]
+    pub credits_used_30d: i64,
+}
+
+/// Resolved account entitlements issued by `astmora-hub` and verifiable offline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntitlementSnapshot {
+    pub account_id: String,
+    #[serde(default)]
+    pub edition: HubEdition,
+    #[serde(default)]
+    pub billing_mode: BillingMode,
+    #[serde(default)]
+    pub billing_enforced: bool,
+    pub assigned_plan_id: String,
+    pub effective_plan_id: String,
+    #[serde(default)]
+    pub effective_plan_name: String,
+    #[serde(default)]
+    pub subscription: AccountSubscriptionDto,
+    #[serde(default)]
+    pub limits: PlanLimitsDto,
+    #[serde(default)]
+    pub usage: AccountUsageSummaryDto,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+impl EntitlementSnapshot {
+    pub fn has_feature(&self, feature: &str) -> bool {
+        if !self.billing_enforced {
+            return true;
+        }
+        self.features.iter().any(|f| f == feature)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedEntitlementToken {
+    pub entitlement: EntitlementSnapshot,
+    pub hub_signing_key: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BillingPlansResponse {
+    pub edition: HubEdition,
+    pub billing: BillingPublicInfo,
+    pub plans: Vec<BillingPlanDto>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BillingCheckoutRequest {
+    pub plan_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_cycle: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BillingCheckoutResponse {
+    pub ok: bool,
+    pub mode: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement: Option<SignedEntitlementToken>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AdminUpdateBillingConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<HubEdition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_mode: Option<BillingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_all_effective_plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_serve_checkout_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AdminUpsertPlanRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_monthly_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_yearly_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<PlanLimitsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_public: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminSetAccountSubscriptionRequest {
+    pub plan_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_at_period_end: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminAdjustCreditsRequest {
+    pub delta: i64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditLedgerEntryDto {
+    pub id: String,
+    pub account_id: String,
+    pub delta: i64,
+    pub balance_after: i64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    pub created_at: String,
 }
 
 /// Visibility & access scope for a peer-contributed `astmora-node` Relay + QAD server.
@@ -1171,6 +1525,9 @@ pub enum HubBellEvent {
     RelaysChanged {
         reason: String,
     },
+    EntitlementChanged {
+        reason: String,
+    },
     Ping,
 }
 
@@ -1654,6 +2011,75 @@ pub fn verify_control_ticket(
         .map_err(|_| ProtoError::SignatureVerificationFailed)
 }
 
+/// Deterministic canonical signing payload for an `EntitlementSnapshot`.
+/// Length-prefixes string fields and sorts features so the Ed25519 signature cannot be
+/// bypassed via delimiter injection or JSON field-order ambiguity.
+pub fn canonical_entitlement_bytes(snapshot: &EntitlementSnapshot) -> Vec<u8> {
+    let mut sorted_features = snapshot.features.clone();
+    sorted_features.sort();
+    sorted_features.dedup();
+    let features_joined = sorted_features
+        .iter()
+        .map(|f| format!("{}:{f}", f.len()))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "astmora-entitlement-v1\n{}:{}\n{}\n{}\n{}\n{}:{}\n{}:{}\n{},{},{},{},{},{}\n{}\n{}\n{}",
+        snapshot.account_id.len(),
+        snapshot.account_id,
+        snapshot.edition.as_str(),
+        snapshot.billing_mode.as_str(),
+        if snapshot.billing_enforced { "1" } else { "0" },
+        snapshot.assigned_plan_id.len(),
+        snapshot.assigned_plan_id,
+        snapshot.effective_plan_id.len(),
+        snapshot.effective_plan_id,
+        snapshot.limits.max_devices,
+        snapshot.limits.max_groups,
+        snapshot.limits.max_mesh_groups,
+        snapshot.limits.max_domain_routes,
+        snapshot.limits.max_file_bytes,
+        snapshot.limits.monthly_credits,
+        features_joined,
+        snapshot.issued_at,
+        snapshot.expires_at,
+    )
+    .into_bytes()
+}
+
+pub fn sign_entitlement_snapshot(
+    hub_signing_key: &SecretKey,
+    entitlement: EntitlementSnapshot,
+) -> SignedEntitlementToken {
+    let bytes = canonical_entitlement_bytes(&entitlement);
+    let sig = hub_signing_key.sign(&bytes);
+    SignedEntitlementToken {
+        entitlement,
+        hub_signing_key: hub_signing_key.public().to_string(),
+        signature: B64_URL.encode(sig.to_bytes()),
+    }
+}
+
+pub fn verify_entitlement_token(
+    hub_verifying_key: &EndpointId,
+    token: &SignedEntitlementToken,
+) -> Result<(), ProtoError> {
+    if token.hub_signing_key.trim() != hub_verifying_key.to_string() {
+        return Err(ProtoError::SignatureVerificationFailed);
+    }
+    let raw = B64_URL
+        .decode(token.signature.trim())
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig_bytes: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| ProtoError::InvalidSignatureEncoding)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let bytes = canonical_entitlement_bytes(&token.entitlement);
+    hub_verifying_key
+        .verify(&bytes, &sig)
+        .map_err(|_| ProtoError::SignatureVerificationFailed)
+}
+
 // ============================================================================
 // Wildcard Public Domain Ingress Routes (`<slug>.astmora.ai`)
 // ============================================================================
@@ -2056,5 +2482,74 @@ mod tests {
         assert!(validate_domain_slug("admin", false).is_err());
         assert!(validate_domain_slug("hub", false).is_err());
         assert_eq!(validate_domain_slug("hub", true).unwrap(), "hub");
+    }
+
+    #[test]
+    fn entitlement_token_sign_verify_and_tamper_detection() {
+        let hub_sk = SecretKey::generate();
+        let other_sk = SecretKey::generate();
+        let snap = EntitlementSnapshot {
+            account_id: "acc_test_1".into(),
+            edition: HubEdition::PersonalSaas,
+            billing_mode: BillingMode::Subscription,
+            billing_enforced: true,
+            assigned_plan_id: PLAN_PRO.into(),
+            effective_plan_id: PLAN_PRO.into(),
+            effective_plan_name: "个人专业版".into(),
+            subscription: AccountSubscriptionDto {
+                account_id: "acc_test_1".into(),
+                plan_id: PLAN_PRO.into(),
+                plan_name: "个人专业版".into(),
+                status: "active".into(),
+                source: "admin_grant".into(),
+                current_period_start: None,
+                current_period_end: None,
+                cancel_at_period_end: false,
+                updated_at: "2026-12-25T00:00:00Z".into(),
+            },
+            limits: PlanLimitsDto {
+                max_devices: 10,
+                max_groups: 10,
+                max_mesh_groups: 10,
+                max_domain_routes: 5,
+                max_file_bytes: 100 * 1024 * 1024,
+                monthly_credits: 500_000,
+            },
+            usage: AccountUsageSummaryDto::default(),
+            features: vec![
+                FEATURE_MESH_RELAY_FAST.into(),
+                FEATURE_REMOTE_CONTROL.into(),
+            ],
+            notice: None,
+            issued_at: 1_798_160_000,
+            expires_at: 1_798_163_600,
+        };
+        let token = sign_entitlement_snapshot(&hub_sk, snap);
+        verify_entitlement_token(&hub_sk.public(), &token).unwrap();
+        assert!(verify_entitlement_token(&other_sk.public(), &token).is_err());
+
+        let mut tampered_plan = token.clone();
+        tampered_plan.entitlement.effective_plan_id = PLAN_MAX.into();
+        assert!(verify_entitlement_token(&hub_sk.public(), &tampered_plan).is_err());
+
+        let mut tampered_mode = token.clone();
+        tampered_mode.entitlement.billing_enforced = false;
+        assert!(verify_entitlement_token(&hub_sk.public(), &tampered_mode).is_err());
+
+        let mut tampered_limit = token.clone();
+        tampered_limit.entitlement.limits.max_devices = 999;
+        assert!(verify_entitlement_token(&hub_sk.public(), &tampered_limit).is_err());
+
+        // Legacy HubInfoResponse JSON without edition/billing still deserializes to FreeAll PersonalSaas.
+        let legacy_info = r#"{
+            "version": "0.1.0",
+            "relay_url": "https://relay.example.com",
+            "addr_ttl_secs": 300,
+            "allow_register": true
+        }"#;
+        let parsed: HubInfoResponse = serde_json::from_str(legacy_info).unwrap();
+        assert_eq!(parsed.edition, HubEdition::PersonalSaas);
+        assert_eq!(parsed.billing.billing_mode, BillingMode::FreeAll);
+        assert!(!parsed.billing.subscriptions_enabled);
     }
 }

@@ -70,6 +70,14 @@ impl EventBellHub {
         Self::default()
     }
 
+    pub fn active_connection_count(&self) -> usize {
+        let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .map(|list| list.iter().filter(|(_, tx)| !tx.is_closed()).count())
+            .sum()
+    }
+
     pub fn subscribe(&self, node_id: &str) -> Result<BellSubscription, &'static str> {
         let sub_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);

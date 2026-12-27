@@ -168,6 +168,11 @@ pub async fn admin_overview(
         .iter()
         .filter(|s| s.status == "active")
         .count();
+    let billing = crate::billing_http::resolve_billing_config(&state).await;
+    let paid_accounts = accounts
+        .iter()
+        .filter(|a| a.plan_id != "free" && a.subscription_status == "active")
+        .count();
 
     Ok(Json(json!({
         "server_time": now.to_rfc3339(),
@@ -179,6 +184,8 @@ pub async fn admin_overview(
             "allow_register": state.allow_register,
             "allow_anonymous_enroll": state.allow_anonymous_enroll,
             "addr_ttl_secs": state.addr_ttl_secs,
+            "edition": billing.edition,
+            "billing": billing,
             "auth_providers": {
                 "password": true,
                 "email_code": state.mailer.is_configured(),
@@ -191,6 +198,7 @@ pub async fn admin_overview(
             "total_accounts": accounts.len(),
             "registered_accounts": registered_accounts,
             "disabled_accounts": disabled_accounts,
+            "paid_accounts": paid_accounts,
             "total_devices": devices.len(),
             "online_devices": online_devices,
             "revoked_devices": revoked_devices,

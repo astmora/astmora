@@ -28,8 +28,11 @@ use super::{
     RedeemControlInviteStoreResult, RefreshControlInviteStoreResult, StoreError, UpsertDeviceInput,
 };
 
+const HUB_SCHEMA_USER_VERSION: i64 = 1;
+
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -240,7 +243,7 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
                 .map_err(map_sqlite_err)?;
             raw_rows.retain(|(_, ip, _)| {
                 ip.as_deref()
-                    .and_then(parse_mesh_ipv4_host)
+                    .and_then(parse_mesh_ipv4_pair)
                     .is_none()
             });
             raw_rows.sort_by(|a, b| {
@@ -509,6 +512,13 @@ fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
              ON account_identities(account_id);",
     )
     .map_err(map_sqlite_err)?;
+    let current_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if current_ver < HUB_SCHEMA_USER_VERSION {
+        conn.pragma_update(None, "user_version", HUB_SCHEMA_USER_VERSION)
+            .map_err(map_sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -529,7 +539,10 @@ impl SqliteHubStore {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_domain_routes::DOMAIN_ROUTES_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_billing::BILLING_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
+        super::sqlite_billing::seed_default_billing_plans(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             hub_signing_key: Arc::new(RwLock::new(None)),
@@ -546,7 +559,10 @@ impl SqliteHubStore {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         conn.execute_batch(super::sqlite_domain_routes::DOMAIN_ROUTES_SCHEMA_SQL)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
+        conn.execute_batch(super::sqlite_billing::BILLING_SCHEMA_SQL)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         run_migrations(&conn)?;
+        super::sqlite_billing::seed_default_billing_plans(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             hub_signing_key: Arc::new(RwLock::new(None)),
@@ -600,19 +616,31 @@ pub(super) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     StoreError::Storage(err.to_string())
 }
 
-pub(super) fn parse_mesh_ipv4_host(raw: &str) -> Option<u8> {
+pub(super) fn parse_mesh_ipv4_pair(raw: &str) -> Option<(u8, u8)> {
     let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
     let [a, b, c, d] = ip.octets();
-    if a == 10 && b == 123 && c == 45 && (1..=254).contains(&d) {
-        Some(d)
+    if a == 10 && b == 123 && c <= 254 && (1..=254).contains(&d) {
+        Some((c, d))
     } else {
         None
     }
 }
 
-/// Normalizes user-supplied Mesh IP input inside `10.123.45.0/24`:
+/// Canonical allocation order over `10.123.0.0/16` (64,770 hosts):
+/// allocates the legacy primary `/24` (`10.123.45.1..=254`) FIRST so small/existing networks stay
+/// 100% compatible with `10.123.45.0/24`, then overflows seamlessly into `10.123.46..=254.1..=254`
+/// and `10.123.0..=44.1..=254`.
+fn mesh_ipv4_pool_iter() -> impl Iterator<Item = (u8, u8)> {
+    let third_octets = std::iter::once(45u8)
+        .chain(46u8..=254u8)
+        .chain(0u8..=44u8);
+    third_octets.flat_map(|c| (1u8..=254u8).map(move |d| (c, d)))
+}
+
+/// Normalizes user-supplied Mesh IP input inside `10.123.0.0/16` (default subnet `10.123.45.x`):
 /// - `"4"` -> `"10.123.45.4"`
 /// - `"45.4"` -> `"10.123.45.4"`
+/// - `"46.4"` -> `"10.123.46.4"`
 /// - `"10.123.45.4"` -> `"10.123.45.4"`
 pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
@@ -628,14 +656,14 @@ pub(super) fn normalize_mesh_ipv4(raw: &str) -> Result<String, StoreError> {
     if let Some((hi_s, lo_s)) = trimmed.split_once('.') {
         if !lo_s.contains('.') {
             if let (Ok(hi), Ok(lo)) = (hi_s.parse::<u8>(), lo_s.parse::<u8>()) {
-                if hi == 45 && (1..=254).contains(&lo) {
-                    return Ok(format!("10.123.45.{lo}"));
+                if hi <= 254 && (1..=254).contains(&lo) {
+                    return Ok(format!("10.123.{hi}.{lo}"));
                 }
             }
         }
     }
-    if let Some(lo) = parse_mesh_ipv4_host(trimmed) {
-        return Ok(format!("10.123.45.{lo}"));
+    if let Some((hi, lo)) = parse_mesh_ipv4_pair(trimmed) {
+        return Ok(format!("10.123.{hi}.{lo}"));
     }
     Err(StoreError::InvalidInput(format!(
         "无效的 Mesh IP `{trimmed}`，请填写 10.123.45.x（如 10.123.45.4）或直接填尾号（如 4）"
@@ -646,25 +674,25 @@ pub(super) fn allocate_next_mesh_ip_sync(conn: &Connection) -> Result<String, St
     let mut stmt = conn
         .prepare("SELECT mesh_ip FROM devices WHERE mesh_ip IS NOT NULL")
         .map_err(map_sqlite_err)?;
-    let mut used = std::collections::HashSet::<u8>::new();
+    let mut used = std::collections::HashSet::<(u8, u8)>::new();
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(map_sqlite_err)?;
     for row in rows {
         let ip_str = row.map_err(map_sqlite_err)?;
-        if let Some(lo) = parse_mesh_ipv4_host(&ip_str) {
-            used.insert(lo);
+        if let Some(pair) = parse_mesh_ipv4_pair(&ip_str) {
+            used.insert(pair);
         }
     }
     drop(stmt);
 
-    for lo in 1u8..=254u8 {
-        if !used.contains(&lo) {
-            return Ok(format!("10.123.45.{lo}"));
+    for (hi, lo) in mesh_ipv4_pool_iter() {
+        if !used.contains(&(hi, lo)) {
+            return Ok(format!("10.123.{hi}.{lo}"));
         }
     }
     Err(StoreError::Conflict(
-        "virtual mesh IPv4 pool (10.123.45.0/24) is exhausted".into(),
+        "virtual mesh IPv4 pool (10.123.0.0/16) is exhausted".into(),
     ))
 }
 
@@ -2302,7 +2330,7 @@ impl HubStore for SqliteHubStore {
             .map_err(map_sqlite_err)?;
 
             // Collect IPs reserved by OTHER accounts if scoped to one account.
-            let mut reserved = std::collections::HashSet::<u8>::new();
+            let mut reserved = std::collections::HashSet::<(u8, u8)>::new();
             if let Some(ref acct) = acct_filter {
                 let mut rstmt = tx
                     .prepare(
@@ -2314,8 +2342,8 @@ impl HubStore for SqliteHubStore {
                     .query_map(params![acct], |r| r.get::<_, String>(0))
                     .map_err(map_sqlite_err)?;
                 for row in rows {
-                    if let Some(lo) = parse_mesh_ipv4_host(&row.map_err(map_sqlite_err)?) {
-                        reserved.insert(lo);
+                    if let Some(pair) = parse_mesh_ipv4_pair(&row.map_err(map_sqlite_err)?) {
+                        reserved.insert(pair);
                     }
                 }
             }
@@ -2357,25 +2385,25 @@ impl HubStore for SqliteHubStore {
                 let ka = a
                     .2
                     .as_deref()
-                    .and_then(parse_mesh_ipv4_host)
-                    .unwrap_or(u8::MAX);
+                    .and_then(parse_mesh_ipv4_pair)
+                    .unwrap_or((u8::MAX, u8::MAX));
                 let kb = b
                     .2
                     .as_deref()
-                    .and_then(parse_mesh_ipv4_host)
-                    .unwrap_or(u8::MAX);
+                    .and_then(parse_mesh_ipv4_pair)
+                    .unwrap_or((u8::MAX, u8::MAX));
                 ka.cmp(&kb).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
             });
 
             // Compute next consecutive IPs skipping only `reserved`.
-            let mut next_hosts = (1u8..=254u8).filter(|lo| !reserved.contains(lo));
+            let mut next_hosts = mesh_ipv4_pool_iter().filter(|pair| !reserved.contains(pair));
 
             let mut plan: Vec<(String, String, Option<String>, String)> = Vec::with_capacity(targets.len());
             for (nid, name, old_ip, _created) in targets {
-                let lo = next_hosts.next().ok_or_else(|| {
-                    StoreError::Conflict("virtual mesh IPv4 pool (10.123.45.0/24) is exhausted".into())
+                let (hi, lo) = next_hosts.next().ok_or_else(|| {
+                    StoreError::Conflict("virtual mesh IPv4 pool (10.123.0.0/16) is exhausted".into())
                 })?;
-                let new_ip = format!("10.123.45.{lo}");
+                let new_ip = format!("10.123.{hi}.{lo}");
                 plan.push((nid, name, old_ip, new_ip));
             }
 
@@ -3644,5 +3672,184 @@ impl HubStore for SqliteHubStore {
             now,
         )
         .await
+    }
+
+    async fn get_billing_config(
+        &self,
+        fallback: &astmora_mesh::proto::BillingPublicInfo,
+    ) -> Result<astmora_mesh::proto::BillingPublicInfo, StoreError> {
+        self.get_billing_config_impl(fallback).await
+    }
+
+    async fn update_billing_config(
+        &self,
+        fallback: &astmora_mesh::proto::BillingPublicInfo,
+        req: &astmora_mesh::proto::AdminUpdateBillingConfigRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::BillingPublicInfo, StoreError> {
+        self.update_billing_config_impl(fallback, req, now).await
+    }
+
+    async fn list_billing_plans(
+        &self,
+        include_private: bool,
+    ) -> Result<Vec<astmora_mesh::proto::BillingPlanDto>, StoreError> {
+        self.list_billing_plans_impl(include_private).await
+    }
+
+    async fn get_billing_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<astmora_mesh::proto::BillingPlanDto>, StoreError> {
+        self.get_billing_plan_impl(plan_id).await
+    }
+
+    async fn upsert_billing_plan(
+        &self,
+        plan_id: &str,
+        req: &astmora_mesh::proto::AdminUpsertPlanRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::BillingPlanDto, StoreError> {
+        self.upsert_billing_plan_impl(plan_id, req, now).await
+    }
+
+    async fn get_account_subscription(
+        &self,
+        account_id: &str,
+        default_plan_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::AccountSubscriptionDto, StoreError> {
+        self.get_account_subscription_impl(account_id, default_plan_id, now)
+            .await
+    }
+
+    async fn set_account_subscription(
+        &self,
+        account_id: &str,
+        req: &astmora_mesh::proto::AdminSetAccountSubscriptionRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::AccountSubscriptionDto, StoreError> {
+        self.set_account_subscription_impl(account_id, req, now)
+            .await
+    }
+
+    async fn get_account_usage_summary(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::AccountUsageSummaryDto, StoreError> {
+        self.get_account_usage_summary_impl(account_id, now).await
+    }
+
+    async fn adjust_account_credits(
+        &self,
+        account_id: &str,
+        req: &astmora_mesh::proto::AdminAdjustCreditsRequest,
+        now: DateTime<Utc>,
+    ) -> Result<astmora_mesh::proto::CreditLedgerEntryDto, StoreError> {
+        self.adjust_account_credits_impl(account_id, req, now).await
+    }
+
+    async fn list_account_credit_ledger(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> Result<Vec<astmora_mesh::proto::CreditLedgerEntryDto>, StoreError> {
+        self.list_account_credit_ledger_impl(account_id, limit)
+            .await
+    }
+
+    async fn list_account_node_ids(&self, account_id: &str) -> Result<Vec<String>, StoreError> {
+        self.list_account_node_ids_impl(account_id).await
+    }
+
+    async fn list_online_node_ids(&self, now: DateTime<Utc>) -> Result<Vec<String>, StoreError> {
+        self.list_online_node_ids_impl(now).await
+    }
+
+    async fn health_check(&self) -> Result<(), StoreError> {
+        self.run(|conn| {
+            let one: i64 = conn
+                .query_row("SELECT 1", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            if one == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::Storage("sqlite health check failed".into()))
+            }
+        })
+        .await
+    }
+
+    async fn wal_checkpoint_passive(&self) -> Result<(), StoreError> {
+        self.run(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
+        let dest_buf = dest.to_path_buf();
+        self.run(move |conn| {
+            if let Some(parent) = dest_buf.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| StoreError::Storage(format!("create backup dir failed: {e}")))?;
+                }
+            }
+            if dest_buf.exists() {
+                let _ = std::fs::remove_file(&dest_buf);
+            }
+            let escaped = dest_buf.to_string_lossy().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod mesh_ip_pool_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_ip_pool_allocates_primary_slash24_first_then_overflows_cleanly() {
+        let store = SqliteHubStore::open_in_memory().expect("in-memory hub store");
+        let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO accounts (id, handle, password_hash, auth_kind, created_at)
+             VALUES ('acc_pool', 'pool', 'x', 'password', ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        // Fill all 254 slots of 10.123.45.1..=254
+        for i in 1u16..=254u16 {
+            let ip = allocate_next_mesh_ip_sync(&conn).expect("allocate primary /24");
+            assert_eq!(ip, format!("10.123.45.{i}"));
+            conn.execute(
+                "INSERT INTO devices (node_id, account_id, name, mesh_ip, last_seen_at, created_at)
+                 VALUES (?1, 'acc_pool', 'd', ?2, ?3, ?3)",
+                params![format!("node_{i}"), ip, now],
+            )
+            .unwrap();
+        }
+
+        // Device #255 must seamlessly overflow into 10.123.46.1 instead of failing!
+        let overflow_ip = allocate_next_mesh_ip_sync(&conn).expect("allocate overflow /16");
+        assert_eq!(overflow_ip, "10.123.46.1");
+        assert!(astmora_mesh::proto::is_astmora_mesh_ip(
+            overflow_ip.parse().unwrap()
+        ));
+
+        // Verify PRAGMA user_version was recorded.
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, HUB_SCHEMA_USER_VERSION);
     }
 }

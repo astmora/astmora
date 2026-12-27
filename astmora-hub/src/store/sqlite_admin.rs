@@ -59,6 +59,14 @@ pub struct AdminAccountView {
     pub online_device_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_group_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub subscription_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_period_end: Option<String>,
+    #[serde(default)]
+    pub credits_balance: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,7 +177,11 @@ impl SqliteHubStore {
                             (SELECT g.id FROM mesh_groups g
                              WHERE g.owner_account_id = a.id AND g.is_account_default = 1
                                AND g.dissolved_at IS NULL
-                             LIMIT 1) AS def_grp
+                             LIMIT 1) AS def_grp,
+                            COALESCE((SELECT s.plan_id FROM account_subscriptions s WHERE s.account_id = a.id), 'free') AS plan_id,
+                            COALESCE((SELECT s.status FROM account_subscriptions s WHERE s.account_id = a.id), 'active') AS sub_status,
+                            (SELECT s.current_period_end FROM account_subscriptions s WHERE s.account_id = a.id) AS sub_end,
+                            COALESCE((SELECT SUM(delta) FROM billing_credit_ledger l WHERE l.account_id = a.id), 0) AS credits_bal
                      FROM accounts a
                      ORDER BY CASE a.auth_kind WHEN 'password' THEN 0 ELSE 1 END ASC,
                               a.created_at DESC",
@@ -190,6 +202,10 @@ impl SqliteHubStore {
                         device_count: dev_cnt.max(0) as usize,
                         online_device_count: online_cnt.max(0) as usize,
                         default_group_id: r.get(9)?,
+                        plan_id: r.get(10)?,
+                        subscription_status: r.get(11)?,
+                        subscription_period_end: r.get(12)?,
+                        credits_balance: r.get(13)?,
                     })
                 })
                 .map_err(map_sqlite_err)?;
@@ -267,7 +283,11 @@ impl SqliteHubStore {
                             (SELECT g.id FROM mesh_groups g
                              WHERE g.owner_account_id = a.id AND g.is_account_default = 1
                                AND g.dissolved_at IS NULL
-                             LIMIT 1)
+                             LIMIT 1),
+                            COALESCE((SELECT s.plan_id FROM account_subscriptions s WHERE s.account_id = a.id), 'free'),
+                            COALESCE((SELECT s.status FROM account_subscriptions s WHERE s.account_id = a.id), 'active'),
+                            (SELECT s.current_period_end FROM account_subscriptions s WHERE s.account_id = a.id),
+                            COALESCE((SELECT SUM(delta) FROM billing_credit_ledger l WHERE l.account_id = a.id), 0)
                      FROM accounts a WHERE a.id = ?1",
                     params![account_id, now_str],
                     |r| {
@@ -284,6 +304,10 @@ impl SqliteHubStore {
                             device_count: dev_cnt.max(0) as usize,
                             online_device_count: online_cnt.max(0) as usize,
                             default_group_id: r.get(9)?,
+                            plan_id: r.get(10)?,
+                            subscription_status: r.get(11)?,
+                            subscription_period_end: r.get(12)?,
+                            credits_balance: r.get(13)?,
                         })
                     },
                 )

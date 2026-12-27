@@ -35,7 +35,7 @@ struct Args {
     db_path: PathBuf,
     #[arg(long, env = "ASTMORA_HUB_ALLOW_REGISTER", default_value_t = true)]
     allow_register: bool,
-    #[arg(long, env = "ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL", default_value_t = true)]
+    #[arg(long, env = "ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL", default_value_t = false)]
     allow_anonymous_enroll: bool,
     #[arg(long, env = "ASTMORA_HUB_ACCESS_KEY")]
     access_key: Option<String>,
@@ -73,6 +73,18 @@ struct Args {
         value_delimiter = ','
     )]
     bootstrap_groups: Vec<String>,
+    /// Product edition: `personal_saas` (default) or `enterprise`.
+    #[arg(long, env = "ASTMORA_HUB_EDITION", default_value = "personal_saas")]
+    edition: String,
+    /// Initial monetization switch: `free_all` (default, all personal features unlocked) or `subscription`.
+    #[arg(long, env = "ASTMORA_HUB_BILLING_MODE", default_value = "free_all")]
+    billing_mode: String,
+    /// Plan tier unlocked for every user while `billing_mode=free_all` (default `max`).
+    #[arg(long, env = "ASTMORA_HUB_FREE_ALL_PLAN", default_value = "max")]
+    free_all_plan: String,
+    /// Allow self-serve plan switching in `subscription` mode without external payment gateway (staging/demo).
+    #[arg(long, env = "ASTMORA_HUB_SELF_SERVE_CHECKOUT", default_value_t = false)]
+    self_serve_checkout: bool,
 }
 
 #[tokio::main]
@@ -88,6 +100,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.public_domain_base.trim().is_empty() {
         // Propagate CLI flag to `HubServer` without changing `HubConfig`'s public struct layout.
         std::env::set_var("ASTMORA_HUB_PUBLIC_DOMAIN", args.public_domain_base.trim());
+    }
+    if !args.edition.trim().is_empty() {
+        std::env::set_var("ASTMORA_HUB_EDITION", args.edition.trim());
+    }
+    if !args.billing_mode.trim().is_empty() {
+        std::env::set_var("ASTMORA_HUB_BILLING_MODE", args.billing_mode.trim());
+    }
+    if !args.free_all_plan.trim().is_empty() {
+        std::env::set_var("ASTMORA_HUB_FREE_ALL_PLAN", args.free_all_plan.trim());
+    }
+    if args.self_serve_checkout {
+        std::env::set_var("ASTMORA_HUB_SELF_SERVE_CHECKOUT", "1");
     }
     let local_dir = args
         .blob_dir
@@ -167,8 +191,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "astmora-hub started"
     );
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await;
     info!("shutting down astmora-hub");
     server.shutdown().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut sig) = term {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

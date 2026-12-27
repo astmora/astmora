@@ -1020,11 +1020,14 @@ async fn run_smoltcp_reactor(
         let now = smol_now(epoch);
         // Idle zero-wakeup reactor: when no TCP flows exist and smoltcp has no scheduled timer,
         // wait indefinitely on `tcp_in_rx` / `wake` / `stop_rx` instead of polling every 100ms.
-        // Active flows clamp timer sleeps to 2..250ms (avoiding 1ms busy-spin), with a 1s fallback
-        // sweep to evict idle / FIN-WAIT-2 sockets.
+        // While active flows exist, honor 0ms immediate flushes without artificial sleep so bursty
+        // video/game traffic never stalls, and clamp non-zero timers to 1..250ms.
         let delay_opt = match iface.poll_delay(now, &sockets) {
-            Some(d) => Some(Duration::from_millis(d.total_millis().clamp(2, 250))),
-            None if !flows.is_empty() => Some(Duration::from_millis(1000)),
+            Some(d) => {
+                let ms = d.total_millis();
+                Some(Duration::from_millis(if ms == 0 { 0 } else { ms.clamp(1, 250) }))
+            }
+            None if !flows.is_empty() => Some(Duration::from_millis(250)),
             None => None,
         };
 

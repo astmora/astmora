@@ -50,6 +50,15 @@ impl InviteRateLimiter {
     }
 
     pub fn check(&self, scope: &str, actor_node_id: &str) -> Result<(), ApiError> {
+        self.check_limit(scope, actor_node_id, INVITE_RATE_LIMIT_MAX_FAILURES)
+    }
+
+    pub fn check_limit(
+        &self,
+        scope: &str,
+        actor_node_id: &str,
+        max_attempts: usize,
+    ) -> Result<(), ApiError> {
         let now = Instant::now();
         let key = (scope.to_owned(), actor_node_id.to_owned());
         let mut guard = self.failures.lock().unwrap_or_else(|e| e.into_inner());
@@ -61,10 +70,10 @@ impl InviteRateLimiter {
                     break;
                 }
             }
-            if q.len() >= INVITE_RATE_LIMIT_MAX_FAILURES {
+            if q.len() >= max_attempts {
                 return Err(ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,
-                    "邀请码尝试次数过多，请稍后再试",
+                    "请求过于频繁，请稍后再试",
                 ));
             }
             if q.is_empty() {
@@ -363,6 +372,12 @@ pub async fn create_mesh_group(
     )
     .await?;
     let body: CreateMeshGroupRequest = parse_json(&bytes)?;
+    crate::billing_http::enforce_account_quota(
+        &state,
+        &dev.account_id,
+        crate::billing_http::QuotaKind::MeshGroups,
+    )
+    .await?;
     let group = state.store.create_mesh_group(&dev, &body).await?;
 
     notify_mesh_group_changed(&state, &group.id, "created", &[dev.node_id]);
