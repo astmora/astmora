@@ -117,19 +117,19 @@ impl InviteRateLimiter {
     }
 }
 
-pub(crate) fn verify_hub_admin_key(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdminAuthKind {
+    StaticKey,
+    SessionToken,
+}
+
+pub(crate) fn verify_hub_admin_auth(
     state: &AppState,
     headers: &HeaderMap,
     client_ip: &str,
-) -> Result<(), ApiError> {
+) -> Result<AdminAuthKind, ApiError> {
     state.invite_rate_limiter.check("hub_admin", client_ip)?;
 
-    let Some(expected) = state.admin_key.as_deref().or(state.access_key.as_deref()) else {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Hub 尚未配置 ASTMORA_HUB_ADMIN_KEY 或 ASTMORA_HUB_KEY，管理接口已禁用",
-        ));
-    };
     let bearer = extract_bearer_token(headers);
     let provided = headers
         .get(HEADER_HUB_KEY)
@@ -138,17 +138,37 @@ pub(crate) fn verify_hub_admin_key(
         .filter(|s| !s.is_empty())
         .or_else(|| bearer.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("");
-    if provided.is_empty() || !constant_time_eq_secret(provided, expected) {
-        state
-            .invite_rate_limiter
-            .record_failure("hub_admin", client_ip);
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "管理密钥无效（请检查 ASTMORA_HUB_ADMIN_KEY）",
-        ));
+
+    if !provided.is_empty() {
+        // 1. Accept static ASTMORA_HUB_ADMIN_KEY / ASTMORA_HUB_ACCESS_KEY (backward-compatible).
+        if let Some(expected) = state.admin_key.as_deref().or(state.access_key.as_deref()) {
+            if constant_time_eq_secret(provided, expected) {
+                state.invite_rate_limiter.clear("hub_admin", client_ip);
+                return Ok(AdminAuthKind::StaticKey);
+            }
+        }
+        // 2. Accept Ed25519-signed Hub Admin Console session token (`admsess.*`).
+        if crate::admin_http::verify_admin_session_token(state, provided) {
+            state.invite_rate_limiter.clear("hub_admin", client_ip);
+            return Ok(AdminAuthKind::SessionToken);
+        }
     }
-    state.invite_rate_limiter.clear("hub_admin", client_ip);
-    Ok(())
+
+    state
+        .invite_rate_limiter
+        .record_failure("hub_admin", client_ip);
+    Err(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "管理员凭据无效或已过期，请重新登录",
+    ))
+}
+
+pub(crate) fn verify_hub_admin_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+) -> Result<(), ApiError> {
+    verify_hub_admin_auth(state, headers, client_ip).map(|_| ())
 }
 
 fn is_loopback_hub_url(public_hub_url: &str) -> bool {

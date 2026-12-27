@@ -1033,4 +1033,48 @@ impl SqliteHubStore {
         })
         .await
     }
+
+    pub(super) async fn get_admin_credentials_impl(
+        &self,
+    ) -> Result<Option<crate::store::AdminCredentialsRecord>, StoreError> {
+        self.run(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM hub_settings WHERE key = 'admin_credentials'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(json_str) = raw else {
+                return Ok(None);
+            };
+            let parsed = serde_json::from_str::<crate::store::AdminCredentialsRecord>(&json_str)
+                .map_err(|e| {
+                    StoreError::Storage(format!("invalid stored admin_credentials: {e}"))
+                })?;
+            Ok(Some(parsed))
+        })
+        .await
+    }
+
+    pub(super) async fn save_admin_credentials_impl(
+        &self,
+        creds: &crate::store::AdminCredentialsRecord,
+    ) -> Result<(), StoreError> {
+        let json_str = serde_json::to_string(creds)
+            .map_err(|e| StoreError::Storage(format!("serialize admin_credentials: {e}")))?;
+        let updated_at = creds.updated_at.clone();
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO hub_settings (key, value_json, updated_at)
+                 VALUES ('admin_credentials', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![json_str, updated_at],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
 }

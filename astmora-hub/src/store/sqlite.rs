@@ -4017,6 +4017,19 @@ impl HubStore for SqliteHubStore {
         })
         .await
     }
+
+    async fn get_admin_credentials(
+        &self,
+    ) -> Result<Option<crate::store::AdminCredentialsRecord>, StoreError> {
+        self.get_admin_credentials_impl().await
+    }
+
+    async fn save_admin_credentials(
+        &self,
+        creds: &crate::store::AdminCredentialsRecord,
+    ) -> Result<(), StoreError> {
+        self.save_admin_credentials_impl(creds).await
+    }
 }
 
 #[cfg(test)]

@@ -561,3 +561,310 @@ pub async fn admin_list_audit_logs(
     let logs = state.store.admin_list_audit_logs(limit).await?;
     Ok(Json(json!({ "logs": logs })))
 }
+
+// ============================================================================
+// Hub Admin Console Username/Password Login & Self-Service Credential Management
+// ============================================================================
+
+const ADMIN_SESSION_DOMAIN: &str = "astmora-hub-admin-session-v1";
+const ADMIN_SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct AdminSessionClaims {
+    u: String,
+    ep: u64,
+    exp: i64,
+}
+
+fn issue_admin_session_token(state: &AppState, username: &str, token_epoch: u64) -> (String, i64) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let exp = Utc::now().timestamp() + ADMIN_SESSION_TTL_SECS;
+    let claims = AdminSessionClaims {
+        u: username.to_owned(),
+        ep: token_epoch,
+        exp,
+    };
+    let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
+    let sig = astmora_mesh::proto::sign_artifact_digest(
+        &state.signing_key,
+        ADMIN_SESSION_DOMAIN,
+        &payload_b64,
+        &format!("ep:{token_epoch}"),
+    );
+    (format!("admsess.{payload_b64}.{sig}"), exp)
+}
+
+pub(crate) fn verify_admin_session_token(state: &AppState, token: &str) -> bool {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let Some(rest) = token.strip_prefix("admsess.") else {
+        return false;
+    };
+    let Some((payload_b64, sig)) = rest.split_once('.') else {
+        return false;
+    };
+    if payload_b64.is_empty() || sig.is_empty() {
+        return false;
+    }
+    let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<AdminSessionClaims>(&payload_bytes) else {
+        return false;
+    };
+    if claims.exp <= Utc::now().timestamp() {
+        return false;
+    }
+    let current = state
+        .admin_auth
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if claims.ep != current.token_epoch || claims.u != current.username {
+        return false;
+    }
+    astmora_mesh::proto::verify_artifact_digest(
+        &state.signing_key.public(),
+        ADMIN_SESSION_DOMAIN,
+        payload_b64,
+        &format!("ep:{}", claims.ep),
+        sig,
+    )
+    .is_ok()
+}
+
+fn validate_admin_username(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > 64 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "管理员用户名长度须在 2～64 个字符之间",
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "管理员用户名仅支持字母、数字及 _ - . @",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminLoginBody {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn admin_auth_login(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(body): Json<AdminLoginBody>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .invite_rate_limiter
+        .check_limit("hub_admin_login", &client_ip, 15)?;
+
+    let username = body.username.trim();
+    let password = body.password.clone();
+    if username.is_empty() || password.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入管理员用户名和密码",
+        ));
+    }
+    let current = state
+        .admin_auth
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let user_matches = crate::auth::constant_time_eq_secret(username, &current.username);
+    let pass_ok = crate::auth::verify_password_blocking(password, current.password_hash.clone()).await;
+    if !user_matches || !pass_ok {
+        state
+            .invite_rate_limiter
+            .record_failure("hub_admin_login", &client_ip);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "管理员用户名或密码错误",
+        ));
+    }
+    state
+        .invite_rate_limiter
+        .clear("hub_admin_login", &client_ip);
+    let (token, expires_at) =
+        issue_admin_session_token(&state, &current.username, current.token_epoch);
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.auth.login",
+            &current.username,
+            json!({ "client_ip": client_ip }),
+        )
+        .await;
+    Ok(Json(json!({
+        "ok": true,
+        "token": token,
+        "username": current.username,
+        "is_default_password": current.is_default_password,
+        "expires_at": expires_at,
+    })))
+}
+
+pub async fn admin_auth_me(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let current = state
+        .admin_auth
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let auth_mode = match auth_kind {
+        crate::mesh_groups_http::AdminAuthKind::StaticKey => "admin_key",
+        crate::mesh_groups_http::AdminAuthKind::SessionToken => "session",
+    };
+    Ok(Json(json!({
+        "username": current.username,
+        "is_default_password": current.is_default_password,
+        "auth_mode": auth_mode,
+        "updated_at": current.updated_at,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAdminCredentialsBody {
+    #[serde(default)]
+    pub current_password: Option<String>,
+    #[serde(default)]
+    pub new_username: Option<String>,
+    #[serde(default)]
+    pub new_password: Option<String>,
+}
+
+pub async fn admin_update_credentials(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<UpdateAdminCredentialsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let current = state
+        .admin_auth
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    // When authenticated via admin session, require current password confirmation.
+    if auth_kind == crate::mesh_groups_http::AdminAuthKind::SessionToken {
+        let cur_pass = body.current_password.unwrap_or_default();
+        if cur_pass.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "修改管理员凭据需要填写当前密码",
+            ));
+        }
+        let ok =
+            crate::auth::verify_password_blocking(cur_pass, current.password_hash.clone()).await;
+        if !ok {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "当前密码不正确"));
+        }
+    }
+
+    let next_username = match body.new_username.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(u) => validate_admin_username(u)?,
+        None => current.username.clone(),
+    };
+
+    let (next_hash, next_is_default) =
+        match body.new_password.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => {
+                if p.len() < 6 || p.len() > crate::auth::MAX_PASSWORD_BYTES {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "新密码长度须在 6～256 个字符之间",
+                    ));
+                }
+                let hashed = crate::auth::hash_password_blocking(p.to_owned()).await?;
+                (hashed, p == "admin123")
+            }
+            None => (current.password_hash.clone(), current.is_default_password),
+        };
+
+    if next_username == current.username && body.new_password.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请至少修改用户名或新密码中的一项",
+        ));
+    }
+
+    let updated = crate::store::AdminCredentialsRecord {
+        username: next_username.clone(),
+        password_hash: next_hash,
+        is_default_password: next_is_default,
+        token_epoch: current.token_epoch.saturating_add(1),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    state.store.save_admin_credentials(&updated).await?;
+    {
+        let mut guard = state.admin_auth.write().unwrap_or_else(|e| e.into_inner());
+        *guard = updated.clone();
+    }
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.auth.credentials_updated",
+            &next_username,
+            json!({
+                "username_changed": next_username != current.username,
+                "password_changed": body.new_password.as_deref().is_some_and(|s| !s.is_empty()),
+            }),
+        )
+        .await;
+
+    let (fresh_token, expires_at) =
+        issue_admin_session_token(&state, &updated.username, updated.token_epoch);
+    Ok(Json(json!({
+        "ok": true,
+        "username": updated.username,
+        "is_default_password": updated.is_default_password,
+        "token": fresh_token,
+        "expires_at": expires_at,
+        "updated_at": updated.updated_at,
+    })))
+}
+
+pub async fn admin_auth_logout(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    if auth_kind == crate::mesh_groups_http::AdminAuthKind::SessionToken {
+        let mut updated = state
+            .admin_auth
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        updated.token_epoch = updated.token_epoch.saturating_add(1);
+        updated.updated_at = Utc::now().to_rfc3339();
+        state.store.save_admin_credentials(&updated).await?;
+        {
+            let mut guard = state.admin_auth.write().unwrap_or_else(|e| e.into_inner());
+            *guard = updated.clone();
+        }
+        let _ = state
+            .store
+            .write_audit_log(None, "admin.auth.logout", &updated.username, json!({}))
+            .await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}

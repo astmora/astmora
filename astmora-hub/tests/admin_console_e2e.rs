@@ -297,3 +297,160 @@ async fn admin_console_ui_and_management_apis_e2e() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn admin_console_default_password_login_self_service_update_and_logout_e2e() {
+    let dir = TempDir::new().expect("tempdir");
+    // Start Hub WITHOUT static ASTMORA_HUB_ADMIN_KEY / access_key to prove
+    // initial `admin` / `admin123` works out of the box!
+    let cfg = HubConfig {
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_quic_bind: None,
+        disable_relay_quic: true,
+        public_hub_url: None,
+        public_relay_url: None,
+        db_path: Some(dir.path().join("hub-admin-pass.db")),
+        allow_register: true,
+        allow_anonymous_enroll: true,
+        access_key: None,
+        addr_ttl_secs: 300,
+    };
+    let hub = HubServer::start(cfg).await.expect("start hub");
+    let base = hub.http_url().as_str().trim_end_matches('/').to_owned();
+    let http = reqwest::Client::new();
+
+    // 1. Wrong password is rejected with 401.
+    let bad_login = http
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({ "username": "admin", "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), 401);
+
+    // 2. Default initial account `admin` / `admin123` succeeds and flags `is_default_password: true`.
+    let login_resp = http
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({ "username": "admin", "password": "admin123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), 200);
+    let login_json: Value = login_resp.json().await.unwrap();
+    assert_eq!(login_json["username"], "admin");
+    assert_eq!(login_json["is_default_password"], true);
+    let initial_token = login_json["token"].as_str().unwrap().to_owned();
+    assert!(initial_token.starts_with("admsess."));
+
+    // 3. Session token grants access to `/api/v1/admin/auth/me` and `/api/v1/admin/overview`.
+    let me_json: Value = http
+        .get(format!("{base}/api/v1/admin/auth/me"))
+        .header(HEADER_HUB_KEY, &initial_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_json["username"], "admin");
+    assert_eq!(me_json["is_default_password"], true);
+    assert_eq!(me_json["auth_mode"], "session");
+
+    let ov_resp = http
+        .get(format!("{base}/api/v1/admin/overview"))
+        .header(HEADER_HUB_KEY, &initial_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), 200);
+
+    // 4. Changing credentials with wrong current password fails (401).
+    let bad_update = http
+        .put(format!("{base}/api/v1/admin/auth/credentials"))
+        .header(HEADER_HUB_KEY, &initial_token)
+        .json(&json!({
+            "current_password": "not-the-password",
+            "new_username": "superadmin",
+            "new_password": "StrongNewPassword!2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_update.status(), 401);
+
+    // 5. Changing username & password with valid current password succeeds and rotates epoch.
+    let ok_update = http
+        .put(format!("{base}/api/v1/admin/auth/credentials"))
+        .header(HEADER_HUB_KEY, &initial_token)
+        .json(&json!({
+            "current_password": "admin123",
+            "new_username": "superadmin",
+            "new_password": "StrongNewPassword!2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_update.status(), 200);
+    let update_json: Value = ok_update.json().await.unwrap();
+    assert_eq!(update_json["username"], "superadmin");
+    assert_eq!(update_json["is_default_password"], false);
+    let fresh_token = update_json["token"].as_str().unwrap().to_owned();
+    assert_ne!(fresh_token, initial_token);
+
+    // Old session token is immediately invalidated (401).
+    let old_tok_resp = http
+        .get(format!("{base}/api/v1/admin/overview"))
+        .header(HEADER_HUB_KEY, &initial_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_tok_resp.status(), 401);
+
+    // Fresh token works immediately (200).
+    let new_tok_resp = http
+        .get(format!("{base}/api/v1/admin/overview"))
+        .header(HEADER_HUB_KEY, &fresh_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_tok_resp.status(), 200);
+
+    // Old default `admin` / `admin123` no longer works; new `superadmin` works!
+    let old_creds_resp = http
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({ "username": "admin", "password": "admin123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_creds_resp.status(), 401);
+
+    let new_creds_resp = http
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({ "username": "superadmin", "password": "StrongNewPassword!2026" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_creds_resp.status(), 200);
+    let new_creds_json: Value = new_creds_resp.json().await.unwrap();
+    assert_eq!(new_creds_json["is_default_password"], false);
+
+    // 6. Logout revokes active sessions immediately.
+    let logout_resp = http
+        .post(format!("{base}/api/v1/admin/auth/logout"))
+        .header(HEADER_HUB_KEY, &fresh_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), 200);
+
+    let after_logout = http
+        .get(format!("{base}/api/v1/admin/overview"))
+        .header(HEADER_HUB_KEY, &fresh_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), 401);
+
+    hub.shutdown().await;
+}

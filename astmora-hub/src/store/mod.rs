@@ -30,6 +30,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminCredentialsRecord {
+    pub username: String,
+    pub password_hash: String,
+    pub is_default_password: bool,
+    pub token_epoch: u64,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("not found: {0}")]
@@ -997,4 +1006,13 @@ pub trait HubStore: Send + Sync {
     /// Permanently deletes an account and cascades sessions/devices/owned spaces (`DELETE /api/v1/auth/me`).
     /// Returns the list of revoked `node_id`s so callers can disconnect active sockets.
     async fn delete_account_self(&self, account_id: &str) -> Result<Vec<String>, StoreError>;
+
+    /// Loads persisted Hub Admin Console credentials (if initialized).
+    async fn get_admin_credentials(&self) -> Result<Option<AdminCredentialsRecord>, StoreError>;
+
+    /// Persists Hub Admin Console credentials (initial bootstrap or password/username update).
+    async fn save_admin_credentials(
+        &self,
+        creds: &AdminCredentialsRecord,
+    ) -> Result<(), StoreError>;
 }

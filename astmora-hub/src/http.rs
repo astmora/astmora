@@ -154,6 +154,9 @@ pub struct AppState {
     /// When set without `access_key`, anonymous device enrollment remains open while admin
     /// endpoints and `scope=global` edge relay registration stay strictly authenticated.
     pub admin_key: Option<String>,
+    /// Persisted Hub Admin Console username/password & session epoch (defaults to `admin` / `admin123`
+    /// on first boot and can be changed self-service after login).
+    pub admin_auth: Arc<std::sync::RwLock<crate::store::AdminCredentialsRecord>>,
     pub addr_ttl_secs: i64,
 }
 
@@ -234,6 +237,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin", get(admin_http::serve_admin_ui))
         .route("/admin/", get(admin_http::serve_admin_ui))
         .route("/admin/{*path}", get(admin_http::serve_admin_asset))
+        .route("/api/v1/admin/auth/login", post(admin_http::admin_auth_login))
+        .route("/api/v1/admin/auth/me", get(admin_http::admin_auth_me))
+        .route(
+            "/api/v1/admin/auth/credentials",
+            put(admin_http::admin_update_credentials),
+        )
+        .route(
+            "/api/v1/admin/auth/logout",
+            post(admin_http::admin_auth_logout),
+        )
         .route("/api/v1/hub/info", get(hub_info))
         .route("/api/v1/auth/register", post(register_account))
         .route("/api/v1/auth/login", post(login_account))

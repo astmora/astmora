@@ -187,6 +187,35 @@ impl HubServer {
             notice: billing_notice,
         };
 
+        let admin_creds = match store.get_admin_credentials().await? {
+            Some(existing) => existing,
+            None => {
+                let default_user = std::env::var("ASTMORA_HUB_ADMIN_USER")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "admin".to_owned());
+                let default_pass = std::env::var("ASTMORA_HUB_ADMIN_PASSWORD")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "admin123".to_owned());
+                let is_default_password = default_pass == "admin123";
+                let password_hash = crate::auth::hash_password(&default_pass).map_err(|e| {
+                    StoreError::Storage(format!("hash default admin password: {e}"))
+                })?;
+                let initial = crate::store::AdminCredentialsRecord {
+                    username: default_user,
+                    password_hash,
+                    is_default_password,
+                    token_epoch: 1,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                };
+                store.save_admin_credentials(&initial).await?;
+                initial
+            }
+        };
+
         let app_state = AppState {
             store: store.clone(),
             blobs,
@@ -218,6 +247,7 @@ impl HubServer {
                 let t = k.trim().to_owned();
                 if t.is_empty() { None } else { Some(t) }
             }),
+            admin_auth: Arc::new(std::sync::RwLock::new(admin_creds)),
             addr_ttl_secs: config.addr_ttl_secs,
         };
         let router = build_router(app_state);

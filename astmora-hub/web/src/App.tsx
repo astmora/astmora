@@ -1,8 +1,10 @@
 import {
+  AlertTriangle,
   Cpu,
   CreditCard,
   FileText,
   Globe,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -11,6 +13,7 @@ import {
   Network,
   Radio,
   RefreshCw,
+  Save,
   Sun,
   Users,
   X,
@@ -20,8 +23,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   adminApi,
   HubApiError,
+  loginAdminWithPassword,
   type AdminAccount,
   type AdminAuditLog,
+  type AdminAuthProfile,
   type AdminControlSession,
   type AdminDevice,
   type AdminDomainRoute,
@@ -112,6 +117,13 @@ export function App() {
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null)
   const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([])
   const [enterpriseLicense, setEnterpriseLicense] = useState<EnterpriseLicenseStatus | null>(null)
+  const [adminProfile, setAdminProfile] = useState<AdminAuthProfile | null>(null)
+  const [credModalOpen, setCredModalOpen] = useState(false)
+  const [credCurrentPass, setCredCurrentPass] = useState('')
+  const [credNewUser, setCredNewUser] = useState('')
+  const [credNewPass, setCredNewPass] = useState('')
+  const [credConfirmPass, setCredConfirmPass] = useState('')
+  const [credError, setCredError] = useState('')
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null)
   const [inputState, setInputState] = useState<InputState>(null)
@@ -151,7 +163,7 @@ export function App() {
       if (!keyToUse) return
       if (!silent) setRefreshing(true)
       try {
-        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el] = await Promise.all([
+        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el, me] = await Promise.all([
           adminApi<AdminOverview>(keyToUse, '/api/v1/admin/overview'),
           adminApi<{ relays: AdminRelay[] }>(keyToUse, '/api/v1/admin/relays'),
           adminApi<{ devices: AdminDevice[] }>(keyToUse, '/api/v1/admin/devices'),
@@ -177,6 +189,7 @@ export function App() {
             keyToUse,
             '/api/v1/admin/enterprise/license',
           ).catch(() => null),
+          adminApi<AdminAuthProfile>(keyToUse, '/api/v1/admin/auth/me').catch(() => null),
         ])
         setOverview(ov)
         setRelays(rl.relays || [])
@@ -190,6 +203,7 @@ export function App() {
         if (bl.billing) setBillingConfig(bl.billing)
         if (bl.plans) setBillingPlans(bl.plans)
         setEnterpriseLicense(el)
+        if (me) setAdminProfile(me)
         setLastSync(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       } catch (caught) {
         if (caught instanceof HubApiError && (caught.status === 401 || caught.status === 403)) {
@@ -222,23 +236,130 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [adminKey, autoRefresh, loadAll])
 
-  const handleLogin = async (key: string, remember: boolean) => {
+  const persistCredential = (cred: string, remember: boolean) => {
+    try {
+      sessionStorage.setItem(KEY_STORAGE, cred)
+      if (remember) localStorage.setItem(KEY_STORAGE, cred)
+      else localStorage.removeItem(KEY_STORAGE)
+    } catch {
+      // ignore
+    }
+    setAdminKey(cred)
+  }
+
+  const handlePasswordLogin = async (username: string, password: string, remember: boolean) => {
     setLoginBusy(true)
     setLoginError('')
     try {
-      await adminApi<AdminOverview>(key, '/api/v1/admin/overview')
-      try {
-        sessionStorage.setItem(KEY_STORAGE, key)
-        if (remember) localStorage.setItem(KEY_STORAGE, key)
-        else localStorage.removeItem(KEY_STORAGE)
-      } catch {
-        // ignore
-      }
-      setAdminKey(key)
+      const resp = await loginAdminWithPassword(username, password)
+      persistCredential(resp.token, remember)
+      setAdminProfile({
+        username: resp.username,
+        is_default_password: resp.is_default_password,
+        auth_mode: 'session',
+        updated_at: new Date().toISOString(),
+      })
     } catch (caught) {
       setLoginError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoginBusy(false)
+    }
+  }
+
+  const handleKeyLogin = async (key: string, remember: boolean) => {
+    setLoginBusy(true)
+    setLoginError('')
+    try {
+      await adminApi<AdminOverview>(key, '/api/v1/admin/overview')
+      persistCredential(key, remember)
+    } catch (caught) {
+      setLoginError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    if (adminKey.startsWith('admsess.')) {
+      try {
+        await adminApi(adminKey, '/api/v1/admin/auth/logout', { method: 'POST' })
+      } catch {
+        // ignore network errors on logout
+      }
+    }
+    setAdminProfile(null)
+    clearAuth('')
+  }
+
+  const openCredentialsModal = () => {
+    setCredCurrentPass('')
+    setCredNewUser(adminProfile?.username ?? 'admin')
+    setCredNewPass('')
+    setCredConfirmPass('')
+    setCredError('')
+    setCredModalOpen(true)
+  }
+
+  const handleSaveCredentials = async () => {
+    setCredError('')
+    const trimmedUser = credNewUser.trim()
+    if (trimmedUser.length < 2) {
+      setCredError('管理员用户名至少需要 2 个字符')
+      return
+    }
+    if (credNewPass && credNewPass.length < 6) {
+      setCredError('新密码至少需要 6 个字符')
+      return
+    }
+    if (credNewPass !== credConfirmPass) {
+      setCredError('两次输入的新密码不一致')
+      return
+    }
+    const isSession = adminProfile?.auth_mode !== 'admin_key' && adminKey.startsWith('admsess.')
+    if (isSession && !credCurrentPass) {
+      setCredError('请输入当前密码以验证身份')
+      return
+    }
+    setModalBusy(true)
+    try {
+      const resp = await adminApi<{
+        ok: boolean
+        username: string
+        is_default_password: boolean
+        token: string
+        updated_at: string
+      }>(adminKey, '/api/v1/admin/auth/credentials', {
+        method: 'PUT',
+        body: JSON.stringify({
+          current_password: credCurrentPass || undefined,
+          new_username: trimmedUser,
+          new_password: credNewPass || undefined,
+        }),
+      })
+      if (isSession && resp.token) {
+        const hadLocal = Boolean(
+          (() => {
+            try {
+              return localStorage.getItem(KEY_STORAGE)
+            } catch {
+              return null
+            }
+          })(),
+        )
+        persistCredential(resp.token, hadLocal)
+      }
+      setAdminProfile((prev) => ({
+        username: resp.username,
+        is_default_password: resp.is_default_password,
+        auth_mode: prev?.auth_mode ?? 'session',
+        updated_at: resp.updated_at,
+      }))
+      setCredModalOpen(false)
+      showToast(`已更新管理员账号为「${resp.username}」`)
+    } catch (caught) {
+      setCredError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setModalBusy(false)
     }
   }
 
@@ -266,7 +387,8 @@ export function App() {
         busy={loginBusy}
         dark={dark}
         onToggleTheme={() => setDark((d) => !d)}
-        onSubmit={(k, rem) => void handleLogin(k, rem)}
+        onSubmitPassword={(u, p, rem) => void handlePasswordLogin(u, p, rem)}
+        onSubmitKey={(k, rem) => void handleKeyLogin(k, rem)}
       />
     )
   }
@@ -385,7 +507,7 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => clearAuth('')}
+            onClick={() => void handleLogout()}
             className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl border border-line bg-bg/60 text-xs text-fg-secondary hover:border-rose-500/30 hover:text-rose-500"
           >
             <LogOut className="size-3.5" />
@@ -441,6 +563,16 @@ export function App() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={openCredentialsModal}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle"
+              title="修改管理员账号与密码"
+            >
+              <KeyRound className="size-3.5 text-brand" />
+              <span className="hidden sm:inline">{adminProfile?.username ?? 'admin'} · </span>
+              <span>改密</span>
+            </button>
+            <button
+              type="button"
               disabled={refreshing}
               onClick={() => void loadAll(adminKey, false)}
               className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-line bg-elevated px-3 text-xs font-medium text-fg transition-colors hover:border-line-strong hover:bg-subtle disabled:opacity-50"
@@ -450,6 +582,27 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {adminProfile?.is_default_password && (
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 sm:px-6">
+            <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>
+                  安全提示：当前仍在使用初始默认密码（<code className="font-mono">admin123</code>
+                  ），建议立即修改管理员账号与密码。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={openCredentialsModal}
+                className="rounded-lg bg-amber-500 px-3 py-1 text-[11.5px] font-semibold text-white hover:opacity-95"
+              >
+                立即修改
+              </button>
+            </div>
+          </div>
+        )}
 
         <main className="mx-auto w-full max-w-[1320px] flex-1 p-4 sm:p-6">
           {tab === 'overview' && (
@@ -825,6 +978,109 @@ export function App() {
       </div>
 
       {/* Modals */}
+      {credModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+          onClick={() => !modalBusy && setCredModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-modal)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="size-4 text-brand" />
+                <h3 className="text-sm font-semibold text-fg">修改管理员账号与密码</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => !modalBusy && setCredModalOpen(false)}
+                className="rounded-lg p-1 text-fg-muted hover:bg-subtle hover:text-fg"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <p className="mt-1.5 text-xs text-fg-secondary">
+              修改后立即持久化到 Hub 数据库，同时使其他浏览器旧会话失效。
+            </p>
+            <div className="mt-4 space-y-3 text-xs">
+              {adminProfile?.auth_mode !== 'admin_key' && adminKey.startsWith('admsess.') && (
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-fg-secondary">当前密码</span>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={credCurrentPass}
+                    onChange={(e) => setCredCurrentPass(e.target.value)}
+                    placeholder="初始默认 admin123"
+                    className="h-9 w-full rounded-xl border border-line bg-bg px-3 text-fg outline-none focus:border-brand"
+                  />
+                </label>
+              )}
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-fg-secondary">管理员用户名</span>
+                <input
+                  type="text"
+                  autoComplete="username"
+                  value={credNewUser}
+                  onChange={(e) => setCredNewUser(e.target.value)}
+                  placeholder="admin"
+                  className="h-9 w-full rounded-xl border border-line bg-bg px-3 text-fg outline-none focus:border-brand"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-fg-secondary">
+                  新密码（留空则仅修改用户名，至少 6 位）
+                </span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={credNewPass}
+                  onChange={(e) => setCredNewPass(e.target.value)}
+                  placeholder="输入新的强密码…"
+                  className="h-9 w-full rounded-xl border border-line bg-bg px-3 text-fg outline-none focus:border-brand"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-fg-secondary">确认新密码</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={credConfirmPass}
+                  onChange={(e) => setCredConfirmPass(e.target.value)}
+                  placeholder="再次输入新密码…"
+                  className="h-9 w-full rounded-xl border border-line bg-bg px-3 text-fg outline-none focus:border-brand"
+                />
+              </label>
+              {credError && (
+                <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-500">
+                  {credError}
+                </div>
+              )}
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={modalBusy}
+                onClick={() => setCredModalOpen(false)}
+                className="h-8 rounded-lg border border-line px-3 text-xs text-fg-secondary hover:text-fg"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={modalBusy}
+                onClick={() => void handleSaveCredentials()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:opacity-95 disabled:opacity-50"
+              >
+                <Save className="size-3.5" />
+                <span>保存修改</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ConfirmDialog
         open={confirmState !== null}
         title={confirmState?.title ?? ''}

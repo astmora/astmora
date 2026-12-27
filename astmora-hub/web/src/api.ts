@@ -64,6 +64,46 @@ export type EnterpriseLicenseStatus = {
   license: SignedEnterpriseLicense | null
 }
 
+export type AdminAuthProfile = {
+  username: string
+  is_default_password: boolean
+  auth_mode: 'session' | 'admin_key' | string
+  updated_at: string
+}
+
+export type AdminLoginResponse = {
+  ok: boolean
+  token: string
+  username: string
+  is_default_password: boolean
+  expires_at: number
+}
+
+export async function loginAdminWithPassword(
+  username: string,
+  password: string,
+): Promise<AdminLoginResponse> {
+  const res = await fetch('/api/v1/admin/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+    cache: 'no-store',
+  })
+  let data: Record<string, unknown> | null = null
+  try {
+    data = (await res.json()) as Record<string, unknown>
+  } catch {
+    data = null
+  }
+  if (!res.ok) {
+    const msg =
+      (data && (String(data.message || '') || String(data.error || ''))) ||
+      `HTTP ${res.status}`
+    throw new HubApiError(res.status, msg)
+  }
+  return data as unknown as AdminLoginResponse
+}
+
 export type PublicHubInfo = {
   version: string
   relay_url: string
