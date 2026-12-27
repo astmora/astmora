@@ -40,6 +40,30 @@ export type BillingPlan = {
   updated_at: string
 }
 
+export type EnterpriseLicensePayload = {
+  id: string
+  org_name: string
+  edition: 'personal_saas' | 'enterprise'
+  max_seats: number
+  max_devices: number
+  features: string[]
+  issued_at: number
+  expires_at: number
+}
+
+export type SignedEnterpriseLicense = {
+  license: EnterpriseLicensePayload
+  issuer_key: string
+  sig_ed25519: string
+}
+
+export type EnterpriseLicenseStatus = {
+  installed: boolean
+  valid: boolean
+  expected_issuer_key: string
+  license: SignedEnterpriseLicense | null
+}
+
 export type PublicHubInfo = {
   version: string
   relay_url: string

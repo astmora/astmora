@@ -30,6 +30,7 @@ import {
   type AdminRelay,
   type BillingConfig,
   type BillingPlan,
+  type EnterpriseLicenseStatus,
 } from './api'
 import {
   AccountsPanel,
@@ -110,6 +111,7 @@ export function App() {
   const [domainBase, setDomainBase] = useState('astmora.ai')
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null)
   const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([])
+  const [enterpriseLicense, setEnterpriseLicense] = useState<EnterpriseLicenseStatus | null>(null)
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null)
   const [inputState, setInputState] = useState<InputState>(null)
@@ -149,7 +151,7 @@ export function App() {
       if (!keyToUse) return
       if (!silent) setRefreshing(true)
       try {
-        const [ov, rl, dv, gr, ac, cs, au, dr, bl] = await Promise.all([
+        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el] = await Promise.all([
           adminApi<AdminOverview>(keyToUse, '/api/v1/admin/overview'),
           adminApi<{ relays: AdminRelay[] }>(keyToUse, '/api/v1/admin/relays'),
           adminApi<{ devices: AdminDevice[] }>(keyToUse, '/api/v1/admin/devices'),
@@ -171,6 +173,10 @@ export function App() {
             keyToUse,
             '/api/v1/admin/billing/config',
           ).catch(() => ({ billing: null, plans: [] })),
+          adminApi<EnterpriseLicenseStatus>(
+            keyToUse,
+            '/api/v1/admin/enterprise/license',
+          ).catch(() => null),
         ])
         setOverview(ov)
         setRelays(rl.relays || [])
@@ -183,6 +189,7 @@ export function App() {
         if (dr.public_domain_base) setDomainBase(dr.public_domain_base)
         if (bl.billing) setBillingConfig(bl.billing)
         if (bl.plans) setBillingPlans(bl.plans)
+        setEnterpriseLicense(el)
         setLastSync(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       } catch (caught) {
         if (caught instanceof HubApiError && (caught.status === 401 || caught.status === 403)) {
@@ -687,6 +694,7 @@ export function App() {
             <BillingPanel
               billing={billingConfig}
               plans={billingPlans}
+              enterpriseLicense={enterpriseLicense}
               busy={modalBusy}
               onSaveConfig={async (patch) => {
                 await runAction(async () => {
@@ -712,6 +720,29 @@ export function App() {
                     },
                   )
                   showToast(`已更新套餐「${planId}」配置`)
+                })
+              }}
+              onInstallLicense={async (signed) => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/enterprise/license', {
+                    method: 'POST',
+                    body: JSON.stringify(signed),
+                  })
+                  showToast(`已安装企业离线授权证书（${signed.license.org_name}）`)
+                })
+              }}
+              onDeleteLicense={async () => {
+                setConfirmState({
+                  title: '吊销企业离线授权证书',
+                  description: '吊销后 Hub 将回退至个人 SaaS / 基础套餐配额，并立即通知在线设备刷新权益。确认继续？',
+                  confirmLabel: '确认吊销',
+                  danger: true,
+                  run: async () => {
+                    await adminApi(adminKey, '/api/v1/admin/enterprise/license', {
+                      method: 'DELETE',
+                    })
+                    showToast('已吊销企业离线授权证书')
+                  },
                 })
               }}
             />

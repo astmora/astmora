@@ -3,16 +3,24 @@ import {
   Coins,
   CreditCard,
   Edit3,
+  KeyRound,
   Save,
   Shield,
   Sparkles,
   ToggleLeft,
   ToggleRight,
+  Trash2,
+  Upload,
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import type { BillingConfig, BillingPlan } from '../api'
+import type {
+  BillingConfig,
+  BillingPlan,
+  EnterpriseLicenseStatus,
+  SignedEnterpriseLicense,
+} from '../api'
 import { Badge } from './ui'
 
 function fmtPrice(cents: number, currency: string): string {
@@ -25,12 +33,16 @@ function fmtPrice(cents: number, currency: string): string {
 export function BillingPanel({
   billing,
   plans,
+  enterpriseLicense,
   busy,
   onSaveConfig,
   onSavePlan,
+  onInstallLicense,
+  onDeleteLicense,
 }: {
   billing: BillingConfig | null
   plans: BillingPlan[]
+  enterpriseLicense: EnterpriseLicenseStatus | null
   busy: boolean
   onSaveConfig: (patch: {
     edition?: 'personal_saas' | 'enterprise'
@@ -50,6 +62,8 @@ export function BillingPanel({
       is_public?: boolean
     },
   ) => Promise<void>
+  onInstallLicense: (signed: SignedEnterpriseLicense) => Promise<void>
+  onDeleteLicense: () => Promise<void>
 }) {
   const [edition, setEdition] = useState<'personal_saas' | 'enterprise'>(
     billing?.edition ?? 'personal_saas',
@@ -65,6 +79,8 @@ export function BillingPanel({
   )
   const [notice, setNotice] = useState<string>(billing?.notice ?? '')
   const [editingPlan, setEditingPlan] = useState<BillingPlan | null>(null)
+  const [licenseDraft, setLicenseDraft] = useState('')
+  const [licenseError, setLicenseError] = useState('')
 
   useEffect(() => {
     if (!billing) return
@@ -310,6 +326,132 @@ export function BillingPanel({
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Offline Enterprise Ed25519 License Card */}
+      <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <KeyRound className="size-4 text-brand" />
+              <h2 className="text-sm font-semibold text-fg">
+                企业版离线授权证书（Ed25519 License）
+              </h2>
+              <Badge
+                tone={
+                  enterpriseLicense?.installed
+                    ? enterpriseLicense.valid
+                      ? 'jade'
+                      : 'rose'
+                    : 'neutral'
+                }
+                dot={enterpriseLicense?.installed && enterpriseLicense.valid ? 'on' : 'off'}
+              >
+                {enterpriseLicense?.installed
+                  ? enterpriseLicense.valid
+                    ? '已激活并验签通过'
+                    : '证书失效或已过期'
+                  : '未安装离线证书'}
+              </Badge>
+            </div>
+            <p className="mt-1.5 text-xs text-fg-secondary">
+              用于私有化部署环境的离线企业授权：Hub 使用发行方 Ed25519 公钥（
+              <code className="font-mono text-[11px] text-fg">
+                {enterpriseLicense?.expected_issuer_key
+                  ? `${enterpriseLicense.expected_issuer_key.slice(0, 16)}…`
+                  : '未加载'}
+              </code>
+              ）本地验签，无需外网连接即可解锁企业席位、SSO、RBAC 与审计导出能力。
+            </p>
+          </div>
+          {enterpriseLicense?.installed && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onDeleteLicense()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-medium text-rose-500 hover:bg-rose-500/15 disabled:opacity-50"
+            >
+              <Trash2 className="size-3.5" />
+              <span>吊销证书</span>
+            </button>
+          )}
+        </div>
+
+        {enterpriseLicense?.license && (
+          <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-line bg-bg/60 p-3.5 text-xs md:grid-cols-4">
+            <div>
+              <div className="text-[11px] text-fg-muted">授权组织</div>
+              <div className="mt-0.5 font-medium text-fg">
+                {enterpriseLicense.license.license.org_name}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-fg-muted">证书 ID</div>
+              <div className="mt-0.5 font-mono text-fg">
+                {enterpriseLicense.license.license.id}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-fg-muted">席位 / 设备上限</div>
+              <div className="mt-0.5 font-mono text-fg">
+                {enterpriseLicense.license.license.max_seats || '不限'} 席位 /{' '}
+                {enterpriseLicense.license.license.max_devices || '不限'} 设备
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-fg-muted">有效期至</div>
+              <div className="mt-0.5 font-mono text-fg">
+                {new Date(enterpriseLicense.license.license.expires_at * 1000).toLocaleString(
+                  'zh-CN',
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 space-y-2">
+          <label className="block text-[11px] font-medium text-fg-secondary">
+            导入签名证书 JSON（SignedEnterpriseLicense）
+          </label>
+          <textarea
+            value={licenseDraft}
+            onChange={(e) => {
+              setLicenseDraft(e.target.value)
+              setLicenseError('')
+            }}
+            rows={4}
+            placeholder='{"license":{"id":"lic_...","org_name":"Acme","edition":"enterprise","max_seats":100,"max_devices":500,"features":["enterprise_sso"],"issued_at":...,"expires_at":...},"issuer_key":"...","sig_ed25519":"..."}'
+            className="w-full rounded-xl border border-line bg-bg p-3 font-mono text-[11.5px] text-fg outline-none focus:border-brand"
+          />
+          {licenseError && <p className="text-xs text-rose-500">{licenseError}</p>}
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={busy || !licenseDraft.trim()}
+              onClick={async () => {
+                setLicenseError('')
+                let parsed: SignedEnterpriseLicense
+                try {
+                  parsed = JSON.parse(licenseDraft) as SignedEnterpriseLicense
+                  if (!parsed?.license?.id || !parsed?.sig_ed25519) {
+                    throw new Error('缺少 license.id 或 sig_ed25519 字段')
+                  }
+                } catch (err) {
+                  setLicenseError(
+                    `JSON 格式校验失败：${err instanceof Error ? err.message : String(err)}`,
+                  )
+                  return
+                }
+                await onInstallLicense(parsed)
+                setLicenseDraft('')
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:opacity-95 disabled:opacity-50"
+            >
+              <Upload className="size-3.5" />
+              <span>验签并安装证书</span>
+            </button>
+          </div>
         </div>
       </div>
 
