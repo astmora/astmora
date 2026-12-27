@@ -630,7 +630,7 @@ impl DeviceControlToolProvider {
                         }
                         match arbiter.resume_agent_by(&target.id, TakeoverInitiator::AgentTool) {
                             (snap, None) => snap,
-                            (snap, Some(denial)) => {
+                            (_snap, Some(denial)) => {
                                 return Err(denial);
                             }
                         }

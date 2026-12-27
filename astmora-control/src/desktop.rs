@@ -4512,8 +4512,11 @@ pub(crate) enum SyncInputResult {
 /// Executes human remote-control input directly without spawning a Tokio `spawn_blocking` task.
 /// Returns `NeedAsyncFallback` when async clipboard/external tools (e.g. Unicode paste or X11
 /// `xdotool`) or non-desktop targets are required.
+#[allow(dead_code)]
 pub(crate) fn execute_stream_input_sync(params: &Value) -> SyncInputResult {
-    let platform = host_platform();
+    let _platform = host_platform();
+    #[cfg(all(feature = "desktop-host", any(windows, target_os = "linux", target_os = "macos")))]
+    let platform = _platform;
     let mut effective_params = params.clone();
     if let Some(obj) = effective_params.as_object_mut() {
         obj.entry("human").or_insert(Value::Bool(true));

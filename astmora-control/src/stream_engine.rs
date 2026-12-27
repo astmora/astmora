@@ -66,6 +66,7 @@ pub enum ControlStreamCommand {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 enum PendingResolutionOp {
     Set {
         width: u16,
@@ -315,6 +316,7 @@ impl FramePacingTracker {
         budget_for_rtt(rtt, fps)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn allow_delta(&self, fps: u32) -> bool {
         if !self.enabled.load(Ordering::Acquire) {
             return true;
@@ -338,6 +340,7 @@ impl FramePacingTracker {
         st.in_flight.len() < budget_for_rtt(rtt, fps)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn allow_idr(&self, fps: u32) -> bool {
         if !self.enabled.load(Ordering::Acquire) {
             return true;

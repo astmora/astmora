@@ -694,7 +694,6 @@ impl DeviceTakeoverArbiter {
     ) -> Vec<DeviceTakeoverSnapshot> {
         let explicit_reason = reason.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let initiator_str = initiator.as_str().to_owned();
-        let initiator_str = initiator.as_str().to_owned();
 
         let targets: Vec<String> = if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty())
         {

@@ -4055,7 +4055,7 @@ mod tests {
         let b = vec![28000i16; 320];
         let mixed = mix_pcm_frames(&[&a, &b], 320);
         assert_eq!(mixed.len(), 320);
-        assert!(mixed.iter().all(|&s| s > 27000 && s <= 32767));
+        assert!(mixed.iter().all(|&s| s > 27000));
     }
 
     fn make_member(

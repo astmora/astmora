@@ -27,12 +27,8 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Write},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -46,14 +42,12 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 use super::{ApiError, AppState};
 
 /// Live PTY sessions per `(agent, term)` tab. Bounded like the core MAX_PTYS_PER_SESSION.
 const MAX_TERM_SESSIONS: usize = 16;
-/// Cap per session; one process group per tab is the norm, `restart` may briefly double it.
-const MAX_PTYS_PER_TERM: usize = 2;
 /// Raw scrollback retained for late attach (pane tab switch back / reconnect).
 const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
 
@@ -135,6 +129,7 @@ mod unix_pty {
         pub pid: u32,
         pub writer: Mutex<File>,
         pub buffer: Arc<Mutex<VecDeque<u8>>>,
+        #[allow(dead_code)]
         pub eof: Arc<AtomicBool>,
         pub notify: Arc<Notify>,
         pub group_reaped: Arc<AtomicBool>,
@@ -362,6 +357,7 @@ mod unix_pty {
         pub child: Mutex<tokio::process::Child>,
         pub pid: u32,
         pub buffer: Arc<Mutex<VecDeque<u8>>>,
+        #[allow(dead_code)]
         pub eof: Arc<AtomicBool>,
         pub notify: Arc<Notify>,
         pub data_seq: Arc<AtomicU64>,
@@ -418,7 +414,9 @@ fn term_sessions() -> &'static Mutex<HashMap<(String, String), Arc<TermSession>>
 
 /// A live interactive shell bound to one workbench terminal tab.
 struct TermSession {
+    #[allow(dead_code)]
     agent: String,
+    #[allow(dead_code)]
     term: String,
     title: Mutex<String>,
     shell: String,
@@ -722,7 +720,7 @@ pub async fn terminal_ws(
 }
 
 async fn handle_terminal_socket(
-    mut socket: WebSocket,
+    socket: WebSocket,
     session: Arc<TermSession>,
     cols: u16,
     rows: u16,
