@@ -54,9 +54,13 @@ use crate::{
             LiveTextScreenEngine, TextScreenConfig, TextScreenEvent,
         },
         live_vision::{
-            AppNotesStore, LiveFrameRing, MaskRect, PointerLaneClient, PrivateModeConfig,
+            AppNotesStore, LiveFrameRing, LocalVisualGrounder, MaskRect, PointerLaneClient,
+            PrivateModeConfig,
         },
-        super_control::{find_cached_mark_by_label, list_macro_records, run_control_observe},
+        super_control::{
+            cached_screen_dimensions, find_cached_mark_by_label, list_macro_records,
+            run_control_observe,
+        },
         takeover::{ControlMode, DeviceTakeoverArbiter, OverlayDrawEvent},
     },
     llm::ApiLlmClient,
@@ -583,6 +587,9 @@ pub async fn plan_live(
             async move {
                 if !is_phone
                     && (act.starts_with("desktop.")
+                        || act == "input.action"
+                        || act == "clipboard.get"
+                        || act == "clipboard.set"
                         || act == "control.live_dsl"
                         || act == "browser.cdp"
                         || act == "screen.capture")
@@ -844,14 +851,24 @@ pub async fn run_macro_heal(
                         return Ok(Some(step));
                     }
 
-                    if let Some(client) = PointerLaneClient::from_env() {
-                        if let Some(frame) = LiveFrameRing::global().latest_fresh_frame(
-                            &primary,
-                            display_id,
-                            std::time::Duration::from_secs(5),
-                        ) {
-                            if let Ok(hit) = client
-                                .locate(&target, &frame.jpeg_b64, frame.width, frame.height)
+                    if let Some(frame) = LiveFrameRing::global().latest_fresh_frame(
+                        &primary,
+                        display_id,
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        let (sw, sh) = cached_screen_dimensions(&primary, display_id)
+                            .unwrap_or((frame.width, frame.height));
+                        if let Some(client) = PointerLaneClient::from_env() {
+                            if let Ok(hit) = client.locate(&target, &frame.jpeg_b64, sw, sh).await {
+                                step["x"] = json!(hit.x.round() as i64);
+                                step["y"] = json!(hit.y.round() as i64);
+                                return Ok(Some(step));
+                            }
+                        }
+                        let grounder = LocalVisualGrounder::from_env();
+                        if grounder.is_available().await {
+                            if let Ok(hit) = grounder
+                                .locate_bytes(&target, &frame.jpeg_bytes, sw, sh, true)
                                 .await
                             {
                                 step["x"] = json!(hit.x.round() as i64);
@@ -1993,8 +2010,18 @@ pub async fn live_ws(
     let llm = state.llm.api().clone();
     let runtime = state.runtime.clone();
     let bus = state.bus.clone();
+    let initial_robot_profile = crate::http::audio::read_robot_profile_json(&state);
     ws.on_upgrade(move |socket| {
-        handle_live_ws(socket, devices, llm, runtime, mesh_opt, Some(bus), requested)
+        handle_live_ws(
+            socket,
+            devices,
+            llm,
+            runtime,
+            mesh_opt,
+            Some(bus),
+            requested,
+            initial_robot_profile,
+        )
     })
 }
 
@@ -2002,6 +2029,7 @@ fn build_ws_init_payload(
     primary: &str,
     aliases: &[String],
     external_voice_busy: bool,
+    robot_profile: &Value,
 ) -> Value {
     let init_snap = DeviceTakeoverArbiter::global().snapshot(primary);
     json!({
@@ -2013,9 +2041,11 @@ fn build_ws_init_payload(
         "metrics": LiveMetricsStore::global().summary_for_aliases(aliases),
         "privateMode": LiveFrameRing::global().get_private_mode(primary),
         "externalVoiceBusy": external_voice_busy,
+        "robotProfile": robot_profile,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_live_ws(
     socket: WebSocket,
     devices: crate::devices::DeviceHub,
@@ -2024,6 +2054,7 @@ async fn handle_live_ws(
     mesh: Option<MeshManager>,
     bus: Option<AttentionBus>,
     requested_device_id: Option<String>,
+    initial_robot_profile: Value,
 ) {
     let (mut primary, mut aliases) =
         resolve_device_aliases(requested_device_id.as_deref(), &devices, mesh.as_ref()).await;
@@ -2047,7 +2078,7 @@ async fn handle_live_ws(
         .as_ref()
         .is_some_and(AttentionBus::has_active_external_voice_session);
     let _ = out_tx.send(Message::Text(
-        build_ws_init_payload(&primary, &aliases, initial_ext_voice)
+        build_ws_init_payload(&primary, &aliases, initial_ext_voice, &initial_robot_profile)
             .to_string()
             .into(),
     ));
@@ -2085,6 +2116,70 @@ async fn handle_live_ws(
                             json!({
                                 "type": "external_voice_state",
                                 "active": active,
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    Ok(BusSignal::RobotProfileUpdated { payload }) => {
+                        let _ = out_tx.send(Message::Text(
+                            json!({
+                                "type": "robot_profile",
+                                "profile": payload,
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    Ok(BusSignal::NoticePublished { notice }) => {
+                        if !matches!(notice.attention_level, crate::bus::AttentionLevel::L0) {
+                            let _ = out_tx.send(Message::Text(
+                                json!({
+                                    "type": "notice",
+                                    "notice": notice,
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                    }
+                    Ok(BusSignal::Choice { event, id, choice, .. }) if event == "created" => {
+                        let _ = out_tx.send(Message::Text(
+                            json!({
+                                "type": "notice",
+                                "notice": {
+                                    "id": id,
+                                    "level": "warning",
+                                    "attention_level": "L3",
+                                    "category": "decision",
+                                    "title": format!("待决策：{}", choice.title),
+                                    "detail": choice.prompt.unwrap_or_default(),
+                                    "agent_id": choice.agent_id,
+                                    "agent_name": choice.agent_name.unwrap_or_default(),
+                                    "session_id": choice.session_id,
+                                },
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    Ok(BusSignal::ApprovalEscalated { approval, .. }) => {
+                        let title = approval
+                            .get("summary")
+                            .or_else(|| approval.get("tool"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("有高危操作等待审批");
+                        let _ = out_tx.send(Message::Text(
+                            json!({
+                                "type": "notice",
+                                "notice": {
+                                    "id": approval.get("id").and_then(Value::as_str).unwrap_or("approval"),
+                                    "level": "warning",
+                                    "attention_level": "L3",
+                                    "category": "approval",
+                                    "title": format!("待审批：{title}"),
+                                    "detail": "点击查看并确认",
+                                },
                             })
                             .to_string()
                             .into(),
@@ -2177,7 +2272,7 @@ async fn handle_live_ws(
                                     .as_ref()
                                     .is_some_and(AttentionBus::has_active_external_voice_session);
                                 let _ = out_tx.send(Message::Text(
-                                    build_ws_init_payload(&primary, &aliases, ext_voice)
+                                    build_ws_init_payload(&primary, &aliases, ext_voice, &initial_robot_profile)
                                         .to_string()
                                         .into(),
                                 ));

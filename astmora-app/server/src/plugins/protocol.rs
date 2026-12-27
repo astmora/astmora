@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use astmora_plugin_spec::{
-    DeclarativeMcpServerSpec, PluginActionSpec, PluginCommandContribution,
-    PluginComposerActionContribution, PluginContributes, PluginPermissions, PluginRuntimeLocation,
-    PluginRuntimeSpec, PluginSlashCommandContribution, PluginStatusBarContribution,
-    PluginWorkbenchPanelContribution, ALLOWED_PLUGIN_ACTION_TYPES,
+    infer_plugin_kind, DeclarativeMcpServerSpec, PluginActionSpec, PluginCommandContribution,
+    PluginComposerActionContribution, PluginContributes, PluginKind, PluginKindInferenceInput,
+    PluginPermissions, PluginRuntimeLocation, PluginRuntimeSpec, PluginSlashCommandContribution,
+    PluginStatusBarContribution, PluginWorkbenchPanelContribution, ALLOWED_PLUGIN_ACTION_TYPES,
     ALLOWED_PLUGIN_BRIDGE_SCOPES as ALLOWED_BRIDGE_SCOPES,
 };
 
@@ -606,8 +606,13 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub kind: PluginKind,
     pub category: String,
     pub icon: String,
+    /// Optional URL to the app's bundled full-color icon asset (`ui/icon.svg` / `ui/icon.png`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub description: String,
     pub capabilities: Vec<PluginCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,10 +644,23 @@ pub struct PluginManifest {
     pub runtime_location: PluginRuntimeLocation,
     #[serde(default)]
     pub has_rpc: bool,
+    /// True if operable via `Skill + CLI` (`astmora app call <id> <method>` or `agent.cli`).
+    #[serde(default)]
+    pub has_cli: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_command: Option<String>,
     #[serde(default)]
     pub declared_mcp_count: usize,
     #[serde(default, skip_serializing_if = "PluginContributes::is_empty")]
     pub contributes: PluginContributes,
+    /// `"apps"` (`_ai/apps/<id>/`) or `"plugins"` (`_ai/plugins/<id>/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_root: Option<String>,
+    /// `"APP.yaml"` or `"PLUGIN.yaml"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -795,6 +813,8 @@ pub struct ExternalServiceManifest {
     pub name: String,
     #[serde(default = "default_ext_version")]
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PluginKind>,
     #[serde(default = "default_ext_category")]
     pub category: String,
     #[serde(default)]
@@ -851,6 +871,8 @@ pub struct UpsertSkillPluginRequest {
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
+    pub kind: Option<PluginKind>,
+    #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
@@ -879,6 +901,9 @@ pub struct PluginMarketSource {
     pub branch: String,
     #[serde(default)]
     pub builtin: bool,
+    /// True when `location` is an existing local directory that supports direct publishing.
+    #[serde(default)]
+    pub writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<String>,
     /// User-facing, path-free Chinese message (raw git stderr never reaches the UI).
@@ -897,6 +922,10 @@ pub struct MarketPluginEntry {
     pub source_name: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub kind: PluginKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub category: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -968,4 +997,25 @@ pub struct AddMarketSourceRequest {
     pub location: String,
     #[serde(default)]
     pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PublishMarketPluginRequest {
+    pub id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishMarketPluginResult {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: PluginKind,
+    pub source_id: String,
+    pub source_name: String,
+    pub tree_sha256: String,
+    pub market_path: String,
 }

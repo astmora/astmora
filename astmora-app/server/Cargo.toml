@@ -27,6 +27,7 @@ embed-web = []
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+astmora-app-spec = { path = "../../astmora-app-spec" }
 astmora-control = { path = "../../astmora-control", default-features = false }
 astmora-core = { path = "../../astmora-core", default-features = false }
 astmora-mesh = { path = "../../astmora-mesh", features = ["endpoint", "exit-stack"] }

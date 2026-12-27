@@ -29,15 +29,15 @@ use crate::plugins::{
     KvSyncExchangeRequest, KvSyncExchangeResponse, PluginDataError, PluginDataFilesSyncRequest,
     PluginDataFilesSyncResponse, PluginDataStore, PluginNetFetchRequest, PluginRegistry,
     PluginRpcRequest, PluginRuntimeLocation, PluginUpsertCredentialRequest,
-    SyncNativeModuleRequest, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
-    PLUGIN_PROTOCOL_SCHEMA_VERSION,
+    PublishMarketPluginRequest, SyncNativeModuleRequest, UpdatePluginConfigRequest,
+    UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 
 use super::{ApiError, AppState};
 
 const INTERNAL_PLUGIN_RUNTIME_LOCATIONS_KEY: &str = "__astmora.plugin_runtime_locations";
 
-fn load_runtime_location_overrides(
+pub(crate) fn load_runtime_location_overrides(
     config: &crate::config::ConfigStore,
 ) -> std::collections::HashMap<String, String> {
     config
@@ -61,7 +61,7 @@ fn effective_runtime_location(
     plugin.manifest.runtime_location
 }
 
-fn annotate_plugin_value_with_runtime_location(
+pub(crate) fn annotate_plugin_value_with_runtime_location(
     plugin: &crate::plugins::PluginRecord,
     overrides: &std::collections::HashMap<String, String>,
 ) -> Value {
@@ -472,6 +472,33 @@ pub async fn install_market_blueprint(
         "ok": true,
         "blueprint": blueprint,
         "installed_plugins": installed_plugins,
+    })))
+}
+
+/// `POST /api/plugins/market/publish` — Zero-Trust scan & publish a local app/skill/extension
+/// into a writable local market source directory.
+pub async fn publish_market_plugin(
+    Extension(registry): Extension<PluginRegistry>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号接入端发布应用与能力到市场源",
+        ));
+    }
+    let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: PublishMarketPluginRequest = serde_json::from_slice(&body_bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 无效: {e}")))?;
+    let result = registry
+        .publish_market_plugin(body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "published": result,
     })))
 }
 

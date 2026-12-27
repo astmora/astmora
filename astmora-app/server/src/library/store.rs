@@ -132,6 +132,7 @@ impl MindStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| format!("pragma sqlite: {e}"))?;
@@ -146,7 +147,18 @@ impl MindStore {
             "ALTER TABLE mem_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE media_vectors ADD COLUMN model_key TEXT NOT NULL DEFAULT ''",
         ] {
-            let _ = conn.execute(ddl, []);
+            if let Err(err) = conn.execute(ddl, []) {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("duplicate column name") {
+                    tracing::warn!(%err, ddl, "library sqlite migration warning");
+                }
+            }
+        }
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver < 1 {
+            let _ = conn.pragma_update(None, "user_version", 1i64);
         }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),

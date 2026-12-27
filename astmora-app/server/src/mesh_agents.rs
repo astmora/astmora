@@ -882,10 +882,21 @@ pub async fn rpc_ask_agent(
             "content": turn.content,
             "chain": next_chain,
         }))),
-        Ok(Err(err)) => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("智能体执行失败：{err}"),
-        )),
+        Ok(Err(err)) => {
+            let already_gone = matches!(
+                &err,
+                astmora_core::domain::DomainError::SessionNotFound { .. }
+            ) || format!("{err}").contains("session not found");
+            let reason = if already_gone {
+                // Legacy failure mode: the one-shot `mesh-ask-*` session was not
+                // pre-materialized before run_turn. Now auto-created, but keep an
+                // actionable hint in case a peer/downgrade path hits it again.
+                format!("同步问答会话不可用（mesh-ask 一次性会话未建立，请改用 delegate 后台委派）：{err}")
+            } else {
+                format!("智能体执行失败：{err}")
+            };
+            Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, reason))
+        }
         Err(_) => {
             let _ = state.runtime.stop(&agent_id, &session_id);
             Err(ApiError::new(

@@ -300,7 +300,7 @@ impl DeviceControlToolProvider {
             host_platform: local_os.clone(),
             is_local: true,
             online: true,
-            h264_supported: matches!(local_os.as_str(), "windows" | "linux" | "android"),
+            h264_supported: matches!(local_os.as_str(), "windows" | "linux" | "macos" | "android"),
             relation: "self",
             requires_approval: false,
             transport: "local",
@@ -342,7 +342,7 @@ impl DeviceControlToolProvider {
                     host_platform: os.clone(),
                     is_local: false,
                     online: node.online,
-                    h264_supported: matches!(os.as_str(), "windows" | "linux" | "android")
+                    h264_supported: matches!(os.as_str(), "windows" | "linux" | "macos" | "android")
                         || !mobile,
                     relation,
                     requires_approval,
@@ -753,6 +753,12 @@ impl DeviceControlToolProvider {
                 .get("allow_confirm")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let display_opt = params
+                .get("display")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let is_phone = target.is_phone();
             let dev_id = target.id.clone();
             return execute_live_input(
@@ -762,9 +768,21 @@ impl DeviceControlToolProvider {
                 &text,
                 pointer,
                 allow_confirm,
-                |sub_action, sub_params| async move {
-                    self.invoke_raw_on_device(target, &sub_action, sub_params, timeout_override_ms)
-                        .await
+                |sub_action, mut sub_params| {
+                    let disp = display_opt.clone();
+                    async move {
+                        if !is_phone {
+                            if let Some(ref d) = disp {
+                                if let Some(obj) = sub_params.as_object_mut() {
+                                    if !obj.contains_key("display") {
+                                        obj.insert("display".to_owned(), Value::String(d.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        self.invoke_raw_on_device(target, &sub_action, sub_params, timeout_override_ms)
+                            .await
+                    }
                 },
             )
             .await;

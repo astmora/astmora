@@ -2,6 +2,7 @@ pub mod bookmarks;
 pub mod local;
 pub mod router;
 pub mod store;
+pub mod store_market;
 
 use std::path::PathBuf;
 
@@ -14,6 +15,10 @@ pub use bookmarks::{
 };
 pub use local::{discover_local_apps, launch_local_target, DiscoveredLocalApp};
 pub use store::AppsStore;
+pub use store_market::{
+    AppStoreItem, AppStoreManager, AppStoreResponse, InstallAppStoreRequest,
+    PublishAppStoreRequest, PublishAppStoreResult, UninstallAppStoreRequest,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppGroup {

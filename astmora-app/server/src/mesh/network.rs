@@ -27,12 +27,12 @@ impl MeshManager {
                     }
                 }
             }
-            // Run a lightweight tick so physical IPv4 changes (DHCP lease change, Wi-Fi/LAN
-            // switch) notify iroh quickly, while relaxing cadence on Android hosts to preserve
-            // battery (15s IP check / 120s peer sync vs 5s / 30s on desktop/server).
+            // Poll local physical IPv4s every 5s (pure local interface read, 0 network packets) so
+            // Wi-Fi <-> cellular transitions notify iroh immediately without multi-second stalls,
+            // while relaxing full remote peer catalog sync to 120s on Android hosts (vs 30s desktop).
             let mobile = is_android_mobile_host();
-            let ip_poll_secs: u64 = if mobile { 15 } else { 5 };
-            let full_sync_every: u64 = if mobile { 8 } else { 6 };
+            let ip_poll_secs: u64 = 5;
+            let full_sync_every: u64 = if mobile { 24 } else { 6 };
             let mut ticker = tokio::time::interval(Duration::from_secs(ip_poll_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_physical_ips: Option<Vec<Ipv4Addr>> = None;
@@ -206,7 +206,7 @@ impl MeshManager {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let interval_secs = if is_android_mobile_host() {
-                EXIT_PROBE_INTERVAL_SECS.max(60)
+                EXIT_PROBE_INTERVAL_SECS.max(30)
             } else {
                 EXIT_PROBE_INTERVAL_SECS
             };

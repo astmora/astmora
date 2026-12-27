@@ -437,7 +437,13 @@ pub fn library_router(state: MemoryServerState) -> Router {
         .route("/media/libraries/{id}/scan", post(media_scan_library))
         .route(
             "/media/upload",
-            post(media_upload).layer(DefaultBodyLimit::disable()),
+            post(media_upload).layer(DefaultBodyLimit::max(
+                std::env::var("ASTMORA_MEDIA_UPLOAD_MAX_BYTES")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&n| n >= 1024 * 1024)
+                    .unwrap_or(512 * 1024 * 1024),
+            )),
         )
         .route("/media/assets", get(media_list_assets))
         .route("/media/search", get(media_hybrid_search))

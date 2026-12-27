@@ -21,7 +21,10 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use crate::config::UpsertConfigItem;
-use super::{ApiError, AppState};
+use super::{
+    robot_voice_dsp::{process_wav_pcm16_if_valid, CuteRobotVoicePreset, CuteRobotVoiceProcessor},
+    ApiError, AppState,
+};
 
 pub const MAX_AUDIO_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TTS_INPUT_CHARS: usize = 4096;
@@ -109,6 +112,7 @@ pub(crate) struct TtsConfig {
     pub(crate) model: String,
     pub(crate) voice: String,
     pub(crate) api_key: Option<String>,
+    pub(crate) robot_dsp: Option<CuteRobotVoicePreset>,
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +402,143 @@ pub(crate) fn resolve_asr_config(state: &AppState) -> Result<Option<AsrConfig>, 
     }))
 }
 
+pub(crate) fn normalize_robot_persona(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "girl" | "female" | "f" | "cat" | "ning" => "girl",
+        _ => "boy",
+    }
+}
+
+pub(crate) fn normalize_robot_voice_style(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "natural" | "raw" | "plain" | "off" => "natural",
+        _ => "cute_robot",
+    }
+}
+
+pub(crate) fn apply_robot_dsp_to_audio(
+    bytes: Vec<u8>,
+    content_type: &str,
+    sample_rate: u32,
+    preset: CuteRobotVoicePreset,
+) -> Vec<u8> {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("pcm") {
+        let mut dsp = CuteRobotVoiceProcessor::new(preset, sample_rate);
+        let mut out = dsp.process_pcm16_le(&bytes);
+        out.extend_from_slice(&dsp.finish_pcm16_le());
+        out
+    } else if ct.contains("wav") {
+        process_wav_pcm16_if_valid(bytes, preset)
+    } else {
+        bytes
+    }
+}
+
+pub(crate) fn read_robot_profile_json(state: &AppState) -> Value {
+    let persona_raw = read_effective_config(state, "ASTMORA_ROBOT_PERSONA");
+    let persona = normalize_robot_persona(persona_raw.as_deref());
+    let sfx_enabled = read_effective_config(state, "ASTMORA_ROBOT_SFX_ENABLED")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true);
+    let voice_style_raw = read_effective_config(state, "ASTMORA_ROBOT_VOICE_STYLE");
+    let voice_style = normalize_robot_voice_style(voice_style_raw.as_deref());
+    let tts_voice = read_effective_config(state, "ASTMORA_TTS_VOICE")
+        .unwrap_or_else(|| if persona == "girl" { "Serena" } else { "Dylan" }.to_owned());
+    let (accent_hex, label) = if persona == "girl" {
+        ("#FB7185", "小柠 · 女款猫耳")
+    } else {
+        ("#38BDF8", "小墨 · 男款冰蓝")
+    };
+    json!({
+        "persona": persona,
+        "sfx_enabled": sfx_enabled,
+        "voice_style": voice_style,
+        "tts_voice": tts_voice,
+        "accent_hex": accent_hex,
+        "label": label,
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateRobotProfileRequest {
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub sfx_enabled: Option<bool>,
+    #[serde(default)]
+    pub voice_style: Option<String>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
+    #[serde(default)]
+    pub sync_voice: Option<bool>,
+}
+
+/// `GET /api/robot/profile` — returns the synced multi-device robot companion persona,
+/// cute SFX toggle, voice style, and active TTS speaker.
+pub async fn get_robot_profile(State(state): State<AppState>) -> Json<Value> {
+    Json(read_robot_profile_json(&state))
+}
+
+/// `POST /api/robot/profile` — persists companion persona (`boy` / `girl`), cute robot SFX
+/// toggle, and TTS voice style, syncing `ASTMORA_TTS_VOICE` and broadcasting live to all devices.
+pub async fn set_robot_profile(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateRobotProfileRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let save_kv = |key: &str, value: String| -> Result<(), ApiError> {
+        state
+            .config
+            .upsert_item(crate::config::UpsertConfigItem {
+                key: key.to_owned(),
+                value,
+                category: Some("llm".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .map(|_| ())
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    };
+
+    let mut target_persona: Option<&'static str> = None;
+    if let Some(ref raw_p) = payload.persona {
+        let p = normalize_robot_persona(Some(raw_p));
+        save_kv("ASTMORA_ROBOT_PERSONA", p.to_owned())?;
+        target_persona = Some(p);
+    }
+    if let Some(sfx) = payload.sfx_enabled {
+        save_kv(
+            "ASTMORA_ROBOT_SFX_ENABLED",
+            if sfx { "true" } else { "false" }.to_owned(),
+        )?;
+    }
+    if let Some(ref raw_style) = payload.voice_style {
+        let st = normalize_robot_voice_style(Some(raw_style));
+        save_kv("ASTMORA_ROBOT_VOICE_STYLE", st.to_owned())?;
+    }
+    if let Some(ref explicit_voice) = payload.tts_voice {
+        let clean = explicit_voice.trim();
+        if !clean.is_empty() {
+            save_kv("ASTMORA_TTS_VOICE", clean.to_owned())?;
+        }
+    } else if let Some(p) = target_persona {
+        if payload.sync_voice.unwrap_or(true) {
+            let default_speaker = if p == "girl" { "Serena" } else { "Dylan" };
+            save_kv("ASTMORA_TTS_VOICE", default_speaker.to_owned())?;
+        }
+    }
+
+    let profile = read_robot_profile_json(&state);
+    state.bus.emit_robot_profile(profile.clone());
+    Ok(Json(json!({
+        "ok": true,
+        "profile": profile,
+    })))
+}
+
 pub(crate) fn resolve_tts_config(state: &AppState) -> Result<Option<TtsConfig>, ApiError> {
     let Some(raw_endpoint) = read_effective_config(state, "ASTMORA_TTS_ENDPOINT") else {
         return Ok(None);
@@ -406,9 +547,18 @@ pub(crate) fn resolve_tts_config(state: &AppState) -> Result<Option<TtsConfig>, 
         normalize_tts_endpoint(&raw_endpoint)?;
     let model = read_effective_config(state, "ASTMORA_TTS_MODEL")
         .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_owned());
+    let persona_raw = read_effective_config(state, "ASTMORA_ROBOT_PERSONA");
+    let persona = normalize_robot_persona(persona_raw.as_deref());
+    let voice_style_raw = read_effective_config(state, "ASTMORA_ROBOT_VOICE_STYLE");
+    let voice_style = normalize_robot_voice_style(voice_style_raw.as_deref());
     let voice = read_effective_config(state, "ASTMORA_TTS_VOICE")
         .unwrap_or_else(|| DEFAULT_TTS_VOICE.to_owned());
     let api_key = read_effective_config(state, "ASTMORA_TTS_API_KEY");
+    let robot_dsp = if voice_style == "cute_robot" {
+        Some(CuteRobotVoicePreset::for_persona(persona))
+    } else {
+        None
+    };
     Ok(Some(TtsConfig {
         speech_url,
         voices_url,
@@ -417,6 +567,7 @@ pub(crate) fn resolve_tts_config(state: &AppState) -> Result<Option<TtsConfig>, 
         model,
         voice,
         api_key,
+        robot_dsp,
     }))
 }
 
@@ -876,31 +1027,74 @@ pub async fn speech(
     };
     if payload.stream {
         let stream = synthesize_speech_stream_upstream(&cfg, &payload).await?;
+        let sr = stream.sample_rate.unwrap_or(24000);
+        let is_pcm = stream.content_type.to_ascii_lowercase().contains("pcm");
         let mut resp = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, stream.content_type);
-        if let Some(sr) = stream.sample_rate {
+        if let Some(sr_hdr) = stream.sample_rate {
             resp = resp.header(
                 HeaderName::from_static("x-audio-sample-rate"),
-                HeaderValue::from_str(&sr.to_string())
+                HeaderValue::from_str(&sr_hdr.to_string())
                     .unwrap_or_else(|_| HeaderValue::from_static("24000")),
             );
+        }
+        if let (true, Some(preset)) = (is_pcm, cfg.robot_dsp) {
+            let raw_stream = stream.response.bytes_stream();
+            let dsp = CuteRobotVoiceProcessor::new(preset, sr);
+            let transformed = futures::stream::unfold(
+                (raw_stream, dsp, false),
+                |(mut upstream, mut dsp, finished)| async move {
+                    if finished {
+                        return None;
+                    }
+                    loop {
+                        match upstream.next().await {
+                            Some(Ok(chunk)) => {
+                                let out = dsp.process_pcm16_le(&chunk);
+                                if !out.is_empty() {
+                                    return Some((Ok::<Vec<u8>, reqwest::Error>(out), (upstream, dsp, false)));
+                                }
+                            }
+                            Some(Err(e)) => {
+                                return Some((Err(e), (upstream, dsp, true)));
+                            }
+                            None => {
+                                let tail = dsp.finish_pcm16_le();
+                                if !tail.is_empty() {
+                                    return Some((Ok::<Vec<u8>, reqwest::Error>(tail), (upstream, dsp, true)));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                },
+            );
+            return resp
+                .body(Body::from_stream(transformed))
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
         return resp
             .body(Body::from_stream(stream.response.bytes_stream()))
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
     let synth = synthesize_speech_upstream(&cfg, &payload).await?;
+    let sr = synth.sample_rate.unwrap_or(24000);
+    let out_bytes = if let Some(preset) = cfg.robot_dsp {
+        apply_robot_dsp_to_audio(synth.bytes, &synth.content_type, sr, preset)
+    } else {
+        synth.bytes
+    };
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, synth.content_type);
-    if let Some(sr) = synth.sample_rate {
+    if let Some(sr_hdr) = synth.sample_rate {
         resp = resp.header(
             HeaderName::from_static("x-audio-sample-rate"),
-            HeaderValue::from_str(&sr.to_string()).unwrap_or_else(|_| HeaderValue::from_static("24000")),
+            HeaderValue::from_str(&sr_hdr.to_string()).unwrap_or_else(|_| HeaderValue::from_static("24000")),
         );
     }
-    resp.body(Body::from(synth.bytes))
+    resp.body(Body::from(out_bytes))
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -927,7 +1121,7 @@ pub async fn voices(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
             if let Ok(mut parsed) = resp.json::<Value>().await {
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.entry("configured").or_insert(json!(true));
-                    obj.entry("default_voice").or_insert(json!(cfg.voice));
+                    obj.insert("default_voice".to_owned(), json!(cfg.voice));
                 }
                 return Ok(Json(parsed));
             }
@@ -2030,5 +2224,121 @@ mod tests {
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         assert_eq!(bytes.as_ref(), b"RIFF:Vivian:\xe4\xbd\xa0\xe5\xa5\xbd\xe6\x99\xba\xe8\x83\xbd\xe4\xb8\xad\xe6\x9e\xa2");
+    }
+
+    #[tokio::test]
+    async fn cute_robot_style_uses_deterministic_pcm_dsp_without_stochastic_instructions() {
+        use std::sync::{Arc, Mutex};
+
+        let captured_instructions: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured_instructions.clone();
+
+        let sr = 24_000u32;
+        let sample_count = 4_800usize; // 200ms
+        let mut raw_pcm = Vec::with_capacity(sample_count * 2);
+        for i in 0..sample_count {
+            let s = (2.0 * std::f64::consts::PI * 300.0 * (i as f64) / (sr as f64)).sin() * 0.5;
+            let q = (s * 32767.0).round() as i16;
+            raw_pcm.extend_from_slice(&q.to_le_bytes());
+        }
+        let raw_pcm_resp = raw_pcm.clone();
+
+        let mock_upstream = Router::new().route(
+            "/v1/audio/speech",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured_clone.clone();
+                let pcm = raw_pcm_resp.clone();
+                async move {
+                    let instr = body
+                        .get("instructions")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    captured.lock().unwrap().push(instr);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "audio/pcm")
+                        .header("x-audio-sample-rate", "24000")
+                        .body(Body::from(pcm))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_upstream).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        for (k, v) in [
+            ("ASTMORA_TTS_ENDPOINT", format!("http://{addr}")),
+            ("ASTMORA_ROBOT_PERSONA", "girl".to_owned()),
+            ("ASTMORA_ROBOT_VOICE_STYLE", "cute_robot".to_owned()),
+        ] {
+            state
+                .config
+                .upsert_item(UpsertConfigItem {
+                    key: k.to_owned(),
+                    value: v,
+                    category: Some("llm".to_owned()),
+                    description: None,
+                    is_secret: Some(false),
+                    inject_env: Some(false),
+                    enabled: Some(true),
+                    preserve_secret_if_empty: false,
+                })
+                .unwrap();
+        }
+
+        let app = Router::new()
+            .route("/api/audio/speech", post(speech))
+            .with_state(state.clone());
+
+        // 1. cute_robot mode: no hidden instructions sent upstream, PCM is deterministically shaped
+        let req_cute = Request::builder()
+            .method("POST")
+            .uri("/api/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"input":"晚上好呀，今天辛苦啦","response_format":"pcm","stream":true}"#,
+            ))
+            .unwrap();
+        let resp_cute = app.clone().oneshot(req_cute).await.unwrap();
+        assert_eq!(resp_cute.status(), StatusCode::OK);
+        let cute_bytes = axum::body::to_bytes(resp_cute.into_body(), 65536).await.unwrap();
+        assert!(!cute_bytes.is_empty());
+        assert_eq!(cute_bytes.len() % 2, 0);
+        assert_ne!(cute_bytes.as_ref(), raw_pcm.as_slice(), "cute_robot must shape PCM audio");
+
+        // 2. natural mode: PCM passes through bit-for-bit untouched
+        state
+            .config
+            .upsert_item(UpsertConfigItem {
+                key: "ASTMORA_ROBOT_VOICE_STYLE".to_owned(),
+                value: "natural".to_owned(),
+                category: Some("llm".to_owned()),
+                description: None,
+                is_secret: Some(false),
+                inject_env: Some(false),
+                enabled: Some(true),
+                preserve_secret_if_empty: false,
+            })
+            .unwrap();
+        let req_nat = Request::builder()
+            .method("POST")
+            .uri("/api/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"input":"晚上好呀，今天辛苦啦","response_format":"pcm","stream":true}"#,
+            ))
+            .unwrap();
+        let resp_nat = app.oneshot(req_nat).await.unwrap();
+        assert_eq!(resp_nat.status(), StatusCode::OK);
+        let nat_bytes = axum::body::to_bytes(resp_nat.into_body(), 65536).await.unwrap();
+        assert_eq!(nat_bytes.as_ref(), raw_pcm.as_slice(), "natural mode must pass PCM untouched");
+
+        let seen = captured_instructions.lock().unwrap().clone();
+        assert_eq!(seen, vec![None, None], "must never inject unstable hidden TTS instructions");
     }
 }

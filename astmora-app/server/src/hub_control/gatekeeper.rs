@@ -3797,6 +3797,7 @@ mod tests {
             tool_name: None,
             tool_path: None,
             created_at: Utc::now(),
+            origin: None,
         };
 
         // Case 1: timeout after digest injected -> roll back seq 101, keep seq 100

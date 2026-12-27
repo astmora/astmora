@@ -32,6 +32,7 @@ use image::{DynamicImage, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::devices::live_vision::LocalVisualGrounder;
 use crate::devices::takeover::DeviceTakeoverArbiter;
 
 const THUMB_SIDE: usize = 32;
@@ -50,6 +51,12 @@ pub struct SomMark {
     pub cy: i32,
     #[serde(default)]
     pub clickable: bool,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
 }
@@ -79,6 +86,17 @@ static OBS_CACHE: LazyLock<Mutex<HashMap<String, CachedDeviceObservation>>> =
 
 fn cache_key(device_id: &str, display_id: i32) -> String {
     format!("{device_id}:d{display_id}")
+}
+
+pub fn cached_screen_dimensions(device_id: &str, display_id: i32) -> Option<(u32, u32)> {
+    let guard = OBS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&cache_key(device_id, display_id)).and_then(|c| {
+        if c.screen_width > 0 && c.screen_height > 0 {
+            Some((c.screen_width, c.screen_height))
+        } else {
+            None
+        }
+    })
 }
 
 pub fn lookup_cached_mark(device_id: &str, display_id: i32, mark_id: u32) -> Option<SomMark> {
@@ -544,16 +562,43 @@ fn parse_node_to_mark(item: &Value, screen_w: u32, screen_h: u32) -> Option<SomM
         .map(|s| s.rsplit('.').next().unwrap_or(s).trim().to_owned())
         .unwrap_or_else(|| "Element".to_owned());
 
+    let editable = item
+        .get("editable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || matches!(
+            role.to_ascii_lowercase().as_str(),
+            "edit" | "edittext" | "text" | "entry" | "combobox" | "combo box" | "spin button"
+        );
+
     let clickable = item
         .get("clickable")
         .or_else(|| item.get("enabled"))
         .or_else(|| item.get("focusable"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+        || editable
         || matches!(
             role.to_ascii_lowercase().as_str(),
-            "button" | "edit" | "edittext" | "hyperlink" | "link" | "menuitem" | "tabitem" | "checkbox" | "radiobutton"
+            "button" | "push button" | "toggle button" | "hyperlink" | "link" | "menuitem" | "menu item" | "tabitem" | "page tab" | "checkbox" | "check box" | "radiobutton" | "radio button"
         );
+
+    let native_id = item
+        .get("id")
+        .or_else(|| item.get("node_id"))
+        .or_else(|| item.get("nodeId"))
+        .or_else(|| item.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let value = item
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(48).collect::<String>());
 
     let resource_id = item
         .get("resourceId")
@@ -564,8 +609,8 @@ fn parse_node_to_mark(item: &Value, screen_w: u32, screen_h: u32) -> Option<SomM
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    // Require at least a label, resource_id, or explicit clickable flag to avoid noisy layout panes.
-    if label.is_empty() && !clickable && resource_id.is_none() {
+    // Require at least a label, resource_id, editable, or explicit clickable flag to avoid noisy layout panes.
+    if label.is_empty() && !clickable && !editable && resource_id.is_none() {
         return None;
     }
 
@@ -580,6 +625,9 @@ fn parse_node_to_mark(item: &Value, screen_w: u32, screen_h: u32) -> Option<SomM
         cx,
         cy,
         clickable,
+        editable,
+        native_id,
+        value,
         resource_id,
     })
 }
@@ -786,13 +834,22 @@ pub fn format_som_legend(marks: &[SomMark]) -> String {
             m.resource_id
                 .as_deref()
                 .map(|r| format!("id:{r}"))
-                .unwrap_or_else(|| "(unlabeled)".to_owned())
+                .unwrap_or_else(|| if m.editable { "(input)" } else { "(unlabeled)" }.to_owned())
         } else {
             format!("\"{}\"", m.label)
         };
+        let mut extras = String::new();
+        if m.editable {
+            extras.push_str(" [editable]");
+        }
+        if let Some(ref val) = m.value {
+            if val != &m.label {
+                extras.push_str(&format!(" val=\"{val}\""));
+            }
+        }
         lines.push(format!(
-            "#{} [{}] {} ({},{})",
-            m.id, m.role, text_part, m.cx, m.cy
+            "#{} [{}] {}{} ({},{})",
+            m.id, m.role, text_part, extras, m.cx, m.cy
         ));
     }
     lines.join("\n")
@@ -1182,9 +1239,10 @@ pub fn resolve_step_to_rpc(
             p.insert("y".to_owned(), json!(y));
         }
         "scroll" => {
-            let x = x_opt.unwrap_or(960);
-            let y = y_opt.unwrap_or(540);
-            let dy = step.get("dy").and_then(Value::as_i64).unwrap_or(-4);
+            let x = x_opt.unwrap_or(640);
+            let y = y_opt.unwrap_or(360);
+            // Repo-wide authoritative scroll sign convention: dy > 0 = down, dy < 0 = up.
+            let dy = step.get("dy").and_then(Value::as_i64).unwrap_or(4);
             p.insert("kind".to_owned(), json!("mouse"));
             p.insert("action".to_owned(), json!("scroll"));
             p.insert("x".to_owned(), json!(x));
@@ -1198,6 +1256,10 @@ pub fn resolve_step_to_rpc(
                 .ok_or_else(|| "text 缺少文本内容".to_owned())?;
             p.insert("kind".to_owned(), json!("text"));
             p.insert("text".to_owned(), json!(txt));
+            if let (Some(x), Some(y)) = (x_opt, y_opt) {
+                p.insert("x".to_owned(), json!(x));
+                p.insert("y".to_owned(), json!(y));
+            }
             p.insert(
                 "submit".to_owned(),
                 json!(step.get("submit").and_then(Value::as_bool).unwrap_or(false)),
@@ -1312,8 +1374,106 @@ where
         .and_then(Value::as_str)
         .unwrap_or("on_change");
 
+    // SOTA 2026 Hybrid Visual Grounding right inside `control.act`:
+    // When `op == "ground_click"` or `target_visual` is supplied without x/y/mark,
+    // first check cached SoM marks (<1ms), else run local Qwen3VL-4B coarse-to-fine grounding (~550ms)
+    // on BOTH Desktop and Android!
+    let mut effective_params = params.clone();
+    let mut visual_grounding_meta: Option<Value> = None;
+    let raw_op = params
+        .get("op")
+        .or_else(|| params.get("operation"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let visual_target = params
+        .get("target_visual")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            if raw_op == "ground_click" || raw_op == "point_click" {
+                params
+                    .get("target")
+                    .or_else(|| params.get("description"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(vtarget) = visual_target {
+        if params.get("mark").is_none() && params.get("x").is_none() {
+            if let Some(som_hit) = find_cached_mark_by_label(device_id, display_id, vtarget) {
+                if let Some(obj) = effective_params.as_object_mut() {
+                    obj.insert("mark".to_owned(), json!(som_hit.id));
+                    if raw_op == "ground_click" || raw_op == "point_click" {
+                        obj.insert("op".to_owned(), json!("click"));
+                    }
+                }
+                visual_grounding_meta = Some(json!({
+                    "source": "som_cache",
+                    "mark_id": som_hit.id,
+                    "x": som_hit.cx,
+                    "y": som_hit.cy,
+                    "latency_ms": 0,
+                }));
+            } else {
+                let mut cap_p = json!({ "max_edge": 1280, "maxEdge": 1280, "quality": 80 });
+                if is_phone {
+                    cap_p["displayId"] = json!(display_id);
+                    cap_p["display_id"] = json!(display_id);
+                } else if let Some(d) = display {
+                    cap_p["display"] = json!(d);
+                }
+                let cap_val = invoke_raw("screen.capture".to_owned(), cap_p).await?;
+                let (raw_bytes, sw, sh) = extract_image_from_capture(&cap_val)?;
+                let grounder = LocalVisualGrounder::from_env();
+                let hit = grounder
+                    .locate_bytes(vtarget, &raw_bytes, sw, sh, true)
+                    .await?;
+                if let Some(obj) = effective_params.as_object_mut() {
+                    obj.insert("x".to_owned(), json!(hit.x.round() as i64));
+                    obj.insert("y".to_owned(), json!(hit.y.round() as i64));
+                    if raw_op == "ground_click" || raw_op == "point_click" {
+                        obj.insert("op".to_owned(), json!("click"));
+                    }
+                }
+                visual_grounding_meta = Some(json!({
+                    "source": "local_visual_grounder",
+                    "model": hit.model,
+                    "x": hit.x.round() as i64,
+                    "y": hit.y.round() as i64,
+                    "box_px": hit.box_px,
+                    "refined": hit.refined,
+                    "confidence": hit.confidence,
+                    "latency_ms": hit.latency_ms,
+                }));
+            }
+        }
+    }
+
     let (rpc_action, rpc_params, resolved_mark) =
-        resolve_step_to_rpc(device_id, is_phone, params, display, display_id)?;
+        resolve_step_to_rpc(device_id, is_phone, &effective_params, display, display_id)?;
+
+    // Desktop transactional auto-focus: when typing with explicit coordinates or a SoM mark,
+    // click the target first to guarantee focus (mirroring Android's tap-focus contract) unless
+    // semantic ui_action already handled it.
+    let desktop_type_focus_xy = if !is_phone
+        && rpc_action == "input.action"
+        && rpc_params.get("kind").and_then(Value::as_str) == Some("text")
+    {
+        match (
+            rpc_params.get("x").and_then(Value::as_i64),
+            rpc_params.get("y").and_then(Value::as_i64),
+        ) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     // Reuse cached frame thumb if recent (< 2.5s) to achieve ZERO pre-capture latency!
     let before_thumb = if verify {
@@ -1336,14 +1496,81 @@ where
         None
     };
 
-    let action_res = invoke_raw(rpc_action.clone(), rpc_params.clone()).await?;
+    // Tier 1 Semantic-First execution for desktop SoM marks with automatic coordinate fallback!
+    let mut executed_action = rpc_action.clone();
+    let mut action_res_opt: Option<Value> = None;
+    if !is_phone {
+        if let Some(ref m) = resolved_mark {
+            let semantic_op = if rpc_params.get("kind").and_then(Value::as_str) == Some("text") {
+                if m.editable && !rpc_params.get("submit").and_then(Value::as_bool).unwrap_or(false) {
+                    Some(("set_text", rpc_params.get("text").and_then(Value::as_str)))
+                } else {
+                    None
+                }
+            } else if rpc_params.get("action").and_then(Value::as_str) == Some("click")
+                && rpc_params.get("button").is_none()
+            {
+                Some(("click", None))
+            } else {
+                None
+            };
+            if let Some((op_name, text_opt)) = semantic_op {
+                if m.native_id.is_some() || !m.label.trim().is_empty() {
+                    let mut sp = json!({ "operation": op_name });
+                    if let Some(ref nid) = m.native_id {
+                        sp["id"] = json!(nid);
+                    }
+                    if !m.label.trim().is_empty() {
+                        sp["target"] = json!(m.label);
+                    }
+                    if let Some(txt) = text_opt {
+                        sp["text"] = json!(txt);
+                    }
+                    if let Some(d) = display {
+                        sp["display"] = json!(d);
+                    }
+                    if let Ok(sem_res) = invoke_raw("desktop.ui_action".to_owned(), sp).await {
+                        let sem_ok = sem_res.get("ok").and_then(Value::as_bool) != Some(false)
+                            && sem_res.get("verified").and_then(Value::as_bool) != Some(false);
+                        if sem_ok {
+                            executed_action = "desktop.ui_action".to_owned();
+                            action_res_opt = Some(sem_res);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let action_res = match action_res_opt {
+        Some(v) => v,
+        None => {
+            if let Some((fx, fy)) = desktop_type_focus_xy {
+                let mut click_p = json!({
+                    "kind": "mouse",
+                    "action": "click",
+                    "x": fx,
+                    "y": fy,
+                });
+                if let Some(d) = display {
+                    click_p["display"] = json!(d);
+                }
+                let _ = invoke_raw("input.action".to_owned(), click_p).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            invoke_raw(rpc_action.clone(), rpc_params.clone()).await?
+        }
+    };
 
     let mut out = json!({
         "ok": true,
-        "rpc_action": rpc_action,
+        "rpc_action": executed_action,
         "resolved_mark": resolved_mark,
         "action_result": action_res,
     });
+    if let Some(gmeta) = visual_grounding_meta {
+        out["grounding"] = gmeta;
+    }
 
     if verify {
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
@@ -1390,6 +1617,11 @@ where
                 max_delta: 255,
             });
         let change_kind = stats.change_kind();
+        let hint = match change_kind {
+            "hover" => Some("hover_only_try_double_click_or_focus"),
+            "none" => Some("no_visible_change_check_focus_or_reground"),
+            _ => None,
+        };
         out["verify"] = json!({
             "changed": changed,
             "diff_percent": diff_pct,
@@ -1397,6 +1629,7 @@ where
             // `change_kind` grades the pixel change: activation | hover | none.
             // "hover" = the control reacted visually but likely did NOT activate.
             "change_kind": change_kind,
+            "hint": hint,
             "soft_diff_percent": ((stats.soft_blocks as f32) * 100.0
                 / (THUMB_PIXELS as f32) * 100.0)
                 .round()

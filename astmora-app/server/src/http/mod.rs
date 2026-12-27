@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod billing;
 pub mod board;
 pub mod browser;
 pub mod bus;
@@ -20,6 +21,7 @@ pub mod mesh;
 pub mod openilink;
 pub mod password_manager;
 pub mod plugins;
+pub(crate) mod robot_voice_dsp;
 pub mod runtime_overview;
 pub mod security;
 pub mod system_updates;
@@ -28,6 +30,7 @@ pub mod triggers;
 pub mod voice;
 pub mod web_access;
 pub mod wecom;
+pub mod workbench_apps;
 pub mod ws;
 
 use std::{collections::BTreeMap, convert::Infallible, path::PathBuf};
@@ -49,12 +52,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
-use tower_http::cors::CorsLayer;
 
 use crate::{
     browser::BrowserManager,
     bus::AttentionBus,
-    capability::list_mcp_servers,
+    capability::{
+        connect_mcp_server, list_mcp_servers, remove_mcp_server, McpServerSpec, McpTransport,
+    },
     channels::ChannelManager,
     config::ConfigStore,
     daemon::DaemonManager,
@@ -393,6 +397,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .register_hook(std::sync::Arc::new(crate::autonomy::AutonomyRuntimeHook));
     let apps_engine = crate::apps::AppsEngine::open(library_data_dir.clone())
         .expect("initialize apps launchpad store");
+    let app_store_manager =
+        crate::apps::AppStoreManager::new(state.config.clone(), state.runtime.clone());
     let file_workbench = crate::files_ext::FileWorkbench::open(
         library_data_dir,
         state.workspace_root.clone(),
@@ -458,8 +464,11 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state
         .runtime
         .register_tool_provider(mesh_agents.tool_provider());
+    let entitlement = crate::entitlement::EntitlementManager::new(mesh.clone(), state.config.clone());
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(prometheus_metrics))
         // Friendly root pointer on the API port: browsers landing on the API listener
         // get a JSON hint instead of a bare 404 (Web UI lives on the Web Access listener).
         .route("/", get(api_root_hint))
@@ -592,6 +601,9 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         // Account Auth Gate & Astmora Hub Identity (Email OTP / Register / Password / Google & GitHub OAuth)
         .route("/api/auth/status", get(mesh::get_auth_status))
         .route("/api/auth/providers", get(mesh::get_auth_providers))
+        // Dual-Edition Billing & Entitlements (Personal SaaS Free-All / Subscription Switch)
+        .route("/api/billing/status", get(billing::get_billing_status))
+        .route("/api/billing/checkout", post(billing::post_billing_checkout))
         // Astmora Mesh (TUN-less QUIC P2P + Hub Directory & Relay)
         .route("/api/mesh/status", get(mesh::get_mesh_status))
         .route("/api/mesh/hub/connect", post(mesh::hub_connect))
@@ -1198,6 +1210,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             post(plugins::uninstall_market_plugin),
         )
         .route(
+            "/api/plugins/market/publish",
+            post(plugins::publish_market_plugin),
+        )
+        .route(
             "/api/plugins/{id}",
             get(plugins::get_plugin).delete(plugins::remove_plugin),
         )
@@ -1670,6 +1686,10 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .route("/api/audio/stream", get(audio::stream))
         .route("/api/audio/speech", post(audio::speech))
         .route("/api/audio/voices", get(audio::voices))
+        .route(
+            "/api/robot/profile",
+            get(audio::get_robot_profile).post(audio::set_robot_profile),
+        )
         .route("/api/audio/voiceprint", get(audio::voiceprint_status))
         .route(
             "/api/audio/voiceprint/settings",
@@ -1974,7 +1994,14 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
             "/api/capabilities/blueprints/{id}",
             get(get_capability_blueprint),
         )
-        .route("/api/capabilities/mcp", get(list_capability_mcp))
+        .route(
+            "/api/capabilities/mcp",
+            get(list_capability_mcp).post(upsert_capability_mcp),
+        )
+        .route(
+            "/api/capabilities/mcp/{id}",
+            patch(patch_capability_mcp).delete(delete_capability_mcp),
+        )
         .route(
             "/api/capabilities/mcp/{id}/probe",
             get(probe_capability_mcp).post(probe_capability_mcp),
@@ -2007,13 +2034,19 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .with_state(state.clone())
         // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
         .nest("/api/library", library_engine.router())
-        // Sun-Panel / KodCloud-inspired Apps Launchpad & Local App Launcher (/api/apps)
-        .nest("/api/apps", apps_engine.router())
+        // Sun-Panel / KodCloud-inspired Apps Launchpad + Independent Workbench Apps & App Store (/api/apps/*)
+        .nest(
+            "/api/apps",
+            apps_engine
+                .router()
+                .merge(workbench_apps::workbench_apps_router(state.clone())),
+        )
         .layer(axum::middleware::from_fn(daemon::remote_auth_middleware))
         .layer(Extension(browser_mgr))
         .layer(Extension(state.bus.clone()))
         .layer(Extension(replay_hub))
         .layer(Extension(plugin_registry))
+        .layer(Extension(app_store_manager))
         .layer(Extension(plugin_data_store))
         .layer(Extension(sync_service))
         .layer(Extension(web_access))
@@ -2029,7 +2062,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(hub_control))
         .layer(Extension(autonomy_kernel))
         .layer(Extension(trigger_engine))
-        .layer(CorsLayer::permissive())
+        .layer(Extension(entitlement))
+        .layer(crate::entitlement::build_server_cors_layer())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2442,6 +2476,84 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "git_sha": st.git_sha,
         "pid": st.pid,
     }))
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    let st = state.runtime.runtime_status();
+    let db_ok = state
+        .shared_db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+        .map(|v| v == 1)
+        .unwrap_or(false);
+    let is_ready = db_ok && !st.draining;
+    let status = if is_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "ok": is_ready,
+            "service": "astmora-next-server",
+            "db": if db_ok { "ok" } else { "error" },
+            "draining": st.draining,
+            "active_turns": st.active_turns,
+        })),
+    )
+        .into_response()
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let st = state.runtime.runtime_status();
+    let db_ready = if state
+        .shared_db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+        .map(|v| v == 1)
+        .unwrap_or(false)
+    {
+        1
+    } else {
+        0
+    };
+    let draining = if st.draining { 1 } else { 0 };
+    let body = format!(
+        "# HELP astmora_server_up Whether astmora-server is running.\n\
+         # TYPE astmora_server_up gauge\n\
+         astmora_server_up 1\n\
+         # HELP astmora_server_db_ready Whether shared SQLite DB passed health check.\n\
+         # TYPE astmora_server_db_ready gauge\n\
+         astmora_server_db_ready {db_ready}\n\
+         # HELP astmora_server_draining Whether server is draining for upgrade/shutdown.\n\
+         # TYPE astmora_server_draining gauge\n\
+         astmora_server_draining {draining}\n\
+         # HELP astmora_server_active_turns Number of in-flight agent turns.\n\
+         # TYPE astmora_server_active_turns gauge\n\
+         astmora_server_active_turns {}\n\
+         # HELP astmora_server_active_forks Number of active fork sub-windows.\n\
+         # TYPE astmora_server_active_forks gauge\n\
+         astmora_server_active_forks {}\n\
+         # HELP astmora_server_active_background_jobs Number of active background jobs.\n\
+         # TYPE astmora_server_active_background_jobs gauge\n\
+         astmora_server_active_background_jobs {}\n\
+         # HELP astmora_server_process_panics_total Observed process panics since start.\n\
+         # TYPE astmora_server_process_panics_total counter\n\
+         astmora_server_process_panics_total {}\n",
+        st.active_turns, st.active_forks, st.active_background_jobs, st.panic_count
+    );
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 /// `GET /` on the main API listener. The Web UI is served by the dedicated Web
@@ -4395,6 +4507,189 @@ async fn list_capability_mcp(State(state): State<AppState>) -> Result<Json<Value
     Ok(Json(json!({ "mcp_servers": mcp_servers })))
 }
 
+#[derive(Debug, Deserialize)]
+struct UpsertCapabilityMcpBody {
+    id: String,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    env_keys: Vec<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn upsert_capability_mcp(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端添加或修改 MCP 服务",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: UpsertCapabilityMcpBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?;
+    let id = body.id.trim().to_owned();
+    let existing_list = list_mcp_servers(state.runtime.agents().paths())?;
+    if let Some(existing) = existing_list.iter().find(|s| s.id == id) {
+        if let Some(ref owner) = existing.plugin_id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("MCP 服务 `{id}` 由应用或技能 `{owner}` 自动托管，请勿手工覆盖"),
+            ));
+        }
+    }
+    let transport_raw = body
+        .transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if body.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                "http"
+            } else {
+                "stdio"
+            }
+        });
+    let transport = McpTransport::parse(transport_raw)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let spec = McpServerSpec {
+        id,
+        transport,
+        description: body.description.unwrap_or_default().trim().to_owned(),
+        command: body
+            .command
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        args: body.args,
+        url: body
+            .url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        env_keys: body.env_keys,
+        plugin_id: None,
+        enabled: body.enabled.unwrap_or(true),
+        updated_at: chrono::Utc::now(),
+    };
+    let (saved, _) = connect_mcp_server(
+        state.runtime.agents().paths(),
+        state.runtime.capabilities(),
+        spec,
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "mcp_server": saved,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchCapabilityMcpBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    env_keys: Option<Vec<String>>,
+}
+
+async fn patch_capability_mcp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端修改 MCP 服务",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("读取请求体失败: {e}")))?;
+    let body: PatchCapabilityMcpBody = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("请求体 JSON 格式错误: {e}")))?;
+    let existing_list = list_mcp_servers(state.runtime.agents().paths())?;
+    let mut spec = existing_list
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("未找到 MCP 服务 `{id}`")))?;
+    if let Some(ref owner) = spec.plugin_id {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("MCP 服务 `{id}` 由应用或技能 `{owner}` 自动托管，请前往对应应用或技能修改"),
+        ));
+    }
+    if let Some(en) = body.enabled {
+        spec.enabled = en;
+    }
+    if let Some(desc) = body.description {
+        spec.description = desc.trim().to_owned();
+    }
+    if let Some(cmd) = body.command {
+        let trimmed = cmd.trim().to_owned();
+        spec.command = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(args) = body.args {
+        spec.args = args;
+    }
+    if let Some(url) = body.url {
+        let trimmed = url.trim().to_owned();
+        spec.url = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(env_keys) = body.env_keys {
+        spec.env_keys = env_keys;
+    }
+    spec.updated_at = chrono::Utc::now();
+    let (saved, _) = connect_mcp_server(
+        state.runtime.agents().paths(),
+        state.runtime.capabilities(),
+        spec,
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "mcp_server": saved,
+    })))
+}
+
+async fn delete_capability_mcp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    if !workbench_apps::is_trusted_workbench_client(&req) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机或同账号可信终端删除 MCP 服务",
+        ));
+    }
+    let removed = remove_mcp_server(state.runtime.agents().paths(), &id)?;
+    if !removed {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("未找到 MCP 服务 `{id}`"),
+        ));
+    }
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
 async fn probe_capability_mcp(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -6148,6 +6443,7 @@ mod tests {
                 "hub_queue",
                 "memory_recall",
                 "memory_write",
+                "mesh_agent",
                 "report_feedback",
                 "schedule",
                 "session_close",

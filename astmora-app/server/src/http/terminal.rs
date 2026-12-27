@@ -649,8 +649,47 @@ fn ensure_terminal_authorized(extensions: &Extensions) -> Result<(), ApiError> {
                 "仅允许本机或同账号/同 Mesh 分组设备访问交互式终端",
             ));
         }
+        return Ok(());
+    }
+    if let Some(axum::extract::ConnectInfo(addr)) =
+        extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        if !addr.ip().is_loopback() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "交互式终端仅允许本机或已认证的 Mesh/配对设备访问",
+            ));
+        }
     }
     Ok(())
+}
+
+fn ensure_terminal_authorized_request(req: &Request) -> Result<(), ApiError> {
+    if ensure_terminal_authorized(req.extensions()).is_ok() {
+        return Ok(());
+    }
+    if req
+        .extensions()
+        .get::<crate::mesh::ForwardedWebAccessRequest>()
+        .is_some()
+        || req
+            .extensions()
+            .get::<crate::mesh::MeshPeerContext>()
+            .is_some()
+    {
+        return ensure_terminal_authorized(req.extensions());
+    }
+    if req
+        .extensions()
+        .get::<crate::daemon::DaemonManager>()
+        .is_some_and(|d| d.has_valid_paired_device_token(req.headers(), req.uri().query()))
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "交互式终端仅允许本机或已认证的 Mesh/配对设备访问",
+    ))
 }
 
 /// `GET /api/terminal/ws` — upgrade to the interactive terminal bridge.
@@ -659,7 +698,7 @@ pub async fn terminal_ws(
     Query(q): Query<TerminalWsQuery>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    ensure_terminal_authorized(req.extensions())?;
+    ensure_terminal_authorized_request(&req)?;
     let (mut parts, _) = req.into_parts();
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
         .await
@@ -691,7 +730,7 @@ async fn handle_terminal_socket(
     let _ = cols;
     let _ = rows;
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
 
     // PTY reader pump: await new bytes / EOF and forward raw frames + exit event.
     let pump_session = session.clone();
@@ -710,7 +749,7 @@ async fn handle_terminal_socket(
                 pump_session.drain_now()
             };
             if !drained.is_empty() {
-                if pump_tx.send(Message::Binary(drained.into())).is_err() {
+                if pump_tx.send(Message::Binary(drained.into())).await.is_err() {
                     break;
                 }
                 continue;
@@ -728,7 +767,10 @@ async fn handle_terminal_socket(
         // Latch the exit code. `is_alive` acquires `child` then `exit_code`, so never hold
         // `exit_code` across `child` here or the two paths can deadlock.
         let code = {
-            let latched = *pump_session.exit_code.lock().expect("term exit mutex poisoned");
+            let latched = *pump_session
+                .exit_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if latched.is_some() {
                 latched
             } else {
@@ -736,22 +778,28 @@ async fn handle_terminal_socket(
                     .proc
                     .child
                     .lock()
-                    .expect("term child mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .try_wait();
                 match waited {
                     Ok(Some(status)) => {
                         let code = status.code().unwrap_or(-1);
-                        *pump_session.exit_code.lock().expect("term exit mutex poisoned") =
-                            Some(code);
+                        *pump_session
+                            .exit_code
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(code);
                         Some(code)
                     }
                     _ => None,
                 }
             }
         };
-        let _ = pump_tx.send(Message::Text(
-            json!({ "type": "exit", "code": code.unwrap_or(-1) }).to_string().into(),
-        ));
+        let _ = pump_tx
+            .send(Message::Text(
+                json!({ "type": "exit", "code": code.unwrap_or(-1) })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
     });
 
     // Replayed scrollback is sent only to this new socket: attach AFTER ready so the
@@ -760,11 +808,11 @@ async fn handle_terminal_socket(
         let cwd = session
             .cwd
             .lock()
-            .expect("term cwd mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .display()
             .to_string();
         let alive = session.is_alive();
-        let code = *session.exit_code.lock().expect("term exit mutex poisoned");
+        let code = *session.exit_code.lock().unwrap_or_else(|e| e.into_inner());
         Message::Text(
             json!({
                 "type": "ready",
@@ -777,7 +825,7 @@ async fn handle_terminal_socket(
             .into(),
         )
     };
-    let _ = out_tx.send(ready);
+    let _ = out_tx.send(ready).await;
 
     // The read and write halves run in separate tasks, so split the socket instead of
     // moving it into one of them and leaving the other without it.
@@ -845,7 +893,7 @@ pub async fn delete_terminal_session(
     Query(q): Query<TerminalSessionQuery>,
     req: Request,
 ) -> Result<axum::Json<Value>, ApiError> {
-    ensure_terminal_authorized(req.extensions())?;
+    ensure_terminal_authorized_request(&req)?;
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let removed = kill_session(&agent, &term);
     Ok(axum::Json(json!({ "ok": true, "closed": removed })))
@@ -870,24 +918,24 @@ pub async fn list_sessions(
     Query(q): Query<TerminalSessionQuery>,
     req: Request,
 ) -> Result<axum::Json<Value>, ApiError> {
-    ensure_terminal_authorized(req.extensions())?;
+    ensure_terminal_authorized_request(&req)?;
     let agent = sanitize_agent(q.agent.as_deref().unwrap_or("local"))?;
     let sessions: Vec<TerminalSessionView> = {
-        let guard = term_sessions().lock().expect("term sessions mutex poisoned");
+        let guard = term_sessions().lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .filter(|((a, _), _)| a == &agent)
             .map(|((_, term), s)| TerminalSessionView {
                 id: term.clone(),
-                title: s.title.lock().expect("term title mutex poisoned").clone(),
+                title: s.title.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 cwd: s
                     .cwd
                     .lock()
-                    .expect("term cwd mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .display()
                     .to_string(),
                 alive: s.is_alive(),
-                exit_code: *s.exit_code.lock().expect("term exit mutex poisoned"),
+                exit_code: *s.exit_code.lock().unwrap_or_else(|e| e.into_inner()),
             })
             .collect()
     };
@@ -898,7 +946,7 @@ pub async fn list_sessions(
 /// shutdown so no interactive shells linger after daemon exit.
 pub fn shutdown_all_terminals() {
     let drained: Vec<Arc<TermSession>> = {
-        let mut guard = term_sessions().lock().expect("term sessions mutex poisoned");
+        let mut guard = term_sessions().lock().unwrap_or_else(|e| e.into_inner());
         guard.drain().map(|(_, s)| s).collect()
     };
     for session in drained {
@@ -1100,5 +1148,16 @@ mod tests {
             scopes: vec![],
         });
         assert!(ensure_terminal_authorized(&same_group).is_ok());
+
+        // Non-loopback TCP peer without paired token is blocked.
+        let mut remote_lan = Extensions::new();
+        remote_lan.insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [192, 168, 31, 99],
+            44321,
+        ))));
+        assert_eq!(
+            ensure_terminal_authorized(&remote_lan).unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
     }
 }

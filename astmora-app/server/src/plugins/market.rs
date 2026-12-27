@@ -23,8 +23,9 @@ use crate::{
 
 use super::{
     protocol::{
-        AddMarketSourceRequest, MarketBlueprintEntry, MarketPluginEntry, PluginCapability,
-        PluginConfigField, PluginMarketResponse, PluginMarketSource,
+        infer_plugin_kind, AddMarketSourceRequest, MarketBlueprintEntry, MarketPluginEntry,
+        PluginCapability, PluginConfigField, PluginKind, PluginKindInferenceInput,
+        PluginMarketResponse, PluginMarketSource, PublishMarketPluginResult,
     },
     skill_plugins::MarketInstalledMeta,
 };
@@ -109,7 +110,7 @@ impl MarketSyncError {
     }
 }
 
-fn user_message_for(code: MarketErrorCode) -> &'static str {
+pub(crate) fn user_message_for(code: MarketErrorCode) -> &'static str {
     match code {
         MarketErrorCode::NotSynced => "远程仓库尚未同步，请点击「同步市场索引」拉取",
         MarketErrorCode::StaleLock => {
@@ -412,6 +413,10 @@ struct RegistryPluginEntry {
     #[serde(default)]
     latest: String,
     #[serde(default)]
+    kind: Option<PluginKind>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
     category: String,
     #[serde(default)]
     tags: Vec<String>,
@@ -454,10 +459,45 @@ struct LoadedMarketSource {
     registry: Option<RegistryFile>,
 }
 
+pub(crate) fn is_writable_local_market_dir(location: &str) -> bool {
+    let trimmed = location.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("git@")
+    {
+        return false;
+    }
+    Path::new(trimmed).is_dir()
+}
+
+pub(crate) fn validate_publish_version(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("版本号长度必须在 1~64 字符之间".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(format!(
+            "版本号 `{trimmed}` 格式不合法（请使用类似 1.0.0 或 1.2.0-beta.1 的 SemVer）"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn should_skip_tree_entry(name: &str) -> bool {
     matches!(
         name,
-        ".git" | ".DS_Store" | "__pycache__" | ".pytest_cache" | ".market-meta.json"
+        ".git"
+            | ".DS_Store"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".market-meta.json"
+            | ".app-store-meta.json"
+            | "node_modules"
     )
 }
 
@@ -484,7 +524,7 @@ impl Default for CopyBudget {
     }
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
     let mut budget = CopyBudget::default();
     copy_dir_filtered_with(src, dst, &mut budget, 0)
 }
@@ -559,7 +599,7 @@ fn copy_dir_filtered_with(
     Ok(())
 }
 
-fn safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let trimmed = rel.trim().trim_start_matches('/');
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -584,7 +624,7 @@ fn safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(joined)
 }
 
-fn validate_git_branch(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_git_branch(raw: &str) -> Result<String, String> {
     let branch = raw.trim();
     if branch.is_empty() || branch.len() > 128 {
         return Err(format!("非法的 Git 分支名: `{raw}`"));
@@ -625,7 +665,7 @@ fn validate_http_market_url(raw: &str) -> Result<String, String> {
     Ok(url.to_owned())
 }
 
-fn validate_market_location(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_market_location(raw: &str) -> Result<String, String> {
     let location = raw.trim();
     if location.is_empty() {
         return Err("市场源地址不能为空".to_owned());
@@ -679,7 +719,7 @@ fn version_core_segments(v: &str) -> Vec<u64> {
 
 /// Lenient version comparison: compares numeric dot segments, then falls back
 /// to plain string comparison for the tail (covers `1.0.2` vs `1.0.2-beta`).
-fn compare_version_keys(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_version_keys(a: &str, b: &str) -> std::cmp::Ordering {
     let (sa, sb) = (version_core_segments(a), version_core_segments(b));
     for i in 0..sa.len().max(sb.len()) {
         let na = sa.get(i).copied().unwrap_or(0);
@@ -712,7 +752,7 @@ fn resolve_version_entry<'a>(
     Ok((ver_entry, version))
 }
 
-async fn read_bounded_http_bytes(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_bounded_http_bytes(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > cap as u64 {
             return Err(format!("响应体过大: {len} 字节 > 上限 {cap} 字节"));
@@ -730,7 +770,7 @@ async fn read_bounded_http_bytes(resp: reqwest::Response, cap: usize) -> Result<
     Ok(buf)
 }
 
-fn read_bounded_file_to_string(path: &Path, cap: usize) -> Result<String, String> {
+pub(crate) fn read_bounded_file_to_string(path: &Path, cap: usize) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("读取 `{}` 失败: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -759,9 +799,9 @@ fn read_bounded_file_to_string(path: &Path, cap: usize) -> Result<String, String
 }
 
 /// Removes its path on drop unless explicitly disarmed after a successful swap.
-struct ScopedDirGuard {
-    path: PathBuf,
-    armed: bool,
+pub(crate) struct ScopedDirGuard {
+    pub(crate) path: PathBuf,
+    pub(crate) armed: bool,
 }
 
 impl Drop for ScopedDirGuard {
@@ -821,7 +861,7 @@ fn replace_dir_atomically(
 /// Transactional directory removal: move the target aside to a sibling
 /// `.rm-<name>-<uid>` directory first, then delete; if anything fails after
 /// the move, restore the original directory so the install stays usable.
-fn remove_dir_transactionally(dest_dir: &Path) -> Result<(), String> {
+pub(crate) fn remove_dir_transactionally(dest_dir: &Path) -> Result<(), String> {
     let parent = dest_dir
         .parent()
         .ok_or_else(|| format!("无法解析目录父路径: {}", dest_dir.display()))?;
@@ -972,7 +1012,7 @@ async fn git_clone_fresh(
 /// Syncs the cached market repository, self-healing abandoned git locks:
 /// process-wide mutex + cross-process file lock, stale `*.lock` cleanup,
 /// one retry, then a disposable-cache fresh clone as last resort.
-async fn run_git_sync(
+pub(crate) async fn run_git_sync(
     location: &str,
     branch: &str,
     cache_dir: &Path,
@@ -1038,7 +1078,7 @@ async fn run_git_sync(
 
 /// Applies a failure to a source: only the curated Chinese message reaches the
 /// API payload, while the raw detail (paths, git stderr) stays in the server log.
-fn apply_source_error(src: &mut PluginMarketSource, err: MarketSyncError) {
+pub(crate) fn apply_source_error(src: &mut PluginMarketSource, err: MarketSyncError) {
     tracing::warn!(
         source = %src.id,
         code = err.code.as_str(),
@@ -1077,12 +1117,15 @@ impl PluginMarketManager {
     }
 
     fn official_source(&self) -> PluginMarketSource {
+        let location = detect_default_official_location(self.runtime.capabilities().root());
+        let writable = is_writable_local_market_dir(&location);
         PluginMarketSource {
             id: "official".to_owned(),
             name: "Astmora 官方插件市场".to_owned(),
-            location: detect_default_official_location(self.runtime.capabilities().root()),
+            location,
             branch: "main".to_owned(),
             builtin: true,
+            writable,
             last_synced_at: None,
             last_error: None,
             last_error_code: None,
@@ -1104,16 +1147,20 @@ impl PluginMarketManager {
             return sources;
         }
         if let Ok(saved) = serde_json::from_str::<Vec<PluginMarketSource>>(&item.value) {
-            for s in saved {
+            for mut s in saved {
                 if s.id == "official" {
                     sources[0].last_synced_at =
                         s.last_synced_at.or(sources[0].last_synced_at.clone());
                     sources[0].last_error = s.last_error;
                     sources[0].last_error_code = s.last_error_code;
                 } else {
+                    s.writable = is_writable_local_market_dir(&s.location);
                     sources.push(s);
                 }
             }
+        }
+        for s in &mut sources {
+            s.writable = is_writable_local_market_dir(&s.location);
         }
         sources
     }
@@ -1166,11 +1213,13 @@ impl PluginMarketManager {
             .to_owned();
         let branch = validate_git_branch(&branch)?;
 
+        let writable = is_writable_local_market_dir(&location);
         let mut sources = self.load_sources();
         if let Some(existing) = sources.iter_mut().find(|s| s.id == id) {
             existing.name = name;
             existing.location = location;
             existing.branch = branch;
+            existing.writable = writable;
             existing.last_error = None;
             existing.last_error_code = None;
         } else {
@@ -1180,6 +1229,7 @@ impl PluginMarketManager {
                 location,
                 branch,
                 builtin: false,
+                writable,
                 last_synced_at: None,
                 last_error: None,
                 last_error_code: None,
@@ -1402,6 +1452,21 @@ impl PluginMarketManager {
                 let installed_version = installed_versions.get(&id).and_then(|v| v.clone());
                 let installed = caps.find_skill_anywhere(&id).ok().flatten().is_some();
                 let available_versions = sorted_version_keys(&entry.versions);
+                let kind = infer_plugin_kind(PluginKindInferenceInput {
+                    explicit: entry.kind,
+                    has_ui_capability: entry.capabilities.contains(&PluginCapability::Ui),
+                    has_nav_entry: false,
+                    has_native_ui: false,
+                    has_bundled_ui: false,
+                    has_runtime_ui_path: false,
+                    has_guard_capability: entry.capabilities.contains(&PluginCapability::Guard),
+                    has_channel_capability: entry.capabilities.contains(&PluginCapability::Channel),
+                    has_remote_service: false,
+                    has_skill_doc: entry.capabilities.contains(&PluginCapability::Prompt)
+                        || entry.capabilities.is_empty(),
+                    has_adapter: entry.has_adapter,
+                    declared_mcp_count: 0,
+                });
                 plugins.push(MarketPluginEntry {
                     id: id.clone(),
                     source_id: source_id.clone(),
@@ -1412,6 +1477,8 @@ impl PluginMarketManager {
                         entry.name
                     },
                     version: entry.latest,
+                    kind,
+                    icon: entry.icon.filter(|s| !s.trim().is_empty()),
                     category: entry.category,
                     tags: entry.tags,
                     description: entry.description,
@@ -1631,6 +1698,326 @@ impl PluginMarketManager {
 
         remove_dir_transactionally(&dest_dir)?;
         Ok(())
+    }
+
+    /// Publishes an installed local app/skill/extension directory into a writable local
+    /// market source: stages safely, runs Zero-Trust `static_scan_pack`, computes canonical
+    /// `tree_sha256`, atomically swaps `<market>/plugins/<id>/`, and updates `registry.json`
+    /// while preserving existing version history.
+    pub async fn publish_plugin(
+        &self,
+        src_dir: &Path,
+        plugin_id: &str,
+        source_id: Option<&str>,
+        version_override: Option<&str>,
+    ) -> Result<PublishMarketPluginResult, String> {
+        validate_id(plugin_id).map_err(|e| format!("无效包 ID: {e}"))?;
+        if INTERNAL_KERNEL_PLUGIN_IDS.contains(&plugin_id) {
+            return Err(format!("`{plugin_id}` 为内核内置能力，不可发布到外部商店"));
+        }
+        if !src_dir.is_dir() {
+            return Err(format!("源目录不存在: {}", src_dir.display()));
+        }
+
+        let sources = self.load_sources();
+        let target_source = if let Some(wanted) = source_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let found = sources
+                .iter()
+                .find(|s| s.id == wanted)
+                .ok_or_else(|| format!("未找到市场源 `{wanted}`"))?;
+            if !is_writable_local_market_dir(&found.location) {
+                return Err(format!(
+                    "市场源 `{}` 是远程只读源，仅支持发布到本机目录市场源；可先通过「添加源」绑定一个本机目录",
+                    found.name
+                ));
+            }
+            found.clone()
+        } else {
+            sources
+                .iter()
+                .find(|s| s.id != "examples" && is_writable_local_market_dir(&s.location))
+                .or_else(|| sources.iter().find(|s| is_writable_local_market_dir(&s.location)))
+                .cloned()
+                .ok_or_else(|| {
+                    "当前没有可写入的本机市场源，请先在商店点击「添加源」添加一个本机目录后再发布"
+                        .to_owned()
+                })?
+        };
+
+        let market_root = PathBuf::from(&target_source.location);
+        let plugins_root = market_root.join("plugins");
+        std::fs::create_dir_all(&plugins_root)
+            .map_err(|e| format!("创建市场 plugins 目录失败: {e}"))?;
+
+        let uid = uuid::Uuid::new_v4().simple().to_string();
+        let stage_dir = plugins_root.join(format!(".tmp-pub-{plugin_id}-{uid}"));
+        let mut stage_guard = ScopedDirGuard {
+            path: stage_dir.clone(),
+            armed: true,
+        };
+        copy_dir_filtered(src_dir, &stage_dir)?;
+
+        let yaml_path = stage_dir.join("PLUGIN.yaml");
+        if !yaml_path.is_file() {
+            return Err(format!("`{plugin_id}` 缺少必需的 PLUGIN.yaml 清单，无法发布"));
+        }
+        let raw_yaml = read_bounded_file_to_string(&yaml_path, 512 * 1024)?;
+        let mut yaml_val: serde_json::Value = serde_yaml_ng::from_str(&raw_yaml)
+            .map_err(|e| format!("解析 PLUGIN.yaml 失败: {e}"))?;
+        let Some(yaml_obj) = yaml_val.as_object_mut() else {
+            return Err("PLUGIN.yaml 顶层必须是 YAML 映射对象".to_owned());
+        };
+
+        let manifest_version = if let Some(ov) =
+            version_override.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let clean = validate_publish_version(ov)?;
+            yaml_obj.insert("version".to_owned(), serde_json::json!(clean.clone()));
+            let updated_yaml = serde_yaml_ng::to_string(&yaml_obj)
+                .map_err(|e| format!("序列化更新后的 PLUGIN.yaml 失败: {e}"))?;
+            atomic_write_bytes(&yaml_path, updated_yaml.as_bytes())
+                .map_err(|e| format!("写入暂存 PLUGIN.yaml 失败: {e}"))?;
+            clean
+        } else {
+            let cur = yaml_obj
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("1.0.0");
+            validate_publish_version(cur)?
+        };
+
+        // Zero-Trust static security scan before publishing into market tree.
+        let scan = static_scan_pack(&stage_dir)
+            .map_err(|e| format!("发布前零信任安全扫描执行失败: {e}"))?;
+        if scan.blocked || !scan.passed {
+            let reasons: Vec<String> = scan
+                .findings
+                .into_iter()
+                .map(|f| format!("[{}] {}: {}", f.rule, f.file, f.detail))
+                .collect();
+            return Err(format!(
+                "发布前零信任安全扫描未通过，请修复后重试：{}",
+                reasons.join("; ")
+            ));
+        }
+
+        let tree_sha256 = compute_tree_sha256(&stage_dir)
+            .map_err(|e| format!("计算 SHA-256 树哈希失败: {e}"))?;
+
+        let name = yaml_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(plugin_id)
+            .to_owned();
+        let description = yaml_obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let category = yaml_obj
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("engineering")
+            .to_owned();
+        let license = yaml_obj
+            .get("license")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Apache-2.0")
+            .to_owned();
+        let icon = yaml_obj
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let tags: Vec<String> = yaml_obj
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let required_tools: Vec<String> = yaml_obj
+            .get("required_tools")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut capabilities: Vec<String> = yaml_obj
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_skill_md = stage_dir.join("SKILL.md").is_file();
+        if capabilities.is_empty() && has_skill_md {
+            capabilities.push("prompt".to_owned());
+        }
+        let explicit_kind = yaml_obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .and_then(PluginKind::parse);
+        let has_nav_entry = yaml_obj.get("nav_entry").is_some_and(|v| !v.is_null());
+        let has_runtime_ui_path = yaml_obj
+            .get("runtime")
+            .and_then(|v| v.get("ui_path"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_adapter = yaml_obj.get("adapter").is_some_and(|v| !v.is_null())
+            || yaml_obj.get("runtime").is_some_and(|v| !v.is_null());
+        let kind = infer_plugin_kind(PluginKindInferenceInput {
+            explicit: explicit_kind,
+            has_ui_capability: capabilities.iter().any(|c| c == "ui"),
+            has_nav_entry,
+            has_native_ui: stage_dir.join("ui/entry.mjs").is_file(),
+            has_bundled_ui: stage_dir.join("ui/index.html").is_file(),
+            has_runtime_ui_path,
+            has_guard_capability: capabilities.iter().any(|c| c == "guard"),
+            has_channel_capability: capabilities.iter().any(|c| c == "channel"),
+            has_remote_service: false,
+            has_skill_doc: has_skill_md,
+            has_adapter,
+            declared_mcp_count: yaml_obj
+                .get("mcp_servers")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0),
+        });
+        let config_schema = yaml_obj
+            .get("config_schema")
+            .cloned()
+            .filter(|v| v.is_array())
+            .unwrap_or_else(|| serde_json::json!([]));
+        let min_core_version = yaml_obj
+            .get("compatibility")
+            .and_then(|v| v.get("min_core_version"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("0.1.0")
+            .to_owned();
+
+        // Atomically swap staged directory into `<market_root>/plugins/<plugin_id>`.
+        let dest_dir = plugins_root.join(plugin_id);
+        let bak_dir = plugins_root.join(format!(".bak-pub-{plugin_id}-{uid}"));
+        let had_dest = dest_dir.exists();
+        if had_dest {
+            std::fs::rename(&dest_dir, &bak_dir)
+                .map_err(|e| format!("备份市场旧版本目录失败: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&stage_dir, &dest_dir) {
+            if had_dest {
+                let _ = std::fs::rename(&bak_dir, &dest_dir);
+            }
+            return Err(format!("写入市场目标目录失败: {e}"));
+        }
+        stage_guard.armed = false;
+        if had_dest {
+            let _ = std::fs::remove_dir_all(&bak_dir);
+        }
+
+        // Update or initialize `<market_root>/registry.json` preserving existing history.
+        let reg_path = market_root.join("registry.json");
+        let mut reg_json: serde_json::Value = if reg_path.is_file() {
+            let raw = read_bounded_file_to_string(&reg_path, MAX_REGISTRY_BYTES)?;
+            serde_json::from_str(&raw).map_err(|e| format!("解析现有 registry.json 失败: {e}"))?
+        } else {
+            serde_json::json!({
+                "schema_version": 2,
+                "repo_name": target_source.id,
+                "tap_name": target_source.id,
+                "generated_at": Utc::now().to_rfc3339(),
+                "plugins": {},
+                "sops": {},
+                "blueprints": {}
+            })
+        };
+
+        let Some(reg_obj) = reg_json.as_object_mut() else {
+            return Err("registry.json 顶层必须是 JSON 对象".to_owned());
+        };
+        reg_obj.insert(
+            "generated_at".to_owned(),
+            serde_json::json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        );
+        if !reg_obj.get("plugins").is_some_and(|v| v.is_object()) {
+            reg_obj.insert("plugins".to_owned(), serde_json::json!({}));
+        }
+        let plugins_map = reg_obj
+            .get_mut("plugins")
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| "registry.json 缺少 plugins 对象".to_owned())?;
+
+        let mut versions_obj = plugins_map
+            .get(plugin_id)
+            .and_then(|e| e.get("versions"))
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        versions_obj.insert(
+            manifest_version.clone(),
+            serde_json::json!({
+                "git_tag": format!("plugins/{plugin_id}/v{manifest_version}"),
+                "path": format!("plugins/{plugin_id}"),
+                "tree_sha256": tree_sha256,
+                "min_core_version": min_core_version,
+                "trained_targets": []
+            }),
+        );
+
+        let mut entry_obj = serde_json::Map::new();
+        entry_obj.insert("name".to_owned(), serde_json::json!(name));
+        entry_obj.insert("latest".to_owned(), serde_json::json!(manifest_version));
+        entry_obj.insert("kind".to_owned(), serde_json::json!(kind));
+        if let Some(ref ic) = icon {
+            entry_obj.insert("icon".to_owned(), serde_json::json!(ic));
+        }
+        entry_obj.insert("category".to_owned(), serde_json::json!(category));
+        entry_obj.insert("tags".to_owned(), serde_json::json!(tags));
+        entry_obj.insert("description".to_owned(), serde_json::json!(description));
+        entry_obj.insert("license".to_owned(), serde_json::json!(license));
+        entry_obj.insert("capabilities".to_owned(), serde_json::json!(capabilities));
+        entry_obj.insert("required_tools".to_owned(), serde_json::json!(required_tools));
+        entry_obj.insert("config_schema".to_owned(), config_schema);
+        entry_obj.insert("has_adapter".to_owned(), serde_json::json!(has_adapter));
+        entry_obj.insert("versions".to_owned(), serde_json::Value::Object(versions_obj));
+
+        plugins_map.insert(plugin_id.to_owned(), serde_json::Value::Object(entry_obj));
+        atomic_write_json(&reg_path, &reg_json)
+            .map_err(|e| format!("写入 registry.json 失败: {e}"))?;
+
+        Ok(PublishMarketPluginResult {
+            id: plugin_id.to_owned(),
+            name,
+            version: manifest_version,
+            kind,
+            source_id: target_source.id,
+            source_name: target_source.name,
+            tree_sha256,
+            market_path: dest_dir.to_string_lossy().to_string(),
+        })
     }
 }
 
@@ -2097,6 +2484,8 @@ mod tests {
             RegistryPluginEntry {
                 name: "测试插件".to_owned(),
                 latest: latest.to_owned(),
+                kind: None,
+                icon: None,
                 category: "engineering".to_owned(),
                 tags: Vec::new(),
                 description: String::new(),
@@ -2180,5 +2569,126 @@ mod tests {
         assert!(err.contains("清理插件目录失败"), "unexpected: {err}");
         assert!(file_path.is_file(), "original file must be restored");
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "x");
+    }
+
+    #[tokio::test]
+    async fn publish_plugin_to_local_market_stages_scans_updates_registry_and_preserves_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let cap_root = root.path().join("caps");
+        let ws_root = root.path().join("ws");
+        let market_dir = root.path().join("my-store");
+        let src_app = root.path().join("src-app");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cap_root).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&market_dir).unwrap();
+        std::fs::create_dir_all(src_app.join("ui")).unwrap();
+
+        std::fs::write(
+            src_app.join("PLUGIN.yaml"),
+            r#"schema_version: 2
+id: team-notes
+name: 团队便签
+version: 1.0.0
+kind: app
+category: product
+icon: file-text
+description: 团队轻量协作便签应用
+capabilities:
+  - ui
+nav_entry:
+  url: ""
+  ui_module: ui/entry.mjs
+  title: 团队便签
+  open_mode: embed
+  show_in_sidebar: true
+  app_chrome: true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_app.join("ui/entry.mjs"),
+            "export function mount(el) { el.textContent = 'hi'; return () => {}; }\n",
+        )
+        .unwrap();
+
+        let paths = crate::domain::DataPaths::new(data_dir.clone(), data_dir.join("astmora.db"));
+        let shared = crate::domain::open_shared_sqlite(paths.db_path()).unwrap();
+        let config = ConfigStore::from_shared(shared.clone()).unwrap();
+        let llm = crate::llm::LlmHub::from_env(Some(
+            crate::llm::LlmStore::from_shared(shared.clone()).unwrap(),
+        ))
+        .unwrap();
+        let agents = crate::domain::AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = crate::domain::SessionStore::new(paths.clone());
+        let archive = crate::domain::ArchiveStore::from_shared(shared.clone()).unwrap();
+        let memory = crate::memory::MemoryStore::from_shared(paths.clone(), shared.clone()).unwrap();
+        let tasks = crate::domain::HubTaskStore::from_shared(paths.clone(), shared.clone()).unwrap();
+        let schedules = crate::domain::ScheduleStore::from_shared(shared.clone()).unwrap();
+        let collab = crate::domain::CollabStore::from_shared(shared.clone()).unwrap();
+        let capabilities = crate::capability::CapabilityRegistry::discover(&ws_root);
+        let runtime = Runtime::from_llm_hub(
+            &llm,
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            schedules,
+            collab,
+            capabilities,
+            crate::runtime::CompactPolicy::default(),
+            &ws_root,
+        );
+        let mgr = PluginMarketManager::new(config, runtime);
+        let sources = mgr
+            .add_source(AddMarketSourceRequest {
+                id: "team-store".to_owned(),
+                name: Some("团队应用商店".to_owned()),
+                location: market_dir.to_string_lossy().to_string(),
+                branch: None,
+            })
+            .unwrap();
+        assert!(sources.iter().any(|s| s.id == "team-store" && s.writable));
+
+        // Publish v1.0.0
+        let pub1 = mgr
+            .publish_plugin(&src_app, "team-notes", Some("team-store"), None)
+            .await
+            .expect("publish v1.0.0");
+        assert_eq!(pub1.id, "team-notes");
+        assert_eq!(pub1.version, "1.0.0");
+        assert_eq!(pub1.kind, PluginKind::App);
+        assert!(pub1.tree_sha256.starts_with("sha256:"));
+        assert!(market_dir.join("plugins/team-notes/ui/entry.mjs").is_file());
+
+        // Publish v1.1.0 and confirm both versions are kept in registry.json
+        let pub2 = mgr
+            .publish_plugin(&src_app, "team-notes", Some("team-store"), Some("1.1.0"))
+            .await
+            .expect("publish v1.1.0");
+        assert_eq!(pub2.version, "1.1.0");
+        let reg_raw = std::fs::read_to_string(market_dir.join("registry.json")).unwrap();
+        let reg_val: serde_json::Value = serde_json::from_str(&reg_raw).unwrap();
+        let entry = &reg_val["plugins"]["team-notes"];
+        assert_eq!(entry["latest"], "1.1.0");
+        assert_eq!(entry["kind"], "app");
+        assert_eq!(entry["icon"], "file-text");
+        assert!(entry["versions"]["1.0.0"].is_object());
+        assert!(entry["versions"]["1.1.0"].is_object());
+
+        // Zero-Trust scan must block secret leaks before publishing
+        std::fs::write(
+            src_app.join("ui/entry.mjs"),
+            "const leak = 'sk-1234567890abcdefghijklmnop'; export function mount() {}\n",
+        )
+        .unwrap();
+        let err = mgr
+            .publish_plugin(&src_app, "team-notes", Some("team-store"), Some("1.2.0"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("零信任安全扫描未通过"), "unexpected err: {err}");
     }
 }

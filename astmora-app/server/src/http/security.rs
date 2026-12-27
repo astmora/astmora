@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{Extensions, HeaderMap, StatusCode, Uri},
     Json,
 };
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::runtime::{ApprovalDecision, PermissionMode, SecurityPolicy};
 
-use super::{ApiError, AppState};
+use super::{daemon::is_trusted_workbench_client_parts, ApiError, AppState};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListApprovalsQuery {
@@ -66,23 +66,43 @@ pub async fn get_security_policy(State(state): State<AppState>) -> Json<Value> {
     Json(security_policy_payload(&state, &policy))
 }
 
-pub async fn reload_security_policy(State(state): State<AppState>) -> Json<Value> {
+pub async fn reload_security_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
+) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备重载安全策略",
+        ));
+    }
     let loaded = state.runtime.reload_project_policy();
     let _ = state.config.save_security_policy(&loaded.policy);
-    Json(json!({
+    Ok(Json(json!({
         "policy": loaded.policy,
         "sandbox": state.runtime.sandbox_status(),
         "project_policy_path": loaded.project_policy_path,
         "loaded_files": loaded.loaded_files,
         "hooks": loaded.hooks,
         "warnings": loaded.warnings,
-    }))
+    })))
 }
 
 pub async fn update_security_policy(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Json(body): Json<UpdateSecurityPolicyBody>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备修改安全策略",
+        ));
+    }
     let mut policy = state.runtime.security_policy();
     if let Some(raw_mode) = body.mode.as_deref() {
         let mode = raw_mode
@@ -189,9 +209,18 @@ pub async fn list_approvals(
 
 pub async fn resolve_approval(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Path(id): Path<String>,
     Json(body): Json<ResolveApprovalBody>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备处理安全审批",
+        ));
+    }
     let reason = body
         .reason
         .map(|s| s.trim().to_owned())

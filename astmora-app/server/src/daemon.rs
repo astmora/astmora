@@ -1,8 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use axum::http::{header, HeaderMap};
@@ -21,6 +22,8 @@ use crate::{config::ConfigStore, llm::AcpAgentInfo};
 pub const INTERNAL_DAEMON_STATE_KEY: &str = "__astmora.daemon_state";
 const DEFAULT_PAIR_TTL_SECS: u64 = 300;
 const MAX_QR_URLS: usize = 6;
+const PAIR_EXCHANGE_WINDOW_SECS: u64 = 60;
+const PAIR_EXCHANGE_MAX_ATTEMPTS: usize = 15;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
@@ -179,6 +182,7 @@ struct DaemonInner {
     bind_addr: String,
     port: u16,
     pending_tickets: HashMap<String, PendingTicket>,
+    pair_exchange_attempts: HashMap<String, VecDeque<Instant>>,
 }
 
 #[derive(Clone)]
@@ -197,7 +201,7 @@ impl DaemonManager {
                 daemon_id: format!("dm_{}", &Uuid::new_v4().simple().to_string()[..16]),
                 name: default_daemon_name(),
                 public_urls: Vec::new(),
-                require_remote_auth: false,
+                require_remote_auth: true,
                 paired_devices: Vec::new(),
             });
 
@@ -234,9 +238,36 @@ impl DaemonManager {
                 bind_addr,
                 port,
                 pending_tickets: HashMap::new(),
+                pair_exchange_attempts: HashMap::new(),
             })),
             store,
         }
+    }
+
+    pub fn check_pair_exchange_rate_limit(&self, client_key: &str) -> Result<(), String> {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(PAIR_EXCHANGE_WINDOW_SECS);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pair_exchange_attempts.len() > 1024 {
+            guard.pair_exchange_attempts.retain(|_, q| {
+                while q.front().is_some_and(|t| now.duration_since(*t) > window) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let q = guard
+            .pair_exchange_attempts
+            .entry(client_key.to_owned())
+            .or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) > window) {
+            q.pop_front();
+        }
+        if q.len() >= PAIR_EXCHANGE_MAX_ATTEMPTS {
+            return Err("配对尝试过于频繁，请 1 分钟后再试".into());
+        }
+        q.push_back(now);
+        Ok(())
     }
 
     pub fn set_runtime_bind(&self, bind_addr: SocketAddr) {
@@ -537,6 +568,30 @@ impl DaemonManager {
             .collect()
     }
 
+    /// Strictly checks whether the request carries a valid, non-revoked paired `device_token`
+    /// or the configured `ASTMORA_TOKEN` (regardless of `require_remote_auth`). Used by L1
+    /// management endpoints to permit paired remote Attach clients while blocking unauthenticated
+    /// LAN scanners.
+    pub fn has_valid_paired_device_token(
+        &self,
+        headers: &HeaderMap,
+        query: Option<&str>,
+    ) -> bool {
+        let Some(token) = extract_device_token(headers, query) else {
+            return false;
+        };
+        if has_valid_static_api_token(&token) {
+            return true;
+        }
+        let digest = sha256_hex(&token);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .persisted
+            .paired_devices
+            .iter()
+            .any(|dev| !dev.revoked && constant_time_eq(&dev.token_hash, &digest))
+    }
+
     pub fn is_remote_authorized(
         &self,
         peer: Option<SocketAddr>,
@@ -553,13 +608,16 @@ impl DaemonManager {
         }
 
         let candidate = extract_device_token(headers, query);
-        let mut guard = self.inner.lock().expect("daemon mutex poisoned");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.persisted.require_remote_auth {
             return true;
         }
         let Some(token) = candidate else {
             return false;
         };
+        if has_valid_static_api_token(&token) {
+            return true;
+        }
         let digest = sha256_hex(&token);
         let now_str = Utc::now().to_rfc3339();
         for dev in &mut guard.persisted.paired_devices {
@@ -570,6 +628,17 @@ impl DaemonManager {
         }
         false
     }
+}
+
+fn has_valid_static_api_token(candidate: &str) -> bool {
+    let Ok(expected) = std::env::var("ASTMORA_TOKEN") else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    constant_time_eq(expected, candidate.trim())
 }
 
 fn default_daemon_name() -> String {

@@ -22,8 +22,11 @@ use uuid::Uuid;
 use crate::devices::{
     live_evolve::{LiveTrajectoryRecorder, LiveTrajectoryStep},
     live_motor::{run_motor_episode, LocalMotorClient, MotorRunOptions},
-    live_vision::{LiveFrameRing, PointerLaneClient},
-    super_control::{find_cached_mark_by_label, lookup_cached_mark, SomMark},
+    live_vision::{LiveFrameRing, LocalVisualGrounder, PointerLaneClient},
+    super_control::{
+        cached_screen_dimensions, extract_image_from_capture, find_cached_mark_by_label,
+        lookup_cached_mark, SomMark,
+    },
     takeover::{build_ai_gesture_event, ControlMode, DeviceTakeoverArbiter, OverlayDrawEvent},
 };
 
@@ -991,12 +994,13 @@ fn parse_instant_web_or_search(raw: &str) -> Option<String> {
 }
 
 fn directional_scroll(dir: &'static str, mag: i32) -> InstantCommand {
+    // Unified repo-wide scroll convention: dy > 0 = down, dy < 0 = up.
     let (dx, dy) = match dir {
-        "up" => (0, mag),
-        "down" => (0, -mag),
+        "up" => (0, -mag),
+        "down" => (0, mag),
         "left" => (-mag, 0),
         "right" => (mag, 0),
-        _ => (0, -mag),
+        _ => (0, mag),
     };
     InstantCommand::Scroll {
         dx,
@@ -1781,10 +1785,11 @@ fn command_to_rpc(
                 Ok(("ui.action".to_owned(), Value::Object(p)))
             }
             LiveDslCommand::Scroll { dx, dy, .. } => {
+                // Unified repo-wide scroll convention: dy > 0 = down, dy < 0 = up.
                 let dir = if *dy > 0 {
-                    "up"
-                } else if *dy < 0 {
                     "down"
+                } else if *dy < 0 {
+                    "up"
                 } else if *dx < 0 {
                     "left"
                 } else {
@@ -1980,7 +1985,11 @@ where
         return Err("未找到对应的 `#N` 屏幕控件缓存，请先执行一次 `observe` 刷新标注。".to_owned());
     }
 
-    // Resolve `point_click "description"` via cached SoM mark first, else Pointer Lane (0.8B).
+    // 3-Tier SOTA Hybrid Resolution for `point_click "description"`:
+    //   Tier 1 (<1ms):  Cached native SoM semantic mark
+    //   Tier 2a:        External Pointer Lane if configured
+    //   Tier 2b (~550ms): Local Qwen3VL-4B Coarse-to-Fine Visual Grounder (Desktop AND Android!)
+    //   Tier 3:         OpenSkydive-9B servo motor fallback (Desktop only)
     let cmd = if let LiveDslCommand::PointClick { description } = cmd {
         if mode == ControlMode::Guide {
             return Err("当前处于引导模式（Guide），禁止执行点击操作。".to_owned());
@@ -1993,22 +2002,59 @@ where
             PointerLaneClient::from_env(),
             LiveFrameRing::global().latest_fresh_frame(device_id, display_id, Duration::from_secs(10)),
         ) {
-            let hit = ptr
-                .locate(&description, &frame.jpeg_b64, frame.width, frame.height)
-                .await?;
+            let (sw, sh) =
+                cached_screen_dimensions(device_id, display_id).unwrap_or((frame.width, frame.height));
+            let hit = ptr.locate(&description, &frame.jpeg_b64, sw, sh).await?;
             LiveDslCommand::Click {
                 x: hit.x,
                 y: hit.y,
                 button: "left".to_owned(),
             }
-        } else if !is_phone && LocalMotorClient::from_env().health().await.healthy {
-            LiveDslCommand::Motor {
-                objective: format!("Click {description}"),
-            }
         } else {
-            return Err(format!(
-                "未能在缓存控件中找到「{description}」，且 Pointer Lane 与本地 Motor 均不可用"
-            ));
+            let grounder = LocalVisualGrounder::from_env();
+            let mut resolved_click: Option<LiveDslCommand> = None;
+            if grounder.is_available().await {
+                let frame_data = if let Some(frame) = LiveFrameRing::global()
+                    .latest_fresh_frame(device_id, display_id, Duration::from_secs(6))
+                {
+                    let (sw, sh) = cached_screen_dimensions(device_id, display_id)
+                        .unwrap_or((frame.width, frame.height));
+                    Some((frame.jpeg_bytes, sw, sh))
+                } else {
+                    let mut cap_p = json!({ "max_edge": 1280, "maxEdge": 1280, "quality": 80 });
+                    if is_phone {
+                        cap_p["displayId"] = json!(display_id);
+                        cap_p["display_id"] = json!(display_id);
+                    }
+                    invoke_raw("screen.capture".to_owned(), cap_p)
+                        .await
+                        .ok()
+                        .and_then(|val| extract_image_from_capture(&val).ok())
+                };
+                if let Some((raw_bytes, sw, sh)) = frame_data {
+                    if let Ok(hit) = grounder
+                        .locate_bytes(&description, &raw_bytes, sw, sh, true)
+                        .await
+                    {
+                        resolved_click = Some(LiveDslCommand::Click {
+                            x: hit.x,
+                            y: hit.y,
+                            button: "left".to_owned(),
+                        });
+                    }
+                }
+            }
+            if let Some(click_cmd) = resolved_click {
+                click_cmd
+            } else if !is_phone && LocalMotorClient::from_env().health().await.healthy {
+                LiveDslCommand::Motor {
+                    objective: format!("Click {description}"),
+                }
+            } else {
+                return Err(format!(
+                    "未能在语义控件或本地视觉定位中找到「{description}」"
+                ));
+            }
         }
     } else {
         cmd
@@ -2241,25 +2287,54 @@ where
         record_last_scroll(device_id, *dx, *dy, *x, *y);
     }
 
-    let (rpc_action, rpc_params) = if mode == ControlMode::Background && !is_phone && display_id == 0 {
+    // Tier 1 Semantic-First execution for desktop SoM marks (`#N`) across BOTH Background and Drive
+    // modes, passing `id` (native AT-SPI2 / UIA / AX path) + `target`, with automatic resilient
+    // fallback to verified coordinate `input.action` if the widget lacks native accessibility actions.
+    let semantic_attempt: Option<Value> = if !is_phone {
         match (&cmd, resolved_mark) {
-            (LiveDslCommand::PressMark { .. }, Some(m)) if !m.label.trim().is_empty() => (
-                "desktop.ui_action".to_owned(),
-                json!({ "operation": "click", "target": m.label }),
-            ),
-            (LiveDslCommand::FocusMark { .. }, Some(m)) if !m.label.trim().is_empty() => (
-                "desktop.ui_action".to_owned(),
-                json!({ "operation": "focus", "target": m.label }),
-            ),
-            (LiveDslCommand::TypeMark { text, .. }, Some(m)) if !m.label.trim().is_empty() => (
-                "desktop.ui_action".to_owned(),
-                json!({ "operation": "type", "target": m.label, "text": text }),
-            ),
-            _ => command_to_rpc(is_phone, display_id, &cmd, resolved_mark)?,
+            (LiveDslCommand::PressMark { .. }, Some(m))
+                if m.native_id.is_some() || !m.label.trim().is_empty() =>
+            {
+                let mut sp = json!({ "operation": "click" });
+                if let Some(ref nid) = m.native_id {
+                    sp["id"] = json!(nid);
+                }
+                if !m.label.trim().is_empty() {
+                    sp["target"] = json!(m.label);
+                }
+                Some(sp)
+            }
+            (LiveDslCommand::FocusMark { .. }, Some(m))
+                if m.native_id.is_some() || !m.label.trim().is_empty() =>
+            {
+                let mut sp = json!({ "operation": "focus" });
+                if let Some(ref nid) = m.native_id {
+                    sp["id"] = json!(nid);
+                }
+                if !m.label.trim().is_empty() {
+                    sp["target"] = json!(m.label);
+                }
+                Some(sp)
+            }
+            (LiveDslCommand::TypeMark { text, .. }, Some(m))
+                if m.native_id.is_some() || !m.label.trim().is_empty() =>
+            {
+                let mut sp = json!({ "operation": "type", "text": text });
+                if let Some(ref nid) = m.native_id {
+                    sp["id"] = json!(nid);
+                }
+                if !m.label.trim().is_empty() {
+                    sp["target"] = json!(m.label);
+                }
+                Some(sp)
+            }
+            _ => None,
         }
     } else {
-        command_to_rpc(is_phone, display_id, &cmd, resolved_mark)?
+        None
     };
+
+    let (mut rpc_action, rpc_params) = command_to_rpc(is_phone, display_id, &cmd, resolved_mark)?;
 
     if let Err(err) = arbiter.check_ai_action_allowed(device_id, &rpc_action) {
         return Err(err);
@@ -2269,7 +2344,35 @@ where
     if let Some(gesture) = build_ai_gesture_event(device_id, display_id, &rpc_action, &rpc_params) {
         arbiter.emit_gesture(gesture);
     }
-    let result = invoke_raw(rpc_action.clone(), rpc_params).await;
+
+    let mut result: Option<Result<Value, String>> = None;
+    if let Some(sp) = semantic_attempt {
+        if let Ok(sem_res) = invoke_raw("desktop.ui_action".to_owned(), sp).await {
+            let sem_ok = sem_res.get("ok").and_then(Value::as_bool) != Some(false)
+                && sem_res.get("verified").and_then(Value::as_bool) != Some(false);
+            if sem_ok {
+                rpc_action = "desktop.ui_action".to_owned();
+                result = Some(Ok(sem_res));
+            }
+        }
+    }
+    let result = match result {
+        Some(r) => r,
+        None => {
+            // Desktop TypeMark fallback: click target center to focus before typing text.
+            if !is_phone && matches!(cmd, LiveDslCommand::TypeMark { .. }) {
+                if let Some(m) = resolved_mark {
+                    let _ = invoke_raw(
+                        "input.action".to_owned(),
+                        json!({ "kind": "mouse", "action": "click", "x": m.cx, "y": m.cy }),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }
+            invoke_raw(rpc_action.clone(), rpc_params).await
+        }
+    };
     let dispatch_ms = dispatch_start.elapsed().as_millis() as u64;
     let total_ms = step_start.elapsed().as_millis() as u64;
 
@@ -2776,7 +2879,7 @@ mod tests {
             parse_instant_command("scroll down 3."),
             Some(InstantCommand::Scroll {
                 dx: 0,
-                dy: -3,
+                dy: 3,
                 direction: "down"
             })
         );
@@ -2784,10 +2887,46 @@ mod tests {
             parse_instant_command("向下滚一点！"),
             Some(InstantCommand::Scroll {
                 dx: 0,
-                dy: -2,
+                dy: 2,
                 direction: "down"
             })
         );
+        assert_eq!(
+            parse_instant_command("向上滚 4"),
+            Some(InstantCommand::Scroll {
+                dx: 0,
+                dy: -4,
+                direction: "up"
+            })
+        );
+        // Verify phone scroll RPC agrees with repo-wide `dy > 0 = down` convention.
+        let (phone_act, phone_p) = command_to_rpc(
+            true,
+            0,
+            &LiveDslCommand::Scroll {
+                x: 500.0,
+                y: 500.0,
+                dx: 0,
+                dy: 3,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(phone_act, "ui.action");
+        assert_eq!(phone_p["direction"], "down");
+        let (_, phone_up) = command_to_rpc(
+            true,
+            0,
+            &LiveDslCommand::Scroll {
+                x: 500.0,
+                y: 500.0,
+                dx: 0,
+                dy: -3,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(phone_up["direction"], "up");
         assert_eq!(
             parse_instant_command("下一个标签"),
             Some(InstantCommand::Hotkey {

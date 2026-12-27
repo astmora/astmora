@@ -72,6 +72,12 @@ pub enum BusSignal {
     ExternalVoiceState {
         active: bool,
     },
+    RobotProfileUpdated {
+        payload: Value,
+    },
+    NoticePublished {
+        notice: Box<ServiceNotice>,
+    },
 }
 
 /// Optional gatekeeper bridge attached by `HubControlService` to intercept specialist choices,
@@ -183,6 +189,12 @@ impl AttentionBus {
 
     pub fn has_active_external_voice_session(&self) -> bool {
         self.external_voice_sessions.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn emit_robot_profile(&self, payload: Value) {
+        let _ = self
+            .signals
+            .send(BusSignal::RobotProfileUpdated { payload });
     }
 
     pub fn voice_calls(&self) -> &VoiceCallBroker {
@@ -319,6 +331,9 @@ impl AttentionBus {
         let _ = self
             .signals
             .send(BusSignal::ServiceNotices { unread_count });
+        let _ = self.signals.send(BusSignal::NoticePublished {
+            notice: Box::new(saved.clone()),
+        });
         Ok(saved)
     }
 

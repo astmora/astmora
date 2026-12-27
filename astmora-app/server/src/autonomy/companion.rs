@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use astmora_core::{
     domain::{
         HotSession, SessionEngine, SessionKind, SessionStatus, SharedSqlite, HUB_AGENT_ID,
-        MAIN_SESSION_ID, SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS,
+        MAIN_SESSION_ID, SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS,
     },
     runtime::{Runtime, TurnRequest},
 };
@@ -485,9 +485,10 @@ pub fn collect_owner_activity_with_tz(
     let last_msg_sql = format!(
         "SELECT created_at FROM chat_history
          WHERE role = 'user'
-           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+           AND {SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS}
            AND content NOT LIKE '[System%'
            AND content NOT LIKE '[Delegation%'
+           AND content NOT LIKE '[Background Fork%'
            AND content NOT LIKE '[Scheduled%'
            AND content NOT LIKE '[定时任务]%'
          ORDER BY seq DESC LIMIT 1"
@@ -501,9 +502,12 @@ pub fn collect_owner_activity_with_tz(
     let msgs_60m_sql = format!(
         "SELECT COUNT(*) FROM chat_history
          WHERE role = 'user' AND created_at >= ?1
-           AND {SQL_EXCLUDE_HUB_INTROSPECTION_SESSIONS}
+           AND {SQL_EXCLUDE_INTERNAL_BACKGROUND_SESSIONS}
            AND content NOT LIKE '[System%'
-           AND content NOT LIKE '[Delegation%'"
+           AND content NOT LIKE '[Delegation%'
+           AND content NOT LIKE '[Background Fork%'
+           AND content NOT LIKE '[Scheduled%'
+           AND content NOT LIKE '[定时任务]%'"
     );
     let user_msgs_last_60m: i64 = conn
         .query_row(&msgs_60m_sql, params![cutoff_60m], |r| r.get(0))
@@ -526,6 +530,25 @@ pub fn collect_owner_activity_with_tz(
         morning_done_today,
         late_night_done_today,
     }
+}
+
+/// Returns `true` when the latest persisted entry in `intelligence-hub/main` is an unanswered
+/// `user` turn (e.g., an unconsumed `[Background Fork Completed]` / `[Delegation Completed]`
+/// callback or an interrupted user prompt). Organic companion outreach must defer until `main`
+/// finishes or replies so an unrelated proactive greeting never hijacks the reply slot.
+pub fn main_session_has_pending_user_tail(db: &SharedSqlite) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT role FROM chat_history
+         WHERE agent_id = ?1 AND session_id = ?2
+         ORDER BY seq DESC LIMIT 1",
+        params![HUB_AGENT_ID, MAIN_SESSION_ID],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .is_some_and(|role| role == "user")
 }
 
 /// Pure 0-Token Companion Life-Rhythm Evaluator (zero fixed-minute cron!).
@@ -677,7 +700,7 @@ fn collect_recent_hub_context(
     let (recent_main_chat, recent_evolutions, pending_evo_proposals) = if let Ok(conn) = db.lock() {
         let chat: Vec<Value> = conn
             .prepare(
-                "SELECT role, substr(content, 1, 220), created_at
+                "SELECT role, substr(content, 1, 400), created_at
                  FROM chat_history
                  WHERE agent_id = 'intelligence-hub' AND session_id = 'main'
                  ORDER BY seq DESC LIMIT 6",
@@ -772,6 +795,12 @@ pub async fn run_companion_outreach(
     moment: CompanionMoment,
     extra_note: Option<&str>,
 ) -> Result<CompanionOutreachResult, String> {
+    if moment != CompanionMoment::ManualGreeting && main_session_has_pending_user_tail(db) {
+        return Err(
+            "skipped organic companion outreach: intelligence-hub/main has an unanswered user or callback entry"
+                .to_owned(),
+        );
+    }
     let memory_md = read_companion_memory(workspace_root);
     let weather = fetch_live_weather(http, None, workspace_root).await.ok();
     let ctx = collect_recent_hub_context(db, jobs, workspace_root);
@@ -1234,6 +1263,70 @@ mod tests {
         assert!(
             write_companion_memory(dir.path(), &oversized).is_err(),
             "companion memory writes must enforce mind.rs size cap"
+        );
+    }
+
+    #[test]
+    fn companion_excludes_background_fork_callbacks_and_detects_pending_user_tail() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_history (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(AUTONOMY_SCHEMA_SQL).unwrap();
+
+        let now = Utc::now();
+        let user_ts = (now - chrono::Duration::minutes(15)).to_rfc3339();
+        let cb_ts = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'user', '[语音] 喂猫', ?1)",
+            params![user_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'assistant', '这就去查喂食器。', ?1)",
+            params![user_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+             VALUES ('intelligence-hub', 'main', 'user', '[Background Fork Completed] fork-1 done', ?1)",
+            params![cb_ts],
+        )
+        .unwrap();
+
+        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let snap = collect_owner_activity_with_tz(&db, now, default_tz_offset());
+        assert_eq!(snap.user_msgs_last_60m, 1);
+        assert_eq!(
+            snap.last_user_msg_at.map(|t| t.timestamp()),
+            Some((now - chrono::Duration::minutes(15)).timestamp())
+        );
+        assert!(
+            main_session_has_pending_user_tail(&db),
+            "pending [Background Fork Completed] user entry must defer organic companion outreach"
+        );
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_history (agent_id, session_id, role, content, created_at)
+                 VALUES ('intelligence-hub', 'main', 'assistant', '喂食器在线，要喂几份？', ?1)",
+                params![cb_ts],
+            )
+            .unwrap();
+        assert!(
+            !main_session_has_pending_user_tail(&db),
+            "once main replies, pending user tail should clear"
         );
     }
 }

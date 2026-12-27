@@ -673,6 +673,16 @@ async fn handle_socket(
                             }
                         }
                         Ok(BusSignal::ExternalVoiceState { .. }) => {}
+                        Ok(BusSignal::RobotProfileUpdated { payload }) => {
+                            let frame = json!({
+                                "type": "robot_profile",
+                                "profile": payload,
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BusSignal::NoticePublished { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let notice_ping = json!({ "type": "service_notices" });
                             let choice_ping = json!({ "type": "choice" });
@@ -1918,21 +1928,29 @@ fn history_rows_to_timeline_entries(rows: &[crate::domain::HistoryRow]) -> Vec<V
         let at = row.created_at.to_rfc3339();
         match row.role.as_str() {
             "user" => {
-                out.push(json!({
+                let mut item = json!({
                     "id": row.seq.to_string(),
                     "type": "user_message",
                     "text": row.content,
                     "at": at,
-                }));
+                });
+                if let Some(origin) = row.origin.as_deref() {
+                    item["origin"] = json!(origin);
+                }
+                out.push(item);
             }
             "assistant" => {
                 if !row.content.trim().is_empty() {
-                    out.push(json!({
+                    let mut item = json!({
                         "id": row.seq.to_string(),
                         "type": "assistant_message",
                         "text": row.content,
                         "at": at,
-                    }));
+                    });
+                    if let Some(origin) = row.origin.as_deref() {
+                        item["origin"] = json!(origin);
+                    }
+                    out.push(item);
                 }
             }
             "tool" => {
@@ -2192,7 +2210,7 @@ mod tests {
         let (stale_upto, stale_frames) = hub.replay_snapshot_at(
             "agent-1",
             "main",
-            finished_at + std::time::Duration::from_secs(16),
+            finished_at + super::REPLAY_DONE_GRACE + std::time::Duration::from_secs(1),
         );
         assert_eq!(stale_upto, 0);
         assert!(stale_frames.is_empty());

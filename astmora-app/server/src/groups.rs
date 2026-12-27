@@ -7349,7 +7349,8 @@ impl GroupManager {
                                             | HubBellEvent::MeshGroupChanged { .. }
                                             | HubBellEvent::ControlInviteRotated { .. }
                                             | HubBellEvent::ControlSessionRevoked { .. }
-                                            | HubBellEvent::RelaysChanged { .. }) => {
+                                            | HubBellEvent::RelaysChanged { .. }
+                                            | HubBellEvent::EntitlementChanged { .. }) => {
                                                 mgr.mesh.handle_hub_bell_event(ev).await;
                                             }
                                             HubBellEvent::Ping => {}

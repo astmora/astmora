@@ -5,7 +5,7 @@ use std::{
 };
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use astmora_mesh::{
@@ -14,7 +14,13 @@ use astmora_mesh::{
     proto::{GroupEventView, GroupMemberView, GroupMention},
     Connection, GroupVoiceConnectionHandler, PathKind,
 };
-use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+use base64::{
+    engine::general_purpose::{
+        STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD, URL_SAFE as B64_URL_PAD,
+        URL_SAFE_NO_PAD as B64_URL,
+    },
+    Engine as _,
+};
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -46,6 +52,10 @@ const PACKET_HEADER_LEN: usize = 32;
 const CODEC_PCM16: u8 = 0;
 const CODEC_IMA_ADPCM: u8 = 1;
 const CODEC_E2EE_FLAG: u8 = 0x80;
+/// Indicates a fresh CSPRNG 12-byte AES-GCM nonce is prepended to the encrypted payload
+/// (prevents cross-speaker `(key, seq)` nonce reuse while retaining backward-compatible decode).
+const CODEC_RANDOM_NONCE_FLAG: u8 = 0x40;
+const VOICE_NONCE_LEN: usize = 12;
 const MAX_JITTER_FRAMES: usize = 6;
 const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024;
 const SPEAKING_RMS_THRESHOLD: f32 = 0.025;
@@ -99,20 +109,23 @@ pub fn is_screen_video_frame(raw: &[u8]) -> bool {
     parse_screen_video_header(raw).is_some()
 }
 
+fn random_gcm_nonce() -> [u8; 12] {
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    nonce_bytes
+}
+
 fn encrypt_screen_wire_frame(
     raw_avsc: &[u8],
     room_hash: &[u8; 16],
     e2ee_key: Option<&[u8; 32]>,
-    wire_seq: u32,
+    _wire_seq: u32,
 ) -> Result<Vec<u8>, String> {
     let Some(key) = e2ee_key else {
         return Ok(raw_avsc.to_vec());
     };
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("invalid group key: {e}"))?;
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[0..4].copy_from_slice(b"SCRN");
-    nonce_bytes[4..8].copy_from_slice(&room_hash[0..4]);
-    nonce_bytes[8..12].copy_from_slice(&wire_seq.to_be_bytes());
+    let nonce_bytes = random_gcm_nonce();
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
         .encrypt(
@@ -303,7 +316,13 @@ pub fn room_id_hash16(room_id: &str) -> [u8; 16] {
 }
 
 fn decode_group_key_bytes(key_b64: &str) -> Option<[u8; 32]> {
-    let raw = B64_STD.decode(key_b64.trim()).ok()?;
+    let trimmed = key_b64.trim();
+    let raw = B64_URL
+        .decode(trimmed)
+        .or_else(|_| B64_STD.decode(trimmed))
+        .or_else(|_| B64_STD_NO_PAD.decode(trimmed))
+        .or_else(|_| B64_URL_PAD.decode(trimmed))
+        .ok()?;
     if raw.len() != 32 {
         return None;
     }
@@ -346,7 +365,7 @@ impl VoiceAudioPacket {
             CODEC_IMA_ADPCM
         };
         let codec_byte = if e2ee_key.is_some() {
-            base_codec | CODEC_E2EE_FLAG
+            base_codec | CODEC_E2EE_FLAG | CODEC_RANDOM_NONCE_FLAG
         } else {
             base_codec
         };
@@ -364,11 +383,9 @@ impl VoiceAudioPacket {
         let payload = if let Some(key) = e2ee_key {
             let cipher =
                 Aes256Gcm::new_from_slice(key).map_err(|e| format!("invalid group key: {e}"))?;
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes[0..8].copy_from_slice(&self.room_hash[0..8]);
-            nonce_bytes[8..12].copy_from_slice(&self.seq.to_be_bytes());
+            let nonce_bytes = random_gcm_nonce();
             let nonce = Nonce::from_slice(&nonce_bytes);
-            cipher
+            let ct = cipher
                 .encrypt(
                     nonce,
                     Payload {
@@ -376,7 +393,11 @@ impl VoiceAudioPacket {
                         aad: &header,
                     },
                 )
-                .map_err(|e| format!("encrypt audio packet failed: {e}"))?
+                .map_err(|e| format!("encrypt audio packet failed: {e}"))?;
+            let mut framed = Vec::with_capacity(VOICE_NONCE_LEN + ct.len());
+            framed.extend_from_slice(&nonce_bytes);
+            framed.extend_from_slice(&ct);
+            framed
         } else {
             compressed
         };
@@ -396,7 +417,8 @@ impl VoiceAudioPacket {
         }
         let codec_byte = raw[3];
         let is_encrypted = (codec_byte & CODEC_E2EE_FLAG) != 0;
-        let codec = codec_byte & !CODEC_E2EE_FLAG;
+        let has_random_nonce = (codec_byte & CODEC_RANDOM_NONCE_FLAG) != 0;
+        let codec = codec_byte & !(CODEC_E2EE_FLAG | CODEC_RANDOM_NONCE_FLAG);
 
         let mut room_hash = [0u8; 16];
         room_hash.copy_from_slice(&raw[4..20]);
@@ -416,19 +438,36 @@ impl VoiceAudioPacket {
             let key = e2ee_key.ok_or_else(|| "missing group e2ee key for voice packet".to_owned())?;
             let cipher =
                 Aes256Gcm::new_from_slice(key).map_err(|e| format!("invalid group key: {e}"))?;
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes[0..8].copy_from_slice(&room_hash[0..8]);
-            nonce_bytes[8..12].copy_from_slice(&seq.to_be_bytes());
-            let nonce = Nonce::from_slice(&nonce_bytes);
-            cipher
-                .decrypt(
-                    nonce,
-                    Payload {
-                        msg: body,
-                        aad: header,
-                    },
-                )
-                .map_err(|_| "decrypt audio packet failed".to_owned())?
+            if has_random_nonce {
+                if body.len() <= VOICE_NONCE_LEN {
+                    return Err("encrypted voice datagram missing random nonce".into());
+                }
+                let nonce = Nonce::from_slice(&body[..VOICE_NONCE_LEN]);
+                cipher
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: &body[VOICE_NONCE_LEN..],
+                            aad: header,
+                        },
+                    )
+                    .map_err(|_| "decrypt audio packet failed".to_owned())?
+            } else {
+                // Legacy fallback for peers predating random-nonce framing.
+                let mut nonce_bytes = [0u8; 12];
+                nonce_bytes[0..8].copy_from_slice(&room_hash[0..8]);
+                nonce_bytes[8..12].copy_from_slice(&seq.to_be_bytes());
+                let nonce = Nonce::from_slice(&nonce_bytes);
+                cipher
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: body,
+                            aad: header,
+                        },
+                    )
+                    .map_err(|_| "decrypt audio packet failed".to_owned())?
+            }
         } else {
             body.to_vec()
         };
@@ -3976,6 +4015,38 @@ mod tests {
         let mut tampered = enc_bytes.to_vec();
         tampered[23] ^= 0x01;
         assert!(VoiceAudioPacket::decode_datagram(&tampered, Some(&key)).is_err());
+
+        // Identical packets with same (room_hash, seq) must use unique random nonces
+        let enc_bytes_2 = pkt.encode_datagram(Some(&key)).expect("e2ee encode 2");
+        assert_ne!(
+            enc_bytes.as_ref(),
+            enc_bytes_2.as_ref(),
+            "voice E2EE packets must not reuse AES-GCM nonces across calls/speakers"
+        );
+        assert!(VoiceAudioPacket::decode_datagram(&enc_bytes_2, Some(&key)).is_ok());
+
+        // URL_SAFE_NO_PAD group keys generated by groups::generate_group_key_b64 must decode
+        let generated_key_b64 = crate::groups::generate_group_key_b64();
+        assert!(
+            decode_group_key_bytes(&generated_key_b64).is_some(),
+            "decode_group_key_bytes must accept URL_SAFE_NO_PAD keys from groups.rs"
+        );
+        let std_key_b64 = B64_STD.encode(key);
+        assert_eq!(decode_group_key_bytes(&std_key_b64), Some(key));
+
+        // Screen share E2EE must use unique random nonces even with wire_seq=0
+        let raw_avsc = b"AVSC\x01\x02\x01\x00\x00\x10\x00\x10\x00\x00\x00\x01payload";
+        let s1 = encrypt_screen_wire_frame(raw_avsc, &pkt.room_hash, Some(&key), 0).unwrap();
+        let s2 = encrypt_screen_wire_frame(raw_avsc, &pkt.room_hash, Some(&key), 0).unwrap();
+        assert_ne!(&s1[..12], &s2[..12], "screen E2EE frames must not reuse nonces");
+        assert_eq!(
+            decrypt_screen_wire_frame(&s1, &pkt.room_hash, true, Some(&key)).unwrap(),
+            raw_avsc
+        );
+        assert_eq!(
+            decrypt_screen_wire_frame(&s2, &pkt.room_hash, true, Some(&key)).unwrap(),
+            raw_avsc
+        );
     }
 
     #[test]

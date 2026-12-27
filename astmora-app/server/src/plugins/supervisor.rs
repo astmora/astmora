@@ -402,12 +402,21 @@ impl PluginRuntimeSupervisor {
         let server_url = default_server_url();
         let mut env = BTreeMap::new();
         env.insert("ASTMORA_PLUGIN_ID".to_owned(), plugin_id.to_owned());
+        env.insert("ASTMORA_APP_ID".to_owned(), plugin_id.to_owned());
         env.insert(
             "ASTMORA_PLUGIN_DIR".to_owned(),
             plugin_root.display().to_string(),
         );
         env.insert(
+            "ASTMORA_APP_DIR".to_owned(),
+            plugin_root.display().to_string(),
+        );
+        env.insert(
             "ASTMORA_PLUGIN_DATA_DIR".to_owned(),
+            data_dir.display().to_string(),
+        );
+        env.insert(
+            "ASTMORA_APP_DATA_DIR".to_owned(),
             data_dir.display().to_string(),
         );
         env.insert("ASTMORA_SERVER_URL".to_owned(), server_url.clone());
@@ -418,6 +427,7 @@ impl PluginRuntimeSupervisor {
         }
         if let Some(p) = port {
             env.insert("ASTMORA_PLUGIN_PORT".to_owned(), p.to_string());
+            env.insert("ASTMORA_APP_PORT".to_owned(), p.to_string());
         }
         for (k, v) in &spec.env {
             if !k.trim().is_empty() {
@@ -655,6 +665,7 @@ impl PluginRuntimeSupervisor {
         let plugin_api_base = format!("{server_url}/api/plugins/{}", launch.plugin_id);
 
         let mut std_cmd = std::process::Command::new(&resolved_cmd);
+        scrub_sensitive_host_env_std(&mut std_cmd);
         std_cmd
             .args(&expanded_args)
             .current_dir(&launch.plugin_root)
@@ -662,7 +673,9 @@ impl PluginRuntimeSupervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .env("ASTMORA_PLUGIN_HOST_TOKEN", &host_token)
-            .env("ASTMORA_PLUGIN_API_BASE", &plugin_api_base);
+            .env("ASTMORA_APP_HOST_TOKEN", &host_token)
+            .env("ASTMORA_PLUGIN_API_BASE", &plugin_api_base)
+            .env("ASTMORA_APP_API_BASE", &plugin_api_base);
         for (k, v) in env_map {
             std_cmd.env(k, v);
         }
@@ -982,6 +995,7 @@ impl PluginRuntimeSupervisor {
             &launch.spec,
             &launch.config_values,
         );
+        scrub_sensitive_host_env_tokio(&mut cmd);
         cmd.current_dir(&canon_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1052,5 +1066,185 @@ impl PluginRuntimeSupervisor {
             return Err(msg.to_owned());
         }
         Ok(parsed.get("result").cloned().unwrap_or(parsed))
+    }
+
+    /// Execute an app-declared CLI script (`agent.cli.entry`) confined inside the app root
+    /// with isolated `DATA_DIR` / `ASTMORA_APP_*` / config environment variables injected.
+    pub async fn run_cli_script(
+        &self,
+        launch: &ManagedPluginLaunch,
+        rel_script: &str,
+        args: &[String],
+    ) -> Result<Value, String> {
+        if args.len() > 64 {
+            return Err("CLI 参数过多（最多 64 个）".to_owned());
+        }
+        let (canon_root, canon_script) = resolve_confined_script(&launch.plugin_root, rel_script)?;
+        let plugin_data_dir = self.plugin_data_dir(&launch.plugin_id);
+        std::fs::create_dir_all(&plugin_data_dir)
+            .map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+
+        let ext = canon_script
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut cmd = match ext.as_str() {
+            "py" => {
+                let mut c = Command::new("python3");
+                c.arg(&canon_script);
+                c
+            }
+            "sh" => {
+                let mut c = Command::new("/bin/sh");
+                c.arg(&canon_script);
+                c
+            }
+            "js" | "mjs" | "cjs" => {
+                let mut c = Command::new("node");
+                c.arg(&canon_script);
+                c
+            }
+            _ => Command::new(&canon_script),
+        };
+        cmd.args(args);
+
+        let env_map = self.collect_plugin_env(
+            &launch.plugin_id,
+            &canon_root,
+            &plugin_data_dir,
+            None,
+            &launch.spec,
+            &launch.config_values,
+        );
+        scrub_sensitive_host_env_tokio(&mut cmd);
+        cmd.current_dir(&canon_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in env_map {
+            cmd.env(k, v);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动应用 CLI 脚本 `{rel_script}` 失败: {e}"))?;
+
+        let timeout = Duration::from_secs(
+            launch
+                .spec
+                .timeout_secs
+                .unwrap_or(DEFAULT_RPC_TIMEOUT_SECS)
+                .clamp(1, MAX_RPC_TIMEOUT_SECS),
+        );
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                format!(
+                    "应用 CLI 脚本 `{rel_script}` 执行超时（{}s）",
+                    timeout.as_secs()
+                )
+            })?
+            .map_err(|e| format!("应用 CLI 脚本 `{rel_script}` 执行失败: {e}"))?;
+
+        if output.stdout.len() > MAX_RPC_BODY_BYTES || output.stderr.len() > MAX_RPC_BODY_BYTES {
+            return Err("应用 CLI 脚本输出超过 4 MB 上限".to_owned());
+        }
+        let exit_code = output.status.code().unwrap_or(if output.status.success() { 0 } else { 1 });
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok(json!({
+            "ok": output.status.success(),
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+        }))
+    }
+}
+
+/// Returns true when an environment variable name likely holds a host/server secret that must
+/// never leak into managed plugin or app child processes unless explicitly re-injected via
+/// `collect_plugin_env()`.
+pub(crate) fn is_sensitive_host_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "ASTMORA_TOKEN"
+            | "ASTMORA_LLM_API_KEY"
+            | "ASTMORA_VAULT_MASTER_KEY"
+            | "ASTMORA_HUB_ADMIN_KEY"
+            | "ASTMORA_HUB_ACCESS_KEY"
+            | "ASTMORA_DATABASE_URL"
+            | "ASTMORA_AGENT_DATABASE_URL"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "DEEPSEEK_API_KEY"
+            | "GEMINI_API_KEY"
+            | "GOOGLE_API_KEY"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+    ) {
+        return true;
+    }
+    if upper.starts_with("ASTMORA_")
+        && (upper.contains("KEY")
+            || upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASS"))
+    {
+        return true;
+    }
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_REFRESH_TOKEN")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_AUTH_TOKEN")
+}
+
+fn scrub_sensitive_host_env_std(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars() {
+        if is_sensitive_host_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+fn scrub_sensitive_host_env_tokio(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if is_sensitive_host_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::is_sensitive_host_env_key;
+
+    #[test]
+    fn strips_host_secrets_while_preserving_standard_runtime_vars() {
+        assert!(is_sensitive_host_env_key("ASTMORA_LLM_API_KEY"));
+        assert!(is_sensitive_host_env_key("ASTMORA_TOKEN"));
+        assert!(is_sensitive_host_env_key("ASTMORA_DATABASE_URL"));
+        assert!(is_sensitive_host_env_key("OPENAI_API_KEY"));
+        assert!(is_sensitive_host_env_key("STRIPE_SECRET"));
+        assert!(is_sensitive_host_env_key("DB_PASSWORD"));
+        assert!(!is_sensitive_host_env_key("PATH"));
+        assert!(!is_sensitive_host_env_key("HOME"));
+        assert!(!is_sensitive_host_env_key("LANG"));
+        assert!(!is_sensitive_host_env_key("ASTMORA_ROOT"));
     }
 }

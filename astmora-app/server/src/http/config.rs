@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{Extensions, HeaderMap, StatusCode, Uri},
     Json,
 };
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::config::{ConfigStore, UpsertConfigItem};
 
-use super::{ApiError, AppState};
+use super::{daemon::is_trusted_workbench_client_parts, ApiError, AppState};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListConfigQuery {
@@ -81,8 +81,17 @@ fn apply_immediate_runtime_config(state: &AppState, key: &str, value: &str) {
 
 pub async fn upsert_config_item(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Json(body): Json<UpsertConfigItem>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备修改配置中心",
+        ));
+    }
     let key = body.key.clone();
     let val = body.value.clone();
     let item = state.config.upsert_item(body)?;
@@ -95,8 +104,17 @@ pub async fn upsert_config_item(
 
 pub async fn batch_upsert_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Json(body): Json<BatchConfigBody>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备批量修改配置中心",
+        ));
+    }
     let mut updated_items = Vec::new();
     for item in body.items {
         let key = item.key.clone();
@@ -129,8 +147,17 @@ pub async fn batch_upsert_config(
 
 pub async fn delete_config_item(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Path(key): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备删除配置项",
+        ));
+    }
     let deleted = state.config.delete_item(&key)?;
     if !deleted {
         return Err(ApiError::new(
@@ -146,8 +173,17 @@ pub async fn delete_config_item(
 
 pub async fn export_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Query(query): Query<ExportConfigQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备导出配置",
+        ));
+    }
     let exported = state.config.export_snapshot(query.include_secrets)?;
     Ok(Json(
         serde_json::to_value(exported).unwrap_or_else(|_| json!({})),

@@ -79,7 +79,12 @@ impl OpeniLinkStore {
     fn init_schema(&self) -> Result<(), OpeniLinkError> {
         self.conn
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS openilink_bindings (
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+
+                 CREATE TABLE IF NOT EXISTS openilink_bindings (
                     open_id TEXT PRIMARY KEY,
                     agent_id TEXT NOT NULL,
                     device_id TEXT NOT NULL DEFAULT '',
@@ -91,6 +96,13 @@ impl OpeniLinkStore {
                     ON openilink_bindings(agent_id);",
             )
             .map_err(|e| OpeniLinkError::Storage(format!("init openilink schema: {e}")))?;
+        let ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver < 1 {
+            let _ = self.conn.pragma_update(None, "user_version", 1i64);
+        }
         Ok(())
     }
 

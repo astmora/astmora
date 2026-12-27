@@ -360,7 +360,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| "0.0.0.0:8000".to_owned());
+        .unwrap_or_else(|| "127.0.0.1:8000".to_owned());
 
     let llm_store = match LlmStore::from_shared(shared_db.clone()) {
         Ok(store) => Some(store),
@@ -548,7 +548,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
             workspace_root,
             bus,
             devices,
-            shared_db,
+            shared_db: shared_db.clone(),
             config: config.clone(),
         },
         browser.clone(),
@@ -683,8 +683,12 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut serve_task = tokio::spawn(async move {
+        use axum::serve::ListenerExt;
+        let nodelay_listener = listener.tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
         axum::serve(
-            listener,
+            nodelay_listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
@@ -784,6 +788,11 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     }
     if tokio::time::timeout(step_timeout, llm.shutdown()).await.is_err() {
         tracing::warn!("llm shutdown timed out");
+    }
+    if let Ok(conn) = shared_db.lock() {
+        if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);") {
+            tracing::warn!(%err, "final shared SQLite WAL checkpoint on shutdown failed");
+        }
     }
     crate::daemon::remove_daemon_runtime_info_if_pid(&home, std::process::id());
     tracing::info!("astmora daemon shut down cleanly");

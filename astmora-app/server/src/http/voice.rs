@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -15,7 +16,7 @@ use axum::{
     response::IntoResponse,
     Extension, Json,
 };
-use chrono::Utc;
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,8 +26,11 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use astmora_core::{
-    domain::{NewHistoryEntry, SessionEntry},
-    llm::MessageRole,
+    domain::{
+        DagStatus, HotSession, NewHistoryEntry, SessionEntry, SessionPlanPhase, SessionPlanState,
+    },
+    llm::{CompletionRequest, LlmClient, LlmMessage, LlmStreamEvent, MessageRole},
+    runtime::decision_router::{DecisionRouteInput, IntentRoute, RecentTurnDigest},
 };
 
 use crate::{
@@ -48,9 +52,11 @@ use crate::{
 
 use super::{
     audio::{
-        resolve_asr_config, resolve_tts_config, resolve_voiceprint_settings,
-        synthesize_speech_stream_upstream, synthesize_speech_upstream, SpeechRequest,
+        apply_robot_dsp_to_audio, resolve_asr_config, resolve_tts_config,
+        resolve_voiceprint_settings, synthesize_speech_stream_upstream,
+        synthesize_speech_upstream, SpeechRequest,
     },
+    robot_voice_dsp::CuteRobotVoiceProcessor,
     ApiError, AppState,
 };
 
@@ -84,6 +90,11 @@ pub struct VoiceSessionQuery {
     pub defer_actions: bool,
     #[serde(default)]
     pub client: Option<String>,
+    /// Set `true` only when the client captures from a real hardware/OS AEC pipeline
+    /// (e.g., Android `VOICE_COMMUNICATION` or PipeWire `echo-cancel-source`).
+    /// Defaults to `false` so raw desktop/WebKitGTK mics without AEC are server-gated during TTS.
+    #[serde(default)]
+    pub aec: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -255,6 +266,383 @@ struct VoiceRuntimeConfig {
     opening_line: Option<String>,
     defer_actions: bool,
     is_pet_client: bool,
+    client_has_aec: bool,
+}
+
+/// Echo-tail grace window after loudspeaker playback finishes so PipeWire/ALSA ring buffers
+/// and room reverberation fully decay before mic audio resumes flowing into ASR.
+const ECHO_TAIL_GRACE_MS: u64 = 750;
+const RECENT_TTS_RETENTION_SECS: u64 = 25;
+const RECENT_TTS_MAX_ITEMS: usize = 24;
+
+#[derive(Debug)]
+struct VoiceEchoGuard {
+    client_has_aec: bool,
+    client_speaking: bool,
+    server_playback_until: Option<Instant>,
+    echo_tail_until: Option<Instant>,
+    recent_tts: VecDeque<(Instant, String)>,
+}
+
+impl VoiceEchoGuard {
+    fn new(client_has_aec: bool) -> Self {
+        Self {
+            client_has_aec,
+            client_speaking: false,
+            server_playback_until: None,
+            echo_tail_until: None,
+            recent_tts: VecDeque::new(),
+        }
+    }
+
+    fn note_tts_text(&mut self, text: &str, now: Instant) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.prune_recent(now);
+        if self
+            .recent_tts
+            .back()
+            .is_some_and(|(_, prev)| prev == trimmed)
+        {
+            return;
+        }
+        self.recent_tts.push_back((now, trimmed.to_owned()));
+        while self.recent_tts.len() > RECENT_TTS_MAX_ITEMS {
+            self.recent_tts.pop_front();
+        }
+    }
+
+    fn note_tts_audio_chunk(
+        &mut self,
+        byte_len: usize,
+        mime: &str,
+        sample_rate: u32,
+        now: Instant,
+    ) {
+        let dur_ms = estimate_tts_chunk_duration_ms(byte_len, mime, sample_rate);
+        let base = self
+            .server_playback_until
+            .filter(|t| *t > now)
+            .unwrap_or(now);
+        let end = base + Duration::from_millis(dur_ms);
+        self.server_playback_until = Some(end);
+        self.echo_tail_until = Some(end + Duration::from_millis(ECHO_TAIL_GRACE_MS));
+    }
+
+    fn set_client_speaking(&mut self, speaking: bool, now: Instant) {
+        self.client_speaking = speaking;
+        if speaking {
+            // Keep `echo_tail_until` cleared while actively speaking so it starts fresh on stop.
+            self.echo_tail_until = None;
+        } else {
+            // Client confirmed loudspeaker finished; hold room-reverb grace window and release
+            // conservative server-side estimate once the tail expires.
+            let tail = now + Duration::from_millis(ECHO_TAIL_GRACE_MS);
+            self.echo_tail_until = Some(tail);
+            self.server_playback_until = None;
+        }
+    }
+
+    fn clear_playback(&mut self) {
+        self.client_speaking = false;
+        self.server_playback_until = None;
+        self.echo_tail_until = None;
+    }
+
+    fn is_pcm_gated(&self, now: Instant) -> bool {
+        if self.client_has_aec {
+            return false;
+        }
+        self.client_speaking
+            || self.server_playback_until.is_some_and(|t| now < t)
+            || self.echo_tail_until.is_some_and(|t| now < t)
+    }
+
+    fn is_during_or_near_tts(&self, now: Instant, extra_window: Duration) -> bool {
+        self.client_speaking
+            || self
+                .server_playback_until
+                .is_some_and(|t| now < t + extra_window)
+            || self.echo_tail_until.is_some_and(|t| now < t + extra_window)
+    }
+
+    fn recent_tts_texts(&mut self, now: Instant, max_age: Duration) -> Vec<String> {
+        self.prune_recent(now);
+        self.recent_tts
+            .iter()
+            .filter(|(ts, _)| now.saturating_duration_since(*ts) <= max_age)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    fn prune_recent(&mut self, now: Instant) {
+        let cutoff = Duration::from_secs(RECENT_TTS_RETENTION_SECS);
+        while self
+            .recent_tts
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) > cutoff)
+        {
+            self.recent_tts.pop_front();
+        }
+    }
+}
+
+fn estimate_tts_chunk_duration_ms(byte_len: usize, mime: &str, sample_rate: u32) -> u64 {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("pcm") || lower.contains("wav") {
+        let data_bytes = if lower.contains("wav") {
+            byte_len.saturating_sub(44)
+        } else {
+            byte_len
+        };
+        let bytes_per_sec = (sample_rate.max(8_000) as u64) * 2;
+        ((data_bytes as u64).saturating_mul(1000) / bytes_per_sec).clamp(120, 20_000)
+    } else {
+        // Conservative bitrate estimate for compressed audio (mp3/ogg ~64kbps = 8000 B/s)
+        ((byte_len as u64).saturating_mul(1000) / 8_000).clamp(250, 20_000)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EchoFilterResult {
+    Keep(String),
+    DropEcho,
+}
+
+fn normalize_echo_chars(raw: &str) -> Vec<char> {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_protected_short_user_reply(norm: &str) -> bool {
+    matches!(
+        norm,
+        "好" | "好的"
+            | "好啊"
+            | "好呀"
+            | "行"
+            | "可以"
+            | "是"
+            | "是的"
+            | "对"
+            | "嗯"
+            | "不要"
+            | "不用"
+            | "不是"
+            | "停"
+            | "停下"
+            | "急停"
+            | "继续"
+            | "批准"
+            | "同意"
+            | "确认"
+            | "取消"
+            | "退下"
+            | "挂断"
+            | "拜拜"
+            | "再见"
+            | "在吗"
+            | "你好"
+            | "喂猫"
+    )
+}
+
+fn lcs_len(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut curr = vec![0usize; b.len() + 1];
+    for &ca in a {
+        for (j, &cb) in b.iter().enumerate() {
+            curr[j + 1] = if ca == cb {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+        curr.fill(0);
+    }
+    prev[b.len()]
+}
+
+/// Computes the best sliding-window character-order similarity of `asr_chars` against any
+/// recently spoken assistant TTS utterance. Using a bounded window (`asr_chars.len() + 2`)
+/// prevents scattered coincidental characters across a long sentence from falsely matching.
+fn tts_echo_similarity(asr_chars: &[char], recent_tts_chars: &[Vec<char>]) -> f32 {
+    if asr_chars.is_empty() {
+        return 0.0;
+    }
+    let mut best = 0.0f32;
+    let alen = asr_chars.len();
+    for tts in recent_tts_chars {
+        if tts.is_empty() {
+            continue;
+        }
+        let win = (alen + 2).min(tts.len());
+        if tts.len() <= win {
+            let score = lcs_len(asr_chars, tts) as f32 / alen as f32;
+            best = best.max(score);
+        } else {
+            for start in 0..=(tts.len() - win) {
+                let score = lcs_len(asr_chars, &tts[start..start + win]) as f32 / alen as f32;
+                if score > best {
+                    best = score;
+                    if best >= 0.999 {
+                        return 1.0;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn is_tts_substring(asr_norm: &str, recent_tts_norms: &[String]) -> bool {
+    !asr_norm.is_empty() && recent_tts_norms.iter().any(|t| t.contains(asr_norm))
+}
+
+/// Filters or strips acoustic TTS self-echo from `asr_text` using the rolling buffer of
+/// recently spoken assistant utterances:
+/// 1. Strips leading clauses that echo recent TTS when real user speech follows (e.g.
+///    `"好，嗯，俺就在这儿，随叫随到。今天天气怎么样？"` -> `"今天天气怎么样？"`).
+/// 2. Drops pure self-echo utterances (verbatim substring or high sliding-window overlap)
+///    while preserving short genuine user confirmations/commands outside active playback.
+fn filter_tts_self_echo(
+    asr_text: &str,
+    recent_tts: &[String],
+    during_or_just_after_tts: bool,
+) -> EchoFilterResult {
+    let trimmed = asr_text.trim();
+    if trimmed.is_empty() {
+        return EchoFilterResult::DropEcho;
+    }
+    if recent_tts.is_empty() {
+        return EchoFilterResult::Keep(trimmed.to_owned());
+    }
+
+    let recent_tts_chars: Vec<Vec<char>> = recent_tts
+        .iter()
+        .map(|s| normalize_echo_chars(s))
+        .filter(|v| !v.is_empty())
+        .collect();
+    if recent_tts_chars.is_empty() {
+        return EchoFilterResult::Keep(trimmed.to_owned());
+    }
+    let recent_tts_norms: Vec<String> = recent_tts_chars
+        .iter()
+        .map(|v| v.iter().collect())
+        .collect();
+    // Also concatenate consecutive recent TTS sentences so echoes spanning sentence boundaries match.
+    let combined_chars: Vec<char> = recent_tts_chars.iter().flatten().copied().collect();
+    let combined_norm: String = combined_chars.iter().collect();
+    let mut all_chars = recent_tts_chars;
+    let mut all_norms = recent_tts_norms;
+    if all_chars.len() > 1 {
+        all_chars.push(combined_chars);
+        all_norms.push(combined_norm);
+    }
+
+    // Step 1: Greedily advance `cursor` across leading echoed clauses without letting an
+    // earlier echoed clause subsidize subsequent genuine user speech.
+    let mut boundaries: Vec<usize> = Vec::new();
+    for (idx, ch) in trimmed.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '，' | ',' | '.' | '\n') {
+            boundaries.push(idx + ch.len_utf8());
+        }
+    }
+    let mut cursor: usize = 0;
+    loop {
+        let mut advanced = false;
+        // Scan up to 3 clause boundaries ahead from `cursor` (handles short 1-2 char filler
+        // clauses like "好，嗯，" preceding the echoed clause, without ever spanning across
+        // an entire echoed paragraph into new user speech).
+        let mut checked = 0usize;
+        for &end in boundaries.iter().filter(|&&b| b > cursor) {
+            checked += 1;
+            if checked > 3 {
+                break;
+            }
+            let slice = &trimmed[cursor..end];
+            let mut p_chars = normalize_echo_chars(slice);
+            if p_chars.len() >= 5 && matches!(p_chars[0], '好' | '嗯' | '啊' | '哦' | '呃') {
+                let without_filler = &p_chars[1..];
+                let sim_full = tts_echo_similarity(&p_chars, &all_chars);
+                let sim_trim = tts_echo_similarity(without_filler, &all_chars);
+                if sim_trim > sim_full {
+                    p_chars = without_filler.to_vec();
+                }
+            }
+            let p_str: String = p_chars.iter().collect();
+            let is_echo_clause = if p_chars.len() >= 4 {
+                is_tts_substring(&p_str, &all_norms)
+                    || tts_echo_similarity(&p_chars, &all_chars) >= 0.72
+            } else if cursor > 0 && p_chars.len() >= 2 {
+                is_tts_substring(&p_str, &all_norms)
+            } else {
+                false
+            };
+            if is_echo_clause {
+                cursor = end;
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    let candidate = if cursor > 0 {
+        trimmed[cursor..].trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '，' | ',' | '。' | '.' | '！' | '!' | '？' | '?' | '、')
+        })
+    } else {
+        trimmed
+    };
+    if candidate.is_empty() {
+        return EchoFilterResult::DropEcho;
+    }
+
+    // Step 2: Check whether the remaining candidate itself is a pure TTS self-echo.
+    let cand_chars = normalize_echo_chars(candidate);
+    if cand_chars.is_empty() {
+        return EchoFilterResult::DropEcho;
+    }
+    let cand_norm: String = cand_chars.iter().collect();
+    if is_protected_short_user_reply(&cand_norm) && !during_or_just_after_tts {
+        return EchoFilterResult::Keep(candidate.to_owned());
+    }
+
+    if cand_chars.len() >= 3 && is_tts_substring(&cand_norm, &all_norms) {
+        return EchoFilterResult::DropEcho;
+    }
+    if cand_chars.len() == 2 && during_or_just_after_tts && is_tts_substring(&cand_norm, &all_norms)
+    {
+        return EchoFilterResult::DropEcho;
+    }
+
+    let fuzzy_threshold = if during_or_just_after_tts { 0.72 } else { 0.75 };
+    if cand_chars.len() >= 4 {
+        let sim = tts_echo_similarity(&cand_chars, &all_chars);
+        if sim >= fuzzy_threshold {
+            return EchoFilterResult::DropEcho;
+        }
+        if cand_chars.len() >= 5 && matches!(cand_chars[0], '好' | '嗯' | '啊' | '哦' | '呃') {
+            let sim_trim = tts_echo_similarity(&cand_chars[1..], &all_chars);
+            if sim_trim >= fuzzy_threshold {
+                return EchoFilterResult::DropEcho;
+            }
+        }
+    }
+
+    EchoFilterResult::Keep(candidate.to_owned())
 }
 
 #[derive(Debug)]
@@ -270,6 +658,9 @@ struct TtsJob {
 }
 
 enum InternalEvent {
+    TtsStarted {
+        _turn_id: u64,
+    },
     SpeechStart {
         _asr_gen: u64,
         barge_in: bool,
@@ -399,6 +790,7 @@ pub async fn session(
                 .client
                 .as_deref()
                 .is_some_and(|c| c.trim().eq_ignore_ascii_case("pet")),
+        client_has_aec: query.aec.unwrap_or(false),
     };
     let mesh_opt = mesh.map(|e| e.0);
 
@@ -476,6 +868,8 @@ async fn handle_voice_session(
         json!({ "type": "state", "state": "idle", "turn_id": 0 }),
     );
 
+    let client_has_aec = initial_cfg.client_has_aec;
+    let echo_guard = Arc::new(StdMutex::new(VoiceEchoGuard::new(client_has_aec)));
     let cfg = Arc::new(Mutex::new(initial_cfg));
     let active_turn_gen = Arc::new(AtomicU64::new(0));
     let (gen_tx, gen_rx) = watch::channel(0u64);
@@ -488,6 +882,8 @@ async fn handle_voice_session(
         state.clone(),
         tts_rx,
         out_tx.clone(),
+        internal_tx.clone(),
+        echo_guard.clone(),
         active_turn_gen.clone(),
         gen_rx,
     ));
@@ -498,6 +894,7 @@ async fn handle_voice_session(
     let mut session_had_user_turn = false;
     let mut has_proactive_opening = false;
     let mut last_was_bare_wake = false;
+    let mut asr_was_echo_gated = false;
 
     // If answering a proactive call (`call_id` or `opening_line`), stop ringing everywhere and
     // immediately speak the opening line aloud while syncing call openings to the agent session.
@@ -570,49 +967,7 @@ async fn handle_voice_session(
         }
 
         if snap.tts_enabled {
-            let mut chunker = SpeechChunker::new();
-            let mut seq: u32 = 0;
-            let mut queued = false;
-            for sentence in chunker.push_delta(&opening) {
-                let _ = tts_tx.send(TtsJob {
-                    turn_id: opening_turn,
-                    seq,
-                    text: sentence,
-                    voice: snap.voice.clone(),
-                    language: snap.language.clone(),
-                    instructions: snap.instructions.clone(),
-                    response_format: snap.tts_format.clone(),
-                    is_final_marker: false,
-                });
-                seq += 1;
-                queued = true;
-            }
-            if let Some(tail) = chunker.finish() {
-                let _ = tts_tx.send(TtsJob {
-                    turn_id: opening_turn,
-                    seq,
-                    text: tail,
-                    voice: snap.voice.clone(),
-                    language: snap.language.clone(),
-                    instructions: snap.instructions.clone(),
-                    response_format: snap.tts_format.clone(),
-                    is_final_marker: false,
-                });
-                seq += 1;
-                queued = true;
-            }
-            if queued {
-                let _ = tts_tx.send(TtsJob {
-                    turn_id: opening_turn,
-                    seq,
-                    text: String::new(),
-                    voice: None,
-                    language: None,
-                    instructions: None,
-                    response_format: snap.tts_format.clone(),
-                    is_final_marker: true,
-                });
-            }
+            enqueue_complete_voice_text(&snap, opening_turn, &opening, &tts_tx);
         }
     }
 
@@ -621,6 +976,35 @@ async fn handle_voice_session(
             client_frame = ws_rx.next() => {
                 match client_frame {
                     Some(Ok(AxumWsMsg::Binary(pcm_bytes))) => {
+                        let now = Instant::now();
+                        let pcm_gated = echo_guard
+                            .lock()
+                            .expect("voice echo_guard poisoned")
+                            .is_pcm_gated(now);
+                        if pcm_gated {
+                            if !asr_was_echo_gated {
+                                asr_was_echo_gated = true;
+                                if let Some(asr) = active_asr.as_ref() {
+                                    let _ = asr.tx.send(UpstreamWsMsg::Text(
+                                        r#"{"type":"assistant_state","speaking":true}"#.into(),
+                                    ));
+                                    if cfg.lock().await.continuous {
+                                        let _ = asr
+                                            .tx
+                                            .send(UpstreamWsMsg::Text(r#"{"type":"cancel"}"#.into()));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if asr_was_echo_gated {
+                            asr_was_echo_gated = false;
+                            if let Some(asr) = active_asr.as_ref() {
+                                let _ = asr.tx.send(UpstreamWsMsg::Text(
+                                    r#"{"type":"assistant_state","speaking":false}"#.into(),
+                                ));
+                            }
+                        }
                         if active_asr.is_none() {
                             asr_gen_counter += 1;
                             let cur_asr_gen = asr_gen_counter;
@@ -736,6 +1120,15 @@ async fn handle_voice_session(
                                     .get("speaking")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
+                                {
+                                    let mut guard = echo_guard
+                                        .lock()
+                                        .expect("voice echo_guard poisoned");
+                                    guard.set_client_speaking(speaking, Instant::now());
+                                }
+                                if speaking {
+                                    asr_was_echo_gated = !client_has_aec;
+                                }
                                 if let Some(asr) = active_asr.as_ref() {
                                     let msg = json!({
                                         "type": "assistant_state",
@@ -743,6 +1136,11 @@ async fn handle_voice_session(
                                     })
                                     .to_string();
                                     let _ = asr.tx.send(UpstreamWsMsg::Text(msg.into()));
+                                    if speaking && !client_has_aec && cfg.lock().await.continuous {
+                                        let _ = asr
+                                            .tx
+                                            .send(UpstreamWsMsg::Text(r#"{"type":"cancel"}"#.into()));
+                                    }
                                 }
                             }
                             "start_listening" => {
@@ -825,6 +1223,18 @@ async fn handle_voice_session(
                                 }));
                             }
                             "barge_in" | "interrupt" => {
+                                {
+                                    let mut guard = echo_guard
+                                        .lock()
+                                        .expect("voice echo_guard poisoned");
+                                    guard.clear_playback();
+                                }
+                                asr_was_echo_gated = false;
+                                if let Some(asr) = active_asr.as_ref() {
+                                    let _ = asr.tx.send(UpstreamWsMsg::Text(
+                                        r#"{"type":"assistant_state","speaking":false}"#.into(),
+                                    ));
+                                }
                                 let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                 let _ = gen_tx.send(new_gen);
                                 if let Some(handle) = active_turn_task.take() {
@@ -858,49 +1268,7 @@ async fn handle_voice_session(
                                 }
                                 let snap = cfg.lock().await.clone();
                                 if snap.tts_enabled {
-                                    let mut chunker = SpeechChunker::new();
-                                    let mut seq: u32 = 0;
-                                    let mut queued = false;
-                                    for sentence in chunker.push_delta(&text) {
-                                        let _ = tts_tx.send(TtsJob {
-                                            turn_id: new_gen,
-                                            seq,
-                                            text: sentence,
-                                            voice: snap.voice.clone(),
-                                            language: snap.language.clone(),
-                                            instructions: snap.instructions.clone(),
-                                            response_format: snap.tts_format.clone(),
-                                            is_final_marker: false,
-                                        });
-                                        seq += 1;
-                                        queued = true;
-                                    }
-                                    if let Some(tail) = chunker.finish() {
-                                        let _ = tts_tx.send(TtsJob {
-                                            turn_id: new_gen,
-                                            seq,
-                                            text: tail,
-                                            voice: snap.voice.clone(),
-                                            language: snap.language.clone(),
-                                            instructions: snap.instructions.clone(),
-                                            response_format: snap.tts_format.clone(),
-                                            is_final_marker: false,
-                                        });
-                                        seq += 1;
-                                        queued = true;
-                                    }
-                                    if queued {
-                                        let _ = tts_tx.send(TtsJob {
-                                            turn_id: new_gen,
-                                            seq,
-                                            text: String::new(),
-                                            voice: None,
-                                            language: None,
-                                            instructions: None,
-                                            response_format: snap.tts_format.clone(),
-                                            is_final_marker: true,
-                                        });
-                                    }
+                                    enqueue_complete_voice_text(&snap, new_gen, &text, &tts_tx);
                                 }
                             }
                             "text_input" => {
@@ -956,8 +1324,41 @@ async fn handle_voice_session(
             }
             ev = internal_rx.recv() => {
                 match ev {
+                    Some(InternalEvent::TtsStarted { _turn_id: _ }) => {
+                        if !client_has_aec {
+                            asr_was_echo_gated = true;
+                            if let Some(asr) = active_asr.as_ref() {
+                                let _ = asr.tx.send(UpstreamWsMsg::Text(
+                                    r#"{"type":"assistant_state","speaking":true}"#.into(),
+                                ));
+                                if cfg.lock().await.continuous {
+                                    let _ = asr
+                                        .tx
+                                        .send(UpstreamWsMsg::Text(r#"{"type":"cancel"}"#.into()));
+                                }
+                            }
+                        }
+                    }
                     Some(InternalEvent::SpeechStart { _asr_gen: _, barge_in }) => {
+                        if barge_in
+                            && echo_guard
+                                .lock()
+                                .expect("voice echo_guard poisoned")
+                                .is_pcm_gated(Instant::now())
+                        {
+                            tracing::debug!(
+                                "ignored acoustic barge_in while server TTS echo guard is active"
+                            );
+                            continue;
+                        }
                         if barge_in {
+                            {
+                                let mut guard = echo_guard
+                                    .lock()
+                                    .expect("voice echo_guard poisoned");
+                                guard.clear_playback();
+                            }
+                            asr_was_echo_gated = false;
                             let new_gen = active_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             let _ = gen_tx.send(new_gen);
                             if let Some(handle) = active_turn_task.take() {
@@ -1038,6 +1439,70 @@ async fn handle_voice_session(
                             }));
                             continue;
                         }
+                        if is_asr_prompt_hallucination(&trimmed) {
+                            tracing::warn!(
+                                text = %trimmed,
+                                "dropped ASR hotword-prompt hallucination echo"
+                            );
+                            let tid = active_turn_gen.load(Ordering::SeqCst);
+                            send_json(&out_tx, json!({
+                                "type": "asr_final",
+                                "text": trimmed,
+                                "ignored": true,
+                                "language": language,
+                                "turn_id": tid,
+                            }));
+                            send_json(&out_tx, json!({
+                                "type": "state",
+                                "state": "idle",
+                                "turn_id": tid,
+                            }));
+                            continue;
+                        }
+                        let trimmed = {
+                            let now = Instant::now();
+                            let (recent_tts, near_tts) = {
+                                let mut guard = echo_guard
+                                    .lock()
+                                    .expect("voice echo_guard poisoned");
+                                let recent = guard.recent_tts_texts(now, Duration::from_secs(20));
+                                let near = guard.is_during_or_near_tts(now, Duration::from_secs(3));
+                                (recent, near)
+                            };
+                            match filter_tts_self_echo(&trimmed, &recent_tts, near_tts) {
+                                EchoFilterResult::DropEcho => {
+                                    tracing::warn!(
+                                        text = %trimmed,
+                                        "dropped TTS acoustic self-echo transcript"
+                                    );
+                                    let tid = active_turn_gen.load(Ordering::SeqCst);
+                                    send_json(&out_tx, json!({
+                                        "type": "asr_final",
+                                        "text": trimmed,
+                                        "ignored": true,
+                                        "reason": "tts_echo",
+                                        "language": language,
+                                        "turn_id": tid,
+                                    }));
+                                    send_json(&out_tx, json!({
+                                        "type": "state",
+                                        "state": "idle",
+                                        "turn_id": tid,
+                                    }));
+                                    continue;
+                                }
+                                EchoFilterResult::Keep(cleaned) => {
+                                    if cleaned != trimmed {
+                                        tracing::info!(
+                                            raw = %trimmed,
+                                            cleaned = %cleaned,
+                                            "stripped leading TTS self-echo prefix from ASR transcript"
+                                        );
+                                    }
+                                    cleaned
+                                }
+                            }
+                        };
                         let snap = cfg.lock().await.clone();
 
                         // Suppress pure mic-check noise / filler on fresh pet sessions before
@@ -1352,6 +1817,65 @@ async fn persist_proactive_opening_to_session(
     }
 }
 
+const VOICE_ASR_SHORT_PROMPT: &str = "Astmora,阿斯莫拉,莫拉,小墨,小柠";
+
+/// Detects ASR prompt-regurgitation hallucinations where `qwen3-asr` / Whisper echoes the
+/// comma-separated hotword bias prompt verbatim during silence or ambient breath noise.
+pub(crate) fn is_asr_prompt_hallucination(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '。' | '.' | '!' | '！' | ',' | '，')
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Direct signature pairs from current & historical ASR hotword prompts
+    const SIGNATURES: &[&str] = &[
+        "打开微信,打开浏览器",
+        "打开浏览器,打开百度",
+        "关闭唤醒,关闭主动对话",
+        "libreoffice,workstation",
+        "网易云音乐,飞书",
+        "淘宝,京东,b站",
+        "往下滚,往上滚",
+        "小牛,傻妞",
+        "astmora,阿斯莫拉",
+        "阿斯莫拉,莫拉",
+        "莫拉,小墨",
+        "小墨,小柠",
+    ];
+    if SIGNATURES.iter().any(|sig| lower.contains(sig)) {
+        return true;
+    }
+    // Generic comma-separated hotword list echo: >= 3 comma-separated items where >= 3 items
+    // belong to the known hotword vocabulary.
+    let parts: Vec<&str> = trimmed
+        .split([',', '，', '、'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 3 {
+        const VOCAB: &[&str] = &[
+            "astmora", "阿斯莫拉", "莫拉", "小墨", "小柠", "智能中枢", "小牛", "傻妞",
+            "打开微信", "打开浏览器", "打开百度", "搜索", "点击", "往下滚", "往上滚",
+            "刷新", "关闭标签页", "急停", "继续", "恢复", "交还ai", "闭麦", "关闭唤醒",
+            "关闭主动对话", "确认", "取消", "隔离屏", "淘宝", "京东", "b站", "知乎",
+            "抖音", "小红书", "网易云音乐", "飞书", "libreoffice", "workstation",
+        ];
+        let hits = parts
+            .iter()
+            .filter(|p| {
+                let pl = p.to_ascii_lowercase();
+                VOCAB.iter().any(|v| *v == pl)
+            })
+            .count();
+        if hits >= 3 && hits * 2 >= parts.len() {
+            return true;
+        }
+    }
+    false
+}
+
 async fn open_upstream_asr(
     state: &AppState,
     asr_gen: u64,
@@ -1374,10 +1898,9 @@ async fn open_upstream_asr(
     if continuous {
         upstream_url.query_pairs_mut().append_pair("continuous", "1");
     }
-    upstream_url.query_pairs_mut().append_pair(
-        "prompt",
-        "小牛,傻妞,打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation",
-    );
+    upstream_url
+        .query_pairs_mut()
+        .append_pair("prompt", VOICE_ASR_SHORT_PROMPT);
     if voiceprint_enabled {
         upstream_url
             .query_pairs_mut()
@@ -1696,6 +2219,98 @@ fn strip_voice_target_prefix(raw: &str) -> &str {
     trimmed
 }
 
+/// Enqueues an already-complete reply string for TTS.
+/// Short/medium replies (<= 110 chars without code blocks) are synthesized in ONE single
+/// upstream TTS call so prosody stays 100% consistent without any mid-reply tone shift.
+fn enqueue_complete_voice_text(
+    cfg: &VoiceRuntimeConfig,
+    turn_id: u64,
+    raw_text: &str,
+    tts_tx: &mpsc::UnboundedSender<TtsJob>,
+) -> bool {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_code_or_table = trimmed.contains("```") || trimmed.lines().any(|l| l.trim_start().starts_with('|'));
+    if !has_code_or_table {
+        let single_clean = trimmed
+            .lines()
+            .map(sanitize_markdown_for_speech)
+            .filter(|s| has_speakable_content(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !single_clean.is_empty() && single_clean.chars().count() <= 110 {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq: 0,
+                text: single_clean,
+                voice: cfg.voice.clone(),
+                language: cfg.language.clone(),
+                instructions: cfg.instructions.clone(),
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: false,
+            });
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq: 1,
+                text: String::new(),
+                voice: None,
+                language: None,
+                instructions: None,
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: true,
+            });
+            return true;
+        }
+    }
+
+    let mut chunker = SpeechChunker::new();
+    let mut seq: u32 = 0;
+    let mut queued = false;
+    for sentence in chunker.push_delta(trimmed) {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq,
+            text: sentence,
+            voice: cfg.voice.clone(),
+            language: cfg.language.clone(),
+            instructions: cfg.instructions.clone(),
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: false,
+        });
+        seq += 1;
+        queued = true;
+    }
+    if let Some(tail) = chunker.finish() {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq,
+            text: tail,
+            voice: cfg.voice.clone(),
+            language: cfg.language.clone(),
+            instructions: cfg.instructions.clone(),
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: false,
+        });
+        seq += 1;
+        queued = true;
+    }
+    if queued {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq,
+            text: String::new(),
+            voice: None,
+            language: None,
+            instructions: None,
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: true,
+        });
+    }
+    queued
+}
+
 fn emit_chunked_voice_reply(
     cfg: &VoiceRuntimeConfig,
     turn_id: u64,
@@ -1720,51 +2335,8 @@ fn emit_chunked_voice_reply(
             "turn_id": turn_id,
         }),
     );
-    if cfg.tts_enabled && !clean.is_empty() {
-        let mut chunker = SpeechChunker::new();
-        let mut seq: u32 = 0;
-        let mut queued = false;
-        for sentence in chunker.push_delta(clean) {
-            let _ = tts_tx.send(TtsJob {
-                turn_id,
-                seq,
-                text: sentence,
-                voice: cfg.voice.clone(),
-                language: cfg.language.clone(),
-                instructions: cfg.instructions.clone(),
-                response_format: cfg.tts_format.clone(),
-                is_final_marker: false,
-            });
-            seq += 1;
-            queued = true;
-        }
-        if let Some(tail) = chunker.finish() {
-            let _ = tts_tx.send(TtsJob {
-                turn_id,
-                seq,
-                text: tail,
-                voice: cfg.voice.clone(),
-                language: cfg.language.clone(),
-                instructions: cfg.instructions.clone(),
-                response_format: cfg.tts_format.clone(),
-                is_final_marker: false,
-            });
-            seq += 1;
-            queued = true;
-        }
-        if queued {
-            let _ = tts_tx.send(TtsJob {
-                turn_id,
-                seq,
-                text: String::new(),
-                voice: None,
-                language: None,
-                instructions: None,
-                response_format: cfg.tts_format.clone(),
-                is_final_marker: true,
-            });
-            return;
-        }
+    if cfg.tts_enabled && enqueue_complete_voice_text(cfg, turn_id, clean, tts_tx) {
+        return;
     }
     send_json(out_tx, json!({ "type": "tts_done", "turn_id": turn_id }));
     send_json(
@@ -1808,6 +2380,29 @@ async fn run_unified_voice_turn(
             &out_tx,
             &tts_tx,
         );
+        return;
+    }
+
+    // 1b. 0ms exact local clock/date reply so simple time queries never wait seconds for an LLM
+    // (nor guess stale session timestamps).
+    if let Some(local_reply) = try_instant_local_voice_reply(&spoken_text) {
+        let started_at = Utc::now();
+        emit_chunked_voice_reply(&cfg, turn_id, &local_reply, &out_tx, &tts_tx);
+        let state_bg = state.clone();
+        let aid = cfg.agent_id.clone();
+        let sid = cfg.session_id.clone();
+        let user_line = spoken_text.clone();
+        tokio::spawn(async move {
+            persist_voice_turn_to_session(
+                &state_bg,
+                &aid,
+                &sid,
+                &user_line,
+                &local_reply,
+                started_at,
+            )
+            .await;
+        });
         return;
     }
 
@@ -1953,10 +2548,688 @@ async fn run_unified_voice_turn(
         out_tx,
         tts_tx,
         active_turn_gen,
+        gen_rx,
     )
     .await;
 }
 
+fn try_instant_local_voice_reply(raw: &str) -> Option<String> {
+    let stripped: String = raw
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | ',' | '。' | '.' | '？' | '?' | '！' | '!' | '、' | '~' | '～'
+                )
+        })
+        .collect();
+    if stripped.is_empty() || stripped.chars().count() > 16 {
+        return None;
+    }
+    let normalized = stripped
+        .trim_start_matches("你好")
+        .trim_start_matches("请问")
+        .trim_start_matches("帮我看下")
+        .trim_start_matches("帮我看一下")
+        .trim_start_matches("告诉我")
+        .trim_end_matches("简短回答")
+        .trim_end_matches("简短说")
+        .trim_end_matches("啊")
+        .trim_end_matches("呀")
+        .trim_end_matches("呢")
+        .trim_end_matches("嘛")
+        .trim_end_matches("了");
+
+    let now = Local::now();
+    if matches!(
+        normalized,
+        "现在几点" | "几点" | "几点钟" | "现在几点钟" | "现在时间" | "当前时间" | "报时" | "现在是什么时间"
+    ) {
+        return Some(format!(
+            "现在是 {}点{:02}分。",
+            now.hour(),
+            now.minute()
+        ));
+    }
+    if matches!(
+        normalized,
+        "今天几号" | "今天是几号" | "今天日期" | "今天星期几" | "今天是星期几" | "今天周几" | "今天是周几" | "今天礼拜几"
+    ) {
+        let weekday = match now.weekday() {
+            chrono::Weekday::Mon => "星期一",
+            chrono::Weekday::Tue => "星期二",
+            chrono::Weekday::Wed => "星期三",
+            chrono::Weekday::Thu => "星期四",
+            chrono::Weekday::Fri => "星期五",
+            chrono::Weekday::Sat => "星期六",
+            chrono::Weekday::Sun => "星期日",
+        };
+        return Some(format!(
+            "今天是 {}月{}日，{}。",
+            now.month(),
+            now.day(),
+            weekday
+        ));
+    }
+    None
+}
+
+fn resolve_voice_fast_model() -> Option<String> {
+    if let Ok(flag) = std::env::var("ASTMORA_VOICE_FAST_LANE") {
+        let lower = flag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return None;
+        }
+    }
+    for key in [
+        "ASTMORA_VOICE_FAST_MODEL",
+        "ASTMORA_PLAN_SCOUT_MODEL",
+        "ASTMORA_CHAT_FAST_MODEL",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_pure_voice_greeting(raw: &str) -> bool {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | ','
+                        | '。'
+                        | '.'
+                        | '？'
+                        | '?'
+                        | '！'
+                        | '!'
+                        | '、'
+                        | '~'
+                        | '～'
+                        | '呀'
+                        | '啊'
+                        | '哈'
+                        | '哦'
+                        | '呐'
+                        | '嘛'
+                        | '啦'
+                        | '呢'
+                        | '吧'
+                )
+        })
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "你好"
+            | "您好"
+            | "hello"
+            | "hi"
+            | "hey"
+            | "哈喽"
+            | "嗨"
+            | "在吗"
+            | "在不在"
+            | "早上好"
+            | "早安"
+            | "早"
+            | "上午好"
+            | "中午好"
+            | "下午好"
+            | "晚上好"
+            | "晚安"
+            | "谢谢"
+            | "谢谢你"
+            | "多谢"
+            | "感谢"
+            | "辛苦了"
+            | "拜拜"
+            | "再见"
+            | "傻妞"
+            | "小牛"
+            | "你好傻妞"
+            | "傻妞你好"
+            | "嗨傻妞"
+            | "傻妞在吗"
+    )
+}
+
+fn voice_utterance_needs_tools(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("/plan")
+        || lower.starts_with("/quick")
+        || lower.contains("http://")
+        || lower.contains("https://")
+    {
+        return true;
+    }
+    const TOOL_OR_ACTION_KEYWORDS: &[&str] = &[
+        "项目", "进度", "代码", "源码", "文件", "目录", "日志", "报错", "错误", "bug",
+        "git", "分支", "提交", "编译", "构建", "部署", "发布", "测试", "单测", "重启",
+        "天气", "气温", "温度", "下雨", "穿什么", "预报",
+        "新闻", "热搜", "搜索", "搜一下", "搜一搜", "查一下", "帮我查", "查查", "查询", "联网",
+        "看看", "看下", "巡检", "简报", "状态", "配额", "账单", "用量", "监控", "余额", "价格",
+        "任务", "队列", "排期", "日程", "提醒", "闹钟", "定时", "调度", "派给", "派单", "委派", "专家", "授权",
+        "记住", "记一下", "写进记忆", "写入记忆", "备忘", "忘掉",
+        "打开", "关闭", "关掉", "点击", "滑动", "滚动", "截图", "屏幕", "隔离屏", "电脑", "手机",
+        "微信", "浏览器", "邮件", "发消息", "发给", "下载", "安装", "删除", "修改", "改一下", "写一个", "运行", "执行",
+        "插件", "米家", "智能家居", "设备", "喂食", "喂猫", "喂狗", "出粮",
+        "开灯", "关灯", "空调", "扫地", "加湿", "窗帘", "插座", "电视", "音箱",
+        "播放", "暂停", "停止", "取消", "批准", "同意", "确认", "继续",
+        "你去", "帮我", "替我", "去查", "去问", "去喂", "去开", "去关",
+        "连上", "接上", "接入", "控制", "启动", "开关",
+        "能不能", "可不可以", "有没有",
+        "昨天我们", "刚才那个", "之前那个", "上次那个",
+    ];
+    TOOL_OR_ACTION_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+async fn confirm_voice_chat_with_systemone(
+    state: &AppState,
+    session: &HotSession,
+    spoken_text: &str,
+    has_active_dag: bool,
+    plan_phase: SessionPlanPhase,
+) -> bool {
+    let router = state.runtime.decision_router();
+    let cfg = router.config();
+    if !cfg.is_endpoint_configured() {
+        return true;
+    }
+
+    let recent_turns: Vec<RecentTurnDigest> = session
+        .entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                && !e.content.trim().is_empty()
+        })
+        .take(3)
+        .map(|e| RecentTurnDigest {
+            role: match e.role {
+                MessageRole::User => "user".to_owned(),
+                MessageRole::Assistant => "assistant".to_owned(),
+                _ => "other".to_owned(),
+            },
+            summary: e.content.chars().take(240).collect(),
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let input = DecisionRouteInput {
+        user_message: format!("[语音] {spoken_text}"),
+        recent_turns,
+        has_active_dag,
+        plan_phase,
+        is_voice: true,
+        has_workspace: state.runtime.workspace_root().is_dir(),
+        has_images: false,
+    };
+
+    let Some(decision) = router.classify(&input).await else {
+        return false;
+    };
+    if decision.route != IntentRoute::Chat
+        || !decision.recommended_tool_groups.is_empty()
+        || decision.high_risk_flagged
+    {
+        return false;
+    }
+    let p_chat = decision
+        .route_probabilities
+        .get("chat")
+        .copied()
+        .unwrap_or(decision.confidence);
+    p_chat >= cfg.chat_threshold
+}
+
+async fn persist_voice_turn_to_session(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    spoken_text: &str,
+    assistant_reply: &str,
+    started_at: DateTime<Utc>,
+) {
+    let reply = assistant_reply.trim();
+    let user_msg = spoken_text.trim();
+    if user_msg.is_empty() || reply.is_empty() {
+        return;
+    }
+    let session = if session_id == MAIN_SESSION_ID {
+        state.runtime.sessions().load_or_create_main(agent_id).await
+    } else {
+        state.runtime.sessions().get(agent_id, session_id).await
+    };
+    let Ok(session) = session else {
+        return;
+    };
+    let finished_at = Utc::now().max(started_at);
+    let user_content = format!("[语音] {user_msg}");
+    let mut new_entries = Vec::with_capacity(2);
+    if let Ok(seq) = state.runtime.archive().append_with_origin(
+        &NewHistoryEntry {
+            agent_id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            role: MessageRole::User,
+            content: &user_content,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: started_at,
+        },
+        Some("voice_fast"),
+    ) {
+        new_entries.push(SessionEntry {
+            seq,
+            role: MessageRole::User,
+            content: user_content,
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: started_at,
+        });
+    }
+    if let Ok(seq) = state.runtime.archive().append_with_origin(
+        &NewHistoryEntry {
+            agent_id,
+            session_id: &session.id,
+            session_kind: session.kind,
+            role: MessageRole::Assistant,
+            content: reply,
+            thinking: None,
+            tool_calls: &[],
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            created_at: finished_at,
+        },
+        Some("voice_fast"),
+    ) {
+        new_entries.push(SessionEntry {
+            seq,
+            role: MessageRole::Assistant,
+            content: reply.to_owned(),
+            thinking: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_path: None,
+            tool_paths: Vec::new(),
+            responses_output: Vec::new(),
+            created_at: finished_at,
+        });
+    }
+    if !new_entries.is_empty() {
+        let _ = state
+            .runtime
+            .sessions()
+            .append_out_of_band_entries(agent_id, &session.id, new_entries)
+            .await;
+    }
+}
+
+/// Ultra-low-latency direct streaming path for pure conversational voice turns:
+/// skips 30k-token main-session prompt assembly, tool schemas, and hidden chain-of-thought
+/// (`reasoning_effort = "none"`), streaming directly into `SpeechChunker` -> 24kHz PCM TTS
+/// while persisting the turn back into the agent's session asynchronously.
+///
+/// Returns `true` if the turn was handled (or cancelled by barge-in); returns `false` if the
+/// caller should fall back transparently to full `Runtime::run_turn`.
+#[allow(clippy::too_many_arguments)]
+async fn try_run_voice_chat_fast_lane(
+    state: &AppState,
+    cfg: &VoiceRuntimeConfig,
+    turn_id: u64,
+    spoken_text: &str,
+    out_tx: &mpsc::UnboundedSender<OutboundWs>,
+    tts_tx: &mpsc::UnboundedSender<TtsJob>,
+    active_turn_gen: &Arc<AtomicU64>,
+    mut gen_rx: watch::Receiver<u64>,
+) -> bool {
+    let turn_started_at = Utc::now();
+    let Some(fast_model) = resolve_voice_fast_model() else {
+        return false;
+    };
+    if voice_utterance_needs_tools(spoken_text) {
+        return false;
+    }
+
+    let session_res = if cfg.session_id == MAIN_SESSION_ID {
+        state
+            .runtime
+            .sessions()
+            .load_or_create_main(&cfg.agent_id)
+            .await
+    } else {
+        state
+            .runtime
+            .sessions()
+            .get(&cfg.agent_id, &cfg.session_id)
+            .await
+    };
+    let Ok(session) = session_res else {
+        return false;
+    };
+
+    // Never intercept when the session has an unanswered user / background callback entry at the
+    // tail, or when an active DAG / Plan Mode session is in flight: route to full `Runtime::run_turn`
+    // so full session history, callbacks, and tool schemas stay continuous.
+    if session
+        .entries
+        .last()
+        .is_some_and(|e| e.role == MessageRole::User)
+    {
+        return false;
+    }
+    let has_active_dag = state
+        .runtime
+        .board()
+        .list_dags(Some(&cfg.agent_id), Some(DagStatus::Active), 4)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let plan_state = state
+        .runtime
+        .board()
+        .get_plan_state(&cfg.agent_id, &session.id)
+        .unwrap_or_else(|_| SessionPlanState::inactive(&cfg.agent_id, &session.id));
+    if has_active_dag || plan_state.phase.is_active() {
+        return false;
+    }
+
+    // Only pure short greetings bypass SystemOne (0ms); all other utterances — including short
+    // Chinese commands like "喂猫" / "开灯" / "不是有插件可以喂吗" — must be confirmed as pure
+    // conversational chat with full recent-turn context.
+    if !is_pure_voice_greeting(spoken_text)
+        && !confirm_voice_chat_with_systemone(
+            state,
+            &session,
+            spoken_text,
+            has_active_dag,
+            plan_state.phase,
+        )
+        .await
+    {
+        return false;
+    }
+    if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+        return true;
+    }
+
+    let agent_name = state
+        .runtime
+        .agents()
+        .get(&cfg.agent_id)
+        .map(|a| a.display_name().to_owned())
+        .unwrap_or_else(|_| "Astmora 智能中枢".to_owned());
+    let now = Local::now();
+    let weekday = match now.weekday() {
+        chrono::Weekday::Mon => "星期一",
+        chrono::Weekday::Tue => "星期二",
+        chrono::Weekday::Wed => "星期三",
+        chrono::Weekday::Thu => "星期四",
+        chrono::Weekday::Fri => "星期五",
+        chrono::Weekday::Sat => "星期六",
+        chrono::Weekday::Sun => "星期日",
+    };
+    let system_prompt = format!(
+        "你是 {agent_name}（Astmora 实时语音智能中枢）。当前本地时间：{:04}-{:02}-{:02} {:02}:{:02} {weekday}。\n\
+         当前正在与主人进行实时全双工语音对话：\n\
+         1. 直接自然口语回复，语气温暖、利落、有分寸，像贴身智能伙伴；\n\
+         2. 极简优先：通常 1~3 句、总长控制在 70 字以内，先给核心结论，方便语音实时播报；\n\
+         3. 严禁使用 Markdown 标题、加粗星号、列表符号、表格或代码块；\n\
+         4. 不编造未获取的实时外部数据，也绝不断言自己没有某项插件、工具或设备连接；遇到需查证、查设备或执行操作的事项，简短说明需要核实，不要凭空否定能力。",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute()
+    );
+
+    let mut messages = Vec::with_capacity(8);
+    messages.push(LlmMessage::system(system_prompt));
+
+    // Attach up to 6 recent user/assistant turns (compact) for natural multi-turn continuity.
+    let mut recent: Vec<(MessageRole, String)> = session
+        .entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            matches!(e.role, MessageRole::User | MessageRole::Assistant)
+                && !e.content.trim().is_empty()
+        })
+        .take(6)
+        .map(|e| {
+            let text: String = e.content.trim().chars().take(240).collect();
+            (e.role, text)
+        })
+        .collect();
+    recent.reverse();
+    for (role, text) in recent {
+        match role {
+            MessageRole::User => messages.push(LlmMessage::user(text)),
+            MessageRole::Assistant => messages.push(LlmMessage::assistant(text)),
+            _ => {}
+        }
+    }
+    messages.push(LlmMessage::user(spoken_text.to_owned()));
+
+    let req = CompletionRequest {
+        model: fast_model,
+        messages,
+        tools: Vec::new(),
+        tool_choice: None,
+        max_output_tokens: Some(220),
+        temperature: Some(0.65),
+        reasoning_effort: Some("none".to_owned()),
+        agent_id: Some(cfg.agent_id.clone()),
+        window_id: Some(format!("{}:voice-fast", cfg.session_id)),
+    };
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let cancel_guard_gen = active_turn_gen.clone();
+    let cancel_watcher = tokio::spawn(async move {
+        loop {
+            if cancel_guard_gen.load(Ordering::SeqCst) != turn_id {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+            if gen_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+    let api = state.llm.api().clone();
+    let llm_handle =
+        tokio::spawn(async move { api.complete(req, Some(llm_tx), Some(&mut cancel_rx)).await });
+
+    let mut chunker = SpeechChunker::new();
+    let mut seq: u32 = 0;
+    let mut full_reply = String::new();
+    let mut queued_any_tts = false;
+
+    while let Some(ev) = llm_rx.recv().await {
+        if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+            break;
+        }
+        if let LlmStreamEvent::ContentDelta(delta) = ev {
+            if delta.is_empty() {
+                continue;
+            }
+            full_reply.push_str(&delta);
+            send_json(
+                out_tx,
+                json!({
+                    "type": "assistant_delta",
+                    "text": delta,
+                    "turn_id": turn_id,
+                }),
+            );
+            if cfg.tts_enabled {
+                for sentence in chunker.push_delta(&delta) {
+                    let _ = tts_tx.send(TtsJob {
+                        turn_id,
+                        seq,
+                        text: sentence,
+                        voice: cfg.voice.clone(),
+                        language: cfg.language.clone(),
+                        instructions: cfg.instructions.clone(),
+                        response_format: cfg.tts_format.clone(),
+                        is_final_marker: false,
+                    });
+                    seq += 1;
+                    queued_any_tts = true;
+                }
+            }
+        }
+    }
+
+    let llm_res = llm_handle.await;
+    cancel_watcher.abort();
+
+    if active_turn_gen.load(Ordering::SeqCst) != turn_id {
+        return true;
+    }
+
+    match llm_res {
+        Ok(Ok(resp)) => {
+            if full_reply.trim().is_empty() && !resp.content.trim().is_empty() {
+                full_reply = resp.content.trim().to_owned();
+                send_json(
+                    out_tx,
+                    json!({
+                        "type": "assistant_delta",
+                        "text": full_reply,
+                        "turn_id": turn_id,
+                    }),
+                );
+                if cfg.tts_enabled {
+                    for sentence in chunker.push_delta(&full_reply) {
+                        let _ = tts_tx.send(TtsJob {
+                            turn_id,
+                            seq,
+                            text: sentence,
+                            voice: cfg.voice.clone(),
+                            language: cfg.language.clone(),
+                            instructions: cfg.instructions.clone(),
+                            response_format: cfg.tts_format.clone(),
+                            is_final_marker: false,
+                        });
+                        seq += 1;
+                        queued_any_tts = true;
+                    }
+                }
+            }
+        }
+        _ => {
+            // If fast-lane failed before emitting anything, seamlessly fall back to full runtime.
+            if full_reply.trim().is_empty() {
+                return false;
+            }
+        }
+    }
+
+    if full_reply.trim().is_empty() {
+        return false;
+    }
+
+    if cfg.tts_enabled {
+        if let Some(tail) = chunker.finish() {
+            let _ = tts_tx.send(TtsJob {
+                turn_id,
+                seq,
+                text: tail,
+                voice: cfg.voice.clone(),
+                language: cfg.language.clone(),
+                instructions: cfg.instructions.clone(),
+                response_format: cfg.tts_format.clone(),
+                is_final_marker: false,
+            });
+            seq += 1;
+            queued_any_tts = true;
+        }
+    }
+
+    send_json(
+        out_tx,
+        json!({
+            "type": "assistant_done",
+            "text": full_reply,
+            "turn_id": turn_id,
+        }),
+    );
+
+    if cfg.tts_enabled && queued_any_tts {
+        let _ = tts_tx.send(TtsJob {
+            turn_id,
+            seq,
+            text: String::new(),
+            voice: None,
+            language: None,
+            instructions: None,
+            response_format: cfg.tts_format.clone(),
+            is_final_marker: true,
+        });
+    } else {
+        send_json(out_tx, json!({ "type": "tts_done", "turn_id": turn_id }));
+        send_json(
+            out_tx,
+            json!({ "type": "state", "state": "idle", "turn_id": turn_id }),
+        );
+    }
+
+    // Persist voice turn into session history in the background (zero latency impact).
+    let state_bg = state.clone();
+    let aid = cfg.agent_id.clone();
+    let sid = cfg.session_id.clone();
+    let user_line = spoken_text.to_owned();
+    let reply_line = full_reply;
+    tokio::spawn(async move {
+        persist_voice_turn_to_session(
+            &state_bg,
+            &aid,
+            &sid,
+            &user_line,
+            &reply_line,
+            turn_started_at,
+        )
+        .await;
+    });
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_hub_voice_turn(
     state: AppState,
     cfg: VoiceRuntimeConfig,
@@ -1965,6 +3238,7 @@ async fn run_hub_voice_turn(
     out_tx: mpsc::UnboundedSender<OutboundWs>,
     tts_tx: mpsc::UnboundedSender<TtsJob>,
     active_turn_gen: Arc<AtomicU64>,
+    gen_rx: watch::Receiver<u64>,
 ) {
     if active_turn_gen.load(Ordering::SeqCst) != turn_id {
         return;
@@ -1977,6 +3251,21 @@ async fn run_hub_voice_turn(
             "turn_id": turn_id,
         }),
     );
+
+    if try_run_voice_chat_fast_lane(
+        &state,
+        &cfg,
+        turn_id,
+        &spoken_text,
+        &out_tx,
+        &tts_tx,
+        &active_turn_gen,
+        gen_rx,
+    )
+    .await
+    {
+        return;
+    }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let message = format!("[语音] {spoken_text}");
@@ -2167,6 +3456,8 @@ async fn run_tts_worker(
     state: AppState,
     mut tts_rx: mpsc::UnboundedReceiver<TtsJob>,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    echo_guard: Arc<StdMutex<VoiceEchoGuard>>,
     active_turn_gen: Arc<AtomicU64>,
     mut gen_rx: watch::Receiver<u64>,
 ) {
@@ -2197,6 +3488,11 @@ async fn run_tts_worker(
                 );
             }
             continue;
+        }
+
+        {
+            let mut guard = echo_guard.lock().expect("voice echo_guard poisoned");
+            guard.note_tts_text(&job.text, Instant::now());
         }
 
         let tts_cfg = match resolve_tts_config(&state) {
@@ -2258,9 +3554,14 @@ async fn run_tts_worker(
                     let mime = audio_stream.content_type;
                     if mime.contains("pcm") {
                         let mut body_stream = audio_stream.response.bytes_stream();
+                        let mut dsp = tts_cfg
+                            .robot_dsp
+                            .map(|preset| CuteRobotVoiceProcessor::new(preset, sr));
                         let mut pending: Vec<u8> = Vec::with_capacity(19200);
                         let mut sub_seq: u32 = 0;
-                        // Emit ~200ms (9600 bytes @ 24kHz 16-bit mono) chunks immediately for ultra-low TTFA
+                        // Flush the very first audio packet at 100ms (4800B @ 24kHz PCM16) for
+                        // snappy Time-To-First-Audio, then stream smooth 200ms (9600B) chunks.
+                        const FIRST_PCM_FLUSH_BYTES: usize = 4800;
                         const PCM_FLUSH_BYTES: usize = 9600;
                         loop {
                             let next_item = tokio::select! {
@@ -2277,13 +3578,39 @@ async fn run_tts_worker(
                             }
                             match item {
                                 Some(Ok(chunk)) => {
-                                    pending.extend_from_slice(&chunk);
-                                    if pending.len() >= PCM_FLUSH_BYTES {
+                                    if let Some(ref mut proc) = dsp {
+                                        let shaped = proc.process_pcm16_le(&chunk);
+                                        pending.extend_from_slice(&shaped);
+                                    } else {
+                                        pending.extend_from_slice(&chunk);
+                                    }
+                                    let flush_threshold = if job.seq == 0 && sub_seq == 0 {
+                                        FIRST_PCM_FLUSH_BYTES
+                                    } else {
+                                        PCM_FLUSH_BYTES
+                                    };
+                                    if pending.len() >= flush_threshold {
                                         let usable = pending.len() - (pending.len() % 2);
                                         if usable > 0 {
                                             let out_bytes: Vec<u8> = pending.drain(..usable).collect();
+                                            {
+                                                let mut guard = echo_guard
+                                                    .lock()
+                                                    .expect("voice echo_guard poisoned");
+                                                guard.note_tts_audio_chunk(
+                                                    out_bytes.len(),
+                                                    &mime,
+                                                    sr,
+                                                    Instant::now(),
+                                                );
+                                            }
                                             if speaking_turn_id != Some(job.turn_id) {
                                                 speaking_turn_id = Some(job.turn_id);
+                                                let _ = internal_tx.send(
+                                                    InternalEvent::TtsStarted {
+                                                        _turn_id: job.turn_id,
+                                                    },
+                                                );
                                                 send_json(
                                                     &out_tx,
                                                     json!({
@@ -2323,11 +3650,29 @@ async fn run_tts_worker(
                                     break;
                                 }
                                 None => {
+                                    if let Some(ref mut proc) = dsp {
+                                        let tail = proc.finish_pcm16_le();
+                                        pending.extend_from_slice(&tail);
+                                    }
                                     let usable = pending.len() - (pending.len() % 2);
                                     if usable > 0 && active_turn_gen.load(Ordering::SeqCst) == job.turn_id {
                                         let out_bytes: Vec<u8> = pending.drain(..usable).collect();
+                                        {
+                                            let mut guard = echo_guard
+                                                .lock()
+                                                .expect("voice echo_guard poisoned");
+                                            guard.note_tts_audio_chunk(
+                                                out_bytes.len(),
+                                                &mime,
+                                                sr,
+                                                Instant::now(),
+                                            );
+                                        }
                                         if speaking_turn_id != Some(job.turn_id) {
                                             speaking_turn_id = Some(job.turn_id);
+                                            let _ = internal_tx.send(InternalEvent::TtsStarted {
+                                                _turn_id: job.turn_id,
+                                            });
                                             send_json(
                                                 &out_tx,
                                                 json!({
@@ -2357,8 +3702,27 @@ async fn run_tts_worker(
                         }
                     } else if let Ok(bytes) = audio_stream.response.bytes().await {
                         if active_turn_gen.load(Ordering::SeqCst) == job.turn_id && !bytes.is_empty() {
+                            let shaped_bytes = if let Some(preset) = tts_cfg.robot_dsp {
+                                apply_robot_dsp_to_audio(bytes.to_vec(), &mime, sr, preset)
+                            } else {
+                                bytes.to_vec()
+                            };
+                            {
+                                let mut guard = echo_guard
+                                    .lock()
+                                    .expect("voice echo_guard poisoned");
+                                guard.note_tts_audio_chunk(
+                                    shaped_bytes.len(),
+                                    &mime,
+                                    sr,
+                                    Instant::now(),
+                                );
+                            }
                             if speaking_turn_id != Some(job.turn_id) {
                                 speaking_turn_id = Some(job.turn_id);
+                                let _ = internal_tx.send(InternalEvent::TtsStarted {
+                                    _turn_id: job.turn_id,
+                                });
                                 send_json(
                                     &out_tx,
                                     json!({
@@ -2379,7 +3743,7 @@ async fn run_tts_worker(
                             .to_string();
                             let _ = out_tx.send(OutboundWs::AudioChunk {
                                 meta,
-                                bytes: bytes.to_vec(),
+                                bytes: shaped_bytes,
                             });
                         }
                     }
@@ -2417,8 +3781,26 @@ async fn run_tts_worker(
 
         match res {
             Ok(audio) => {
+                let sr = audio.sample_rate.unwrap_or(24000);
+                let out_bytes = if let Some(preset) = tts_cfg.robot_dsp {
+                    apply_robot_dsp_to_audio(audio.bytes, &audio.content_type, sr, preset)
+                } else {
+                    audio.bytes
+                };
+                {
+                    let mut guard = echo_guard.lock().expect("voice echo_guard poisoned");
+                    guard.note_tts_audio_chunk(
+                        out_bytes.len(),
+                        &audio.content_type,
+                        sr,
+                        Instant::now(),
+                    );
+                }
                 if speaking_turn_id != Some(job.turn_id) {
                     speaking_turn_id = Some(job.turn_id);
+                    let _ = internal_tx.send(InternalEvent::TtsStarted {
+                        _turn_id: job.turn_id,
+                    });
                     send_json(
                         &out_tx,
                         json!({
@@ -2434,12 +3816,12 @@ async fn run_tts_worker(
                     "seq": job.seq,
                     "text": job.text,
                     "mime": audio.content_type,
-                    "sample_rate": audio.sample_rate.unwrap_or(24000),
+                    "sample_rate": sr,
                 })
                 .to_string();
                 let _ = out_tx.send(OutboundWs::AudioChunk {
                     meta,
-                    bytes: audio.bytes,
+                    bytes: out_bytes,
                 });
             }
             Err(err) => {
@@ -2518,16 +3900,22 @@ impl SpeechChunker {
                 self.raw_line.push(ch);
             }
         }
-        // Flush intra-line sentences early for minimal time-to-first-audio (skip while inside code fence
-        // or while typing the opening ``` fence or a markdown link/table).
-        if !self.in_code_block && !self.raw_line.trim_start().starts_with("```") && !self.raw_line.trim_start().starts_with('|') {
-            if let Some(split_byte) = find_inline_flush_boundary(&self.raw_line, self.emitted_count == 0) {
-                let head = self.raw_line[..split_byte].to_owned();
-                let tail = self.raw_line[split_byte..].to_owned();
-                self.raw_line = tail;
-                self.append_cleaned_fragment(&head);
-                self.drain_ready_sentences(&mut ready, false);
-            }
+        // Flush intra-line sentences when a prosody-safe boundary is reached (skip while inside
+        // code fence or while typing the opening ``` fence or a markdown table).
+        while !self.in_code_block
+            && !self.raw_line.trim_start().starts_with("```")
+            && !self.raw_line.trim_start().starts_with('|')
+        {
+            let Some(split_byte) =
+                find_inline_flush_boundary(&self.raw_line, self.emitted_count == 0)
+            else {
+                break;
+            };
+            let head = self.raw_line[..split_byte].to_owned();
+            let tail = self.raw_line[split_byte..].to_owned();
+            self.raw_line = tail;
+            self.append_cleaned_fragment(&head);
+            self.drain_ready_sentences(&mut ready, true);
         }
         ready
     }
@@ -2658,10 +4046,17 @@ fn find_inline_flush_boundary(raw_line: &str, is_first: bool) -> Option<usize> {
     find_chunk_split(raw_line, is_first)
 }
 
+/// Finds a prosody-preserving split boundary for streaming TTS.
+///
+/// Autoregressive local TTS models (e.g. `qwen3-tts-1.7b`) sample fresh prosody on each
+/// independent HTTP request; splitting at short 7-char commas causes audible mid-sentence
+/// tone shifts. Instead we prefer complete sentence boundaries (`。！？!?；;`), and only
+/// fall back to soft commas when a single run-on clause grows long (>= 52/64 chars).
 fn find_chunk_split(text: &str, is_first: bool) -> Option<usize> {
-    let min_strong = if is_first { 4 } else { 10 };
-    let min_soft = if is_first { 14 } else { 42 };
-    let hard_cap = if is_first { 52 } else { 84 };
+    let min_strong = if is_first { 8 } else { 10 };
+    let min_soft = 24usize;
+    let soft_trigger = if is_first { 52 } else { 64 };
+    let hard_cap = if is_first { 88 } else { 110 };
 
     let mut char_count = 0usize;
     let mut last_soft: Option<usize> = None;
@@ -2682,9 +4077,6 @@ fn find_chunk_split(text: &str, is_first: bool) -> Option<usize> {
         }
         if is_soft_punct(ch) && char_count >= min_soft {
             last_soft = Some(end);
-            if is_first {
-                return Some(end);
-            }
         }
         if char_count >= hard_cap && cap_byte.is_none() {
             cap_byte = Some(end);
@@ -2692,7 +4084,12 @@ fn find_chunk_split(text: &str, is_first: bool) -> Option<usize> {
         }
     }
 
-    last_soft.or(cap_byte)
+    if char_count >= soft_trigger {
+        if let Some(soft_end) = last_soft {
+            return Some(soft_end);
+        }
+    }
+    cap_byte
 }
 
 pub(crate) fn sanitize_markdown_for_speech(input: &str) -> String {
@@ -2786,17 +4183,26 @@ mod tests {
     }
 
     #[test]
-    fn speech_chunker_flushes_first_sentence_fast_and_skips_code_blocks() {
+    fn speech_chunker_keeps_whole_sentences_intact_and_skips_code_blocks() {
         let mut chunker = SpeechChunker::new();
         let mut all = Vec::new();
+        // Should NOT split mid-sentence at a comma — wait for full sentence end to prevent TTS tone drift
         all.extend(chunker.push_delta("好的，我已经帮你看完了全局状态，"));
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0], "好的，我已经帮你看完了全局状态，");
+        assert!(all.is_empty(), "must not split mid-sentence on short comma");
 
         all.extend(chunker.push_delta("目前一切正常。\n```rust\nfn main() {}\n```\n接下来你可以直接测试。"));
+        assert_eq!(
+            all,
+            vec![
+                "好的，我已经帮你看完了全局状态，目前一切正常。".to_owned(),
+                "接下来你可以直接测试。".to_owned(),
+            ]
+        );
+
         if let Some(tail) = chunker.finish() {
             all.push(tail);
         }
+        assert_eq!(all.len(), 2);
         let joined = all.join(" ");
         assert!(joined.contains("目前一切正常"));
         assert!(joined.contains("接下来你可以直接测试"));
@@ -3080,5 +4486,140 @@ mod tests {
             full,
             "五点半了，盯了一下午屏幕吧？"
         ));
+    }
+
+    #[test]
+    fn instant_local_clock_and_tool_intent_guard_route_accurately() {
+        let now_reply = try_instant_local_voice_reply("你好，现在几点了？").expect("time reply");
+        assert!(now_reply.contains("现在是") && now_reply.contains("分"));
+        let date_reply = try_instant_local_voice_reply("今天星期几").expect("date reply");
+        assert!(date_reply.contains("今天是") && date_reply.contains("星期"));
+        assert!(try_instant_local_voice_reply("现在几点下班合适").is_none());
+        assert!(try_instant_local_voice_reply("今天几号发版本").is_none());
+
+        assert!(voice_utterance_needs_tools("现在项目进度怎么样"));
+        assert!(voice_utterance_needs_tools("帮我查一下明天深圳天气"));
+        assert!(voice_utterance_needs_tools("打开微信发个消息"));
+        assert!(voice_utterance_needs_tools("/plan 重构认证"));
+        assert!(voice_utterance_needs_tools("喂猫"));
+        assert!(voice_utterance_needs_tools("不是有插件可以喂吗？"));
+        assert!(voice_utterance_needs_tools("喂完，你去喂。"));
+        assert!(voice_utterance_needs_tools("把客厅空调关一下"));
+        assert!(voice_utterance_needs_tools("批准"));
+        assert!(!voice_utterance_needs_tools("今天好累啊，陪我聊两句"));
+        assert!(!voice_utterance_needs_tools("给我讲个简短冷笑话"));
+        assert!(!voice_utterance_needs_tools("什么是量子纠缠"));
+
+        assert!(is_pure_voice_greeting("你好"));
+        assert!(is_pure_voice_greeting("Hello。"));
+        assert!(is_pure_voice_greeting("晚安呀"));
+        assert!(!is_pure_voice_greeting("喂猫"));
+        assert!(!is_pure_voice_greeting("好的"));
+        assert!(!is_pure_voice_greeting("批准"));
+        assert!(!is_pure_voice_greeting("开灯"));
+
+        // Must keep short comma clauses unified until sentence end (no mid-sentence TTS tone drift)
+        let mut chunker = SpeechChunker::new();
+        assert!(chunker.push_delta("晚上好呀老板，辛苦了一天").is_empty());
+        let flushed = chunker.push_delta("，今天想聊点什么呢？");
+        assert_eq!(flushed, vec!["晚上好呀老板，辛苦了一天，今天想聊点什么呢？".to_owned()]);
+
+        // Very long run-on comma clause (> 52 chars) still falls back cleanly to latest comma
+        let mut long_chunker = SpeechChunker::new();
+        let long_chunks = long_chunker.push_delta(
+            "今天一共完成了后端并发测试、移动端界面微调、以及整个本地语音管线的音色一致性修复，目前所有指标都很稳定并且延迟保持在毫秒级"
+        );
+        assert_eq!(long_chunks.len(), 1);
+        assert!(long_chunks[0].ends_with('，'));
+
+        // ASR prompt-regurgitation hallucination guard must drop verbatim hotword echoes
+        assert!(is_asr_prompt_hallucination(
+            "打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,闭麦,关闭唤醒,关闭主动对话,确认,取消,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation"
+        ));
+        assert!(is_asr_prompt_hallucination(
+            "小牛,傻妞,打开微信,打开浏览器,打开百度,搜索,点击,往下滚,往上滚,刷新,关闭标签页,急停,继续,恢复,交还AI,隔离屏,淘宝,京东,B站,知乎,抖音,小红书,网易云音乐,飞书,LibreOffice,workstation。"
+        ));
+        assert!(is_asr_prompt_hallucination("Astmora,阿斯莫拉,莫拉,小墨,小柠"));
+        assert!(!is_asr_prompt_hallucination("打开微信"));
+        assert!(!is_asr_prompt_hallucination("打开浏览器帮我搜一下百度"));
+        assert!(!is_asr_prompt_hallucination("淘宝和京东哪个便宜"));
+    }
+
+    #[test]
+    fn tts_self_echo_filter_drops_echoes_strips_prefixes_and_preserves_user_speech() {
+        let recent = vec![
+            "哈哈，中，那咱不种了。老板你忙啥呢，说给俺听听，俺也好帮你分担点。".to_owned(),
+            "哈哈，俺嘴笨，老板别笑话。有啥事儿你尽管交代，俺听着呢。".to_owned(),
+            "哟，这话听着怪暖的。俺也在这儿呢，老板想聊啥俺都陪着。".to_owned(),
+            "嗯，俺就在这儿，随叫随到。老板要是闲着，咱就随便唠唠。".to_owned(),
+            "老板，查好啦：深圳今儿个晴，十一二度，风有点儿大，体感就七度多。".to_owned(),
+            "我这边没接任何喂猫的插件，喂不了。".to_owned(),
+        ];
+
+        // Exact & substring self-echoes captured from loudspeaker
+        assert_eq!(
+            filter_tts_self_echo("有啥事儿你？", &recent, false),
+            EchoFilterResult::DropEcho
+        );
+        assert_eq!(
+            filter_tts_self_echo("在这儿呢。", &recent, false),
+            EchoFilterResult::DropEcho
+        );
+        assert_eq!(
+            filter_tts_self_echo("十一二度。", &recent, false),
+            EchoFilterResult::DropEcho
+        );
+        // Fuzzy ASR mishearing of own TTS ("接任何微" vs "接任何喂")
+        assert_eq!(
+            filter_tts_self_echo("接任何微。", &recent, true),
+            EchoFilterResult::DropEcho
+        );
+
+        // Leading echoed TTS followed by real user speech -> strip only the echo prefix!
+        assert_eq!(
+            filter_tts_self_echo(
+                "好，嗯，俺就在这儿，随叫随到。老板要是闲着，咱就随便唠唠。今天天气怎么样？我想外出。",
+                &recent,
+                false,
+            ),
+            EchoFilterResult::Keep("今天天气怎么样？我想外出。".to_owned())
+        );
+
+        // Real user speech and protected short replies must NOT be dropped
+        assert_eq!(
+            filter_tts_self_echo("今天天气怎么样？我想外出。", &recent, false),
+            EchoFilterResult::Keep("今天天气怎么样？我想外出。".to_owned())
+        );
+        assert_eq!(
+            filter_tts_self_echo("喂猫", &recent, false),
+            EchoFilterResult::Keep("喂猫".to_owned())
+        );
+        assert_eq!(
+            filter_tts_self_echo("好的", &recent, false),
+            EchoFilterResult::Keep("好的".to_owned())
+        );
+
+        // VoiceEchoGuard PCM gating lifecycle (non-AEC desktop vs AEC client)
+        let now = Instant::now();
+        let mut guard = VoiceEchoGuard::new(false);
+        assert!(!guard.is_pcm_gated(now));
+        guard.note_tts_audio_chunk(48_000, "audio/pcm", 24_000, now); // 1000ms PCM
+        assert!(guard.is_pcm_gated(now + Duration::from_millis(500)));
+        assert!(guard.is_pcm_gated(now + Duration::from_millis(1200))); // inside 750ms tail
+        assert!(!guard.is_pcm_gated(now + Duration::from_millis(1800))); // after playback + tail
+
+        guard.set_client_speaking(true, now);
+        assert!(guard.is_pcm_gated(now + Duration::from_secs(5)));
+        guard.set_client_speaking(false, now + Duration::from_secs(5));
+        assert!(guard.is_pcm_gated(now + Duration::from_secs(5) + Duration::from_millis(400)));
+        assert!(!guard.is_pcm_gated(now + Duration::from_secs(5) + Duration::from_millis(800)));
+
+        guard.set_client_speaking(true, now);
+        guard.clear_playback(); // manual barge-in clears gate immediately
+        assert!(!guard.is_pcm_gated(now));
+
+        let mut aec_guard = VoiceEchoGuard::new(true);
+        aec_guard.set_client_speaking(true, now);
+        assert!(!aec_guard.is_pcm_gated(now));
     }
 }

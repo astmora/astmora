@@ -218,8 +218,10 @@ impl BuiltinWeComPluginManager {
             id: PLUGIN_ID_WECOM_AIBOT.to_owned(),
             name: "企业微信智能机器人".to_owned(),
             version: "2.0.0".to_owned(),
+            kind: super::protocol::PluginKind::Extension,
             category: "office".to_owned(),
             icon: "bot".to_owned(),
+            icon_url: None,
             description:
                 "企业微信智能机器人 WebSocket 长连接通道（支持多机器人并行、免公网 IP、流式回复、收发文件/图片与 /agent 切换）"
                     .to_owned(),
@@ -237,8 +239,13 @@ impl BuiltinWeComPluginManager {
             has_managed_runtime: false,
             runtime_location: Default::default(),
             has_rpc: false,
+            has_cli: false,
+            cli_entry: None,
+            cli_command: None,
             declared_mcp_count: 0,
             contributes: Default::default(),
+            storage_root: None,
+            manifest_file: None,
         };
 
         let mut config_values = BTreeMap::new();

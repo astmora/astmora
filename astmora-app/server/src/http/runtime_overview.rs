@@ -58,7 +58,7 @@ fn query_latest_session_traces(conn: &Connection) -> HashMap<(String, String), S
     let Ok(mut stmt) = conn.prepare(
         "SELECT agent_id, session_id, name, status, created_at
          FROM trace_spans
-         WHERE kind IN ('tool', 'llm')
+         WHERE kind IN ('tool_exec', 'llm_call', 'tool', 'llm')
          ORDER BY id DESC
          LIMIT 400",
     ) else {
@@ -84,6 +84,35 @@ fn query_latest_session_traces(conn: &Connection) -> HashMap<(String, String), S
         });
     }
     map
+}
+
+#[cfg(test)]
+mod trace_query_tests {
+    use super::*;
+
+    #[test]
+    fn latest_session_traces_matches_tool_exec_and_llm_call_kinds() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trace_spans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO trace_spans (agent_id, session_id, kind, name, status, created_at)
+            VALUES
+                ('a1', 's1', 'tool_exec', 'bash', 'ok', '2026-12-27T00:00:01Z'),
+                ('a2', 's2', 'llm_call', 'glm-5', 'ok', '2026-12-27T00:00:02Z');",
+        )
+        .unwrap();
+        let traces = query_latest_session_traces(&conn);
+        assert_eq!(traces.get(&("a1".into(), "s1".into())).unwrap().tool_name, "bash");
+        assert_eq!(traces.get(&("a2".into(), "s2".into())).unwrap().tool_name, "glm-5");
+    }
 }
 
 pub(crate) fn query_llm_health(conn: &Connection) -> Value {

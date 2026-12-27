@@ -128,7 +128,10 @@ impl AppsStore {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA user_version = 1;
 
             CREATE TABLE IF NOT EXISTS app_groups (
                 id TEXT PRIMARY KEY,

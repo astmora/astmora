@@ -579,6 +579,8 @@ pub struct MeshManager {
     network_changes_detected: Arc<AtomicU64>,
     last_network_change_at: Arc<StdMutex<Option<String>>>,
     netlink_reapply_count: Arc<AtomicU64>,
+    /// Monotonic counter bumped whenever Hub pushes `HubBellEvent::EntitlementChanged`.
+    entitlement_generation: Arc<AtomicU64>,
     store: ConfigStore,
     home: PathBuf,
     router_slot: Arc<RwLock<Option<Router>>>,
@@ -717,6 +719,7 @@ impl MeshManager {
             network_changes_detected: Arc::new(AtomicU64::new(0)),
             last_network_change_at: Arc::new(StdMutex::new(None)),
             netlink_reapply_count: Arc::new(AtomicU64::new(0)),
+            entitlement_generation: Arc::new(AtomicU64::new(0)),
             store,
             home,
             router_slot: Arc::new(RwLock::new(None)),
@@ -769,6 +772,14 @@ impl MeshManager {
         ports
     }
 
+
+    pub fn entitlement_generation(&self) -> u64 {
+        self.entitlement_generation.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_entitlement_generation(&self) {
+        self.entitlement_generation.fetch_add(1, Ordering::Relaxed);
+    }
 
     pub async fn node_id(&self) -> String {
         self.inner.lock().await.identity.node_id_str()

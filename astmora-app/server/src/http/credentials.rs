@@ -1,6 +1,6 @@
 use axum::{
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{Extensions, HeaderMap, StatusCode, Uri},
     Json,
 };
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use crate::{
     plugins::PluginRegistry,
 };
 
-use super::{ApiError, AppState};
+use super::{daemon::is_trusted_workbench_client_parts, ApiError, AppState};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListCredentialsQuery {
@@ -179,9 +179,18 @@ pub async fn update_credential(
 
 pub async fn delete_credential(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     registry: Option<Extension<PluginRegistry>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备删除凭证",
+        ));
+    }
     let deleted = state.runtime.credentials().delete(&id)?;
     if !deleted {
         return Err(ApiError::new(
@@ -210,8 +219,17 @@ pub async fn delete_credential(
 
 pub async fn reveal_credential(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !is_trusted_workbench_client_parts(&extensions, &headers, uri.query()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "仅允许本机、可信 Web 会话或同账号配对设备查看凭证原文",
+        ));
+    }
     let resolved = state.runtime.credentials().resolve_unscoped(&id)?;
     let _ = state.runtime.credentials().record_usage(
         &resolved.view.id,

@@ -159,7 +159,13 @@ impl ChannelStore {
                 .map_err(|e| ChannelStoreError::Storage(e.to_string()))?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA user_version=1;",
+        )?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };

@@ -1338,6 +1338,13 @@ impl MeshManager {
                     self.disconnect_ticket_peers(&[peer]).await;
                 }
             }
+            HubBellEvent::EntitlementChanged { reason } => {
+                self.bump_entitlement_generation();
+                self.standalone_control.emit_event(json!({
+                    "type": "entitlement_changed",
+                    "reason": reason,
+                }));
+            }
             _ => {}
         }
     }

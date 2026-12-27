@@ -300,6 +300,39 @@ fn clean_exec_tokens(exec_line: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` when a matching `.desktop` launcher exists on this machine for `name`
+/// (same matching semantics as `launch_local_target`'s smart-alias fallback). Non-Linux
+/// platforms conservatively return `true` (never web-fallback, avoid false regressions).
+pub fn has_local_desktop_client(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let needle = name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        // Single discovery pass: reuse launch_local_target's matching semantics.
+        discover_local_apps().iter().any(|app| {
+            let exec_base = app
+                .exec_preview
+                .split_whitespace()
+                .next()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            app.id.to_ascii_lowercase() == needle
+                || app.name.to_ascii_lowercase() == needle
+                || exec_base == needle
+                || app.id.to_ascii_lowercase().contains(&needle)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        true
+    }
+}
+
 pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
     #[cfg(target_os = "linux")]
     {
@@ -364,7 +397,10 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
     {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut roots = vec![PathBuf::from("/Applications")];
+        let mut roots = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
         if let Ok(home) = std::env::var("HOME") {
             roots.push(PathBuf::from(home).join("Applications"));
         }
@@ -381,6 +417,7 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
                     if !seen.insert(stem.to_ascii_lowercase()) {
                         continue;
                     }
+                    let icon_data_url = resolve_macos_icon(&path);
                     out.push(DiscoveredLocalApp {
                         id: stem.to_ascii_lowercase().replace(' ', "-"),
                         name: stem.to_owned(),
@@ -388,15 +425,105 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
                         target: path.to_string_lossy().into_owned(),
                         exec_preview: path.to_string_lossy().into_owned(),
                         category: "常用工具".to_owned(),
-                        icon_data_url: String::new(),
+                        icon_data_url,
                         os: "macos".to_owned(),
                     });
                 }
             }
         }
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by(|a, b| {
+            priority_rank(&a.id, &a.name)
+                .cmp(&priority_rank(&b.id, &b.name))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         out
     }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_icon(app_path: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let contents = app_path.join("Contents");
+    let resources = contents.join("Resources");
+    let plist = contents.join("Info.plist");
+
+    let mut icns_path: Option<PathBuf> = None;
+    if plist.is_file() {
+        for key in ["CFBundleIconFile", "CFBundleIconName"] {
+            if let Ok(out) = Command::new("plutil")
+                .args(["-extract", key, "raw", "-o", "-"])
+                .arg(&plist)
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !raw.is_empty() {
+                        let direct = resources.join(&raw);
+                        let with_ext = resources.join(format!("{raw}.icns"));
+                        if direct.is_file() {
+                            icns_path = Some(direct);
+                            break;
+                        }
+                        if with_ext.is_file() {
+                            icns_path = Some(with_ext);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if icns_path.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&resources) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+                {
+                    icns_path = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(icns) = icns_path else {
+        return String::new();
+    };
+
+    let mtime = std::fs::metadata(&icns)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hasher = DefaultHasher::new();
+    icns.to_string_lossy().hash(&mut hasher);
+    mtime.hash(&mut hasher);
+    let cache_dir = std::env::temp_dir().join("astmora-app-icons");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_png = cache_dir.join(format!("{:016x}.png", hasher.finish()));
+
+    if !cache_png.is_file() {
+        let ok = Command::new("sips")
+            .args(["-s", "format", "png", "-z", "64", "64"])
+            .arg(&icns)
+            .arg("--out")
+            .arg(&cache_png)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&cache_png);
+            return String::new();
+        }
+    }
+
+    read_icon_as_data_url(&cache_png).unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
@@ -667,4 +794,30 @@ fn launch_linux_desktop_entry(desktop_file_name: &str) -> Result<String, String>
     cmd.arg(stem);
     spawn_detached(&mut cmd)?;
     Ok(format!("已启动 {stem}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_local_desktop_client_probe() {
+        let installed = discover_local_apps();
+        println!("[probe] installed desktop entries: {}", installed.len());
+        for app in installed.iter().take(5) {
+            println!("[probe] id={} name={}", app.id, app.name);
+        }
+        // Negative control always holds.
+        assert!(!has_local_desktop_client("nonexistent-app-xyz"));
+        // Positive control: only assert when the host actually has desktop entries
+        // (headless CI prints the probe list instead of failing).
+        if let Some(first) = installed.first() {
+            assert!(
+                has_local_desktop_client(&first.name) || has_local_desktop_client(&first.id),
+                "expected installed app {} ({}) to match",
+                first.name,
+                first.id
+            );
+        }
+    }
 }

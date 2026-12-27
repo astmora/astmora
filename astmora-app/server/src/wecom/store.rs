@@ -82,7 +82,13 @@ impl WeComStore {
             std::fs::create_dir_all(parent).map_err(|e| WeComStoreError::Storage(e.to_string()))?;
         }
         let conn = Connection::open(path).map_err(WeComStoreError::from)?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA user_version=1;",
+        );
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)

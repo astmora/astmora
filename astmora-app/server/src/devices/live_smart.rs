@@ -71,7 +71,7 @@ const SMART_INTENT_SYSTEM_PROMPT: &str = r#"你是 Astmora 智能中枢「傻妞
    {"route":"device_action","target_device":"","instruction":"清晰完整的屏幕操控指令（必须保留用户原话中所有步骤、单元格/文本内容与禁止/安全约束，严禁截断或省略后续步骤）"}
 4. 连续视觉拖拽/滑块调节/时间轴拖动/画布框选裁剪/无无障碍控件的纯视觉精细操控（桌面端，如「把进度条拖到45秒」「把曝光滑块拉到80%」「框选中间区域裁剪」「把音量条往右拖」）：
    {"route":"motor_action","target_device":"","objective":"清晰明确的视觉操控目标（简洁直观，勿写多余客套话）"}
-5. 对话、问答、闲聊、问候、身份询问（「你是谁」）、查天气、记备忘、查询项目/任务/智能体/记忆、给专家派活、概念解释、或其他不需要操控屏幕/浏览器的请求（后续会自动交给智能中枢「傻妞」本体处理并回复）：
+5. 对话、问答、闲聊、问候、身份询问（「你是谁」）、查天气、记备忘、查询项目/任务/智能体/记忆、给专家派活、概念解释、或其他不需要操控屏幕/浏览器的请求（后续会自动交给智能中枢 Astmora 本体处理并回复）：
    {"route":"chat","target_device":"","reply":""}
 
 严格规则：
@@ -490,7 +490,7 @@ const KNOWN_SITES: &[SiteEntry] = &[
     },
     SiteEntry {
         aliases: &["知乎", "zhihu"],
-        home_url: "https://www.zhihu.com",
+        home_url: "https://www.zhihu.com/explore",
         display_name: "知乎",
     },
     SiteEntry {
@@ -1098,6 +1098,43 @@ fn try_visual_motor_fast_path(raw: &str, is_phone: bool) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Known app → official web-version fallback for desktop targets without a local client
+/// (voice "打开飞书" on a machine without the Feishu desktop app opens feishu.cn instead of
+/// failing `open "飞书"` DSL with 「未找到本机应用」).
+const APP_TO_WEB_FALLBACK: &[(&[&str], &str, &str)] = &[
+    (&["网易云", "网易云音乐"], "https://music.163.com", "网易云"),
+    (&["qq音乐", "网易云qq"], "https://y.qq.com", "QQ音乐"),
+    (&["飞书"], "https://www.feishu.cn", "飞书"),
+    (&["知乎"], "https://www.zhihu.com/explore", "知乎"),
+    (&["淘宝"], "https://www.taobao.com", "淘宝"),
+    (&["京东"], "https://www.jd.com", "京东"),
+    (&["抖音"], "https://www.douyin.com", "抖音"),
+    (&["小红书"], "https://www.xiaohongshu.com", "小红书"),
+    (&["b站", "bilibili", "哔哩哔哩"], "https://www.bilibili.com", "B站"),
+    (&["微博"], "https://weibo.com", "微博"),
+    (&["携程"], "https://www.ctrip.com", "携程"),
+    (&["豆瓣"], "https://www.douban.com", "豆瓣"),
+    (&["爱奇艺"], "https://www.iqiyi.com", "爱奇艺"),
+    (&["腾讯视频"], "https://v.qq.com", "腾讯视频"),
+];
+
+/// Exact-match (normalized) lookup of an official web fallback for an app name.
+fn find_app_web_fallback(name: &str) -> Option<(&'static str, &'static str)> {
+    let lowered = name.trim().to_ascii_lowercase();
+    let normalized = trim_edge_punct(lowered.as_str());
+    if normalized.is_empty() {
+        return None;
+    }
+    APP_TO_WEB_FALLBACK
+        .iter()
+        .find(|(aliases, _, _)| {
+            aliases
+                .iter()
+                .any(|a| trim_edge_punct(a.trim().to_ascii_lowercase().as_str()) == normalized)
+        })
+        .map(|(_, url, display)| (*url, *display))
 }
 
 fn try_pure_site_or_url_open(raw: &str, is_phone: bool) -> Option<(String, String)> {
@@ -1790,10 +1827,15 @@ async fn run_hub_chat_turn(
     emit_status(progress_tx, "hub_thinking", &format!("💭 {hub_name}思考中…"));
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+    let message = if user_text.trim_start().starts_with("[语音]") {
+        user_text.to_owned()
+    } else {
+        format!("[语音] {user_text}")
+    };
     let req = TurnRequest {
         agent_id: HUB_AGENT_ID.to_owned(),
         session_id: MAIN_SESSION_ID.to_owned(),
-        message: user_text.to_owned(),
+        message,
         images: Vec::new(),
         model_override: None,
     };
@@ -2291,7 +2333,7 @@ where
     }
 
     if let Some(app_name) = try_pure_single_app_open(&cmd_text, target.is_phone()) {
-        let (eff_disp, eff_did, _) = resolve_virtual_screen_context(
+        let (eff_disp, eff_did, virtual_mode) = resolve_virtual_screen_context(
             &provider,
             &target,
             mode,
@@ -2321,6 +2363,49 @@ where
                 target_switched,
                 Some(&hint),
             ));
+        }
+        // Web-version fallback: desktop target + known app + no local client → open official
+        // web version instead of failing `open "X"` DSL with 「未找到本机应用」.
+        if !target.is_phone() {
+            if let Some((web_url, display)) = find_app_web_fallback(&app_name) {
+                if !crate::apps::local::has_local_desktop_client(&app_name) {
+                    let hint = format!("本机没有{display}客户端，已为你打开网页版");
+                    if open_url_desktop_with_fallback(
+                        &provider,
+                        &target,
+                        web_url,
+                        eff_did,
+                        virtual_mode,
+                        eff_disp.as_deref(),
+                        allow_confirm,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        record_smart_turn(&target.id, &cmd_text, "open_app", &hint);
+                        sync_live_action_to_hub_session(
+                            &runtime,
+                            &target.name,
+                            &cmd_text,
+                            "open_app",
+                            &hint,
+                        )
+                        .await;
+                        return Ok(attach_target_meta(
+                            json!({
+                                "ok": true,
+                                "source": "instant",
+                                "web_fallback": true,
+                                "url": web_url,
+                                "clocks": { "total_ms": started.elapsed().as_millis() as u64 },
+                            }),
+                            &target,
+                            target_switched,
+                            Some(&hint),
+                        ));
+                    }
+                }
+            }
         }
         let dsl = format!("open \"{}\"", escape_dsl_quotes(&app_name));
         let res = invoke_live_dsl(
@@ -2923,7 +3008,7 @@ where
             Ok(out)
         }
         SmartIntentDecision::DeviceAction { instruction } => {
-            let (eff_disp, eff_did, _) = resolve_virtual_screen_context(
+            let (eff_disp, eff_did, virtual_mode) = resolve_virtual_screen_context(
                 &provider,
                 &target,
                 final_mode,
@@ -2932,6 +3017,52 @@ where
             )
             .await;
             if let Some(app_name) = try_pure_single_app_open(&instruction, target.is_phone()) {
+                // Web-version fallback: desktop target + known app + no local client → open
+                // official web version instead of failing `open "X"` DSL (behavior-identical
+                // to the main handler arm above).
+                if !target.is_phone() {
+                    if let Some((web_url, display)) = find_app_web_fallback(&app_name) {
+                        if !crate::apps::local::has_local_desktop_client(&app_name) {
+                            let hint = format!("本机没有{display}客户端，已为你打开网页版");
+                            if open_url_desktop_with_fallback(
+                                &provider,
+                                &target,
+                                web_url,
+                                eff_did,
+                                virtual_mode,
+                                eff_disp.as_deref(),
+                                allow_confirm,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                record_smart_turn(&target.id, &cmd_text, "open_app", &hint);
+                                sync_live_action_to_hub_session(
+                                    &runtime,
+                                    &target.name,
+                                    &cmd_text,
+                                    "open_app",
+                                    &hint,
+                                )
+                                .await;
+                                return Ok(attach_target_meta(
+                                    json!({
+                                        "ok": true,
+                                        "source": "instant",
+                                        "web_fallback": true,
+                                        "url": web_url,
+                                        "clocks": {
+                                            "total_ms": started.elapsed().as_millis() as u64
+                                        },
+                                    }),
+                                    &target,
+                                    target_switched,
+                                    Some(&hint),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let dsl = format!("open \"{}\"", escape_dsl_quotes(&app_name));
                 let res = invoke_live_dsl(
                     &provider,
@@ -3064,6 +3195,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_app_web_fallback_matches_aliases() {
+        assert_eq!(
+            find_app_web_fallback("飞书").map(|(u, _)| u),
+            Some("https://www.feishu.cn")
+        );
+        assert!(find_app_web_fallback("知乎").is_some_and(|(u, _)| u.ends_with("/explore")));
+        assert!(find_app_web_fallback("网易云音乐").is_some_and(|(u, _)| u.contains("music.163")));
+        assert!(find_app_web_fallback("bilibili").is_some_and(|(_, d)| d == "B站"));
+        assert!(find_app_web_fallback("nonexistent-app-xyz").is_none());
+        assert!(find_app_web_fallback("").is_none());
+    }
+
+    #[test]
+    fn zhihu_site_entry_uses_explore_landing() {
+        let (url, hint) = try_pure_site_or_url_open("打开知乎", false)
+            .expect("zhihu should resolve as pure site open");
+        assert!(url.ends_with("/explore"), "zhihu must bypass login wall: {url}");
+        assert_eq!(hint, "已为你打开知乎");
+    }
 
     fn sample_devices() -> Vec<OnlineControlDevice> {
         vec![

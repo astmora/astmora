@@ -32,8 +32,8 @@ use super::{
     protocol::{
         AddMarketSourceRequest, PluginMarketResponse, PluginMarketSource, PluginNetFetchRequest,
         PluginNetFetchResponse, PluginPermissions, PluginRecord, PluginRuntimeSnapshot,
-        PluginSummaryStats, PluginTone, PluginUpsertCredentialRequest, UpdatePluginConfigRequest,
-        UpsertSkillPluginRequest,
+        PluginSummaryStats, PluginTone, PluginUpsertCredentialRequest, PublishMarketPluginRequest,
+        PublishMarketPluginResult, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
     },
     skill_plugins::{
         BundledPluginUi, NativePluginModule, SkillPluginManager, SyncNativeModuleRequest,
@@ -165,8 +165,24 @@ impl PluginRegistry {
         validate_id(&id).map_err(|e| format!("无效插件 ID: {e}"))?;
         // Stop any running local instance before swapping plugin files on disk
         self.supervisor.stop(&id).await;
-        let dest_root = self.skill.plugins_install_root();
+        let is_app_pack = pack.files.iter().any(|f| {
+            f.path
+                .trim_start_matches("./")
+                .eq_ignore_ascii_case(astmora_app_spec::APP_MANIFEST_FILENAME)
+        });
+        let dest_root = if is_app_pack {
+            self.skill.apps_install_root()
+        } else {
+            self.skill.plugins_install_root()
+        };
         install_plugin_pack_verified(&pack, &dest_root)?;
+        if is_app_pack {
+            // Remove any legacy `_ai/plugins/<id>` shadow copy so `_ai/apps/<id>/APP.yaml` is authoritative.
+            let legacy_dir = self.skill.plugins_install_root().join(&id);
+            if legacy_dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&legacy_dir);
+            }
+        }
         self.skill
             .apply_synced_state(&id, pack.enabled, &pack.config_values)?;
         let _ = self.reconcile_single_runtime(&id).await;
@@ -367,6 +383,83 @@ impl PluginRegistry {
         Ok(rec)
     }
 
+    /// Creates or updates a standalone Workbench App (`_ai/apps/<id>/APP.yaml`).
+    pub async fn upsert_workbench_app(
+        &self,
+        req: UpsertSkillPluginRequest,
+    ) -> Result<PluginRecord, String> {
+        let trimmed = req.id.trim().to_owned();
+        if self.builtin_wecom.contains(&trimmed) {
+            return Err(format!("内置系统通道 `{trimmed}` 不支持被应用覆盖"));
+        }
+        let rec = self.skill.upsert_workbench_app(req)?;
+        let live_mcps = self.supervisor.all_running_mcp_urls().await;
+        self.skill.sync_declared_mcp_servers(&live_mcps);
+        self.events.publish(
+            "plugin.updated",
+            &trimmed,
+            json!({ "action": "upsert_app", "storage_root": "apps" }),
+        );
+        Ok(rec)
+    }
+
+    /// Lists only standalone Workbench Apps (`kind == PluginKind::App`) with app-only summary stats.
+    pub async fn list_workbench_apps(&self) -> (PluginSummaryStats, Vec<PluginRecord>) {
+        let (_, all) = self.list_all().await;
+        let apps: Vec<PluginRecord> = all
+            .into_iter()
+            .filter(|r| r.manifest.kind == super::protocol::PluginKind::App)
+            .collect();
+        let mut summary = PluginSummaryStats {
+            total: apps.len(),
+            ..Default::default()
+        };
+        for rec in &apps {
+            if rec.status.enabled {
+                summary.enabled += 1;
+            }
+            if rec.status.enabled && rec.status.tone == PluginTone::Online {
+                summary.online += 1;
+            }
+            summary.attention_total += rec.status.attention_count;
+        }
+        (summary, apps)
+    }
+
+    /// Resolves an installed app/plugin pack directory on disk (used by App Store publisher).
+    pub fn pack_source_dir(&self, id: &str) -> Result<PathBuf, String> {
+        let (dir, _, _, _) = self.skill.plugin_pack_source(id)?;
+        Ok(dir)
+    }
+
+    /// Reconciles managed runtime, MCP registration, and realtime events after App Store install.
+    pub async fn finalize_app_store_install(&self, app_id: &str) -> Result<PluginRecord, String> {
+        let runtime_snap = self.reconcile_single_runtime(app_id).await;
+        let rec = self.skill.get_record_with_runtime(app_id, true, runtime_snap)?;
+        self.events.publish(
+            "plugin.updated",
+            app_id,
+            json!({ "action": "app_store_install", "storage_root": "apps" }),
+        );
+        Ok(rec)
+    }
+
+    /// Stops managed runtime for a single app/plugin without deleting its config/credentials.
+    pub async fn stop_runtime_for(&self, id: &str) {
+        self.supervisor.stop(id).await;
+    }
+
+    /// Stops runtime and cleans up metadata/credentials/MCP/agent-grants after App Store uninstall.
+    pub async fn finalize_app_store_uninstall(&self, app_id: &str) {
+        self.supervisor.stop(app_id).await;
+        self.skill.cleanup_after_uninstall(app_id);
+        self.events.publish(
+            "plugin.removed",
+            app_id,
+            json!({ "action": "app_store_uninstall" }),
+        );
+    }
+
     pub async fn remove_plugin(&self, id: &str) -> Result<(), String> {
         if self.builtin_wecom.contains(id) {
             return self.builtin_wecom.remove(id);
@@ -460,6 +553,32 @@ impl PluginRegistry {
         Ok(res)
     }
 
+    pub async fn publish_market_plugin(
+        &self,
+        req: PublishMarketPluginRequest,
+    ) -> Result<PublishMarketPluginResult, String> {
+        let (src_dir, _ver, _enabled, _cfg) = self.skill.plugin_pack_source(&req.id)?;
+        let res = self
+            .market
+            .publish_plugin(
+                &src_dir,
+                &req.id,
+                req.source_id.as_deref(),
+                req.version.as_deref(),
+            )
+            .await?;
+        self.events.publish(
+            "plugin.updated",
+            &res.id,
+            json!({
+                "action": "publish",
+                "source_id": res.source_id,
+                "version": res.version,
+            }),
+        );
+        Ok(res)
+    }
+
     pub fn bundle_ui_html(&self, id: &str) -> Result<BundledPluginUi, String> {
         self.skill.bundle_ui_html(id)
     }
@@ -503,6 +622,10 @@ impl PluginRegistry {
         self.skill.read_ui_asset(id, rel_path)
     }
 
+    pub fn read_app_icon(&self, id: &str) -> Result<(Vec<u8>, &'static str), String> {
+        self.skill.read_app_icon(id)
+    }
+
     /// Unified RPC gateway for any plugin (managed `http_service`, on-demand `script_rpc`, or external `rpc_url`).
     pub async fn call_rpc(&self, id: &str, method: &str, params: Value) -> Result<Value, String> {
         if self.external.load_stored().iter().any(|p| p.id == id) {
@@ -515,6 +638,68 @@ impl PluginRegistry {
             return Err(format!("插件 `{id}` 当前已停用，无法执行 RPC"));
         }
         self.supervisor.call_managed_rpc(&launch, method, params).await
+    }
+
+    /// Introspect available RPC methods and CLI metadata for a Workbench App (`Skill + CLI`).
+    pub async fn list_app_methods(&self, id: &str) -> Result<Value, String> {
+        let rec = self.get_record(id, false).await?;
+        let mut methods: Vec<Value> = Vec::new();
+        let mut methods_source = "none";
+        let mut introspection_error: Option<String> = None;
+
+        if rec.manifest.has_rpc && rec.status.enabled {
+            match self.call_rpc(id, "rpc.methods", json!({})).await {
+                Ok(val) => {
+                    if let Some(arr) = val.get("methods").and_then(Value::as_array) {
+                        methods = arr.clone();
+                        methods_source = "rpc.methods";
+                    } else if let Some(arr) = val.as_array() {
+                        methods = arr.clone();
+                        methods_source = "rpc.methods";
+                    }
+                }
+                Err(err) => {
+                    introspection_error = Some(err);
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "id": rec.manifest.id,
+            "name": rec.manifest.name,
+            "version": rec.manifest.version,
+            "kind": rec.manifest.kind,
+            "enabled": rec.status.enabled,
+            "has_rpc": rec.manifest.has_rpc,
+            "has_cli": rec.manifest.has_cli,
+            "has_skill_doc": rec.manifest.has_skill_doc,
+            "cli_entry": rec.manifest.cli_entry,
+            "cli_command": rec.manifest.cli_command,
+            "runtime_state": rec.status.runtime.as_ref().map(|r| r.state.as_str()),
+            "methods_source": methods_source,
+            "methods": methods,
+            "introspection_error": introspection_error,
+            "usage": {
+                "list_methods": format!("astmora app methods {}", rec.manifest.id),
+                "call_rpc": format!("astmora app call {} <method> --json '{{}}'", rec.manifest.id),
+                "read_skill": format!("astmora app skill {}", rec.manifest.id),
+                "run_cli": rec.manifest.cli_entry.as_ref().map(|_| format!("astmora app run {} -- --help", rec.manifest.id)),
+            }
+        }))
+    }
+
+    /// Execute an app's declared `agent.cli.entry` script safely inside the app root.
+    pub async fn run_app_cli(&self, id: &str, args: &[String]) -> Result<Value, String> {
+        let Some((launch, entry, enabled)) = self.skill.cli_launch_for(id) else {
+            return Err(format!(
+                "应用 `{id}` 未声明独立 CLI 脚本（`agent.cli.entry`）；如需调用应用后端能力，请使用 `astmora app call {id} <method>`"
+            ));
+        };
+        if !enabled {
+            return Err(format!("应用 `{id}` 当前已停用，无法执行 CLI"));
+        }
+        self.supervisor.run_cli_script(&launch, &entry, args).await
     }
 
     pub async fn runtime_status(&self, id: &str) -> Result<PluginRuntimeSnapshot, String> {

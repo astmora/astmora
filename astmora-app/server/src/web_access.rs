@@ -794,8 +794,12 @@ impl ServerWebAccess {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            use axum::serve::ListenerExt;
+            let nodelay_listener = listener.tap_io(|tcp_stream| {
+                let _ = tcp_stream.set_nodelay(true);
+            });
             let server = axum::serve(
-                listener,
+                nodelay_listener,
                 web_router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
@@ -1191,6 +1195,12 @@ fn is_forbidden_web_control_route(raw_path: &str, method: &Method) -> bool {
         return true;
     }
     if norm == "/api/security/policy" || norm.starts_with("/api/security/policy/") {
+        return true;
+    }
+    if norm.starts_with("/api/security/approvals/") && norm.ends_with("/resolve") {
+        return true;
+    }
+    if norm.starts_with("/api/credentials/") && norm.ends_with("/reveal") {
         return true;
     }
     if norm == "/api/system/updates/apply"

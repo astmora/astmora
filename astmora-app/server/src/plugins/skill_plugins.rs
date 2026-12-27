@@ -23,12 +23,12 @@ use crate::{
 
 use super::{
     protocol::{
-        normalize_nav_open_mode, sanitize_bridge_scopes, sanitize_contributes,
+        infer_plugin_kind, normalize_nav_open_mode, sanitize_bridge_scopes, sanitize_contributes,
         validate_html_entry_path, validate_nav_http_url, validate_nav_url_or_runtime_template,
-        validate_ui_module_path, DeclarativeMcpServerSpec, PluginBadge,
-        PluginBadgeTone, PluginCapability, PluginConfigField, PluginContributes,
-        PluginExternalLink, PluginFieldOption, PluginFieldType, PluginManifest, PluginNavEntry,
-        PluginPermissions, PluginRecord, PluginRuntimeSnapshot, PluginRuntimeSpec,
+        validate_ui_module_path, DeclarativeMcpServerSpec, PluginBadge, PluginBadgeTone,
+        PluginCapability, PluginConfigField, PluginContributes, PluginExternalLink,
+        PluginFieldOption, PluginFieldType, PluginKind, PluginKindInferenceInput, PluginManifest,
+        PluginNavEntry, PluginPermissions, PluginRecord, PluginRuntimeSnapshot, PluginRuntimeSpec,
         PluginStatusSnapshot, PluginTone, UpdatePluginConfigRequest, UpsertSkillPluginRequest,
         PLUGIN_PROTOCOL_SCHEMA_VERSION,
     },
@@ -116,6 +116,8 @@ struct SkillPluginYaml {
     name: String,
     #[serde(default)]
     version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<PluginKind>,
     #[serde(default)]
     category: String,
     #[serde(default)]
@@ -151,6 +153,7 @@ struct DiscoveredSkillPlugin {
     id: String,
     name: String,
     version: String,
+    kind: PluginKind,
     category: String,
     icon: String,
     description: String,
@@ -172,6 +175,31 @@ struct DiscoveredSkillPlugin {
     market_meta: Option<MarketInstalledMeta>,
     dir_path: Option<PathBuf>,
     plugin_root_dir: Option<PathBuf>,
+    storage_root: String,
+    manifest_file: String,
+    has_icon_file: bool,
+    cli_entry: Option<String>,
+    cli_command: Option<String>,
+}
+
+const APP_ICON_CANDIDATES: &[&str] = &[
+    "ui/icon.svg",
+    "icon.svg",
+    "ui/icon.png",
+    "icon.png",
+    "ui/icon.webp",
+];
+
+fn detect_app_icon_file(dir: &Path) -> Option<&'static str> {
+    for rel in APP_ICON_CANDIDATES {
+        let p = dir.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                return Some(rel);
+            }
+        }
+    }
+    None
 }
 
 fn skill_credential_id(plugin_id: &str) -> String {
@@ -1442,9 +1470,10 @@ impl SkillPluginManager {
         if let Some(ref mod_entry) = native_module_entry {
             nav_entry = Some(merge_native_module_nav_entry(nav_entry, mod_entry, &name, &icon));
         }
-        let (mut config_schema, mcp_servers, contributes, runtime_spec, permissions) =
+        let (explicit_kind, mut config_schema, mcp_servers, contributes, runtime_spec, permissions) =
             match plugin_yaml {
                 Some(y) => (
+                    y.kind,
                     y.config_schema,
                     y.mcp_servers,
                     y.contributes,
@@ -1452,6 +1481,7 @@ impl SkillPluginManager {
                     y.permissions,
                 ),
                 None => (
+                    None,
                     Vec::new(),
                     Vec::new(),
                     PluginContributes::default(),
@@ -1464,13 +1494,14 @@ impl SkillPluginManager {
         }
 
         let has_nav_schema = config_schema.iter().any(|f| f.key == "nav_url");
+        let has_runtime_ui_path = runtime_spec
+            .as_ref()
+            .and_then(|r| r.ui_path.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
         let has_ui_contrib = !contributes.workbench_panels.is_empty()
             || !contributes.status_bar.is_empty()
             || !contributes.composer_actions.is_empty()
-            || runtime_spec
-                .as_ref()
-                .and_then(|r| r.ui_path.as_deref())
-                .is_some_and(|s| !s.trim().is_empty());
+            || has_runtime_ui_path;
         if (nav_entry.is_some() || has_nav_schema || has_bundled_ui || has_native_ui || has_ui_contrib)
             && !capabilities.contains(&PluginCapability::Ui)
         {
@@ -1481,11 +1512,33 @@ impl SkillPluginManager {
         {
             capabilities.push(PluginCapability::Tools);
         }
+        let declared_mcp_count = mcp_servers.len()
+            + usize::from(
+                runtime_spec
+                    .as_ref()
+                    .and_then(|r| r.mcp_path.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty()),
+            );
+        let kind = infer_plugin_kind(PluginKindInferenceInput {
+            explicit: explicit_kind,
+            has_ui_capability: capabilities.contains(&PluginCapability::Ui),
+            has_nav_entry: nav_entry.is_some() || has_nav_schema,
+            has_native_ui,
+            has_bundled_ui,
+            has_runtime_ui_path,
+            has_guard_capability: capabilities.contains(&PluginCapability::Guard),
+            has_channel_capability: capabilities.contains(&PluginCapability::Channel),
+            has_remote_service: false,
+            has_skill_doc: true,
+            has_adapter: false,
+            declared_mcp_count,
+        });
 
         DiscoveredSkillPlugin {
             id: doc.id,
             name,
             version,
+            kind,
             category,
             icon,
             description,
@@ -1506,8 +1559,203 @@ impl SkillPluginManager {
             permissions,
             market_meta,
             dir_path: if removable { dir_path.clone() } else { None },
+            has_icon_file: dir_path
+                .as_deref()
+                .and_then(detect_app_icon_file)
+                .is_some(),
             plugin_root_dir: dir_path,
+            storage_root: "plugins".to_owned(),
+            manifest_file: "PLUGIN.yaml".to_owned(),
+            cli_entry: None,
+            cli_command: None,
         }
+    }
+
+    /// Discovers a first-class standalone Workbench App declared by `<root>/apps/<id>/APP.yaml`.
+    fn discover_from_app_yaml(
+        &self,
+        id: &str,
+        dir: &Path,
+        in_primary_root: bool,
+    ) -> Option<DiscoveredSkillPlugin> {
+        let yaml_path = dir.join(astmora_app_spec::APP_MANIFEST_FILENAME);
+        let raw = read_bounded_regular_file(&yaml_path, MAX_METADATA_FILE_BYTES)?;
+        let app_spec: astmora_app_spec::AppManifestSpec = serde_yaml_ng::from_str(&raw).ok()?;
+
+        let raw_nav: Option<PluginNavEntry> = app_spec.ui.clone().map(|u| PluginNavEntry {
+            url: u.url,
+            ui_module: u.ui_module,
+            html_entry: u.html_entry,
+            bridge_scopes: u.bridge_scopes,
+            lan_url: u.lan_url,
+            title: u.title,
+            icon: u.icon,
+            open_mode: u.open_mode,
+            show_in_sidebar: u.show_in_sidebar,
+            app_chrome: u.app_chrome,
+            accent_color: u.accent_color,
+        });
+
+        let bundled_entry = detect_bundled_ui_entry(dir, raw_nav.as_ref());
+        let native_module_entry = detect_native_ui_module(dir, raw_nav.as_ref());
+        let has_bundled_ui = bundled_entry.is_some();
+        let has_native_ui = native_module_entry.is_some()
+            || app_spec
+                .contributes
+                .workbench_panels
+                .iter()
+                .any(|p| p.ui_module.is_some());
+
+        let market_meta: Option<MarketInstalledMeta> = {
+            let p_app = dir.join(".app-store-meta.json");
+            let p_legacy = dir.join(".market-meta.json");
+            read_bounded_regular_file(&p_app, MAX_METADATA_FILE_BYTES)
+                .or_else(|| read_bounded_regular_file(&p_legacy, MAX_METADATA_FILE_BYTES))
+                .and_then(|s| serde_json::from_str(&s).ok())
+        };
+        let origin = if market_meta.is_some() {
+            "market".to_owned()
+        } else if in_primary_root {
+            "custom".to_owned()
+        } else {
+            "builtin".to_owned()
+        };
+        let removable = origin == "market" || origin == "custom";
+
+        let name = if app_spec.name.trim().is_empty() {
+            id.to_owned()
+        } else {
+            app_spec.name.trim().to_owned()
+        };
+        let description = app_spec.description.trim().to_owned();
+        let category = if app_spec.category.trim().is_empty() {
+            infer_capability_category(id, &name, &description)
+        } else {
+            app_spec.category.trim().to_ascii_lowercase()
+        };
+        let version = if app_spec.version.trim().is_empty() {
+            "1.0.0".to_owned()
+        } else {
+            app_spec.version.trim().to_owned()
+        };
+        let icon = app_spec
+            .icon
+            .clone()
+            .or_else(|| raw_nav.as_ref().and_then(|n| n.icon.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| category_icon(&category).to_owned());
+
+        let guide_rel = app_spec
+            .agent
+            .as_ref()
+            .and_then(|a| a.guide.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("..") && !s.starts_with('/'))
+            .unwrap_or("SKILL.md");
+        let (has_skill_doc, body) = match read_bounded_regular_file(&dir.join(guide_rel), MAX_SKILL_BODY_BYTES) {
+            Some(content) => (true, content),
+            None => (false, String::new()),
+        };
+
+        let scripts: Vec<String> = std::fs::read_dir(dir.join("scripts"))
+            .ok()
+            .map(|entries| {
+                let mut list: Vec<String> = entries
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .map(|n| format!("scripts/{n}"))
+                    .collect();
+                list.sort();
+                list
+            })
+            .unwrap_or_default();
+
+        let cli_entry = app_spec
+            .agent
+            .as_ref()
+            .and_then(|a| a.cli.as_ref())
+            .and_then(|c| c.entry.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("..") && !s.starts_with('/'))
+            .map(str::to_owned);
+        let cli_command = app_spec
+            .agent
+            .as_ref()
+            .and_then(|a| a.cli.as_ref())
+            .and_then(|c| c.command.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let tools = app_spec.effective_required_tools();
+        let mcp_servers = app_spec.effective_mcp_servers();
+
+        let mut capabilities = vec![PluginCapability::Ui];
+        if has_skill_doc {
+            capabilities.push(PluginCapability::Prompt);
+        }
+        if cli_entry.is_some()
+            || cli_command.is_some()
+            || !mcp_servers.is_empty()
+            || app_spec.runtime.is_some()
+            || !tools.is_empty()
+        {
+            capabilities.push(PluginCapability::Tools);
+        }
+
+        let mut nav_entry = raw_nav;
+        if let Some(ref entry) = bundled_entry {
+            nav_entry = Some(merge_bundled_nav_entry(nav_entry, entry, &name, &icon));
+        }
+        if let Some(ref mod_entry) = native_module_entry {
+            nav_entry = Some(merge_native_module_nav_entry(nav_entry, mod_entry, &name, &icon));
+        }
+        let mut config_schema: Vec<PluginConfigField> = app_spec
+            .config_schema
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<PluginConfigField>(v).ok())
+            .collect();
+        if let Some(ref nav) = nav_entry {
+            config_schema = merge_nav_config_schema(config_schema, nav);
+        }
+
+        Some(DiscoveredSkillPlugin {
+            id: id.to_owned(),
+            name,
+            version,
+            kind: PluginKind::App,
+            category,
+            icon,
+            description,
+            capabilities,
+            config_schema,
+            origin,
+            removable,
+            tools,
+            scripts,
+            body,
+            has_skill_doc,
+            nav_entry,
+            has_native_ui,
+            has_bundled_ui,
+            mcp_servers,
+            contributes: app_spec.contributes,
+            runtime_spec: app_spec.runtime,
+            permissions: app_spec.permissions,
+            market_meta,
+            dir_path: if removable {
+                Some(dir.to_path_buf())
+            } else {
+                None
+            },
+            plugin_root_dir: Some(dir.to_path_buf()),
+            storage_root: "apps".to_owned(),
+            manifest_file: astmora_app_spec::APP_MANIFEST_FILENAME.to_owned(),
+            has_icon_file: detect_app_icon_file(dir).is_some(),
+            cli_entry,
+            cli_command,
+        })
     }
 
     fn discover_from_plugin_yaml_only(
@@ -1612,11 +1860,40 @@ impl SkillPluginManager {
         if let Some(ref nav) = nav_entry {
             config_schema = merge_nav_config_schema(config_schema, nav);
         }
+        let has_runtime_ui_path = plugin_yaml
+            .runtime
+            .as_ref()
+            .and_then(|r| r.ui_path.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let declared_mcp_count = plugin_yaml.mcp_servers.len()
+            + usize::from(
+                plugin_yaml
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.mcp_path.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty()),
+            );
+        let kind = infer_plugin_kind(PluginKindInferenceInput {
+            explicit: plugin_yaml.kind,
+            has_ui_capability: capabilities.contains(&PluginCapability::Ui),
+            has_nav_entry: nav_entry.is_some()
+                || config_schema.iter().any(|f| f.key == "nav_url"),
+            has_native_ui,
+            has_bundled_ui,
+            has_runtime_ui_path,
+            has_guard_capability: capabilities.contains(&PluginCapability::Guard),
+            has_channel_capability: capabilities.contains(&PluginCapability::Channel),
+            has_remote_service: false,
+            has_skill_doc: false,
+            has_adapter: false,
+            declared_mcp_count,
+        });
 
         Some(DiscoveredSkillPlugin {
             id: id.to_owned(),
             name,
             version,
+            kind,
             category,
             icon,
             description,
@@ -1642,6 +1919,11 @@ impl SkillPluginManager {
                 None
             },
             plugin_root_dir: Some(dir.to_path_buf()),
+            storage_root: "plugins".to_owned(),
+            manifest_file: "PLUGIN.yaml".to_owned(),
+            has_icon_file: detect_app_icon_file(dir).is_some(),
+            cli_entry: None,
+            cli_command: None,
         })
     }
 
@@ -1649,6 +1931,35 @@ impl SkillPluginManager {
         let caps = self.runtime.capabilities();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
+
+        // 0. First-class standalone Workbench Apps under <root>/apps/<id>/APP.yaml
+        //    (takes precedence over legacy <root>/plugins/<id>/ copies)
+        for root in caps.all_roots() {
+            let apps_dir = root.join("apps");
+            let Ok(entries) = std::fs::read_dir(&apps_dir) else {
+                continue;
+            };
+            let in_primary_root = root == caps.root();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_id(&id).is_err() || seen.contains(&id) {
+                    continue;
+                }
+                if let Some(discovered) = self.discover_from_app_yaml(&id, &path, in_primary_root) {
+                    seen.insert(id);
+                    items.push(discovered);
+                }
+            }
+        }
 
         // 1. Standalone plugins with SKILL.md under <root>/plugins/<id>/
         if let Ok(plugin_docs) = caps.list_plugin_skills() {
@@ -1894,7 +2205,11 @@ impl SkillPluginManager {
         }
         if item.has_native_ui {
             badges.push(PluginBadge {
-                label: "原生 ESM 插件".to_owned(),
+                label: if item.kind == PluginKind::App {
+                    "原生工作台应用".to_owned()
+                } else {
+                    "原生 ESM 插件".to_owned()
+                },
                 tone: PluginBadgeTone::Success,
             });
         } else if item.has_bundled_ui {
@@ -1904,10 +2219,15 @@ impl SkillPluginManager {
             });
         }
         if let Some(meta) = &item.market_meta {
-            let label = if meta.source_name.trim().is_empty() {
-                "市场安装".to_owned()
+            let prefix = if item.storage_root == "apps" {
+                "商店"
             } else {
-                format!("市场 · {}", meta.source_name.trim())
+                "市场"
+            };
+            let label = if meta.source_name.trim().is_empty() {
+                format!("{prefix}安装")
+            } else {
+                format!("{prefix} · {}", meta.source_name.trim())
             };
             badges.push(PluginBadge {
                 label,
@@ -1962,13 +2282,20 @@ impl SkillPluginManager {
             r.rpc_path.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || r.rpc_script.as_deref().is_some_and(|s| !s.trim().is_empty())
         });
-        let declared_mcp_count = item.mcp_servers.len()
-            + usize::from(
-                item.runtime_spec
-                    .as_ref()
-                    .and_then(|r| r.mcp_path.as_deref())
-                    .is_some_and(|s| !s.trim().is_empty()),
-            );
+        let has_cli = has_rpc || item.cli_entry.is_some() || item.cli_command.is_some();
+        // Workbench Apps interact with agents via Skill + CLI (`astmora app call`) rather than
+        // auto-injecting global MCP servers into `.data/hub/mcp_servers.json`.
+        let declared_mcp_count = if item.kind == PluginKind::App {
+            0
+        } else {
+            item.mcp_servers.len()
+                + usize::from(
+                    item.runtime_spec
+                        .as_ref()
+                        .and_then(|r| r.mcp_path.as_deref())
+                        .is_some_and(|s| !s.trim().is_empty()),
+                )
+        };
         if has_managed_runtime {
             badges.push(PluginBadge {
                 label: if runtime_running {
@@ -1983,7 +2310,12 @@ impl SkillPluginManager {
                 },
             });
         }
-        if declared_mcp_count > 0 {
+        if item.kind == PluginKind::App && has_cli && item.has_skill_doc {
+            badges.push(PluginBadge {
+                label: "Skill + CLI".to_owned(),
+                tone: PluginBadgeTone::Info,
+            });
+        } else if declared_mcp_count > 0 {
             badges.push(PluginBadge {
                 label: format!("MCP × {declared_mcp_count}"),
                 tone: PluginBadgeTone::Info,
@@ -2002,8 +2334,12 @@ impl SkillPluginManager {
                 id: item.id.clone(),
                 name: item.name.clone(),
                 version: item.version.clone(),
+                kind: item.kind,
                 category: item.category.clone(),
                 icon: item.icon.clone(),
+                icon_url: item
+                    .has_icon_file
+                    .then(|| format!("/api/apps/workbench/{}/icon", item.id)),
                 description: item.description.clone(),
                 capabilities: item.capabilities.clone(),
                 credential_id,
@@ -2023,8 +2359,13 @@ impl SkillPluginManager {
                     .and_then(|r| r.runtime_location)
                     .unwrap_or_default(),
                 has_rpc,
+                has_cli,
+                cli_entry: item.cli_entry.clone(),
+                cli_command: item.cli_command.clone(),
                 declared_mcp_count,
                 contributes,
+                storage_root: Some(item.storage_root.clone()),
+                manifest_file: Some(item.manifest_file.clone()),
             },
             status: PluginStatusSnapshot {
                 enabled,
@@ -2034,14 +2375,26 @@ impl SkillPluginManager {
                 detected: true,
                 tone,
                 summary,
-                subtitle: Some(if has_managed_runtime {
-                    "托管服务插件".to_owned()
-                } else if item.has_bundled_ui {
-                    "HTML 交互插件".to_owned()
-                } else if is_ui_only {
-                    "导航应用插件".to_owned()
-                } else {
-                    "原子 Skill 插件".to_owned()
+                subtitle: Some(match item.kind {
+                    PluginKind::App => {
+                        if has_managed_runtime {
+                            "工作台应用（托管服务）".to_owned()
+                        } else if item.has_native_ui {
+                            "工作台应用（原生模块）".to_owned()
+                        } else if item.has_bundled_ui {
+                            "工作台应用（交互页面）".to_owned()
+                        } else {
+                            "工作台导航应用".to_owned()
+                        }
+                    }
+                    PluginKind::Extension => "系统扩展 / 守卫".to_owned(),
+                    PluginKind::Skill => {
+                        if has_managed_runtime {
+                            "托管能力服务".to_owned()
+                        } else {
+                            "智能体技能 (Skill)".to_owned()
+                        }
+                    }
                 }),
                 badges,
                 attention_count: if enabled && (!configured || runtime_err.is_some()) {
@@ -2135,6 +2488,27 @@ impl SkillPluginManager {
         ))
     }
 
+    pub fn cli_launch_for(&self, id: &str) -> Option<(ManagedPluginLaunch, String, bool)> {
+        let disabled = self.load_disabled_set();
+        let values_map = self.load_values_map();
+        let item = self.discover_all().into_iter().find(|p| p.id == id)?;
+        let entry = item.cli_entry?;
+        let root = item.plugin_root_dir?;
+        let enabled = !disabled.contains(&item.id);
+        let config_values = values_map.get(&item.id).cloned().unwrap_or_default();
+        let spec = item.runtime_spec.unwrap_or_default();
+        Some((
+            ManagedPluginLaunch {
+                plugin_id: item.id,
+                plugin_root: root,
+                spec,
+                config_values,
+            },
+            entry,
+            enabled,
+        ))
+    }
+
     pub fn list_managed_launches(&self) -> Vec<(ManagedPluginLaunch, bool)> {
         let disabled = self.load_disabled_set();
         let values_map = self.load_values_map();
@@ -2168,6 +2542,20 @@ impl SkillPluginManager {
         let mut owned_plugins: HashSet<String> = HashSet::new();
 
         for item in &items {
+            // Workbench Apps expose agent capabilities via `Skill + CLI` (`astmora app call` /
+            // `agent.cli`) rather than auto-registering global MCP servers. Record app IDs in
+            // `owned_plugins` so any legacy `plugin-<app-id>` MCP binding is pruned cleanly.
+            if item.kind == PluginKind::App {
+                owned_plugins.insert(item.id.clone());
+                if let Some(ref root) = item.plugin_root_dir {
+                    let legacy_mcp = root.join("mcp.json");
+                    if legacy_mcp.is_file() {
+                        let _ = std::fs::remove_file(&legacy_mcp);
+                    }
+                }
+                continue;
+            }
+
             let enabled = !disabled.contains(&item.id);
             let mut has_any = false;
 
@@ -2268,9 +2656,14 @@ impl SkillPluginManager {
         // Write only added/changed specs via core `connect_mcp_server` so repeated `GET /api/plugins`
         // polls do not rewrite `mcp_servers.json` and plugin `mcp.json` on every request.
         let plugins_dir = self.runtime.capabilities().plugins_dir();
+        let apps_dir = self.runtime.capabilities().apps_dir();
         let mut wrote_any = false;
         for spec in desired.values() {
             let plugin_mcp_ready = spec.plugin_id.as_deref().is_none_or(|pid| {
+                let app_d = apps_dir.join(pid);
+                if app_d.is_dir() {
+                    return true;
+                }
                 let dir = plugins_dir.join(pid);
                 !dir.is_dir() || dir.join("mcp.json").is_file()
             });
@@ -2694,12 +3087,35 @@ impl SkillPluginManager {
         if clean_nav_entry.is_some() || config_schema.iter().any(|f| f.key == "nav_url") {
             capabilities.push(PluginCapability::Ui);
         }
+        let resolved_kind = infer_plugin_kind(PluginKindInferenceInput {
+            explicit: req.kind,
+            has_ui_capability: capabilities.contains(&PluginCapability::Ui),
+            has_nav_entry: clean_nav_entry.is_some()
+                || config_schema.iter().any(|f| f.key == "nav_url"),
+            has_native_ui: clean_nav_entry
+                .as_ref()
+                .and_then(|n| n.ui_module.as_ref())
+                .is_some(),
+            has_bundled_ui: req.html_body.is_some()
+                || clean_nav_entry
+                    .as_ref()
+                    .and_then(|n| n.html_entry.as_ref())
+                    .is_some(),
+            has_runtime_ui_path: false,
+            has_guard_capability: capabilities.contains(&PluginCapability::Guard),
+            has_channel_capability: capabilities.contains(&PluginCapability::Channel),
+            has_remote_service: false,
+            has_skill_doc: !is_ui_only,
+            has_adapter: false,
+            declared_mcp_count: 0,
+        });
 
         let mut yaml_doc = json!({
             "schema_version": 2,
             "id": id,
             "name": name,
             "version": version,
+            "kind": resolved_kind,
             "category": category,
             "tags": [category, id],
             "icon": icon,
@@ -2758,6 +3174,232 @@ impl SkillPluginManager {
         self.get_record(&id, true)
     }
 
+    /// Creates or updates a standalone Workbench App under `<caps_root>/apps/<id>/APP.yaml`.
+    pub fn upsert_workbench_app(
+        &self,
+        req: UpsertSkillPluginRequest,
+    ) -> Result<PluginRecord, String> {
+        let id = req.id.trim().to_owned();
+        validate_id(&id).map_err(|e| format!("无效应用 ID: {e}"))?;
+        if RESERVED_SKILL_PLUGIN_IDS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(&id))
+        {
+            return Err(format!("应用 ID `{id}` 为系统保留，不允许覆盖"));
+        }
+
+        let name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_owned();
+        let description = req.description.trim().to_owned();
+        let version = req
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1.0.0")
+            .to_owned();
+        let category = req
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| infer_capability_category(&id, &name, &description));
+        let icon = req
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| category_icon(&category))
+            .to_owned();
+        let tools = dedup_clean(req.tools);
+
+        validate_text_field("应用名称", &name, 120, false)?;
+        validate_text_field("应用版本", &version, 64, true)?;
+        validate_text_field("应用分类", &category, 64, true)?;
+        validate_text_field("应用图标", &icon, 64, true)?;
+        validate_text_field("应用描述", &description, 1000, false)?;
+        if tools.len() > MAX_TOOLS {
+            return Err(format!("工具数量超过 {MAX_TOOLS} 上限"));
+        }
+        for tool in &tools {
+            validate_text_field("工具名称", tool, 64, true)?;
+        }
+        if req.body.len() > MAX_SKILL_BODY_BYTES {
+            return Err(format!("应用指南正文超过 {MAX_SKILL_BODY_BYTES} 字节上限"));
+        }
+        if req.body.contains('\0') {
+            return Err("应用指南正文包含非法 NUL 字节".to_owned());
+        }
+        if let Some(ref html) = req.html_body {
+            if html.trim().is_empty() {
+                return Err("HTML 应用页面内容不能为空".to_owned());
+            }
+            if html.len() > MAX_HTML_BODY_BYTES {
+                return Err(format!("HTML 应用页面超过 {MAX_HTML_BODY_BYTES} 字节上限"));
+            }
+            if html.contains('\0') {
+                return Err("HTML 应用页面包含非法 NUL 字节".to_owned());
+            }
+        }
+
+        let mut clean_nav_entry = match req.nav_entry {
+            Some(raw) => Some(sanitize_nav_entry(raw)?),
+            None => None,
+        };
+        if req.html_body.is_some() {
+            clean_nav_entry = match clean_nav_entry {
+                Some(mut nav) => {
+                    if nav.html_entry.is_none() {
+                        nav.html_entry = Some("ui/index.html".to_owned());
+                    }
+                    if nav.bridge_scopes.is_empty() {
+                        nav.bridge_scopes = vec!["storage".to_owned()];
+                    }
+                    nav.open_mode = "embed".to_owned();
+                    Some(nav)
+                }
+                None => Some(PluginNavEntry {
+                    url: String::new(),
+                    ui_module: None,
+                    html_entry: Some("ui/index.html".to_owned()),
+                    bridge_scopes: vec!["storage".to_owned()],
+                    lan_url: None,
+                    title: Some(name.clone()),
+                    icon: Some(icon.clone()),
+                    open_mode: "embed".to_owned(),
+                    show_in_sidebar: true,
+                    app_chrome: true,
+                    accent_color: None,
+                }),
+            };
+        }
+        let nav_entry = clean_nav_entry.ok_or_else(|| {
+            "工作台应用必须声明 UI 入口（ui_module / html_entry / 网址）".to_owned()
+        })?;
+        let config_schema = merge_nav_config_schema(req.config_schema, &nav_entry);
+        validate_config_schema(&config_schema)?;
+
+        let apps_dir = self.runtime.capabilities().apps_dir();
+        std::fs::create_dir_all(&apps_dir).map_err(|e| format!("创建应用根目录失败: {e}"))?;
+        let app_dir = apps_dir.join(&id);
+        match std::fs::symlink_metadata(&app_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!("应用目录 `{}` 无效或为符号链接，拒绝写入", app_dir.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("读取应用目录状态失败: {e}")),
+        }
+        std::fs::create_dir_all(&app_dir).map_err(|e| format!("创建应用目录失败: {e}"))?;
+        let canon_apps = std::fs::canonicalize(&apps_dir)
+            .map_err(|e| format!("规范化应用根目录失败: {e}"))?;
+        let canon_dir =
+            std::fs::canonicalize(&app_dir).map_err(|e| format!("规范化应用目录失败: {e}"))?;
+        if canon_dir.parent() != Some(canon_apps.as_path()) {
+            return Err("应用目录不在应用根目录的直接子级下，拒绝写入".to_owned());
+        }
+
+        if let Some(ref entry_rel) = nav_entry.html_entry {
+            if let Some(ref html) = req.html_body {
+                let ui_dir = canon_dir.join("ui");
+                std::fs::create_dir_all(&ui_dir)
+                    .map_err(|e| format!("创建应用 ui 目录失败: {e}"))?;
+                let canon_ui = std::fs::canonicalize(&ui_dir)
+                    .map_err(|e| format!("规范化应用 ui 目录失败: {e}"))?;
+                let stripped = entry_rel.strip_prefix("ui/").unwrap_or(entry_rel);
+                let mut cur = canon_ui;
+                let parts: Vec<&str> = stripped.split('/').collect();
+                for seg in &parts[..parts.len() - 1] {
+                    cur = cur.join(seg);
+                    std::fs::create_dir_all(&cur)
+                        .map_err(|e| format!("创建应用 ui 子目录失败: {e}"))?;
+                }
+                let target = cur.join(parts[parts.len() - 1]);
+                atomic_write_bytes(&target, html.as_bytes())
+                    .map_err(|e| format!("写入 HTML 应用文件失败: {e}"))?;
+            } else if !is_regular_non_symlink_ui_file(&canon_dir, entry_rel) {
+                return Err(format!("应用缺少本地 HTML 文件 `{entry_rel}`"));
+            }
+        }
+
+        let has_agent_guide = !req.body.trim().is_empty() || !tools.is_empty();
+        let mut yaml_doc = json!({
+            "schema_version": astmora_app_spec::APP_MANIFEST_SCHEMA_VERSION,
+            "id": id,
+            "name": name,
+            "version": version,
+            "category": category,
+            "tags": [category, id],
+            "icon": icon,
+            "description": description,
+            "ui": nav_entry,
+            "config_schema": config_schema,
+            "compatibility": { "min_core_version": "0.1.0" },
+        });
+        if has_agent_guide {
+            if let Some(obj) = yaml_doc.as_object_mut() {
+                obj.insert(
+                    "agent".to_owned(),
+                    json!({
+                        "guide": "SKILL.md",
+                        "required_tools": tools,
+                    }),
+                );
+            }
+        }
+        if let Some(raw_contributes) = req.contributes {
+            let cleaned = sanitize_contributes(raw_contributes, None, None, None);
+            if !cleaned.is_empty() {
+                if let Some(obj) = yaml_doc.as_object_mut() {
+                    obj.insert("contributes".to_owned(), json!(cleaned));
+                }
+            }
+        }
+        let yaml_str = serde_yaml_ng::to_string(&yaml_doc)
+            .map_err(|e| format!("序列化 APP.yaml 失败: {e}"))?;
+        atomic_write_bytes(
+            &app_dir.join(astmora_app_spec::APP_MANIFEST_FILENAME),
+            yaml_str.as_bytes(),
+        )
+        .map_err(|e| format!("写入 APP.yaml 失败: {e}"))?;
+
+        let skill_md_path = app_dir.join("SKILL.md");
+        if has_agent_guide {
+            let skill_md = render_skill_md(&name, &description, &tools, &req.body);
+            atomic_write_bytes(&skill_md_path, skill_md.as_bytes())
+                .map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+        } else if let Ok(meta) = std::fs::symlink_metadata(&skill_md_path) {
+            if meta.is_file() {
+                let _ = std::fs::remove_file(&skill_md_path);
+            }
+        }
+
+        let mut values_map = self.load_values_map();
+        if let Some(entry) = values_map.get_mut(&id) {
+            for key in [
+                "nav_url",
+                "nav_lan_url",
+                "nav_title",
+                "nav_icon",
+                "nav_show_in_sidebar",
+                "nav_open_mode",
+                "nav_app_chrome",
+            ] {
+                entry.remove(key);
+            }
+            let _ = self.save_values_map(&values_map);
+        }
+
+        self.get_record(&id, true)
+    }
+
     pub fn remove(&self, id: &str) -> Result<(), String> {
         validate_id(id).map_err(|e| format!("无效插件 ID: {e}"))?;
         let item = self
@@ -2772,15 +3414,17 @@ impl SkillPluginManager {
         let dir = item
             .dir_path
             .ok_or_else(|| format!("插件 `{id}` 缺少可移除目录"))?;
+        let apps_dir = self.runtime.capabilities().apps_dir();
         let plugins_dir = self.runtime.capabilities().plugins_dir();
         match std::fs::symlink_metadata(&dir) {
             Ok(_) => {
-                let canon_dir = validate_removable_plugin_dir(&plugins_dir, &dir)?;
+                let canon_dir = validate_removable_plugin_dir(&apps_dir, &dir)
+                    .or_else(|_| validate_removable_plugin_dir(&plugins_dir, &dir))?;
                 std::fs::remove_dir_all(&canon_dir)
-                    .map_err(|e| format!("删除插件目录失败 `{}`: {e}", canon_dir.display()))?;
+                    .map_err(|e| format!("删除目录失败 `{}`: {e}", canon_dir.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("读取插件目录状态失败 `{}`: {e}", dir.display())),
+            Err(e) => return Err(format!("读取目录状态失败 `{}`: {e}", dir.display())),
         }
 
         let _ = self.credentials.delete(&skill_credential_id(id));
@@ -2882,6 +3526,32 @@ impl SkillPluginManager {
             return Err("插件 UI 资源路径越界".to_owned());
         }
         let bytes = read_bounded_regular_bytes(&target, MAX_UI_ASSET_BYTES)?;
+        let mime = guess_ui_mime(&canon_target);
+        Ok((bytes, mime))
+    }
+
+    /// Reads an app's bundled icon (`ui/icon.svg` / `icon.svg` / `ui/icon.png` / `ui/icon.webp`).
+    pub fn read_app_icon(&self, id: &str) -> Result<(Vec<u8>, &'static str), String> {
+        validate_id(id).map_err(|e| format!("无效应用 ID: {e}"))?;
+        let item = self
+            .discover_all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("未找到应用 `{id}`"))?;
+        let root = item
+            .plugin_root_dir
+            .ok_or_else(|| format!("应用 `{id}` 缺少目录路径"))?;
+        let rel = detect_app_icon_file(&root)
+            .ok_or_else(|| format!("应用 `{id}` 未包含自定义图标文件"))?;
+        let target = root.join(rel);
+        let canon_root = std::fs::canonicalize(&root)
+            .map_err(|e| format!("规范化应用根目录失败: {e}"))?;
+        let canon_target = std::fs::canonicalize(&target)
+            .map_err(|_| format!("未找到应用图标 `{rel}`"))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err("应用图标路径越界".to_owned());
+        }
+        let bytes = read_bounded_regular_bytes(&target, 512 * 1024)?;
         let mime = guess_ui_mime(&canon_target);
         Ok((bytes, mime))
     }
@@ -3232,6 +3902,10 @@ impl SkillPluginManager {
         self.runtime.capabilities().root().join("plugins")
     }
 
+    pub fn apps_install_root(&self) -> PathBuf {
+        self.runtime.capabilities().apps_dir()
+    }
+
     /// Resolves an installed plugin's root directory, version, enabled state, and non-secret config values.
     pub fn plugin_pack_source(
         &self,
@@ -3416,6 +4090,7 @@ mod tests {
             id: id.to_owned(),
             name: Some("Demo 插件".to_owned()),
             version: Some("1.0.0".to_owned()),
+            kind: None,
             category: Some("general".to_owned()),
             icon: Some("puzzle".to_owned()),
             description: "demo".to_owned(),
@@ -3754,6 +4429,7 @@ mod tests {
                 id: "grafana-panel".to_owned(),
                 name: Some("Grafana 监控".to_owned()),
                 version: Some("1.0.0".to_owned()),
+                kind: None,
                 category: Some("operations".to_owned()),
                 icon: Some("server".to_owned()),
                 description: "嵌入式 Grafana 监控面板".to_owned(),
@@ -3779,6 +4455,7 @@ mod tests {
             .expect("create pure UI nav plugin");
 
         assert!(created.manifest.capabilities.contains(&PluginCapability::Ui));
+        assert_eq!(created.manifest.kind, PluginKind::App);
         assert!(!created.manifest.has_skill_doc);
         assert!(
             mgr.runtime
@@ -3841,6 +4518,7 @@ mod tests {
                 id: "mini-kanban".to_owned(),
                 name: Some("轻量看板".to_owned()),
                 version: Some("1.0.0".to_owned()),
+                kind: None,
                 category: Some("engineering".to_owned()),
                 icon: Some("folder-kanban".to_owned()),
                 description: "嵌入式 HTML 插件".to_owned(),
@@ -3869,6 +4547,7 @@ mod tests {
             .expect("create bundled HTML plugin");
 
         assert!(created.manifest.has_bundled_ui);
+        assert_eq!(created.manifest.kind, PluginKind::App);
         assert!(created.status.configured);
         assert!(created.html_body.as_deref().is_some_and(|s| s.contains("<h1>OK</h1>")));
         let nav = created.status.nav_entry.expect("nav entry");
@@ -3890,6 +4569,7 @@ mod tests {
                 id: "mini-kanban".to_owned(),
                 name: Some("轻量看板 v2".to_owned()),
                 version: Some("1.0.1".to_owned()),
+                kind: None,
                 category: Some("engineering".to_owned()),
                 icon: Some("folder-kanban".to_owned()),
                 description: "更新标题".to_owned(),

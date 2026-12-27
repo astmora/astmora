@@ -760,17 +760,39 @@ impl ExternalPluginManager {
             capabilities.push(PluginCapability::Ui);
         }
 
+        let kind = super::protocol::infer_plugin_kind(super::protocol::PluginKindInferenceInput {
+            explicit: stored.manifest.kind,
+            has_ui_capability: capabilities.contains(&PluginCapability::Ui),
+            has_nav_entry: stored.manifest.nav_entry.is_some()
+                || stored
+                    .manifest
+                    .ui_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            has_native_ui: false,
+            has_bundled_ui: false,
+            has_runtime_ui_path: false,
+            has_guard_capability: capabilities.contains(&PluginCapability::Guard),
+            has_channel_capability: capabilities.contains(&PluginCapability::Channel),
+            has_remote_service: true,
+            has_skill_doc: false,
+            has_adapter: false,
+            declared_mcp_count,
+        });
+
         PluginManifest {
             schema_version: PLUGIN_PROTOCOL_SCHEMA_VERSION,
             id: stored.id.clone(),
             name: stored.manifest.name.clone(),
             version: stored.manifest.version.clone(),
+            kind,
             category: stored.manifest.category.clone(),
             icon: stored
                 .manifest
                 .icon
                 .clone()
                 .unwrap_or_else(|| "puzzle".to_owned()),
+            icon_url: None,
             description: if stored.manifest.description.trim().is_empty() {
                 "通过标准 Astmora 插件清单接入的外部服务插件".to_owned()
             } else {
@@ -790,8 +812,13 @@ impl ExternalPluginManager {
             has_managed_runtime: false,
             runtime_location: Default::default(),
             has_rpc,
+            has_cli: has_rpc,
+            cli_entry: None,
+            cli_command: None,
             declared_mcp_count,
             contributes,
+            storage_root: None,
+            manifest_file: None,
         }
     }
 

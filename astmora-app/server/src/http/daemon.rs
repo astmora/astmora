@@ -1,6 +1,6 @@
 use axum::{
-    extract::{Extension, Path, Request, State},
-    http::StatusCode,
+    extract::{ConnectInfo, Extension, Path, Request, State},
+    http::{header, Extensions, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -9,10 +9,38 @@ use serde_json::{json, Value};
 
 use crate::{
     daemon::{DaemonManager, PairExchangeRequest, UpdateDaemonAuthRequest},
-    mesh::{is_local_or_trusted_web_request, MeshManager, MeshPeerContext},
+    mesh::{
+        is_local_or_same_account_mesh_or_trusted_web, is_local_or_trusted_web_request,
+        ForwardedWebAccessRequest, MeshManager, MeshPeerContext,
+    },
 };
 
 use super::{ApiError, AppState};
+
+/// Shared authorization check for sensitive workbench endpoints (security policy, approval
+/// resolution, credential reveal/delete, config mutation/export).
+///
+/// Permits local loopback, verified Web Access sessions (`TrustedWebAccessControl`), same-account
+/// Mesh Attach peers, and paired LAN/WAN clients presenting a valid `device_token`/`ASTMORA_TOKEN`.
+/// Strictly rejects untrusted Web Access forwards, cross-account Mesh peers, and unauthenticated
+/// remote TCP callers (even if `require_remote_auth` was turned off).
+pub(crate) fn is_trusted_workbench_client_parts(
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> bool {
+    if is_local_or_same_account_mesh_or_trusted_web(extensions) {
+        return true;
+    }
+    if extensions.get::<MeshPeerContext>().is_some()
+        || extensions.get::<ForwardedWebAccessRequest>().is_some()
+    {
+        return false;
+    }
+    extensions
+        .get::<DaemonManager>()
+        .is_some_and(|d| d.has_valid_paired_device_token(headers, query))
+}
 
 pub async fn get_daemon_info(
     State(state): State<AppState>,
@@ -60,8 +88,16 @@ pub async fn create_pairing_ticket(
 
 pub async fn exchange_pairing_code(
     Extension(daemon): Extension<DaemonManager>,
+    extensions: Extensions,
     Json(body): Json<PairExchangeRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client_key = extensions
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_owned());
+    if let Err(msg) = daemon.check_pair_exchange_rate_limit(&client_key) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
     let resp = daemon
         .exchange_pairing_code(body)
         .map_err(|msg| ApiError::new(StatusCode::UNAUTHORIZED, msg))?;
@@ -148,6 +184,7 @@ fn is_compute_share_path(path: &str) -> bool {
 
 fn is_remote_auth_exempt(path: &str) -> bool {
     path == "/health"
+        || path == "/ready"
         || path == "/api/daemon/info"
         || path == "/api/pair/exchange"
         || path == "/install.sh"
@@ -191,6 +228,7 @@ fn is_account_auth_exempt(path: &str) -> bool {
         || path == "/api/auth/status"
         || path == "/api/auth/providers"
         || path.starts_with("/api/auth/")
+        || path == "/api/billing/status"
         || path == "/api/mesh/status"
         || path.starts_with("/api/mesh/hub/")
         || path == "/api/web-access"
@@ -215,6 +253,35 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if is_remote_auth_exempt(path) {
         return next.run(req).await;
+    }
+    // Cross-site request / CSWSH guard: if a browser sends a non-trusted public `Origin`
+    // directly to the loopback API port without an explicit paired token or Mesh/Web-Access
+    // envelope, block it before loopback trust can be abused.
+    if req.extensions().get::<MeshPeerContext>().is_none()
+        && req.extensions().get::<ForwardedWebAccessRequest>().is_none()
+    {
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let has_explicit_token = req
+                .extensions()
+                .get::<DaemonManager>()
+                .is_some_and(|d| d.has_valid_paired_device_token(req.headers(), req.uri().query()));
+            if !has_explicit_token && !crate::entitlement::is_origin_allowed_by_env(origin) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "cross_origin_forbidden",
+                        "message": "拒绝来自未授权源的跨站请求"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
     if let Some(mesh_peer) = req.extensions().get::<MeshPeerContext>() {
         if mesh_peer.is_trusted_mesh()

@@ -101,6 +101,8 @@ pub struct ControlStreamQuery {
     #[serde(default)]
     pub hide_cursor: Option<bool>,
     #[serde(default)]
+    pub lossless_refine: Option<bool>,
+    #[serde(default)]
     pub target_width: Option<u16>,
     #[serde(default)]
     pub target_height: Option<u16>,
@@ -203,7 +205,7 @@ pub async fn list_devices(
     } else {
         self_name.clone()
     };
-    let local_h264 = matches!(local_os.as_str(), "windows" | "linux" | "android");
+    let local_h264 = matches!(local_os.as_str(), "windows" | "linux" | "macos" | "android");
 
     let mut seen_ids: HashSet<String> = HashSet::new();
     seen_ids.insert(local_id.clone());
@@ -248,7 +250,8 @@ pub async fn list_devices(
         }
         let mobile = is_mobile_os(&os);
         let h264_supported =
-            matches!(os.as_str(), "windows" | "linux" | "android") || (!mobile && has_control_flag);
+            matches!(os.as_str(), "windows" | "linux" | "macos" | "android")
+                || (!mobile && has_control_flag);
         let label = if node.name.trim().is_empty() {
             node.node_id.chars().take(12).collect::<String>()
         } else {
@@ -1047,6 +1050,7 @@ fn build_stream_start(q: &ControlStreamQuery) -> ControlStreamStart {
         audio: q.audio.unwrap_or(false),
         hide_cursor: q.hide_cursor.unwrap_or(false),
         pacing_ack: true,
+        lossless_refine: q.lossless_refine.unwrap_or(false),
     }
 }
 
@@ -1058,6 +1062,7 @@ enum WsQueueTrySendError {
 
 struct FrameQueueState<T> {
     queue: VecDeque<T>,
+    aux_queue: VecDeque<T>,
     closed: bool,
 }
 
@@ -1123,6 +1128,27 @@ impl<T> FrameQueueTx<T> {
     fn send_latest(&self, item: T) -> Result<(), ()> {
         self.send_idr(item)
     }
+
+    /// Best-effort side queue for asynchronous lossless refine tiles: never delays H.264 frames
+    /// and never collides with the 2-slot H.264 delta cap during active 60fps playback.
+    fn try_send_aux(&self, item: T) -> Result<(), WsQueueTrySendError> {
+        let mut guard = self
+            .inner
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(WsQueueTrySendError::Closed);
+        }
+        if guard.aux_queue.len() >= 16 {
+            guard.aux_queue.pop_front();
+        }
+        guard.aux_queue.push_back(item);
+        drop(guard);
+        self.inner.0.notify.notify_waiters();
+        Ok(())
+    }
 }
 
 struct FrameQueueRx<T> {
@@ -1149,6 +1175,9 @@ impl<T> FrameQueueRx<T> {
                 if let Some(item) = guard.queue.pop_front() {
                     return Some(item);
                 }
+                if let Some(item) = guard.aux_queue.pop_front() {
+                    return Some(item);
+                }
                 if guard.closed {
                     return None;
                 }
@@ -1163,6 +1192,7 @@ fn frame_queue_channel<T>(max_delta_depth: usize) -> (FrameQueueTx<T>, FrameQueu
     let shared = Arc::new(FrameQueueShared {
         state: StdMutex::new(FrameQueueState {
             queue: VecDeque::with_capacity(cap),
+            aux_queue: VecDeque::with_capacity(16),
             closed: false,
         }),
         notify: Notify::new(),
@@ -1976,6 +2006,12 @@ async fn bridge_ws_and_control_stream<W, R>(
                                 Err(WsQueueTrySendError::Closed) => break,
                             }
                         }
+                    }
+                    RawControlStreamPacket::RefineRaw(ws_packet) => {
+                        // Forward lossless RGB 4:4:4 refinement frames/tiles via the dedicated
+                        // lower-priority side queue so bursts of settled tile patches never
+                        // collide with the 2-slot H.264 delta queue or add latency to 60fps video.
+                        let _ = video_tx.try_send_aux((Message::Binary(ws_packet.into()), None));
                     }
                     RawControlStreamPacket::Image(img) => {
                         let ring_dev = if is_local {
@@ -4935,6 +4971,7 @@ mod tests {
             target_width: None,
             target_height: None,
             target_scale_percent: None,
+            lossless_refine: None,
         };
         let jpeg = make_mobile_jpeg_fallback_query(&orig);
         assert_eq!(jpeg.codec.as_deref(), Some("jpeg"));

@@ -1040,7 +1040,9 @@ impl AutonomyKernel {
                     .unwrap_or_default();
                 let chat_sig =
                     check_chat_signals && evolution::has_pending_chat_signals(&k_slow.inner.db);
-                let moment = if check_companion {
+                let moment = if check_companion
+                    && !companion::main_session_has_pending_user_tail(&k_slow.inner.db)
+                {
                     let tz = companion::resolve_owner_tz_offset_for_workspace(
                         &k_slow.inner.workspace_root,
                     );

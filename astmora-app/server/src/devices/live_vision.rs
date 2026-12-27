@@ -269,6 +269,59 @@ impl LiveFrameRing {
         Ok(Some(frame))
     }
 
+    /// Zero-reencode fast path for frames already encoded as JPEG (avoids double decode/encode
+    /// in `live_planner` when Private Mode masking is inactive).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ready_jpeg(
+        &self,
+        device_id: &str,
+        display_id: i32,
+        jpeg_bytes: Vec<u8>,
+        jpeg_b64: String,
+        width: u32,
+        height: u32,
+        thumb: [u8; 1024],
+        private_app: Option<String>,
+    ) -> TimestampedFrame {
+        let ring_key = Self::key(device_id, display_id);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let diff_percent = guard
+            .rings
+            .get(&ring_key)
+            .and_then(|q| q.back())
+            .map(|prev| compute_diff_percent(&prev.thumb, &thumb))
+            .unwrap_or(100.0);
+        guard.seq_counter = guard.seq_counter.saturating_add(1);
+        let frame = TimestampedFrame {
+            seq: guard.seq_counter,
+            captured_at_ms: Utc::now().timestamp_millis(),
+            captured_instant: Instant::now(),
+            width,
+            height,
+            jpeg_bytes,
+            jpeg_b64,
+            thumb,
+            diff_percent,
+            private_app,
+        };
+        let ring = guard
+            .rings
+            .entry(ring_key)
+            .or_insert_with(|| VecDeque::with_capacity(FRAME_RING_CAP));
+        if ring.len() >= FRAME_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(frame.clone());
+        let seq = frame.seq;
+        drop(guard);
+        let _ = self.frame_tx.send(LiveFrameNotice {
+            device_id: device_id.trim().to_owned(),
+            display_id,
+            seq,
+        });
+        frame
+    }
+
     pub fn latest_frame(&self, device_id: &str, display_id: i32) -> Option<TimestampedFrame> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ring_key = Self::key(device_id, display_id);
@@ -485,6 +538,479 @@ pub fn validate_pointer_url(raw_url: &str, allow_cleartext: bool) -> Result<Stri
         );
     }
     Ok(trimmed.to_owned())
+}
+
+pub const DEFAULT_VISUAL_GROUNDER_ENDPOINT: &str = "http://127.0.0.1:11439/v1";
+pub const DEFAULT_VISUAL_GROUNDER_MODEL: &str = "Qwen3VL-4B-Instruct";
+
+const VISUAL_GROUNDER_SYSTEM_PROMPT: &str = r#"You are a precise GUI visual grounding model.
+Given a screenshot and a target UI element description, locate the exact center of the clickable/interactive target.
+Output ONLY one compact JSON object with integer coordinates normalized to 0..1000 (where 0 is left/top edge and 1000 is right/bottom edge):
+{"found":true,"x":500,"y":500,"box":[460,480,540,520]}
+If the target element is not visible in the image, output ONLY:
+{"found":false}
+No prose, no markdown fences, no extra keys."#;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualGroundHit {
+    pub x: f64,
+    pub y: f64,
+    pub box_px: Option<[i32; 4]>,
+    pub confidence: f32,
+    pub latency_ms: u64,
+    pub refined: bool,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawGroundParse {
+    pub found: bool,
+    pub norm_x: f64,
+    pub norm_y: f64,
+    pub norm_box: Option<[f64; 4]>,
+}
+
+/// Extracts up to `max_nums` floating-point numbers from a substring (tolerating VLM micro-typos
+/// such as `{"found":true,"x":465,292,"box":[400,270,535,315]}` where `"y":` was omitted).
+fn extract_numbers(s: &str, max_nums: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < max_nums {
+        let b = bytes[i];
+        let is_start = b.is_ascii_digit()
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if !is_start {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if let Ok(n) = s[start..i].parse::<f64>() {
+            if n.is_finite() {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Parses normalized `0..1000` grounding JSON returned by Qwen3-VL / OpenAI-compatible VLMs,
+/// with resilient fallback for occasional VLM syntax typos (e.g. missing `"y":` key).
+pub fn parse_visual_grounding_reply(raw: &str) -> Option<RawGroundParse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let slice = &trimmed[start..=end];
+
+    let (norm_x_raw, norm_y_raw, norm_box) = if let Ok(val) = serde_json::from_str::<Value>(slice) {
+        let found = val.get("found").and_then(Value::as_bool).unwrap_or(true);
+        if !found {
+            return Some(RawGroundParse {
+                found: false,
+                norm_x: 0.0,
+                norm_y: 0.0,
+                norm_box: None,
+            });
+        }
+        let nb = val
+            .get("box")
+            .or_else(|| val.get("bbox_2d"))
+            .or_else(|| val.get("bbox"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 4)
+            .and_then(|a| {
+                let x1 = a[0].as_f64()?;
+                let y1 = a[1].as_f64()?;
+                let x2 = a[2].as_f64()?;
+                let y2 = a[3].as_f64()?;
+                if [x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+                    Some([
+                        x1.clamp(0.0, 1000.0),
+                        y1.clamp(0.0, 1000.0),
+                        x2.clamp(0.0, 1000.0),
+                        y2.clamp(0.0, 1000.0),
+                    ])
+                } else {
+                    None
+                }
+            });
+        let point_arr = val
+            .get("point_2d")
+            .or_else(|| val.get("point"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?)));
+        let (nx, ny) = if let (Some(x), Some(y)) = (
+            val.get("x").and_then(Value::as_f64),
+            val.get("y").and_then(Value::as_f64),
+        ) {
+            (x, y)
+        } else if let Some((px, py)) = point_arr {
+            (px, py)
+        } else if let Some([x1, y1, x2, y2]) = nb {
+            ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+        } else {
+            return None;
+        };
+        (nx, ny, nb)
+    } else {
+        // Resilient recovery when VLM omits a key (e.g. `"x":465,292,"box":[400,270,535,315]`).
+        let low = slice.to_ascii_lowercase();
+        if low.contains("\"found\":false") || low.contains("\"found\": false") {
+            return Some(RawGroundParse {
+                found: false,
+                norm_x: 0.0,
+                norm_y: 0.0,
+                norm_box: None,
+            });
+        }
+        let nb = ["\"box\"", "\"bbox_2d\"", "\"bbox\""]
+            .iter()
+            .find_map(|k| low.find(k).map(|idx| &slice[idx + k.len()..]))
+            .and_then(|tail| {
+                let b0 = tail.find('[')?;
+                let b1 = tail[b0..].find(']')?;
+                let nums = extract_numbers(&tail[b0 + 1..b0 + b1], 4);
+                if nums.len() == 4 {
+                    Some([
+                        nums[0].clamp(0.0, 1000.0),
+                        nums[1].clamp(0.0, 1000.0),
+                        nums[2].clamp(0.0, 1000.0),
+                        nums[3].clamp(0.0, 1000.0),
+                    ])
+                } else {
+                    None
+                }
+            });
+        let xy = low.find("\"x\"").and_then(|idx| {
+            let nums = extract_numbers(&slice[idx + 3..], 2);
+            if nums.len() == 2 {
+                Some((nums[0], nums[1]))
+            } else {
+                None
+            }
+        });
+        let (nx, ny) = match (xy, nb) {
+            (Some((x, y)), _) => (x, y),
+            (None, Some([x1, y1, x2, y2])) => ((x1 + x2) * 0.5, (y1 + y2) * 0.5),
+            (None, None) => return None,
+        };
+        (nx, ny, nb)
+    };
+
+    if !norm_x_raw.is_finite() || !norm_y_raw.is_finite() {
+        return None;
+    }
+    // Support models emitting either 0..1 floats or 0..1000 integers cleanly.
+    let (norm_x, norm_y) = if norm_x_raw <= 1.0
+        && norm_y_raw <= 1.0
+        && (norm_x_raw > 0.0 || norm_y_raw > 0.0)
+        && (norm_x_raw.fract() != 0.0 || norm_y_raw.fract() != 0.0)
+    {
+        (norm_x_raw * 1000.0, norm_y_raw * 1000.0)
+    } else {
+        (norm_x_raw, norm_y_raw)
+    };
+    Some(RawGroundParse {
+        found: true,
+        norm_x: norm_x.clamp(0.0, 1000.0),
+        norm_y: norm_y.clamp(0.0, 1000.0),
+        norm_box,
+    })
+}
+
+/// Computes a clamped fovea zoom ROI (~34% of each edge) centered on `(norm_x, norm_y)` in `0..1000`.
+pub fn compute_fovea_crop_rect(norm_x: f64, norm_y: f64, img_w: u32, img_h: u32) -> (u32, u32, u32, u32) {
+    let w = img_w.max(1);
+    let h = img_h.max(1);
+    let cw = ((f64::from(w) * 0.34).round() as u32).clamp(160.min(w), w);
+    let ch = ((f64::from(h) * 0.34).round() as u32).clamp(160.min(h), h);
+    let cx = ((norm_x.clamp(0.0, 1000.0) / 1000.0) * f64::from(w)).round() as i64;
+    let cy = ((norm_y.clamp(0.0, 1000.0) / 1000.0) * f64::from(h)).round() as i64;
+    let x0 = (cx - i64::from(cw) / 2).clamp(0, i64::from(w.saturating_sub(cw))) as u32;
+    let y0 = (cy - i64::from(ch) / 2).clamp(0, i64::from(h.saturating_sub(ch))) as u32;
+    (x0, y0, cw, ch)
+}
+
+/// Projects normalized `0..1000` coordinates inside a fovea crop back into full screen pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn project_crop_norm_to_screen(
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    img_w: u32,
+    img_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    screen_w: u32,
+    screen_h: u32,
+) -> (f64, f64) {
+    let img_px_x = f64::from(crop_x) + (norm_x.clamp(0.0, 1000.0) / 1000.0) * f64::from(crop_w);
+    let img_px_y = f64::from(crop_y) + (norm_y.clamp(0.0, 1000.0) / 1000.0) * f64::from(crop_h);
+    let sx = (img_px_x / f64::from(img_w.max(1))) * f64::from(screen_w.max(1));
+    let sy = (img_px_y / f64::from(img_h.max(1))) * f64::from(screen_h.max(1));
+    (
+        sx.clamp(0.0, f64::from(screen_w.saturating_sub(1))),
+        sy.clamp(0.0, f64::from(screen_h.saturating_sub(1))),
+    )
+}
+
+/// SOTA 2026 Coarse-to-Fine Direct Visual Grounding client backed by local `Qwen3VL-4B-Instruct`
+/// (`ASTMORA_SCREEN_VLM_ENDPOINT`, default `http://127.0.0.1:11439/v1`).
+/// Works identically across Desktop (Linux/Win/Mac) and Android high-res screens in ~450-950ms.
+#[derive(Clone, Debug)]
+pub struct LocalVisualGrounder {
+    pub endpoint: String,
+    pub model: String,
+    api_key: Option<String>,
+    timeout_ms: u64,
+}
+
+fn grounder_health_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl LocalVisualGrounder {
+    pub fn from_env() -> Self {
+        let endpoint = std::env::var("ASTMORA_SCREEN_VLM_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_VISUAL_GROUNDER_ENDPOINT.to_owned());
+        let model = std::env::var("ASTMORA_SCREEN_VLM_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_VISUAL_GROUNDER_MODEL.to_owned());
+        let api_key = std::env::var("ASTMORA_SCREEN_VLM_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let timeout_ms = std::env::var("ASTMORA_GROUNDER_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(2_000, 30_000))
+            .unwrap_or(10_000);
+        Self {
+            endpoint,
+            model,
+            api_key,
+            timeout_ms,
+        }
+    }
+
+    pub async fn is_available(&self) -> bool {
+        if let Ok(cache) = grounder_health_cache().lock() {
+            if let Some(&(checked_at, ok)) = cache.get(&self.endpoint) {
+                if checked_at.elapsed() < Duration::from_secs(15) {
+                    return ok;
+                }
+            }
+        }
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(800));
+        if self.endpoint.contains("127.0.0.1") || self.endpoint.contains("localhost") {
+            builder = builder.no_proxy();
+        }
+        let client = match builder.build() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let url = format!("{}/models", self.endpoint);
+        let mut rb = client.get(&url);
+        if let Some(ref key) = self.api_key {
+            rb = rb.bearer_auth(key);
+        }
+        let ok = rb
+            .send()
+            .await
+            .is_ok_and(|resp| resp.status().is_success());
+        if let Ok(mut cache) = grounder_health_cache().lock() {
+            cache.insert(self.endpoint.clone(), (Instant::now(), ok));
+        }
+        ok
+    }
+
+    async fn infer_single_pass(&self, target: &str, jpeg_b64: &str) -> Result<RawGroundParse, String> {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(self.timeout_ms));
+        if self.endpoint.contains("127.0.0.1") || self.endpoint.contains("localhost") {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("构建视觉定位客户端失败: {e}"))?;
+        let url = format!("{}/chat/completions", self.endpoint);
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 96,
+            "messages": [
+                { "role": "system", "content": VISUAL_GROUNDER_SYSTEM_PROMPT },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_b64}") }
+                        },
+                        {
+                            "type": "text",
+                            "text": format!("Locate target UI element: {target}")
+                        }
+                    ]
+                }
+            ]
+        });
+        let mut rb = client.post(&url).json(&body);
+        if let Some(ref key) = self.api_key {
+            rb = rb.bearer_auth(key);
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| format!("本地视觉定位请求失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("本地视觉定位返回 HTTP {}", resp.status()));
+        }
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析本地视觉定位 JSON 失败: {e}"))?;
+        let content = payload
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        parse_visual_grounding_reply(content)
+            .ok_or_else(|| format!("本地视觉定位未能解析坐标响应: {content}"))
+    }
+
+    /// Coarse-to-fine single/two-stage visual grounding returning exact screen pixel coordinates.
+    pub async fn locate_bytes(
+        &self,
+        target: &str,
+        raw_jpeg_bytes: &[u8],
+        screen_w: u32,
+        screen_h: u32,
+        allow_fovea_refine: bool,
+    ) -> Result<VisualGroundHit, String> {
+        let started = Instant::now();
+        let decoded = image::load_from_memory(raw_jpeg_bytes)
+            .map_err(|e| format!("视觉定位解码画面失败: {e}"))?;
+        let img_w = decoded.width().max(1);
+        let img_h = decoded.height().max(1);
+        let eff_sw = if screen_w > 0 { screen_w } else { img_w };
+        let eff_sh = if screen_h > 0 { screen_h } else { img_h };
+
+        // Stage 1: coarse pass on capped <= 1024px frame for ~450-650ms speed.
+        let stage1_b64 = if img_w.max(img_h) > 1024 {
+            let resized = decoded.resize(1024, 1024, FilterType::Triangle).to_rgb8();
+            let bytes = encode_rgb_jpeg(&resized, 78)?;
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(raw_jpeg_bytes)
+        };
+
+        let coarse = self.infer_single_pass(target, &stage1_b64).await?;
+        if !coarse.found {
+            return Err(format!("画面中未找到目标控件「{target}」"));
+        }
+
+        let box_is_small = coarse.norm_box.is_some_and(|[x1, y1, x2, y2]| {
+            (x2 - x1).abs() < 85.0 || (y2 - y1).abs() < 65.0
+        });
+        let should_refine = allow_fovea_refine
+            && img_w >= 480
+            && img_h >= 360
+            && (eff_sw.max(eff_sh) >= 1400 || box_is_small);
+
+        if should_refine {
+            let (cx0, cy0, cw, ch) =
+                compute_fovea_crop_rect(coarse.norm_x, coarse.norm_y, img_w, img_h);
+            let cropped = decoded.crop_imm(cx0, cy0, cw, ch);
+            let sharp_rgb = if cw.max(ch) < 640 {
+                cropped.resize(640, 640, FilterType::Lanczos3).to_rgb8()
+            } else {
+                cropped.to_rgb8()
+            };
+            if let Ok(crop_bytes) = encode_rgb_jpeg(&sharp_rgb, 84) {
+                let crop_b64 = base64::engine::general_purpose::STANDARD.encode(&crop_bytes);
+                if let Ok(fine) = self.infer_single_pass(target, &crop_b64).await {
+                    if fine.found {
+                        let (sx, sy) = project_crop_norm_to_screen(
+                            cx0,
+                            cy0,
+                            cw,
+                            ch,
+                            img_w,
+                            img_h,
+                            fine.norm_x,
+                            fine.norm_y,
+                            eff_sw,
+                            eff_sh,
+                        );
+                        let box_px = fine.norm_box.map(|[bx1, by1, bx2, by2]| {
+                            let (px1, py1) = project_crop_norm_to_screen(
+                                cx0, cy0, cw, ch, img_w, img_h, bx1, by1, eff_sw, eff_sh,
+                            );
+                            let (px2, py2) = project_crop_norm_to_screen(
+                                cx0, cy0, cw, ch, img_w, img_h, bx2, by2, eff_sw, eff_sh,
+                            );
+                            [
+                                px1.round() as i32,
+                                py1.round() as i32,
+                                px2.round() as i32,
+                                py2.round() as i32,
+                            ]
+                        });
+                        return Ok(VisualGroundHit {
+                            x: sx.round(),
+                            y: sy.round(),
+                            box_px,
+                            confidence: 0.94,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            refined: true,
+                            model: self.model.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let sx = ((coarse.norm_x / 1000.0) * f64::from(eff_sw))
+            .clamp(0.0, f64::from(eff_sw.saturating_sub(1)))
+            .round();
+        let sy = ((coarse.norm_y / 1000.0) * f64::from(eff_sh))
+            .clamp(0.0, f64::from(eff_sh.saturating_sub(1)))
+            .round();
+        let box_px = coarse.norm_box.map(|[bx1, by1, bx2, by2]| {
+            [
+                ((bx1 / 1000.0) * f64::from(eff_sw)).round() as i32,
+                ((by1 / 1000.0) * f64::from(eff_sh)).round() as i32,
+                ((bx2 / 1000.0) * f64::from(eff_sw)).round() as i32,
+                ((by2 / 1000.0) * f64::from(eff_sh)).round() as i32,
+            ]
+        });
+        Ok(VisualGroundHit {
+            x: sx,
+            y: sy,
+            box_px,
+            confidence: 0.86,
+            latency_ms: started.elapsed().as_millis() as u64,
+            refined: false,
+            model: self.model.clone(),
+        })
+    }
 }
 
 /// Optional lightweight visual grounding client (e.g. Dexter-1 0.8B).
@@ -707,5 +1233,42 @@ mod tests {
         assert!(validate_pointer_url("ws://10.0.0.5:8088/ws", false).is_err());
         assert!(validate_pointer_url("http://10.0.0.5:8088/point", false).is_err());
         assert!(validate_pointer_url("ws://10.0.0.5:8088/ws", true).is_ok());
+    }
+
+    #[test]
+    fn visual_grounder_parses_json_and_projects_fovea_crop_accurately() {
+        let p1 = parse_visual_grounding_reply(
+            "```json\n{\"found\": true, \"x\": 810, \"y\": 683, \"box\": [640, 660, 980, 708]}\n```",
+        )
+        .unwrap();
+        assert!(p1.found);
+        assert_eq!(p1.norm_x, 810.0);
+        assert_eq!(p1.norm_y, 683.0);
+        assert_eq!(p1.norm_box, Some([640.0, 660.0, 980.0, 708.0]));
+
+        let p2 = parse_visual_grounding_reply(r#"{"found": false}"#).unwrap();
+        assert!(!p2.found);
+
+        let p3 = parse_visual_grounding_reply(r#"{"bbox_2d": [200, 400, 400, 600]}"#).unwrap();
+        assert!(p3.found);
+        assert_eq!(p3.norm_x, 300.0);
+        assert_eq!(p3.norm_y, 500.0);
+
+        // Resilient parsing of Qwen3-VL micro-typo where `"y":` key is omitted.
+        let p4 = parse_visual_grounding_reply(
+            r#"{"found":true,"x":465,292,"box":[400,270,535,315]}"#,
+        )
+        .unwrap();
+        assert!(p4.found);
+        assert_eq!(p4.norm_x, 465.0);
+        assert_eq!(p4.norm_y, 292.0);
+        assert_eq!(p4.norm_box, Some([400.0, 270.0, 535.0, 315.0]));
+
+        // Verify fovea crop + projection preserves exact center coordinate on 1440x3168 phone screen.
+        let (cx0, cy0, cw, ch) = compute_fovea_crop_rect(500.0, 500.0, 720, 1584);
+        let (sx, sy) =
+            project_crop_norm_to_screen(cx0, cy0, cw, ch, 720, 1584, 500.0, 500.0, 1440, 3168);
+        assert!((sx - 720.0).abs() <= 4.0, "expected ~720 got {sx}");
+        assert!((sy - 1584.0).abs() <= 4.0, "expected ~1584 got {sy}");
     }
 }

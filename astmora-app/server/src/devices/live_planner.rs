@@ -23,7 +23,7 @@ use crate::{
             execute_live_dsl_line, LiveMetricsStore, SixClocksRecord, StreamingLineBuffer,
         },
         live_motor::LocalMotorClient,
-        live_vision::{AppNotesStore, LiveFrameRing},
+        live_vision::{AppNotesStore, LiveFrameRing, LocalVisualGrounder},
         super_control::{
             cached_legend_for_device, compute_diff_percent, compute_frame_thumb,
             run_control_observe,
@@ -158,11 +158,13 @@ pub(crate) fn builtin_app_playbook(
     {
         return Some(
             "【高频软件稳健策略 · 聊天软件（微信/企微/钉钉/飞书）】：\n\
+             - 【启动/登录确认页必点规则（极重要）】：Linux/Windows 微信刚打开时，经常停留在「进入微信」一键登录确认页（画面中央只有头像、账号名与绿色「进入微信」按钮，左侧没有联系人/消息列表），但窗口标题同样叫「微信」！\n\
+               严禁把「进入微信」确认页或扫码登录页误判为「主界面」直接输出 `done`！只要截图中可见「进入微信」/「登录」按钮，且用户要求进入微信、点击进入微信或操作微信，第一步必须执行 `point_click \"green 进入微信 login button in the center of the WeChat window\"`（若点击无效再改 `motor`）→ `wait 2200`，等下一帧截图真实出现左侧聊天列表后再继续或 `done`。\n\
              - 绝对禁止在同一轮里把「搜索联系人」和「输入聊天消息 + done」连着盲发！Linux 微信在搜索框直接按 Enter 往往不会切进聊天窗口，会导致消息误输进搜索框。\n\
              - 必须分步确认：\n\
                ① 搜索轮：先 `key ctrl+f` → `wait 300` → `key ctrl+a` → `type \"联系人名\"` → `wait 700` 后立刻结束本轮等待下一帧截图；\n\
-               ② 点进会话轮：看到真实下拉列表后，用 `motor \"Click the contact row for '联系人名' under Contacts in the WeChat search dropdown, NOT the web search suggestion\"`（或直接点左侧联系人）→ `wait 600` 后结束本轮等待下一帧截图；\n\
-               ③ 确认输入轮：必须先从最新截图确认右侧顶部已显示目标联系人名、底部有聊天输入框，再点击底部聊天输入框并 `type \"消息内容\"`（严禁误按 Enter 发送，除非用户明确要发送），确认无误才 `done`。",
+               ② 点进会话轮：看到真实下拉列表后，用 `point_click \"contact row for 联系人名 under Contacts in the WeChat search dropdown\"`（优先单步视觉定位，~0.5秒精准直达）→ `wait 600` 后结束本轮等待下一帧截图；\n\
+               ③ 确认输入轮：必须先从最新截图确认右侧顶部已显示目标联系人名、底部有聊天输入框，再 `point_click \"white chat message input box at bottom of WeChat\"` 并 `type \"消息内容\"`（严禁误按 Enter 发送，除非用户明确要发送），确认无误才 `done`。",
         );
     }
     if [
@@ -205,12 +207,18 @@ pub(crate) fn builtin_app_playbook(
 fn build_planner_system_prompt(
     mode: ControlMode,
     is_phone: bool,
+    grounder_available: bool,
     motor_available: bool,
     playbook: Option<&str>,
     app_notes: Option<&str>,
 ) -> String {
+    let point_click_clause = if grounder_available {
+        " | point_click \"画面上静态按钮/图标/输入框的简短精准描述（支持中英文，~0.5s 粗精两阶段定位）\""
+    } else {
+        " | point_click \"控件标签\""
+    };
     let motor_clause = if motor_available && !is_phone {
-        " | motor \"concise English visual target with exact on-screen label & region (e.g. 'Click the green Export button at top-right' or 'Drag the Exposure slider in the right panel to 85%')\""
+        " | motor \"ONLY for continuous drag/slider/timeline/canvas servo (e.g. 'Drag the Exposure slider to 85%')\""
     } else {
         ""
     };
@@ -221,9 +229,10 @@ fn build_planner_system_prompt(
                 .to_owned()
         }
         ControlMode::Background => format!(
-            "当前为【后台隔离模式 Background】（操作运行在独立虚拟屏中，不抢占物理主屏鼠标）：\n\
-             若目标软件尚未打开，第 1 行必须先 `open \"应用名或网址\"` + `wait 1800`；随后可使用完整操控原语（优先级：语义控件 `#N` / 快捷键 > `motor` 视觉小脑 > 裸坐标）：\n\
-             open \"应用名或网址\" | press #N | type #N \"文本\" | focus #N{motor_clause} | click X Y [left|right] | double X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type \"文本\" | key KEY | wait MS | say \"短提示\" | done \"总结\""
+            "当前为【隔离屏模式 Background】（操作运行在独立隔离屏中，不抢占物理主屏键鼠）：\n\
+             若目标软件尚未打开，第 1 行必须先 `open \"应用名或网址\"` + `wait 1800`；随后严格按三层优先级选择原语：\n\
+             ① L1 确定性语义控件 `#N` / 快捷键（最快最稳） > ② L2 单步视觉定位 `point_click`（静态按钮/图标/输入框 ~0.5s 精准直达） > ③ L3 `motor` 仅用于连续拖拽/滑块 > 裸坐标：\n\
+             open \"应用名或网址\" | press #N | type #N \"文本\" | focus #N{point_click_clause}{motor_clause} | click X Y [left|right] | double X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type \"文本\" | key KEY | wait MS | say \"短提示\" | done \"总结\""
         ),
         ControlMode::DryRun => {
             "当前为【演练模式 DryRun】：输出你想执行的操作行（系统会自动转为黄色虚线预览而不真正点击）：\n\
@@ -231,8 +240,9 @@ fn build_planner_system_prompt(
                 .to_owned()
         }
         ControlMode::Drive => format!(
-            "当前为【接管模式 Drive】：可使用完整操控原语，每行一条指令，优先级：确定性快捷键 / `#N` 语义控件 > `motor` 视觉小脑 > 裸坐标：\n\
-             press #N | type #N \"文本\" | focus #N | point_click \"按钮描述\"{motor_clause} | click X Y [left|right] | double X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type \"文本\" | key KEY | open \"网址\" | wait MS | point X Y \"标签\" | highlight X Y W H \"标签\" | say \"短提示\" | done \"总结\""
+            "当前为【主屏幕模式 Drive】：严格按三层优先级选择原语：\n\
+             ① L1 确定性语义控件 `#N` / 快捷键 > ② L2 单步视觉定位 `point_click`（静态按钮/图标/输入框 ~0.5s 精准直达） > ③ L3 `motor` 仅用于连续拖拽/滑块 > 裸坐标：\n\
+             press #N | type #N \"文本\" | focus #N{point_click_clause}{motor_clause} | click X Y [left|right] | double X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type \"文本\" | key KEY | open \"网址\" | wait MS | point X Y \"标签\" | highlight X Y W H \"标签\" | say \"短提示\" | done \"总结\""
         ),
     };
 
@@ -249,7 +259,8 @@ fn build_planner_system_prompt(
          7. 每次只规划「当前可见画面」能立刻执行的动作；若某一步（如 `open` 或点击跳转/弹窗）会打开新界面且尚未看到新画面，先停止输出并等待下一轮最新截图，确认新画面后再继续，只有整个目标彻底完成才输出 `done \"简短结果\"`。\n\
          8. 当画面附带标尺网格与真实屏幕分辨率时，裸坐标 `click X Y` 必须使用**真实屏幕像素坐标**；若上一轮提示屏幕无变化（点偏/未聚焦），严禁重复盲点同一坐标，立刻改用快捷键或 `motor \"English visual target + screen region\"` 纠偏。\n\
          9. 先核对「当前聚焦前景窗口」：若前景窗口不是目标软件或被浮动弹窗遮挡，禁止直接盲发快捷键，请先点击目标窗口内部聚焦或先处理遮挡弹窗。\n\
-         10. 调用 `motor \"...\"` 派发给本地视觉小脑时，参数必须用**简短清晰的英文描述 + 画面可见文字与方位**（如 `motor \"Click the white message input box at the bottom of the chat window\"`），以获得最高命中率。"
+         10. 调用 `motor \"...\"` 派发给本地视觉小脑时，参数必须用**简短清晰的英文描述 + 画面可见文字与方位**（如 `motor \"Click the white message input box at the bottom of the chat window\"`），以获得最高命中率。\n\
+         11. 【严禁凭窗口名假报完成】当用户要求「进入 / 点击 / 登录 / 确认」某个应用或按钮时，绝不能因为窗口标题已在前台就 0 操作直接 `done`；必须仔细看清截图内容——若页面还停在确认页、启动页或登录按钮上，必须先真实点击并等下一帧确认画面已切换！"
     );
 
     if let Some(pb) = playbook {
@@ -261,6 +272,19 @@ fn build_planner_system_prompt(
         prompt.push_str(notes);
     }
     prompt
+}
+
+fn looks_like_explicit_click_or_enter_request(instruction: &str) -> bool {
+    let trimmed = instruction.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "进入", "点进", "点击", "按下", "登录", "登陆", "确认", "按钮", "click", "enter", "login",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn is_skippable_stream_line(line: &str) -> bool {
@@ -472,11 +496,15 @@ where
     let mut last_round_executed = 0usize;
     let mut stagnant_rounds = 0usize;
     let mut syntax_retry_rounds = 0usize;
+    let mut zero_action_verified = false;
     let mut last_syntax_note = String::new();
-    let motor_available = if !is_phone {
-        LocalMotorClient::from_env().health().await.healthy
+    let grounder_client = LocalVisualGrounder::from_env();
+    let (grounder_available, motor_available) = if !is_phone {
+        tokio::join!(grounder_client.is_available(), async {
+            LocalMotorClient::from_env().health().await.healthy
+        })
     } else {
-        false
+        (grounder_client.is_available().await, false)
     };
 
     for round in 0..MAX_PLANNER_ROUNDS {
@@ -556,25 +584,36 @@ where
 
             let (effective_b64, thumb) = if !raw_b64.is_empty() {
                 if let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64) {
-                    let computed_thumb = image::load_from_memory(&raw_bytes)
-                        .ok()
-                        .map(|img| compute_frame_thumb(&img));
-                    match LiveFrameRing::global().ingest_frame_bytes(
-                        device_id,
-                        display_id,
-                        &raw_bytes,
-                        0.0,
-                        if private_cfg.enabled {
-                            private_cfg.mask_rect
-                        } else {
-                            None
-                        },
-                        app_name.clone(),
-                        1024,
-                        74,
-                    ) {
-                        Ok(Some(f)) => (f.jpeg_b64, Some(f.thumb)),
-                        _ => (raw_b64.to_owned(), computed_thumb),
+                    if private_cfg.enabled && private_cfg.mask_rect.is_some() {
+                        match LiveFrameRing::global().ingest_frame_bytes(
+                            device_id,
+                            display_id,
+                            &raw_bytes,
+                            0.0,
+                            private_cfg.mask_rect,
+                            app_name.clone(),
+                            1024,
+                            74,
+                        ) {
+                            Ok(Some(f)) => (f.jpeg_b64, Some(f.thumb)),
+                            _ => (raw_b64.to_owned(), None),
+                        }
+                    } else if let Ok(decoded_img) = image::load_from_memory(&raw_bytes) {
+                        // Zero-reencode fast path: store already-encoded JPEG directly into frame ring.
+                        let computed_thumb = compute_frame_thumb(&decoded_img);
+                        let f = LiveFrameRing::global().ingest_ready_jpeg(
+                            device_id,
+                            display_id,
+                            raw_bytes,
+                            raw_b64.to_owned(),
+                            decoded_img.width(),
+                            decoded_img.height(),
+                            computed_thumb,
+                            app_name.clone(),
+                        );
+                        (f.jpeg_b64, Some(f.thumb))
+                    } else {
+                        (raw_b64.to_owned(), None)
                     }
                 } else {
                     (raw_b64.to_owned(), None)
@@ -592,9 +631,13 @@ where
                 let diff = compute_diff_percent(prev, curr);
                 if diff < STAGNANT_DIFF_THRESHOLD {
                     stagnant_rounds += 1;
-                    round_diff_note = if motor_available && !is_phone {
+                    round_diff_note = if grounder_available {
                         format!(
-                            "\n⚠️ 反馈校验：上一轮动作后屏幕几乎无变化（diff={diff:.2}%，连续停滞 {stagnant_rounds} 轮）。说明坐标可能点偏、窗口未聚焦或按钮无语义编号——**严禁重复盲点同一坐标**，请立刻改用快捷键（如 Ctrl+F / Ctrl+L / Enter / Tab）或输出 `motor \"清晰目标描述\"` 由本地视觉小脑精准伺服完成！\n"
+                            "\n⚠️ 反馈校验：上一轮动作后屏幕几乎无变化（diff={diff:.2}%，连续停滞 {stagnant_rounds} 轮）。说明坐标可能点偏、窗口未聚焦或需双击激活——**严禁重复盲点同一坐标**，请立刻改用快捷键（如 Ctrl+F / Ctrl+L / Enter / Tab）、`point_click \"清晰视觉目标\"`（本地粗精两阶段视觉定位），或需要拖拽/双击时改 `double` / `motor`！\n"
+                        )
+                    } else if motor_available && !is_phone {
+                        format!(
+                            "\n⚠️ 反馈校验：上一轮动作后屏幕几乎无变化（diff={diff:.2}%，连续停滞 {stagnant_rounds} 轮）。说明坐标可能点偏、窗口未聚焦或按钮无语义编号——**严禁重复盲点同一坐标**，请立刻改用快捷键或输出 `motor \"清晰目标描述\"` 精准纠偏！\n"
                         )
                     } else {
                         format!(
@@ -617,6 +660,7 @@ where
         let system_prompt = build_planner_system_prompt(
             mode,
             is_phone,
+            grounder_available,
             motor_available,
             playbook,
             notes_prompt.as_deref(),
@@ -642,6 +686,8 @@ where
         if !legend.trim().is_empty() {
             user_content.push_str("\n当前可用语义控件（SoM）：\n");
             user_content.push_str(&legend);
+        } else if grounder_available {
+            user_content.push_str("\n当前无可用语义控件：常规操作优先快捷键，静态按钮/输入框/图标优先 `point_click \"清晰视觉目标\"`（~0.5s 粗精定位），连续拖拽/滑块再用 `motor \"...\"`。");
         } else if motor_available && !is_phone {
             user_content.push_str("\n当前无可用语义控件：常规操作优先快捷键，复杂按钮/滑块/拖拽优先 `motor \"清晰目标\"`，或结合画面标尺网格输出真实屏幕坐标。");
         } else {
@@ -785,6 +831,18 @@ where
                 "\n⚠️ 上一轮出现不完整/非法 DSL 行已被跳过（{}），请严格输出每行一条完整合法 DSL（如 `key tab`、`type \"文本\"`）继续未完成的步骤！\n",
                 syntax_errors_this_round.join("; ")
             );
+        }
+        if saw_done
+            && round == 0
+            && executed_lines == 0
+            && !zero_action_verified
+            && mode != ControlMode::Guide
+            && looks_like_explicit_click_or_enter_request(instruction)
+        {
+            zero_action_verified = true;
+            saw_done = false;
+            last_syntax_note = "\n⚠️ 复核拦截：你尚未执行任何点击/按键操作（0 步执行）就直接宣称完成！请仔细检查当前截图：如果画面中仍然存在「进入微信」「登录」「确认」或目标按钮（切勿仅凭窗口标题叫「微信」就误判为主界面），**禁止输出 done**，必须立刻用 `motor \"...\"` 或 `click X Y` 真实点击该按钮！只有在截图中确认已真正进入目标内部页面（如左侧已出现联系人/聊天列表）且无待点按钮时，才能再次输出 `done`。\n".to_owned();
+            continue;
         }
         if abort_err.is_some() || saw_done || round + 1 >= MAX_PLANNER_ROUNDS {
             break;
@@ -1245,7 +1303,8 @@ mod tests {
 
         assert!(builtin_app_playbook("打开微信", None, true).is_none());
 
-        let prompt = build_planner_system_prompt(ControlMode::Drive, false, true, Some(wx), None);
+        let prompt = build_planner_system_prompt(ControlMode::Drive, false, true, true, Some(wx), None);
+        assert!(prompt.contains("point_click \""));
         assert!(prompt.contains("motor \""));
         assert!(prompt.contains("ctrl+f"));
     }

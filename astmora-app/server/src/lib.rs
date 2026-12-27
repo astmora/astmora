@@ -10,6 +10,7 @@ pub mod compute_share;
 pub mod config;
 pub mod daemon;
 pub mod devices;
+pub mod entitlement;
 pub mod files_ext;
 pub mod group_logic;
 pub mod group_store;

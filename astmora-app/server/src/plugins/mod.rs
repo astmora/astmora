@@ -27,7 +27,8 @@ pub use protocol::{
     PluginRuntimeLocation, PluginRuntimeSnapshot, PluginRuntimeSpec,
     PluginSlashCommandContribution,
     PluginStatusBarContribution, PluginStatusSnapshot, PluginSummaryStats, PluginTone,
-    PluginUpsertCredentialRequest, PluginWorkbenchPanelContribution, UpdatePluginConfigRequest,
+    PluginUpsertCredentialRequest, PluginWorkbenchPanelContribution, PublishMarketPluginRequest,
+    PublishMarketPluginResult, UpdatePluginConfigRequest,
     UpsertSkillPluginRequest, PLUGIN_PROTOCOL_SCHEMA_VERSION,
 };
 pub use registry::PluginRegistry;
