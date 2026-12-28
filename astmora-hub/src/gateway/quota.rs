@@ -114,10 +114,11 @@ fn num_json(v: f64) -> Value {
     }
 }
 
-/// 缓存条目：成功结果或错误摘要。
+/// 缓存条目：成功结果、自动探测不支持（静默降级本地统计）、或错误摘要。
 #[derive(Clone, Debug)]
 enum CachedEntry {
     Fresh(QuotaSnapshot),
+    Unsupported,
     Failed(String),
 }
 
@@ -142,7 +143,7 @@ impl QuotaCache {
         let guard = self.inner.lock().unwrap();
         let (entry, at) = guard.entries.get(key)?;
         let ttl = match entry {
-            CachedEntry::Fresh(_) => QUOTA_CACHE_TTL,
+            CachedEntry::Fresh(_) | CachedEntry::Unsupported => QUOTA_CACHE_TTL,
             CachedEntry::Failed(_) => QUOTA_ERROR_TTL,
         };
         if at.elapsed().ok()? < ttl {
@@ -172,7 +173,7 @@ impl QuotaCache {
         let plan = plan_for(upstream);
         match self.get(&plan.cache_key)? {
             CachedEntry::Fresh(snapshot) => Some(snapshot),
-            CachedEntry::Failed(_) => None,
+            CachedEntry::Unsupported | CachedEntry::Failed(_) => None,
         }
     }
 }
@@ -186,6 +187,8 @@ impl Default for Box<QuotaCache> {
 /// 某个上游的额度查询计划：适配器（或 None 表示只支持本地统计）+ 需要发起的请求。
 pub struct QuotaPlan {
     pub provider: Option<QuotaProvider>,
+    /// 是否由管理员在 `upstream.quota` 显式配置（自动推测的端点在 404/401/无套餐字段时优雅降级为 local_only）。
+    pub explicit: bool,
     pub requests: Vec<QuotaRequest>,
     /// 缓存键 = 上游名 + 密钥指纹，配置重载换密钥后自动失效。
     pub cache_key: String,
@@ -229,6 +232,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
         };
         return QuotaPlan {
             provider: Some(provider),
+            explicit: true,
             requests,
             cache_key,
         };
@@ -237,6 +241,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
     if let Some(url) = configured_url {
         return QuotaPlan {
             provider: Some(QuotaProvider::OpenAiBilling),
+            explicit: true,
             requests: vec![QuotaRequest {
                 url,
                 bearer: secret.clone(),
@@ -249,6 +254,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
     if secret.trim().is_empty() {
         return QuotaPlan {
             provider: None,
+            explicit: false,
             requests: Vec::new(),
             cache_key,
         };
@@ -269,6 +275,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
             let host = "https://api.minimaxi.com".to_string();
             return QuotaPlan {
                 provider: Some(QuotaProvider::MiniMaxCodingPlan),
+                explicit: false,
                 requests: provider_requests(
                     QuotaProvider::MiniMaxCodingPlan,
                     &host,
@@ -282,6 +289,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
             let host = "https://open.bigmodel.cn".to_string();
             return QuotaPlan {
                 provider: Some(QuotaProvider::GlmCodingPlan),
+                explicit: false,
                 requests: provider_requests(QuotaProvider::GlmCodingPlan, &host, &secret, upstream),
                 cache_key,
             };
@@ -299,6 +307,7 @@ pub fn plan_for(upstream: &Upstream) -> QuotaPlan {
     let api_key_header = matches!(upstream.auth_mode, AuthMode::ApiKey);
     QuotaPlan {
         provider: Some(QuotaProvider::OpenAiBilling),
+        explicit: false,
         requests: vec![
             QuotaRequest {
                 url: format!("{base}/v1/dashboard/billing/subscription"),
@@ -395,6 +404,7 @@ pub async fn fetch_upstream_quota(
         if let Some(entry) = cache.get(&plan.cache_key) {
             return match entry {
                 CachedEntry::Fresh(snapshot) => (Some(snapshot), None),
+                CachedEntry::Unsupported => (None, None),
                 CachedEntry::Failed(error) => (None, Some(error)),
             };
         }
@@ -419,7 +429,11 @@ pub async fn fetch_upstream_quota(
         match tokio::time::timeout(QUOTA_TIMEOUT, outbound.send()).await {
             Ok(Ok(response)) => {
                 let status = response.status().as_u16();
-                if status == 401 || status == 403 || status == 404 || status == 405 {
+                if status == 401 || status == 403 || status == 404 || status == 405 || status == 501 {
+                    if !plan.explicit {
+                        cache.put(&plan.cache_key, CachedEntry::Unsupported);
+                        return (None, None);
+                    }
                     let error = format!("quota endpoint unavailable (HTTP {status})");
                     cache.put(&plan.cache_key, CachedEntry::Failed(error.clone()));
                     return (None, Some(error));
@@ -440,6 +454,10 @@ pub async fn fetch_upstream_quota(
                 match serde_json::from_str::<Value>(&text) {
                     Ok(value) => payloads.push(value),
                     Err(_) => {
+                        if !plan.explicit {
+                            cache.put(&plan.cache_key, CachedEntry::Unsupported);
+                            return (None, None);
+                        }
                         let error = "quota response was not JSON".to_string();
                         cache.put(&plan.cache_key, CachedEntry::Failed(error.clone()));
                         return (None, Some(error));
@@ -460,6 +478,10 @@ pub async fn fetch_upstream_quota(
     }
     let snapshot = parse_provider_payload(provider, &payloads);
     if snapshot == QuotaSnapshot::default() {
+        if !plan.explicit {
+            cache.put(&plan.cache_key, CachedEntry::Unsupported);
+            return (None, None);
+        }
         let error = "quota response had no recognizable fields".to_string();
         cache.put(&plan.cache_key, CachedEntry::Failed(error.clone()));
         return (None, Some(error));
@@ -843,7 +865,7 @@ pub fn status_label(
         return "local_only";
     }
     let Some(snapshot) = snapshot else {
-        return "error";
+        return "local_only";
     };
     if let Some(percent) = snapshot.remaining_percent {
         if percent <= 0.0 {
@@ -888,6 +910,8 @@ mod tests {
             credential_account: None,
             lock_models: false,
             exclusive: false,
+            enabled: true,
+            exclude_models: vec![],
             header_profile: HeaderProfile::None,
             quota: None,
         }
@@ -1174,22 +1198,34 @@ mod tests {
         assert!(error.is_none());
         assert_eq!(snapshot.unwrap().remaining, Some(25.0));
 
+        // Auto-probed OpenAI billing returning 404 gracefully degrades to local_only (no false error).
         let (snapshot, error) = fetch_upstream_quota(&client, &cache, &relay, true).await;
         assert!(snapshot.is_none());
-        assert_eq!(
-            error.as_deref(),
-            Some("quota endpoint unavailable (HTTP 404)")
-        );
+        assert!(error.is_none());
 
         // 命中缓存后不再打上游。
         let (cached, _) = fetch_upstream_quota(&client, &cache, &minimax, false).await;
         assert_eq!(cached.unwrap().remaining, Some(25.0));
-        let (_, cached_error) = fetch_upstream_quota(&client, &cache, &relay, false).await;
-        assert!(cached_error.is_some());
+        let (cached_relay, cached_error) = fetch_upstream_quota(&client, &cache, &relay, false).await;
+        assert!(cached_relay.is_none());
+        assert!(cached_error.is_none());
         assert_eq!(
             hits_counter.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "缓存命中后不应重复请求上游"
+        );
+
+        // Explicitly configured quota URL returning 404 still surfaces a real error.
+        let mut explicit_bad = make_upstream("explicit-bad", &format!("http://{addr}/v1"), "sk-bad");
+        explicit_bad.quota = Some(QuotaSource {
+            provider: Some("openai_billing".into()),
+            quota_url: Some(format!("http://{addr}/v1/dashboard/billing/subscription")),
+        });
+        let (bad_snap, bad_err) = fetch_upstream_quota(&client, &cache, &explicit_bad, true).await;
+        assert!(bad_snap.is_none());
+        assert_eq!(
+            bad_err.as_deref(),
+            Some("quota endpoint unavailable (HTTP 404)")
         );
     }
 

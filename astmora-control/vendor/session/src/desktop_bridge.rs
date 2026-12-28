@@ -471,6 +471,33 @@ impl Default for SharedDesktopHub {
 
 static GLOBAL_DESKTOP_HUB: OnceLock<Arc<SharedDesktopHub>> = OnceLock::new();
 
+/// Returns `true` when `raw` refers to a virtual or isolated display alias (`@virtual`,
+/// `ISO-X11`, `ISO-WIN`, `@isolated`, `隔离屏`, `虚拟屏`, etc.).
+pub fn is_virtual_or_isolated_alias(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "@virtual"
+            | "virtual"
+            | "iso-x11"
+            | "iso-win"
+            | "@isolated"
+            | "isolated"
+            | "astmoraisolated"
+            | "隔离屏"
+            | "虚拟屏"
+    )
+}
+
+/// Returns `true` when `raw` explicitly requests the physical main/primary monitor.
+pub fn is_main_screen_alias(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "main" | "primary" | "host" | "physical" | "@main" | "主屏" | "主屏幕" | "物理屏"
+    )
+}
+
 impl SharedDesktopHub {
     pub fn global() -> &'static Arc<Self> {
         GLOBAL_DESKTOP_HUB.get_or_init(|| Arc::new(Self::default()))
@@ -540,7 +567,8 @@ impl SharedDesktopHub {
     }
 
     /// Resolves the preferred display name for an Agent action:
-    /// explicit parameter (`@virtual` resolves to the first active virtual display)
+    /// explicit parameter (`main`/`primary` returns `None` to target physical main screen;
+    /// `@virtual`/`ISO-X11`/`ISO-WIN`/`@isolated` resolves to the first active virtual display)
     /// -> pinned `agent_display` -> live streaming `active_display`.
     pub fn resolve_target_display(&self, explicit: Option<&str>) -> Option<String> {
         let resolve_special = |raw: &str| -> Option<String> {
@@ -548,14 +576,21 @@ impl SharedDesktopHub {
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
                 return None;
             }
-            if trimmed.eq_ignore_ascii_case("virtual") || trimmed.eq_ignore_ascii_case("@virtual") {
+            if is_virtual_or_isolated_alias(trimmed) {
                 return self.virtual_displays().into_iter().next();
             }
             Some(trimmed.to_string())
         };
         if let Some(exp) = explicit {
-            if let Some(resolved) = resolve_special(exp) {
+            let trimmed = exp.trim();
+            if is_main_screen_alias(trimmed) {
+                return None;
+            }
+            if let Some(resolved) = resolve_special(trimmed) {
                 return Some(resolved);
+            }
+            if is_virtual_or_isolated_alias(trimmed) {
+                return None;
             }
         }
         if let Some(pinned) = self.agent_display() {
@@ -914,6 +949,27 @@ mod tests {
             hub.resolve_target_display(Some(r"\\.\DISPLAY2")).as_deref(),
             Some(r"\\.\DISPLAY2")
         );
+        // ISO-WIN / ISO-X11 / 隔离屏 aliases resolve to virtual displays when active
+        assert_eq!(
+            hub.resolve_target_display(Some("ISO-WIN")).as_deref(),
+            Some(r"\\.\DISPLAY3")
+        );
+        assert_eq!(
+            hub.resolve_target_display(Some("ISO-X11")).as_deref(),
+            Some(r"\\.\DISPLAY3")
+        );
+        assert_eq!(
+            hub.resolve_target_display(Some("隔离屏")).as_deref(),
+            Some(r"\\.\DISPLAY3")
+        );
+        // Explicit main-screen alias bypasses pinned agent_display & active_display
+        assert_eq!(hub.resolve_target_display(Some("main")), None);
+        assert_eq!(hub.resolve_target_display(Some("主屏幕")), None);
+
+        // When no virtual display is active, virtual/isolated aliases return None (never a fake device name)
+        hub.set_virtual_displays(vec![]);
+        assert_eq!(hub.resolve_target_display(Some("@virtual")), None);
+        assert_eq!(hub.resolve_target_display(Some("ISO-WIN")), None);
     }
 
     #[test]

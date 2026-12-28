@@ -1,0 +1,3 @@
+# Preserve exact LF bytes across Windows/macOS/Linux so canonical tree_sha256
+# verification never fails due to Windows Git core.autocrlf=true rewriting LF to CRLF.
+* -text

@@ -619,6 +619,11 @@ impl Store {
         );
     }
 
+    pub fn revoke_key(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.execute("UPDATE gateway_api_keys SET revoked = 1 WHERE id = ?1", [id])? > 0)
+    }
+
     pub fn list_keys(&self) -> anyhow::Result<Vec<ApiKey>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(

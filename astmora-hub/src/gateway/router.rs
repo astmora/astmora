@@ -109,13 +109,37 @@ impl Health {
         self.turn.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn in_cooldown(&self, name: &str) -> bool {
+    pub(crate) fn in_cooldown(&self, name: &str) -> bool {
         let m = self.state.read().unwrap();
         m.get(name)
             .and_then(|s| s.cooldown_until)
             .map(|t| Instant::now() < t)
             .unwrap_or(false)
     }
+
+    pub(crate) fn clear_health(&self, name: &str) {
+        let mut m = self.state.write().unwrap();
+        m.remove(name);
+    }
+}
+
+/// Returns `true` when at least one enabled, non-held, non-cooling upstream can serve `model`.
+pub fn has_available_upstream(cfg: &GatewayEngineConfig, health: &Health, model: &str) -> bool {
+    let candidates: Vec<&Upstream> = match explicit_route(cfg, model) {
+        Some((_, chain)) => chain.into_iter().map(|c| c.upstream).collect(),
+        None => cfg
+            .upstreams
+            .iter()
+            .filter(|u| {
+                u.enabled
+                    && !u.is_model_excluded(model)
+                    && u.models.iter().any(|id| id == model)
+            })
+            .collect(),
+    };
+    candidates
+        .into_iter()
+        .any(|u| u.enabled && health.active_hold(&u.name).is_none() && !health.in_cooldown(&u.name))
 }
 
 /// 一次尝试：上游，以及要写进请求体的模型 ID。
@@ -142,7 +166,11 @@ pub fn select<'a>(
             let mut matched: Vec<Choice> = cfg
                 .upstreams
                 .iter()
-                .filter(|upstream| upstream.models.iter().any(|id| id == model))
+                .filter(|upstream| {
+                    upstream.enabled
+                        && !upstream.is_model_excluded(model)
+                        && upstream.models.iter().any(|id| id == model)
+                })
                 .map(|upstream| Choice {
                     upstream,
                     model: model.to_string(),
@@ -242,7 +270,7 @@ fn explicit_route<'a>(cfg: &'a GatewayEngineConfig, model: &str) -> Option<(Rout
             let upstream = cfg
                 .upstreams
                 .iter()
-                .find(|upstream| upstream.name == hop.upstream)?;
+                .find(|upstream| upstream.name == hop.upstream && upstream.enabled)?;
             Some(Choice {
                 upstream,
                 model: hop.model,

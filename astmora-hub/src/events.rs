@@ -78,6 +78,13 @@ impl EventBellHub {
             .sum()
     }
 
+    pub fn has_active_node(&self, node_id: &str) -> bool {
+        let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(node_id)
+            .is_some_and(|list| list.iter().any(|(_, tx)| !tx.is_closed()))
+    }
+
     pub fn subscribe(&self, node_id: &str) -> Result<BellSubscription, &'static str> {
         let sub_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);

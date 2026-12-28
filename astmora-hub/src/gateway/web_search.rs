@@ -114,6 +114,9 @@ pub fn discover_search_candidates(upstreams: &[Upstream]) -> Vec<SearchCandidate
         .iter()
         .enumerate()
         .filter_map(|(idx, u)| {
+            if !u.enabled {
+                return None;
+            }
             let kind = classify_search_upstream(u)?;
             Some((
                 idx,
@@ -742,6 +745,8 @@ mod tests {
             credential_account: None,
             lock_models: false,
             exclusive: false,
+            enabled: true,
+            exclude_models: vec![],
             header_profile: HeaderProfile::None,
             quota: None,
         }

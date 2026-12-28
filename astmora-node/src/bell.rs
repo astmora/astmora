@@ -202,6 +202,175 @@ async fn handle_bell_event(params: &BellTaskParams, ev: HubBellEvent) {
                 }
             }
         }
+        #[cfg(feature = "remote-control")]
+        HubBellEvent::WebRtcSignal {
+            session_id,
+            signal_id,
+            kind,
+            sdp,
+            candidate,
+            ticket,
+            ice_servers,
+        } => {
+            if let Some(ref ctrl) = params.control_state {
+                let ctrl = Arc::clone(ctrl);
+                let hub = params.node.hub_client().clone();
+                tokio::spawn(async move {
+                    match kind.as_str() {
+                        "offer" => {
+                            let Some(offer_sdp) = sdp else {
+                                return;
+                            };
+                            let Some(ticket) = ticket else {
+                                let _ = hub
+                                    .send_control_webrtc_signal(
+                                        &astmora_mesh::ControlWebRtcSignalRequest {
+                                            session_id,
+                                            signal_id,
+                                            kind: "error".into(),
+                                            sdp: None,
+                                            candidate: None,
+                                            error: Some("缺少远控票据".into()),
+                                        },
+                                    )
+                                    .await;
+                                return;
+                            };
+                            let (guard, cancel_rx) = match ctrl.verify_webrtc_offer(&ticket) {
+                                Ok(pair) => pair,
+                                Err((_code, msg)) => {
+                                    let _ = hub
+                                        .send_control_webrtc_signal(
+                                            &astmora_mesh::ControlWebRtcSignalRequest {
+                                                session_id,
+                                                signal_id,
+                                                kind: "error".into(),
+                                                sdp: None,
+                                                candidate: None,
+                                                error: Some(msg),
+                                            },
+                                        )
+                                        .await;
+                                    return;
+                                }
+                            };
+                            let on_connected: Option<
+                                Box<dyn FnOnce() -> Result<(), String> + Send>,
+                            > = if ticket.payload.invite_kind
+                                == astmora_mesh::ControlInviteKind::OneTime
+                            {
+                                let ctrl_c = Arc::clone(&ctrl);
+                                let sid_c = ticket.payload.session_id.clone();
+                                let exp_c = ticket.payload.expires_at;
+                                Some(Box::new(move || ctrl_c.mark_onetime_consumed(&sid_c, exp_c)))
+                            } else {
+                                None
+                            };
+                            let meta = astmora_control::webrtc_host::WebRtcHostMetadata {
+                                session_id: session_id.clone(),
+                                host_name: std::env::var("HOSTNAME")
+                                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                                    .unwrap_or_else(|_| "astmora-node".to_owned()),
+                                host_platform: astmora_control::host_platform().to_owned(),
+                            };
+                            match astmora_control::webrtc_host::spawn_webrtc_control_session(
+                                offer_sdp,
+                                ice_servers,
+                                meta,
+                                cancel_rx,
+                                on_connected,
+                            )
+                            .await
+                            {
+                                Ok((handle, mut out_rx)) => {
+                                    ctrl.insert_webrtc_handle(signal_id.clone(), handle);
+                                    let _guard = guard;
+                                    while let Some(sig) = out_rx.recv().await {
+                                        let req = match sig {
+                                            astmora_control::webrtc_host::WebRtcOutboundSignal::Answer { sdp } => {
+                                                astmora_mesh::ControlWebRtcSignalRequest {
+                                                    session_id: session_id.clone(),
+                                                    signal_id: signal_id.clone(),
+                                                    kind: "answer".into(),
+                                                    sdp: Some(sdp),
+                                                    candidate: None,
+                                                    error: None,
+                                                }
+                                            }
+                                            astmora_control::webrtc_host::WebRtcOutboundSignal::Candidate { candidate } => {
+                                                astmora_mesh::ControlWebRtcSignalRequest {
+                                                    session_id: session_id.clone(),
+                                                    signal_id: signal_id.clone(),
+                                                    kind: "candidate".into(),
+                                                    sdp: None,
+                                                    candidate: Some(candidate),
+                                                    error: None,
+                                                }
+                                            }
+                                            astmora_control::webrtc_host::WebRtcOutboundSignal::Error { message } => {
+                                                astmora_mesh::ControlWebRtcSignalRequest {
+                                                    session_id: session_id.clone(),
+                                                    signal_id: signal_id.clone(),
+                                                    kind: "error".into(),
+                                                    sdp: None,
+                                                    candidate: None,
+                                                    error: Some(message),
+                                                }
+                                            }
+                                            astmora_control::webrtc_host::WebRtcOutboundSignal::Closed => {
+                                                let _ = hub
+                                                    .send_control_webrtc_signal(
+                                                        &astmora_mesh::ControlWebRtcSignalRequest {
+                                                            session_id: session_id.clone(),
+                                                            signal_id: signal_id.clone(),
+                                                            kind: "close".into(),
+                                                            sdp: None,
+                                                            candidate: None,
+                                                            error: None,
+                                                        },
+                                                    )
+                                                    .await;
+                                                break;
+                                            }
+                                        };
+                                        let _ = hub.send_control_webrtc_signal(&req).await;
+                                    }
+                                    ctrl.remove_webrtc_handle(&signal_id);
+                                }
+                                Err(err) => {
+                                    drop(guard);
+                                    let _ = hub
+                                        .send_control_webrtc_signal(
+                                            &astmora_mesh::ControlWebRtcSignalRequest {
+                                                session_id,
+                                                signal_id,
+                                                kind: "error".into(),
+                                                sdp: None,
+                                                candidate: None,
+                                                error: Some(err),
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        "candidate" => {
+                            if let (Some(cand), Some(handle)) =
+                                (candidate, ctrl.get_webrtc_handle(&signal_id))
+                            {
+                                let _ = handle.add_remote_candidate(cand).await;
+                            }
+                        }
+                        "close" => {
+                            if let Some(handle) = ctrl.remove_webrtc_handle(&signal_id) {
+                                handle.close().await;
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        }
         _ => {}
     }
 }

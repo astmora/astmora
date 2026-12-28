@@ -114,6 +114,9 @@ pub fn resolve_display(
     if displays.is_empty() {
         anyhow::bail!("未检测到可用的 Windows 活动显示器");
     }
+    let explicit_trimmed = explicit.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_wants_virtual =
+        explicit_trimmed.is_some_and(session::desktop_bridge::is_virtual_or_isolated_alias);
     let desired = hub.resolve_target_display(explicit);
     if let Some(name) = desired.as_deref() {
         if let Some(found) = displays
@@ -133,6 +136,15 @@ pub fn resolve_display(
         {
             return Ok(found.clone());
         }
+    }
+    if explicit_wants_virtual {
+        if let Some(virt) = displays.iter().find(|d| d.is_virtual) {
+            return Ok(virt.clone());
+        }
+        anyhow::bail!(
+            "请求的虚拟/隔离显示器（{}）当前未激活，已拒绝静默回退到物理主屏",
+            explicit_trimmed.unwrap_or("@virtual")
+        );
     }
     if let Some(primary) = displays.iter().find(|d| d.primary) {
         return Ok(primary.clone());

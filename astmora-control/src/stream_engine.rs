@@ -637,8 +637,47 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         ctrl,
     };
 
+    let route_isolated_desktop = !is_mobile
+        && start.display_id.unwrap_or(0) == 0
+        && start.display.as_deref().map(str::trim).is_some_and(|d| {
+            if crate::isolated_x11::is_main_screen_alias(Some(d)) {
+                return false;
+            }
+            if crate::isolated_x11::is_isolated_display_alias(Some(d))
+                || crate::isolated_win::is_isolated_win_alias(Some(d))
+            {
+                return cfg!(any(target_os = "linux", windows));
+            }
+            if d.eq_ignore_ascii_case("@virtual") || d.eq_ignore_ascii_case("virtual") {
+                #[cfg(feature = "desktop-host")]
+                {
+                    if !session::desktop_bridge::SharedDesktopHub::global()
+                        .virtual_displays()
+                        .is_empty()
+                    {
+                        return false;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    return crate::isolated_x11::is_active()
+                        || crate::isolated_x11::is_background_isolated_preferred();
+                }
+                #[cfg(all(feature = "desktop-host", windows))]
+                {
+                    return true;
+                }
+                #[cfg(not(any(target_os = "linux", all(feature = "desktop-host", windows))))]
+                {
+                    return false;
+                }
+            }
+            false
+        });
+
     let want_desktop_h264 = start.codec.eq_ignore_ascii_case("h264")
         && !is_mobile
+        && !route_isolated_desktop
         && cfg!(all(
             feature = "desktop-host",
             any(target_os = "linux", windows, target_os = "macos")
@@ -646,6 +685,37 @@ pub fn spawn_local_stream(start: ControlStreamStart) -> LocalStreamHandle {
         && start.display_id.unwrap_or(0) == 0;
 
     tokio::spawn(async move {
+        if route_isolated_desktop {
+            #[cfg(all(feature = "desktop-host", windows))]
+            {
+                let iso_w = start.target_width;
+                let iso_h = start.target_height;
+                if let Ok(Ok((disp, _, _))) = tokio::task::spawn_blocking(move || {
+                    crate::isolated_win::ensure_started(iso_w, iso_h)
+                })
+                .await
+                {
+                    session::desktop_bridge::SharedDesktopHub::global()
+                        .set_agent_display(Some(disp));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let iso_w = start.target_width;
+                let iso_h = start.target_height;
+                if let Ok(Ok((disp, _, _))) = tokio::task::spawn_blocking(move || {
+                    crate::isolated_x11::ensure_started(iso_w, iso_h)
+                })
+                .await
+                {
+                    #[cfg(feature = "desktop-host")]
+                    session::desktop_bridge::SharedDesktopHub::global()
+                        .set_agent_display(Some(disp));
+                    #[cfg(not(feature = "desktop-host"))]
+                    let _ = disp;
+                }
+            }
+        }
         let initial_status = desktop_status_snapshot().await;
         if is_mobile {
             let mut allow_mobile_h264 = start.codec.eq_ignore_ascii_case("h264");
@@ -1498,7 +1568,11 @@ fn h264_worker_loop(
         .display
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("auto")
+                && !crate::isolated_x11::is_main_screen_alias(Some(s))
+        });
 
     // Auto-create / enable a virtual display on headless Linux (e.g. Niri with Virtual-1 disabled
     // or AMD/Intel DRM connectors disconnected).
@@ -2154,12 +2228,66 @@ fn h264_worker_loop(
     winmedia::boost_media_thread_priority();
     let _ = winmedia::ensure_console_session();
     let clock = Clock::shared();
-    let explicit_display = start
+    let raw_display = start
         .display
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(str::to_owned);
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let explicit_virtual = raw_display
+        .is_some_and(|d| d.eq_ignore_ascii_case("@virtual") || d.eq_ignore_ascii_case("virtual"));
+    let explicit_isolated = raw_display.is_some_and(|d| {
+        crate::isolated_x11::is_isolated_display_alias(Some(d))
+            || crate::isolated_win::is_isolated_win_alias(Some(d))
+    });
+    if explicit_isolated {
+        let _ = init_tx.send(Err(anyhow::anyhow!(
+            "隔离桌面 (ISO-WIN) 使用独立隐藏桌面通道，不走主屏 WGC 管线"
+        )));
+        return;
+    }
+    let explicit_display = if raw_display.is_some_and(|d| crate::isolated_x11::is_main_screen_alias(Some(d))) {
+        None
+    } else if explicit_virtual {
+        let existing_virt = session::desktop_bridge::SharedDesktopHub::global()
+            .virtual_displays()
+            .into_iter()
+            .next();
+        if let Some(virt) = existing_virt {
+            Some(virt)
+        } else {
+            match crate::desktop::ensure_extend_virtual_display_sync(
+                start.target_width,
+                start.target_height,
+                start.target_scale_percent,
+            ) {
+                Ok(vd) => {
+                    if let Some(first_virt) = vd
+                        .get("virtualDisplays")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    {
+                        info!(display = %first_virt, "resolved Windows virtual display for @virtual H.264 stream");
+                        Some(first_virt)
+                    } else {
+                        let _ = init_tx.send(Err(anyhow::anyhow!(
+                            "未检测到可用的 Windows 虚拟显示器，拒绝静默回退主屏"
+                        )));
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(anyhow::anyhow!(
+                        "启用 Windows 虚拟显示器失败（{err}），拒绝静默回退主屏"
+                    )));
+                    return;
+                }
+            }
+        }
+    } else {
+        raw_display.map(str::to_owned)
+    };
     let mut resolved_display = explicit_display.or_else(|| {
         initial_status
             .get("displays")
@@ -4095,19 +4223,37 @@ async fn run_jpeg_fallback_stream(
             Ok(shot) => {
                 if !sent_meta {
                     sent_meta = true;
+                    let resolved_disp = shot.display.or_else(|| start.display.clone());
+                    let backend = match resolved_disp.as_deref() {
+                        Some(d)
+                            if d.eq_ignore_ascii_case(
+                                crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME,
+                            ) =>
+                        {
+                            "isolated_win".to_owned()
+                        }
+                        Some(d)
+                            if d.eq_ignore_ascii_case(
+                                crate::isolated_x11::ISOLATED_DISPLAY_NAME,
+                            ) =>
+                        {
+                            "isolated_x11".to_owned()
+                        }
+                        _ => "jpeg-snapshot".to_owned(),
+                    };
                     let meta = ControlStreamMeta {
                         codec: "jpeg".to_owned(),
                         width: shot.width,
                         height: shot.height,
                         screen_width: shot.screen_width,
                         screen_height: shot.screen_height,
-                        display: shot.display.or_else(|| start.display.clone()),
+                        display: resolved_disp,
                         display_id: if current_display_id > 0 {
                             Some(current_display_id)
                         } else {
                             start.display_id
                         },
-                        backend: "jpeg-snapshot".to_owned(),
+                        backend,
                         control_state: shot
                             .control_state
                             .or_else(|| initial_status.get("controlState").cloned())

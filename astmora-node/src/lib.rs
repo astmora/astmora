@@ -354,6 +354,9 @@ pub async fn start_node(cfg: NodeRunConfig) -> Result<RunningNode, String> {
             capabilities
                 .extra
                 .insert("control_v1".to_owned(), json!(true));
+            capabilities
+                .extra
+                .insert("webrtc_v1".to_owned(), json!(true));
         }
     }
 

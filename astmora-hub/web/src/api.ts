@@ -300,11 +300,24 @@ export type EmbeddedUpstreamView = {
   anthropic_url?: string
   api_key_masked: string
   models: string[]
-  auth_mode?: string
-  protocol?: string | null
+  exclude_models?: string[]
+  models_path?: string | null
+  auth_mode?: 'bearer' | 'api_key' | string
+  protocol?: 'openai' | 'anthropic' | 'responses' | null
+  header_profile?: 'none' | 'grok_cli' | 'openai_codex' | 'browser' | string
   priority: number
+  first_byte_timeout_ms?: number
+  cooldown_ms?: number
+  credential?: string | null
+  credential_account?: string | null
+  lock_models?: boolean
+  exclusive?: boolean
+  enabled?: boolean
+  quota?: { provider?: string | null; quota_url?: string | null } | null
   healthy?: boolean
+  cooling?: boolean
   consecutive_failures?: number
+  last_latency_ms?: number | null
   hold?: boolean
   hold_status?: number | null
 }
@@ -313,9 +326,53 @@ export type EmbeddedUpstreamInput = {
   name: string
   previous_name?: string
   base_url: string
+  generic_url?: string
+  responses_url?: string
+  anthropic_url?: string
   api_key: string
   models: string[]
+  exclude_models?: string[]
+  models_path?: string | null
+  auth_mode?: string
+  protocol?: string | null
+  header_profile?: string
   priority?: number
+  first_byte_timeout_ms?: number
+  cooldown_ms?: number
+  credential?: string | null
+  credential_account?: string | null
+  lock_models?: boolean
+  exclusive?: boolean
+  enabled?: boolean
+  quota?: { provider?: string | null; quota_url?: string | null } | null
+}
+
+export type GatewayUpstreamTestResult = {
+  ok: boolean
+  upstream: string
+  model: string
+  status?: number | null
+  latency_ms: number
+  held?: boolean
+  error?: string | null
+}
+
+export type EmbeddedModelCatalogItem = {
+  id: string
+  provider: string
+}
+
+export type EmbeddedRouteHop = {
+  upstream: string
+  model: string
+}
+
+export type EmbeddedModelRoute = {
+  public_model: string
+  upstream: string
+  upstream_model: string
+  strategy: 'failover' | 'round_robin'
+  hops?: EmbeddedRouteHop[]
 }
 
 export type EmbeddedModelPricingRule = {
@@ -349,8 +406,67 @@ export type AdminGatewayStatus = {
   embedded?: {
     upstreams: EmbeddedUpstreamView[]
     models: string[]
+    model_catalog?: EmbeddedModelCatalogItem[]
+    model_routes?: EmbeddedModelRoute[]
     pricing: EmbeddedGatewayPricing
+    last_scan_unix?: number | null
   }
+}
+
+export type GatewayApiKeyItem = {
+  id: number
+  name: string
+  key_prefix: string
+  created_at: number
+  revoked: boolean
+  daily_limit?: number | null
+  monthly_limit?: number | null
+  daily_token_limit?: number | null
+  monthly_token_limit?: number | null
+  today_count: number
+  total_count: number
+  today_tokens: number
+  month_tokens: number
+  external_account_id?: string | null
+  credits_depleted: boolean
+  credits_used: number
+  plaintext?: string | null
+}
+
+export type GatewayUpstreamQuotaRow = {
+  upstream: string
+  base_url: string
+  priority: number
+  enabled?: boolean
+  provider?: string | null
+  status: string
+  alert_level: 'ok' | 'warn' | 'critical' | 'exhausted' | string
+  hold: boolean
+  hold_status?: number | null
+  snapshot?: {
+    total?: number | null
+    used?: number | null
+    remaining?: number | null
+    remaining_percent?: number | null
+    unit?: string | null
+    reset_at?: number | null
+    window_label?: string | null
+  } | null
+  error?: string | null
+  local_30d?: {
+    upstream: string
+    requests: number
+    input_tokens: number
+    output_tokens: number
+    total_tokens: number
+  } | null
+}
+
+export type AdminGatewayQuotasResponse = {
+  upstreams: GatewayUpstreamQuotaRow[]
+  alerts: Array<{ upstream: string; level: string; remaining_percent?: number | null }>
+  depleted_upstreams: string[]
+  recommended_tier: string
 }
 
 export type GatewayRequestLogRow = {
@@ -372,14 +488,35 @@ export type GatewayRequestLogRow = {
   user_agent: string
 }
 
+export type GatewayRequestDetail = GatewayRequestLogRow & {
+  request_body?: string | null
+  response_body?: string | null
+  request_truncated: boolean
+  response_truncated: boolean
+  body_stored: boolean
+}
+
+export type GatewayUsageDimRow = {
+  dim: string
+  requests: number
+  avg_latency_ms: number
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+}
+
 export type AdminGatewayLogsResponse = {
   requests: GatewayRequestLogRow[]
+  has_more?: boolean
   totals: {
     requests: number
     input_tokens: number
     output_tokens: number
     total_tokens: number
   }
+  by_model?: GatewayUsageDimRow[]
+  by_upstream?: GatewayUsageDimRow[]
+  by_key?: GatewayUsageDimRow[]
 }
 
 export class HubApiError extends Error {

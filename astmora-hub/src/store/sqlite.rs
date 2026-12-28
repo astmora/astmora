@@ -3527,6 +3527,50 @@ impl HubStore for SqliteHubStore {
             .await
     }
 
+    async fn ensure_web_gateway_device(
+        &self,
+        gateway_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRecord, StoreError> {
+        let node_id = gateway_node_id.trim().to_owned();
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let sys_acc_id = "sys_web_remote_gateway";
+            tx.execute(
+                "INSERT OR IGNORE INTO accounts
+                    (id, handle, password_hash, auth_kind, display_name, created_at)
+                 VALUES (?1, '__web_remote_gateway__', '!disabled', 'system', 'Web 远控网关', ?2)",
+                params![sys_acc_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "INSERT INTO devices
+                    (node_id, account_id, name, os, arch, app_version, capabilities_json,
+                     revoked_at, created_at, last_seen_at)
+                 VALUES (?1, ?2, 'Web 浏览器网关', 'web', 'browser', 'hub-gateway', '{}', NULL, ?3, ?3)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    revoked_at = NULL,
+                    last_seen_at = excluded.last_seen_at",
+                params![node_id, sys_acc_id, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            let dev = tx
+                .query_row(
+                    "SELECT node_id, account_id, name, legacy_device_id, os, arch, app_version,
+                            capabilities_json, revoked_at, created_at, last_seen_at, machine_id,
+                            mesh_ip
+                     FROM devices WHERE node_id = ?1",
+                    params![node_id],
+                    read_device_row,
+                )
+                .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(dev)
+        })
+        .await
+    }
+
     async fn upsert_relay_node(
         &self,
         owner: &DeviceRecord,

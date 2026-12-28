@@ -532,6 +532,7 @@ pub async fn admin_revoke_control_session(
             json!({ "host_node_id": host_id, "controller_node_id": ctrl_id }),
         )
         .await;
+    state.web_remote.revoke_session(&session_id, "admin_revoked");
     for target in [host_id, ctrl_id] {
         state.bell_hub.notify_node(
             &target,

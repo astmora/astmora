@@ -823,6 +823,12 @@ pub trait HubStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(String, String), StoreError>;
 
+    async fn ensure_web_gateway_device(
+        &self,
+        gateway_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRecord, StoreError>;
+
     // ------------------------------------------------------------------------
     // Multi-Relay Registry (Peer-Contributed Server Hole-Punching & Relay)
     // ------------------------------------------------------------------------

@@ -181,6 +181,14 @@ impl GdiFallbackCapture {
         let _ = crate::sync_thread_to_input_desktop();
         let started_on_secure = crate::is_input_desktop_secure();
 
+        if let Some(req) = preferred_display.map(str::trim).filter(|s| !s.is_empty()) {
+            if session::desktop_bridge::is_virtual_or_isolated_alias(req) {
+                anyhow::bail!(
+                    "GDI 采集拒绝将未解析的虚拟/隔离屏别名 `{req}` 静默回退到物理主屏"
+                );
+            }
+        }
+
         let matched = crate::capture_displays().ok().and_then(|list| {
             if let Some(req) = preferred_display {
                 if let Some(found) = list

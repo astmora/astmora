@@ -289,6 +289,10 @@ pub struct Upstream {
     pub lock_models: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclusive: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_models: Vec<String>,
     #[serde(default, skip_serializing_if = "is_default_header")]
     pub header_profile: HeaderProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,8 +354,48 @@ fn default_quota_max_reset_hold_secs() -> u64 {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+fn default_true() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
+}
 fn is_default_header(value: &HeaderProfile) -> bool {
     *value == HeaderProfile::None
+}
+
+/// Case-insensitive wildcard glob matcher (`*` matches any sequence of characters).
+pub fn model_glob_matches(pattern: &str, value: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    let v = value.trim().to_ascii_lowercase();
+    if !p.contains('*') {
+        return p == v;
+    }
+    let parts: Vec<&str> = p.split('*').collect();
+    let mut pos = 0usize;
+    let starts_wild = p.starts_with('*');
+    let ends_wild = p.ends_with('*');
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 && !starts_wild {
+            if !v.starts_with(part) {
+                return false;
+            }
+            pos = part.len();
+        } else if idx + 1 == parts.len() && !ends_wild {
+            return v[pos..].ends_with(part);
+        } else if let Some(found) = v[pos..].find(part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -399,6 +443,16 @@ pub struct Dispatch {
 }
 
 impl Upstream {
+    pub fn is_model_excluded(&self, model: &str) -> bool {
+        let model = model.trim();
+        if model.is_empty() || self.exclude_models.is_empty() {
+            return false;
+        }
+        self.exclude_models
+            .iter()
+            .any(|pattern| model_glob_matches(pattern, model))
+    }
+
     pub fn effective_protocol(&self) -> Protocol {
         self.protocol
             .unwrap_or_else(|| infer_protocol(&self.base_url))
@@ -605,6 +659,10 @@ pub struct UpstreamInput {
     #[serde(default)]
     pub exclusive: Option<bool>,
     #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub exclude_models: Option<Vec<String>>,
+    #[serde(default)]
     pub header_profile: Option<HeaderProfile>,
     #[serde(default)]
     pub previous_name: Option<String>,
@@ -663,6 +721,106 @@ impl GatewayEngineConfig {
         cfg.publish_models();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Build a temporary normalized `Upstream` from an admin form draft to probe `/v1/models`
+    /// before saving, transparently reusing the stored API key when left blank/masked.
+    pub fn preview_upstream(&self, input: UpstreamInput) -> anyhow::Result<Upstream> {
+        let name = input.name.trim().to_string();
+        let lookup = input
+            .previous_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(name.as_str());
+        let previous = if lookup.is_empty() {
+            None
+        } else {
+            self.upstreams.iter().find(|u| u.name == lookup)
+        };
+        let submitted = input.api_key.trim();
+        let has_credential = input
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|p| !p.is_empty())
+            || previous.and_then(|u| u.credential_path()).is_some();
+        let api_key = if let Some(prev) = previous {
+            if keeps_existing_secret(submitted, &prev.api_key) {
+                prev.api_key.clone()
+            } else {
+                submitted.to_string()
+            }
+        } else if submitted.is_empty() || submitted == "***" {
+            if has_credential {
+                String::new()
+            } else {
+                anyhow::bail!("api_key or OAuth credential is required to probe models");
+            }
+        } else {
+            submitted.to_string()
+        };
+        let models_path = input
+            .models_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        if let Some(ref path) = models_path {
+            anyhow::ensure!(path.starts_with('/'), "models_path must start with /");
+        }
+        let mut upstream = Upstream {
+            name: if name.is_empty() { "preview".into() } else { name },
+            base_url: input.base_url.trim().to_string(),
+            generic_url: input.generic_url.unwrap_or_default(),
+            responses_url: input.responses_url.unwrap_or_default(),
+            anthropic_url: input.anthropic_url.unwrap_or_default(),
+            api_key,
+            models: Vec::new(),
+            auth_mode: input
+                .auth_mode
+                .unwrap_or_else(|| previous.map(|u| u.auth_mode).unwrap_or_default()),
+            protocol: input
+                .protocol
+                .or_else(|| previous.and_then(|u| u.protocol)),
+            models_path,
+            priority: input.priority.unwrap_or_else(d_priority),
+            first_byte_timeout_ms: input.first_byte_timeout_ms.unwrap_or_else(d_first_byte_ms),
+            cooldown_ms: input.cooldown_ms.unwrap_or_else(d_cooldown_ms),
+            credential: match input.credential.as_deref().map(str::trim) {
+                None => previous.and_then(|u| u.credential.clone()),
+                Some("") => None,
+                Some(path) => Some(path.to_string()),
+            },
+            credential_account: match input.credential_account.as_deref().map(str::trim) {
+                None => previous.and_then(|u| u.credential_account.clone()),
+                Some("") => None,
+                Some(acc) => Some(acc.to_string()),
+            },
+            lock_models: false,
+            exclusive: false,
+            enabled: input
+                .enabled
+                .unwrap_or_else(|| previous.map(|u| u.enabled).unwrap_or(true)),
+            exclude_models: input
+                .exclude_models
+                .unwrap_or_else(|| previous.map(|u| u.exclude_models.clone()).unwrap_or_default())
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            header_profile: input
+                .header_profile
+                .unwrap_or_else(|| previous.map(|u| u.header_profile).unwrap_or_default()),
+            quota: input.quota.or_else(|| previous.and_then(|u| u.quota.clone())),
+        };
+        upstream.normalize_protocol_urls();
+        upstream.absolutize_credential(None);
+        anyhow::ensure!(
+            upstream.base_url.starts_with("http://") || upstream.base_url.starts_with("https://"),
+            "upstream address must use http:// or https://"
+        );
+        Ok(upstream)
     }
 
     pub fn apply_routing(&mut self, update: RoutingUpdate) -> anyhow::Result<()> {
@@ -768,6 +926,24 @@ impl GatewayEngineConfig {
                 exclusive: input
                     .exclusive
                     .unwrap_or_else(|| previous.map(|item| item.exclusive).unwrap_or(false)),
+                enabled: input
+                    .enabled
+                    .unwrap_or_else(|| previous.map(|item| item.enabled).unwrap_or(true)),
+                exclude_models: {
+                    let raw = input.exclude_models.unwrap_or_else(|| {
+                        previous
+                            .map(|item| item.exclude_models.clone())
+                            .unwrap_or_default()
+                    });
+                    let mut deduped = Vec::new();
+                    for item in raw {
+                        let pat = item.trim().to_string();
+                        if !pat.is_empty() && !deduped.contains(&pat) {
+                            deduped.push(pat);
+                        }
+                    }
+                    deduped
+                },
                 header_profile: input.header_profile.unwrap_or_else(|| {
                     previous
                         .map(|item| item.header_profile)
@@ -791,8 +967,14 @@ impl GatewayEngineConfig {
         let claimed: HashSet<String> = self
             .upstreams
             .iter()
-            .filter(|upstream| upstream.exclusive)
-            .flat_map(|upstream| upstream.models.iter().cloned())
+            .filter(|upstream| upstream.enabled && upstream.exclusive)
+            .flat_map(|upstream| {
+                upstream
+                    .models
+                    .iter()
+                    .filter(|id| !upstream.is_model_excluded(id))
+                    .cloned()
+            })
             .filter(|id| !id.is_empty() && !id.contains('*'))
             .collect();
         if claimed.is_empty() {
@@ -811,9 +993,16 @@ impl GatewayEngineConfig {
         let mut catalog = Vec::new();
         let mut seen = HashSet::new();
         for upstream in &self.upstreams {
+            if !upstream.enabled {
+                continue;
+            }
             for id in &upstream.models {
                 let id = id.trim();
-                if id.is_empty() || id.contains('*') || !seen.insert(id.to_string()) {
+                if id.is_empty()
+                    || id.contains('*')
+                    || upstream.is_model_excluded(id)
+                    || !seen.insert(id.to_string())
+                {
                     continue;
                 }
                 catalog.push(CatalogModel {
@@ -827,6 +1016,12 @@ impl GatewayEngineConfig {
             .iter()
             .map(|upstream| upstream.name.as_str())
             .collect();
+        let enabled_names: HashSet<&str> = self
+            .upstreams
+            .iter()
+            .filter(|upstream| upstream.enabled)
+            .map(|upstream| upstream.name.as_str())
+            .collect();
         for route in &self.model_routes {
             if route.public_model.is_empty()
                 || route.public_model.contains('*')
@@ -834,12 +1029,12 @@ impl GatewayEngineConfig {
             {
                 continue;
             }
-            let hops: Vec<_> = route
+            let active_hops: Vec<_> = route
                 .hop_list()
                 .into_iter()
-                .filter(|hop| known.contains(hop.upstream.as_str()))
+                .filter(|hop| enabled_names.contains(hop.upstream.as_str()))
                 .collect();
-            if let Some(first) = hops.first() {
+            if let Some(first) = active_hops.first() {
                 if first.model == route.public_model {
                     catalog.push(CatalogModel {
                         id: route.public_model.clone(),
@@ -865,11 +1060,23 @@ impl GatewayEngineConfig {
             let Some(first) = hops.first().cloned() else {
                 continue;
             };
+            let active_first = hops
+                .iter()
+                .find(|hop| enabled_names.contains(hop.upstream.as_str()))
+                .cloned();
             if let Some(entry) = catalog
                 .iter_mut()
                 .find(|model| model.id == route.public_model)
             {
-                entry.provider = first.upstream.clone();
+                if let Some(ref af) = active_first {
+                    entry.provider = af.upstream.clone();
+                }
+            }
+            // Keep routes referencing known upstreams even when temporarily disabled so re-enabling
+            // restores the full failover chain without data loss.
+            if active_first.is_some()
+                || hops.iter().any(|hop| known.contains(hop.upstream.as_str()))
+            {
                 pins.push(ModelRoute {
                     public_model: route.public_model.clone(),
                     upstream: first.upstream,

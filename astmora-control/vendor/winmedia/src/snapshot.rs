@@ -275,7 +275,7 @@ fn capture_display_bgra_gdi(
     }
 }
 
-fn downscale_bgra_if_needed<'a>(
+pub(crate) fn downscale_bgra_if_needed<'a>(
     src: &'a [u8],
     w: u32,
     h: u32,
@@ -330,7 +330,7 @@ fn downscale_bgra_if_needed<'a>(
     (dst_w, dst_h, Cow::Owned(dst))
 }
 
-fn encode_bgra_to_jpeg_wic(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+pub(crate) fn encode_bgra_to_jpeg_wic(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     let pixel_count = (w as usize).saturating_mul(h as usize);
     if pixel_count == 0 || bgra.len() < pixel_count * 4 {
         anyhow::bail!("BGRA 像素缓冲长度不足");

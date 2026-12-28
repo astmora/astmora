@@ -22,12 +22,14 @@ pub mod desktop;
 mod display;
 mod display_selection;
 mod encoder_mft;
+pub mod isolated_desktop;
 mod remote_input;
 pub mod session_broker;
 pub mod snapshot;
 pub mod uia;
 mod virtual_display;
 mod wgc_pool;
+pub mod window_mgmt;
 
 pub use audio_loopback::{capture_render_loopback, probe_render_loopback, AudioRouteGuard};
 pub use capture_wgc::{ensure_console_session, is_session_off_console, WgcCapture};
@@ -64,9 +66,10 @@ pub use session_broker::{
 };
 pub use virtual_display::{
     default_bundled_driver_dir, install_bundled_virtual_display_driver, launch_elevated_vdd_action,
-    prepare_virtual_display_driver, recover_stale_display_watchdogs, run_display_watchdog,
-    setup_virtual_display_session, uninstall_virtual_display_driver, virtual_display_driver_status,
-    VirtualDisplayDriverStatus, VirtualDisplaySession, VirtualTopologyGuard,
+    prepare_virtual_display_driver, recover_stale_display_watchdogs,
+    repair_virtual_display_driver_acl, run_display_watchdog, setup_virtual_display_session,
+    uninstall_virtual_display_driver, virtual_display_driver_status, VirtualDisplayDriverStatus,
+    VirtualDisplaySession, VirtualTopologyGuard,
 };
 
 /// 初始化 COM（MTA）。调用线程生命周期内有效。

@@ -828,6 +828,9 @@ pub async fn refresh_control_invite(
 
     // If permanent invite was manually refreshed, immediately notify all revoked controllers!
     for (session_id, controller_node_id) in res.revoked_sessions {
+        state
+            .web_remote
+            .revoke_session(&session_id, "permanent_invite_refreshed");
         state.bell_hub.notify_node(
             &controller_node_id,
             HubBellEvent::ControlSessionRevoked {
@@ -880,6 +883,9 @@ pub async fn update_control_invite(
     );
 
     for (session_id, controller_node_id) in res.revoked_sessions {
+        state
+            .web_remote
+            .revoke_session(&session_id, "permanent_invite_disabled");
         state.bell_hub.notify_node(
             &controller_node_id,
             HubBellEvent::ControlSessionRevoked {
@@ -1036,6 +1042,7 @@ pub async fn revoke_control_session(
         .revoke_control_session(&session_id, &dev.node_id, Utc::now())
         .await?;
 
+    state.web_remote.revoke_session(&session_id, "revoked");
     let peer_to_notify = if dev.node_id == host_id {
         ctrl_id
     } else {

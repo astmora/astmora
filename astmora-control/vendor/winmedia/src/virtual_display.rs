@@ -1364,6 +1364,18 @@ fn ensure_zako_config_dir(driver_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 管理员权限下修复已安装 ZakoVDD 设备的普通用户交互访问 ACL 并重启设备。
+pub fn repair_virtual_display_driver_acl() -> Result<()> {
+    let prefixes = find_zako_instance_prefixes();
+    anyhow::ensure!(!prefixes.is_empty(), "未检测到已安装的 ZakoVDD 设备实例");
+    let updated = grant_zako_device_interactive_access(&prefixes)?;
+    anyhow::ensure!(updated > 0, "未匹配到可更新 ACL 的 ZakoVDD 设备");
+    if !wait_for_zako_ready(Duration::from_secs(8)) {
+        anyhow::bail!("已写入设备权限，但 ZakoVDD 控制接口仍未就绪");
+    }
+    Ok(())
+}
+
 /// 管理员权限下安装内置 ZakoVDD 驱动、配置目录及普通用户交互访问权限。
 pub fn install_bundled_virtual_display_driver(driver_dir: &Path) -> Result<()> {
     anyhow::ensure!(

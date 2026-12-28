@@ -7,7 +7,11 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use url::Url;
 
 use crate::{
-    api::{gateway::HubBillingLedgerHook, mesh_groups::InviteRateLimiter},
+    api::{
+        gateway::HubBillingLedgerHook,
+        mesh_groups::InviteRateLimiter,
+        web_remote::{WebRemoteConfig, WebRemoteGateway},
+    },
     auth::NonceReplayCache,
     blob_store::{
         build_blob_store, default_blobs_dir_from_db, BlobBackendConfig, BlobError,
@@ -42,6 +46,7 @@ pub struct HubServer {
     http_addr: SocketAddr,
     http_url: Url,
     relay: EmbeddedRelay,
+    web_remote: WebRemoteGateway,
     shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     wal_task: JoinHandle<()>,
@@ -91,7 +96,8 @@ impl HubServer {
         options: HubRuntimeOptions,
     ) -> Result<Self, ServerError> {
         let cert_dir = resolve_cert_dir(config.db_path.as_deref());
-        let signing_key = load_or_create_hub_signing_key(cert_dir)?;
+        let signing_key = load_or_create_named_secret_key(cert_dir, "hub-signing.key")?;
+        let web_gateway_key = load_or_create_named_secret_key(cert_dir, "web-gateway.key")?;
 
         let sqlite = match config.db_path.as_deref() {
             Some(path) => SqliteHubStore::open(path)?,
@@ -217,6 +223,11 @@ impl HubServer {
         .map_err(|e| ServerError::Gateway(format!("build gateway state: {e}")))?;
         let gateway_tasks = gateway::spawn_background_tasks(gateway_state.clone());
 
+        let web_remote = WebRemoteGateway::new(
+            WebRemoteConfig::from_env(),
+            web_gateway_key,
+            relay.public_url().to_string(),
+        );
         let app_state = AppState {
             store: store.clone(),
             blobs,
@@ -232,6 +243,7 @@ impl HubServer {
             default_gateway: options.default_gateway,
             gateway_http,
             gateway: gateway_state,
+            web_remote: web_remote.clone(),
             relay_url: relay.public_url().to_string(),
             relay_quic_port: relay.quic_addr().map(|a| a.port()),
             relay_quic_cert_der_b64: relay.quic_cert_der_b64().map(str::to_owned),
@@ -290,6 +302,7 @@ impl HubServer {
             http_addr,
             http_url,
             relay,
+            web_remote,
             shutdown_tx: Some(shutdown_tx),
             http_task,
             wal_task,
@@ -333,6 +346,7 @@ impl HubServer {
             let _ = tx.send(());
         }
         let _ = self.http_task.await;
+        self.web_remote.shutdown().await;
         self.relay.shutdown().await;
         if let Err(err) = self.store.wal_checkpoint_passive().await {
             tracing::warn!(%err, "final hub SQLite WAL checkpoint on shutdown failed");
@@ -340,14 +354,22 @@ impl HubServer {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_or_create_hub_signing_key(
     cert_dir: Option<&std::path::Path>,
+) -> Result<SecretKey, std::io::Error> {
+    load_or_create_named_secret_key(cert_dir, "hub-signing.key")
+}
+
+fn load_or_create_named_secret_key(
+    cert_dir: Option<&std::path::Path>,
+    filename: &str,
 ) -> Result<SecretKey, std::io::Error> {
     let Some(dir) = cert_dir else {
         return Ok(SecretKey::generate());
     };
     std::fs::create_dir_all(dir)?;
-    let key_path = dir.join("hub-signing.key");
+    let key_path = dir.join(filename);
     if key_path.exists() {
         let raw = std::fs::read_to_string(&key_path)?;
         let trimmed = raw.trim();

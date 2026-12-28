@@ -13,6 +13,7 @@ WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+COPY astmora-control/ ./astmora-control/
 COPY astmora-mesh/ ./astmora-mesh/
 COPY astmora-hub/ ./astmora-hub/
 COPY --from=hub-web-builder /src/astmora-hub/web/dist ./astmora-hub/web/dist

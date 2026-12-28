@@ -18,6 +18,7 @@ path = "src/main.rs"
 aes-gcm = "0.10"
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
+astmora-control = { path = "../astmora-control", default-features = false }
 astmora-mesh = { path = "../astmora-mesh", default-features = false }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
@@ -26,6 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 futures-util = "0.3"
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "metrics"] }
 iroh-base = { version = "1.6.0", features = ["key", "relay"] }
 iroh-relay = { version = "1.6.0", features = ["server"] }
 rand = "0.8"

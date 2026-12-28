@@ -38,11 +38,47 @@ pub fn is_isolated_display_alias(raw: Option<&str>) -> bool {
     };
     let lower = s.to_ascii_lowercase();
     lower == "iso-x11"
+        || lower == "iso-win"
+        || lower == "astmoraisolated"
         || lower == "@isolated"
         || lower == "isolated"
         || lower == "隔离屏"
         || lower == "虚拟屏"
         || lower == display_str().to_ascii_lowercase()
+}
+
+/// Returns the canonical isolated display identifier for the current host OS
+/// (`"ISO-WIN"` on Windows, `"ISO-X11"` on Linux, `"@virtual"` elsewhere).
+pub fn platform_isolated_display_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ISOLATED_DISPLAY_NAME
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        "@virtual"
+    }
+}
+
+/// Returns `true` when the current host has an active OS-native isolated desktop
+/// (`ISO-X11` on Linux or `ISO-WIN` on Windows).
+pub fn is_any_isolated_active() -> bool {
+    #[cfg(windows)]
+    {
+        crate::isolated_win::is_active()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        is_active()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
 }
 
 pub fn is_main_screen_alias(raw: Option<&str>) -> bool {

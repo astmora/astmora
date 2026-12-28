@@ -106,10 +106,17 @@ fn is_quota(text: &str) -> bool {
         "quota",
         "resource_exhausted",
         "insufficient_quota",
+        "insufficient_balance",
+        "insufficient balance",
         "exceeded your current",
         "free tier",
         "free_tier",
         "spending limit",
+        "余额不足",
+        "无可用资源包",
+        "欠费",
+        "额度不足",
+        "额度已用完",
     ];
     NEEDLES.iter().any(|needle| text.contains(needle))
 }
@@ -157,6 +164,12 @@ mod tests {
 
     fn kind(status: u16, retry_after: Option<Duration>, body: &str) -> Option<HoldKind> {
         classify(status, retry_after, body.as_bytes()).map(|decision| decision.kind)
+    }
+
+    #[test]
+    fn zhipu_429_insufficient_balance_holds_as_quota() {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"[1113] 余额不足或无可用资源包,请充值。"}}"#;
+        assert_eq!(kind(429, None, body), Some(HoldKind::Quota));
     }
 
     #[test]

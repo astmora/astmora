@@ -6,7 +6,7 @@ use std::sync::Arc;
 use astmora_mesh::proto::{BillingGatewayDto, BillingMode, BillingPublicInfo, HubBellEvent};
 use async_trait::async_trait;
 use axum::{
-    extract::{Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -155,7 +155,14 @@ pub async fn resolve_gateway_config(state: &AppState) -> GatewayBridgeConfig {
 }
 
 fn embedded_has_upstreams(state: &AppState) -> bool {
-    !state.gateway.cfg.read().unwrap().upstreams.is_empty()
+    state
+        .gateway
+        .cfg
+        .read()
+        .unwrap()
+        .upstreams
+        .iter()
+        .any(|u| u.enabled)
 }
 
 fn gateway_serves_clients(state: &AppState, cfg: &GatewayBridgeConfig) -> bool {
@@ -719,6 +726,12 @@ pub async fn admin_get_gateway(
     let embedded_upstreams = gateway::sanitized_upstreams_json(&state.gateway);
     let embedded_models = gateway::list_public_models(&state.gateway);
     let embedded_pricing = gateway::pricing_config(&state.gateway);
+    let (embedded_catalog, embedded_routes) = {
+        let g = state.gateway.cfg.read().unwrap();
+        (g.model_catalog.clone(), g.model_routes.clone())
+    };
+    let embedded_events = state.gateway.events.recent(20);
+    let last_scan_unix = state.gateway.model_refresh.last_scan_unix();
 
     let (router_reachable, router_status, router_error) = if !cfg.is_external() {
         (
@@ -768,7 +781,11 @@ pub async fn admin_get_gateway(
         "embedded": {
             "upstreams": embedded_upstreams,
             "models": embedded_models,
+            "model_catalog": embedded_catalog,
+            "model_routes": embedded_routes,
             "pricing": embedded_pricing,
+            "last_scan_unix": last_scan_unix,
+            "events": embedded_events,
         }
     })))
 }
@@ -1017,9 +1034,13 @@ pub async fn admin_import_gateway_yaml(
 pub struct AdminGatewayLogsQuery {
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub before_id: Option<i64>,
+    #[serde(default)]
+    pub hours: Option<i64>,
 }
 
-/// `GET /api/v1/admin/gateway/logs` — recent gateway request logs & aggregate token totals
+/// `GET /api/v1/admin/gateway/logs` — recent gateway request logs & aggregate token summaries
 /// queried directly from `gateway_usage` in `astmora-hub.db`.
 pub async fn admin_list_gateway_logs(
     State(state): State<AppState>,
@@ -1028,8 +1049,265 @@ pub async fn admin_list_gateway_logs(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let since = query
+        .hours
+        .filter(|&h| h > 0)
+        .map(|h| Utc::now().timestamp().saturating_sub(h.min(24 * 365) * 3600))
+        .unwrap_or(0);
     Ok(Json(gateway::recent_requests_json(
         &state.gateway,
         query.limit.unwrap_or(50),
+        query.before_id,
+        since,
     )))
+}
+
+/// `GET /api/v1/admin/gateway/logs/{id}` — detailed request/response body preview for troubleshooting.
+pub async fn admin_get_gateway_log_detail(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let detail = state
+        .gateway
+        .store
+        .request_detail(id)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "gateway request record not found"))?;
+    Ok(Json(json!({ "ok": true, "detail": detail })))
+}
+
+/// `POST /api/v1/admin/gateway/upstreams/probe-models` — live `/v1/models` probe for a draft upstream.
+pub async fn admin_probe_upstream_models(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<UpstreamInput>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let models = gateway::probe_draft_upstream_models(&state.gateway, input)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "models": models })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminSetModelRouteHop {
+    pub upstream: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminSetModelRouteRequest {
+    #[serde(default)]
+    pub strategy: gateway::config::RouteStrategy,
+    #[serde(default)]
+    pub hops: Vec<AdminSetModelRouteHop>,
+}
+
+/// `PUT /api/v1/admin/gateway/routes/{model}` — pin or clear a model's failover/round-robin chain.
+pub async fn admin_set_model_route(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(model): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<AdminSetModelRouteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let hops: Vec<(String, String)> = body
+        .hops
+        .into_iter()
+        .filter(|h| !h.upstream.trim().is_empty())
+        .map(|h| {
+            let m = if h.model.trim().is_empty() {
+                model.clone()
+            } else {
+                h.model.trim().to_owned()
+            };
+            (h.upstream.trim().to_owned(), m)
+        })
+        .collect();
+    let res = gateway::set_model_route(&state.gateway, &model, hops, body.strategy)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.gateway.route_updated",
+            &model,
+            json!({ "strategy": body.strategy }),
+        )
+        .await;
+    Ok(Json(res))
+}
+
+/// `GET /api/v1/admin/gateway/keys` — list all gateway API keys (account-bound & standalone).
+pub async fn admin_list_gateway_keys(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let mut keys = state
+        .gateway
+        .store
+        .list_keys()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state
+        .gateway
+        .store
+        .reveal_keys(&mut keys, &state.gateway.key_seal_secret);
+    Ok(Json(json!({ "keys": keys })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminCreateGatewayKeyRequest {
+    pub name: String,
+    #[serde(default)]
+    pub daily_limit: Option<i64>,
+    #[serde(default)]
+    pub monthly_limit: Option<i64>,
+    #[serde(default)]
+    pub daily_token_limit: Option<i64>,
+    #[serde(default)]
+    pub monthly_token_limit: Option<i64>,
+}
+
+/// `POST /api/v1/admin/gateway/keys` — create a standalone API key for external/CI clients.
+pub async fn admin_create_gateway_key(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<AdminCreateGatewayKeyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "key name must not be empty",
+        ));
+    }
+    let (key, plaintext) = state
+        .gateway
+        .store
+        .create_key_with_secret(
+            gateway::store::NewKey {
+                name: name.to_owned(),
+                daily_limit: body.daily_limit.filter(|&v| v > 0),
+                monthly_limit: body.monthly_limit.filter(|&v| v > 0),
+                daily_token_limit: body.daily_token_limit.filter(|&v| v > 0),
+                monthly_token_limit: body.monthly_token_limit.filter(|&v| v > 0),
+            },
+            &state.gateway.key_seal_secret,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.gateway.key_created",
+            &key.key_prefix,
+            json!({ "id": key.id, "name": key.name }),
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "key": key, "plaintext": plaintext })))
+}
+
+/// `DELETE /api/v1/admin/gateway/keys/{id}` — revoke a gateway API key.
+pub async fn admin_revoke_gateway_key(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let revoked = state
+        .gateway
+        .store
+        .revoke_key(id)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !revoked {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "gateway key not found"));
+    }
+    let _ = state
+        .store
+        .write_audit_log(None, "admin.gateway.key_revoked", &id.to_string(), json!({}))
+        .await;
+    Ok(Json(json!({ "ok": true, "revoked": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminToggleUpstreamRequest {
+    pub enabled: bool,
+}
+
+/// `POST /api/v1/admin/gateway/upstreams/{name}/toggle` — enable or pause a single upstream.
+pub async fn admin_toggle_gateway_upstream(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<AdminToggleUpstreamRequest>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let res = gateway::toggle_upstream_enabled(&state.gateway, &name, body.enabled)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))?;
+    let _ = state
+        .store
+        .write_audit_log(
+            None,
+            "admin.gateway.upstream_toggled",
+            &name,
+            json!({ "enabled": body.enabled }),
+        )
+        .await;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminTestUpstreamRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `POST /api/v1/admin/gateway/upstreams/{name}/test` — send a minimal live health probe.
+pub async fn admin_test_gateway_upstream(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<AdminTestUpstreamRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let model = body.and_then(|Json(b)| b.model);
+    let res = gateway::test_upstream_health(&state.gateway, &name, model.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminGatewayQuotasQuery {
+    #[serde(default)]
+    pub refresh: Option<String>,
+}
+
+/// `GET /api/v1/admin/gateway/quotas` — live upstream quota snapshots & alerts.
+pub async fn admin_list_gateway_quotas(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Query(query): Query<AdminGatewayQuotasQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    verify_hub_admin_key(&state, &headers, &client_ip)?;
+    let force = query.refresh.as_deref().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "force")
+    });
+    Ok(Json(
+        gateway::upstream_quotas_json(&state.gateway, force).await,
+    ))
 }

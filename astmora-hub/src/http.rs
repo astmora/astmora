@@ -148,6 +148,7 @@ pub struct AppState {
     pub default_gateway: crate::store::GatewayBridgeConfig,
     pub gateway_http: reqwest::Client,
     pub gateway: crate::gateway::state::GatewayState,
+    pub web_remote: crate::api::web_remote::WebRemoteGateway,
     pub relay_url: String,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_der_b64: Option<String>,
@@ -243,6 +244,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin", get(admin_http::serve_admin_ui))
         .route("/admin/", get(admin_http::serve_admin_ui))
         .route("/admin/{*path}", get(admin_http::serve_admin_asset))
+        .route("/remote", get(admin_http::serve_admin_ui))
+        .route("/remote/", get(admin_http::serve_admin_ui))
+        .route("/remote/{*path}", get(admin_http::serve_admin_asset))
         .route("/api/v1/admin/auth/login", post(admin_http::admin_auth_login))
         .route("/api/v1/admin/auth/me", get(admin_http::admin_auth_me))
         .route(
@@ -400,6 +404,35 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/control/sessions/{session_id}",
             delete(mesh_groups_http::revoke_control_session),
         )
+        // Host <-> Hub WebRTC P2P signaling & Browser Web Remote Control entry (`/remote`)
+        .route(
+            "/api/v1/control/webrtc/signal",
+            post(crate::api::web_remote::host_post_webrtc_signal),
+        )
+        .route(
+            "/api/v1/web-remote/config",
+            get(crate::api::web_remote::get_web_remote_config),
+        )
+        .route(
+            "/api/v1/web-remote/connect",
+            post(crate::api::web_remote::web_remote_connect),
+        )
+        .route(
+            "/api/v1/web-remote/sessions/{session_id}/signal",
+            get(crate::api::web_remote::web_remote_signal_ws),
+        )
+        .route(
+            "/api/v1/web-remote/sessions/{session_id}/stream",
+            get(crate::api::web_remote::web_remote_fallback_stream_ws),
+        )
+        .route(
+            "/api/v1/web-remote/sessions/{session_id}/invoke",
+            post(crate::api::web_remote::web_remote_invoke),
+        )
+        .route(
+            "/api/v1/web-remote/sessions/{session_id}",
+            delete(crate::api::web_remote::web_remote_disconnect),
+        )
         // Multi-Relay Registry (Peer-Contributed Server Hole-Punching & Relay)
         .route("/api/v1/relays", get(mesh_groups_http::list_relays))
         .route(
@@ -549,6 +582,35 @@ pub fn build_router(state: AppState) -> Router {
             put(gateway_http::admin_update_embedded_gateway),
         )
         .route(
+            "/api/v1/admin/gateway/upstreams/probe-models",
+            post(gateway_http::admin_probe_upstream_models),
+        )
+        .route(
+            "/api/v1/admin/gateway/upstreams/{name}/toggle",
+            post(gateway_http::admin_toggle_gateway_upstream),
+        )
+        .route(
+            "/api/v1/admin/gateway/upstreams/{name}/test",
+            post(gateway_http::admin_test_gateway_upstream),
+        )
+        .route(
+            "/api/v1/admin/gateway/routes/{model}",
+            put(gateway_http::admin_set_model_route),
+        )
+        .route(
+            "/api/v1/admin/gateway/keys",
+            get(gateway_http::admin_list_gateway_keys)
+                .post(gateway_http::admin_create_gateway_key),
+        )
+        .route(
+            "/api/v1/admin/gateway/keys/{id}",
+            delete(gateway_http::admin_revoke_gateway_key),
+        )
+        .route(
+            "/api/v1/admin/gateway/quotas",
+            get(gateway_http::admin_list_gateway_quotas),
+        )
+        .route(
             "/api/v1/admin/gateway/models/scan",
             post(gateway_http::admin_scan_embedded_models),
         )
@@ -559,6 +621,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/gateway/logs",
             get(gateway_http::admin_list_gateway_logs),
+        )
+        .route(
+            "/api/v1/admin/gateway/logs/{id}",
+            get(gateway_http::admin_get_gateway_log_detail),
         )
         .route(
             "/api/v1/admin/billing/config",
@@ -796,6 +862,9 @@ async fn hub_info(State(state): State<AppState>) -> Json<HubInfoResponse> {
         auth_providers,
         edition: billing.edition,
         billing,
+        web_remote_url: state.web_remote.enabled().then(|| {
+            format!("{}/remote", state.public_hub_url.trim_end_matches('/'))
+        }),
     })
 }
 

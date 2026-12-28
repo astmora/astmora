@@ -36,6 +36,7 @@ struct ControlStateInner {
     /// `session_id -> Vec<(stream_id, ActiveInbound)>` so concurrent streams on the same session
     /// never overwrite each other's cancellation handle.
     active_inbound: HashMap<String, Vec<(u64, ActiveInbound)>>,
+    webrtc_handles: HashMap<String, astmora_control::webrtc_host::WebRtcSessionHandle>,
 }
 
 fn prune_bounded_ttl_map(map: &mut HashMap<String, i64>, now: i64) {
@@ -63,6 +64,15 @@ pub struct InboundControlGuard {
     state: Arc<StandaloneNodeControlState>,
     session_id: String,
     stream_id: u64,
+}
+
+impl std::fmt::Debug for InboundControlGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundControlGuard")
+            .field("session_id", &self.session_id)
+            .field("stream_id", &self.stream_id)
+            .finish()
+    }
 }
 
 impl Drop for InboundControlGuard {
@@ -93,6 +103,7 @@ impl StandaloneNodeControlState {
                 consumed_onetime: HashMap::new(),
                 next_stream_id: 1,
                 active_inbound: HashMap::new(),
+                webrtc_handles: HashMap::new(),
             }),
         })
     }
@@ -246,6 +257,122 @@ impl StandaloneNodeControlState {
             stream_id,
         };
         Ok((guard, cancel_rx))
+    }
+
+    /// Verifies a Hub-signed ticket for a WebRTC P2P browser offer without immediately burning a
+    /// `OneTime` ticket before ICE/DTLS connects (so automatic Hub fallback works if NAT blocks UDP).
+    /// Call [`Self::mark_onetime_consumed`] inside `on_connected` once the DataChannel opens.
+    pub fn verify_webrtc_offer(
+        self: &Arc<Self>,
+        ticket: &SignedControlTicket,
+    ) -> Result<(InboundControlGuard, watch::Receiver<bool>), (&'static str, String)> {
+        let now = Utc::now().timestamp();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        prune_bounded_ttl_map(&mut g.revoked_sessions, now);
+        prune_bounded_ttl_map(&mut g.consumed_onetime, now);
+
+        let Some(signing_key) = g.hub_signing_key else {
+            return Err((
+                "hub_key_missing",
+                "本机尚未获取 Hub 验签公钥，无法校验远控票据".to_owned(),
+            ));
+        };
+
+        verify_control_ticket(&signing_key, ticket)
+            .map_err(|_| ("invalid_signature", "远控票据 Hub 签名校验失败".to_owned()))?;
+
+        let p = &ticket.payload;
+        if p.host_node_id != self.local_node_id {
+            return Err(("wrong_host", "远控票据目标主机不匹配".to_owned()));
+        }
+        if p.expires_at <= now {
+            return Err(("ticket_expired", "远控票据已过期，请重新输入邀请码".to_owned()));
+        }
+        if g.revoked_sessions.contains_key(&p.session_id) {
+            return Err(("session_revoked", "该远控会话已被主机断开".to_owned()));
+        }
+        match p.invite_kind {
+            ControlInviteKind::OneTime => {
+                if g.consumed_onetime.contains_key(&p.session_id) {
+                    return Err((
+                        "onetime_ticket_reused",
+                        "一次性远控票据已被使用，请重新获取邀请码".to_owned(),
+                    ));
+                }
+            }
+            ControlInviteKind::Permanent => {
+                if !g.permanent_enabled {
+                    return Err(("permanent_disabled", "主机已停用永久远控邀请码".to_owned()));
+                }
+                if p.invite_version < g.permanent_min_version {
+                    return Err((
+                        "permanent_refreshed",
+                        "主机的永久远控邀请码已手动刷新，旧票据已失效".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let stream_id = g.next_stream_id;
+        g.next_stream_id = g.next_stream_id.wrapping_add(1);
+        g.active_inbound
+            .entry(p.session_id.clone())
+            .or_default()
+            .push((
+                stream_id,
+                ActiveInbound {
+                    controller_node_id: p.controller_node_id.clone(),
+                    invite_kind: p.invite_kind,
+                    invite_version: p.invite_version,
+                    cancel_tx,
+                },
+            ));
+        let guard = InboundControlGuard {
+            state: Arc::clone(self),
+            session_id: p.session_id.clone(),
+            stream_id,
+        };
+        Ok((guard, cancel_rx))
+    }
+
+    pub fn mark_onetime_consumed(&self, session_id: &str, expires_at: i64) -> Result<(), String> {
+        let now = Utc::now().timestamp();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        prune_bounded_ttl_map(&mut g.consumed_onetime, now);
+        if g.consumed_onetime.contains_key(session_id) {
+            return Err("一次性远控票据已被使用，请重新获取邀请码".to_owned());
+        }
+        g.consumed_onetime.insert(
+            session_id.to_owned(),
+            expires_at.saturating_add(ONETIME_CLOCK_SKEW_SECS),
+        );
+        Ok(())
+    }
+
+    pub fn insert_webrtc_handle(
+        &self,
+        signal_id: String,
+        handle: astmora_control::webrtc_host::WebRtcSessionHandle,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.webrtc_handles.insert(signal_id, handle);
+    }
+
+    pub fn get_webrtc_handle(
+        &self,
+        signal_id: &str,
+    ) -> Option<astmora_control::webrtc_host::WebRtcSessionHandle> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.webrtc_handles.get(signal_id).cloned()
+    }
+
+    pub fn remove_webrtc_handle(
+        &self,
+        signal_id: &str,
+    ) -> Option<astmora_control::webrtc_host::WebRtcSessionHandle> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.webrtc_handles.remove(signal_id)
     }
 }
 

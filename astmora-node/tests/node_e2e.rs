@@ -369,6 +369,284 @@ async fn remote_control_node_dual_invites_zero_discovery_and_refresh_revocation(
     hub.shutdown().await;
 }
 
+#[cfg(feature = "remote-control")]
+#[tokio::test]
+async fn web_remote_browser_webrtc_p2p_and_hub_fallback_e2e() {
+    use std::{sync::Arc, time::Instant};
+
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use str0m::{
+        change::SdpAnswer,
+        net::{Protocol, Receive},
+        Candidate, Event, Input, Output, Rtc,
+    };
+    use tokio::net::UdpSocket;
+    use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+
+    std::env::set_var("ASTMORA_WEBRTC_STUN_SERVERS", "off");
+
+    let hub = start_test_hub().await;
+    let home_host = TempDir::new().unwrap();
+
+    let mut cfg_host = NodeRunConfig::minimal(hub.http_url().clone());
+    cfg_host.hub_key = Some("fleet-secret".into());
+    cfg_host.name = Some("web-rc-pc".into());
+    cfg_host.home = Some(home_host.path().to_path_buf());
+    cfg_host.enable_control = true;
+    cfg_host.init_one_time_code = true;
+    cfg_host.init_permanent_code = true;
+    let host = start_node(cfg_host).await.unwrap();
+    let ot_code = host.initial_one_time_code.clone().expect("one-time code");
+    let perm_code = host.initial_permanent_code.clone().expect("permanent code");
+
+    // Give the host's Hub Bell WS task a moment to establish its live signaling connection.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+    let http = reqwest::Client::new();
+    let base = hub.http_url().as_str().trim_end_matches('/').to_owned();
+
+    // 1. Hub serves `/remote` HTML page and public `/api/v1/web-remote/config`
+    let page_resp = http.get(format!("{base}/remote")).send().await.unwrap();
+    assert_eq!(page_resp.status(), 200);
+    let page_html = page_resp.text().await.unwrap();
+    assert!(page_html.contains("<!doctype html>") || page_html.contains("<!DOCTYPE html>"));
+
+    let cfg_json: Value = http
+        .get(format!("{base}/api/v1/web-remote/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_json["enabled"], true);
+    assert_eq!(cfg_json["require_auth"], false);
+    assert!(cfg_json["web_remote_url"].as_str().unwrap().ends_with("/remote"));
+
+    // 2. Browser redeems one-time invite code -> discovers source PC & enables WebRTC P2P!
+    let conn_resp = http
+        .post(format!("{base}/api/v1/web-remote/connect"))
+        .json(&json!({ "code": ot_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conn_resp.status(), 200);
+    let conn_json: Value = conn_resp.json().await.unwrap();
+    let session_id = conn_json["session_id"].as_str().unwrap().to_owned();
+    let session_token = conn_json["session_token"].as_str().unwrap().to_owned();
+    assert_eq!(conn_json["host_name"], "web-rc-pc");
+    assert_eq!(conn_json["webrtc_supported"], true);
+
+    // One-time code is immediately consumed and cannot be reused.
+    let reuse_resp = http
+        .post(format!("{base}/api/v1/web-remote/connect"))
+        .json(&json!({ "code": ot_code }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!reuse_resp.status().is_success());
+
+    // 3. Exchange SDP Offer/Answer via Hub Signaling WS -> Establish direct WebRTC P2P DataChannel!
+    let ws_base = base.replacen("http://", "ws://", 1);
+    let sig_url = format!("{ws_base}/api/v1/web-remote/sessions/{session_id}/signal?token={session_token}");
+    let (mut sig_ws, _) = connect_async(&sig_url).await.expect("connect signal ws");
+
+    let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_sock.local_addr().unwrap();
+    let crypto = Arc::new(str0m::crypto::from_feature_flags());
+    let mut client_rtc = Rtc::builder()
+        .set_crypto_provider(crypto)
+        .build(Instant::now());
+    client_rtc.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+
+    let mut changes = client_rtc.sdp_api();
+    let client_cid = changes.add_channel("astmora-control".into());
+    let (offer, pending) = changes.apply().expect("webrtc offer");
+
+    sig_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "offer",
+                "signal_id": "sig-e2e-1",
+                "sdp": offer.to_sdp_string(),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Receive Host's Answer forwarded through Hub!
+    let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(Ok(WsMsg::Text(txt))) = sig_ws.next().await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "answer" && v["signal_id"] == "sig-e2e-1" {
+                return v["sdp"].as_str().unwrap().to_owned();
+            }
+            if v["type"] == "error" {
+                panic!("unexpected WebRTC signal error: {v}");
+            }
+        }
+        panic!("signal ws closed before answer");
+    })
+    .await
+    .expect("timed out waiting for WebRTC answer via Hub");
+
+    client_rtc
+        .sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&answer_sdp).unwrap())
+        .unwrap();
+
+    let mut got_p2p_transport = false;
+    let mut got_p2p_pong = false;
+    let mut got_p2p_rpc = false;
+    let mut sent_cmds = false;
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+    while tokio::time::Instant::now() < deadline
+        && !(got_p2p_transport && got_p2p_pong && got_p2p_rpc)
+    {
+        let timeout = loop {
+            match client_rtc.poll_output().unwrap() {
+                Output::Timeout(t) => break t,
+                Output::Transmit(tx) => {
+                    let _ = client_sock.send_to(&tx.contents, tx.destination).await;
+                }
+                Output::Event(Event::ChannelOpen(cid, _)) if cid == client_cid && !sent_cmds => {
+                    sent_cmds = true;
+                    let mut ch = client_rtc.channel(cid).unwrap();
+                    let _ = ch.write(false, br#"{"type":"ping","t":777}"#);
+                    let _ = ch.write(
+                        false,
+                        br#"{"type":"rpc","id":"p2p_1","action":"device.info","params":{}}"#,
+                    );
+                }
+                Output::Event(Event::ChannelData(cd)) if !cd.binary => {
+                    let v: Value = serde_json::from_slice(&cd.data).unwrap();
+                    match v["type"].as_str() {
+                        Some("transport") => {
+                            assert_eq!(v["transport"], "webrtc_p2p");
+                            got_p2p_transport = true;
+                        }
+                        Some("pong") => {
+                            assert_eq!(v["t"], 777);
+                            got_p2p_pong = true;
+                        }
+                        Some("rpc_resp") => {
+                            assert_eq!(v["id"], "p2p_1");
+                            assert_eq!(v["ok"], true);
+                            got_p2p_rpc = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        };
+        let wait = timeout
+            .saturating_duration_since(Instant::now())
+            .min(std::time::Duration::from_millis(50));
+        match tokio::time::timeout(wait, client_sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) => {
+                if let Ok(recv) = Receive::new(Protocol::Udp, src, client_addr, &buf[..n]) {
+                    let _ = client_rtc.handle_input(Input::Receive(Instant::now(), recv));
+                }
+            }
+            _ => {
+                let _ = client_rtc.handle_input(Input::Timeout(Instant::now()));
+            }
+        }
+    }
+
+    assert!(got_p2p_transport, "expected direct WebRTC P2P transport");
+    assert!(got_p2p_pong, "expected direct WebRTC P2P pong");
+    assert!(got_p2p_rpc, "expected direct WebRTC P2P device.info RPC");
+
+    // Cleanly disconnect the WebRTC session via Hub API
+    let del_resp = http
+        .delete(format!(
+            "{base}/api/v1/web-remote/sessions/{session_id}?token={session_token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+
+    // 4. Verify Hub Fallback path (iroh QUIC relay) + action allowlist using permanent invite code!
+    let conn2: Value = http
+        .post(format!("{base}/api/v1/web-remote/connect"))
+        .json(&json!({ "code": perm_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = conn2["session_id"].as_str().unwrap().to_owned();
+    let tok2 = conn2["session_token"].as_str().unwrap().to_owned();
+
+    // Forbidden non-desktop action must be rejected with 403!
+    let forbid = http
+        .post(format!("{base}/api/v1/web-remote/sessions/{sid2}/invoke"))
+        .header("X-Web-Remote-Token", &tok2)
+        .json(&json!({ "action": "shell.exec", "params": { "cmd": "id" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid.status(), 403);
+
+    // Allowed desktop RPC over Hub fallback iroh QUIC gateway succeeds!
+    let rpc_resp = http
+        .post(format!("{base}/api/v1/web-remote/sessions/{sid2}/invoke"))
+        .header("X-Web-Remote-Token", &tok2)
+        .json(&json!({ "action": "device.info", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp.status(), 200);
+    let rpc_json: Value = rpc_resp.json().await.unwrap();
+    assert_eq!(rpc_json["ok"], true);
+    assert!(rpc_json["result"]["platform"].is_string());
+
+    // 5. Verify internal gateway system device is hidden from Admin devices/accounts, while sessions are auditable!
+    let admin_devs: Value = http
+        .get(format!("{base}/api/v1/admin/devices"))
+        .header("X-Astmora-Hub-Key", "fleet-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let devs_arr = admin_devs["devices"].as_array().unwrap();
+    assert!(
+        !devs_arr
+            .iter()
+            .any(|d| d["account_handle"] == "__web_remote_gateway__"),
+        "internal web gateway device must not pollute admin devices list"
+    );
+
+    let admin_sessions: Value = http
+        .get(format!("{base}/api/v1/admin/control-sessions"))
+        .header("X-Astmora-Hub-Key", "fleet-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_arr = admin_sessions["sessions"].as_array().unwrap();
+    assert!(
+        sess_arr.iter().any(|s| s["id"] == sid2),
+        "web remote session must remain visible in admin audit view"
+    );
+
+    host.shutdown().await;
+    hub.shutdown().await;
+}
+
 #[cfg(feature = "relay")]
 #[tokio::test]
 async fn relay_node_forwards_group_peers_and_blocks_strangers_e2e() {

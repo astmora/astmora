@@ -106,24 +106,40 @@ pub fn client_gateway_routes(state: GatewayState) -> axum::Router {
         .with_state(state)
 }
 
-/// Returns all currently routable public model IDs from the gateway config.
+/// Returns all currently routable & healthy public model IDs from the gateway config.
+/// Models whose candidate upstreams are all disabled, held (quota/ban), or cooling down are
+/// automatically excluded so clients never see dead models.
 pub fn list_public_models(app: &GatewayState) -> Vec<String> {
     let cfg = app.cfg.read().unwrap();
     let mut out: Vec<String> = Vec::new();
     for route in &cfg.model_routes {
-        if !route.public_model.trim().is_empty() && !out.contains(&route.public_model) {
+        if !route.public_model.trim().is_empty()
+            && router::has_available_upstream(&cfg, &app.health, &route.public_model)
+            && !out.contains(&route.public_model)
+        {
             out.push(route.public_model.clone());
         }
     }
     for entry in &cfg.model_catalog {
-        if !entry.id.trim().is_empty() && !out.contains(&entry.id) {
+        if !entry.id.trim().is_empty()
+            && router::has_available_upstream(&cfg, &app.health, &entry.id)
+            && !out.contains(&entry.id)
+        {
             out.push(entry.id.clone());
         }
     }
     for up in &cfg.upstreams {
+        if !up.enabled {
+            continue;
+        }
         for m in &up.models {
             let trimmed = m.trim();
-            if !trimmed.is_empty() && !trimmed.contains('*') && !out.iter().any(|x| x == trimmed) {
+            if !trimmed.is_empty()
+                && !trimmed.contains('*')
+                && !up.is_model_excluded(trimmed)
+                && router::has_available_upstream(&cfg, &app.health, trimmed)
+                && !out.iter().any(|x| x == trimmed)
+            {
                 out.push(trimmed.to_owned());
             }
         }
@@ -139,11 +155,11 @@ pub fn sanitized_upstreams_json(app: &GatewayState) -> Vec<serde_json::Value> {
     cfg.upstreams
         .iter()
         .map(|u| {
-            let failures = health_map
-                .get(&u.name)
-                .map(|s| s.consecutive_failures)
-                .unwrap_or(0);
+            let st = health_map.get(&u.name);
+            let failures = st.map(|s| s.consecutive_failures).unwrap_or(0);
+            let last_latency_ms = st.and_then(|s| s.last_latency_ms);
             let hold = app.health.active_hold(&u.name);
+            let cooling = app.health.in_cooldown(&u.name);
             serde_json::json!({
                 "name": u.name,
                 "base_url": u.base_url,
@@ -152,15 +168,24 @@ pub fn sanitized_upstreams_json(app: &GatewayState) -> Vec<serde_json::Value> {
                 "anthropic_url": u.anthropic_url,
                 "api_key_masked": if u.api_key.is_empty() { String::new() } else { config::redact_secret(&u.api_key) },
                 "models": u.models,
+                "exclude_models": u.exclude_models,
+                "models_path": u.models_path,
                 "auth_mode": u.auth_mode,
                 "protocol": u.protocol,
+                "header_profile": u.header_profile,
                 "priority": u.priority,
                 "first_byte_timeout_ms": u.first_byte_timeout_ms,
                 "cooldown_ms": u.cooldown_ms,
+                "credential": u.credential,
+                "credential_account": u.credential_account,
                 "lock_models": u.lock_models,
                 "exclusive": u.exclusive,
-                "healthy": failures == 0 && hold.is_none(),
+                "enabled": u.enabled,
+                "quota": u.quota,
+                "healthy": u.enabled && failures == 0 && hold.is_none() && !cooling,
+                "cooling": cooling,
                 "consecutive_failures": failures,
+                "last_latency_ms": last_latency_ms,
                 "hold": hold.is_some(),
                 "hold_status": hold,
             })
@@ -258,6 +283,369 @@ pub async fn scan_models(app: &GatewayState) -> anyhow::Result<serde_json::Value
     }))
 }
 
+/// Probe `/v1/models` for a draft upstream form before saving.
+pub async fn probe_draft_upstream_models(
+    app: &GatewayState,
+    input: UpstreamInput,
+) -> anyhow::Result<Vec<String>> {
+    let preview = app.cfg.read().unwrap().preview_upstream(input)?;
+    catalog::fetch_upstream_model_ids(&app.client, &app.accounts, &preview, Duration::from_secs(10))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Pin, update, or clear an explicit multi-hop failover/round-robin route for `public_model`.
+pub fn set_model_route(
+    app: &GatewayState,
+    public_model: &str,
+    hops: Vec<(String, String)>,
+    strategy: config::RouteStrategy,
+) -> anyhow::Result<serde_json::Value> {
+    let model = public_model.trim();
+    anyhow::ensure!(!model.is_empty(), "model name must not be empty");
+    let mut next = app.cfg.read().unwrap().clone();
+    next.model_routes.retain(|r| r.public_model != model);
+    if !hops.is_empty() {
+        let refs: Vec<(&str, &str)> = hops
+            .iter()
+            .map(|(up, m)| (up.as_str(), m.as_str()))
+            .collect();
+        next.model_routes
+            .push(config::ModelRoute::chain(model, &refs, strategy));
+    }
+    next.publish_models();
+    next.validate()?;
+    app.store.save_engine_config(&next)?;
+    let routes = next.model_routes.clone();
+    let catalog = next.model_catalog.clone();
+    *app.cfg.write().unwrap() = next;
+    Ok(serde_json::json!({
+        "ok": true,
+        "model_routes": routes,
+        "model_catalog": catalog,
+        "models": list_public_models(app),
+    }))
+}
+
+/// Toggle an upstream's `enabled` flag without deleting its configuration or routes.
+/// Re-enabling clears any previous hold/cooldown immediately.
+pub fn toggle_upstream_enabled(
+    app: &GatewayState,
+    name: &str,
+    enabled: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let target = name.trim();
+    let mut next = app.cfg.read().unwrap().clone();
+    let upstream = next
+        .upstreams
+        .iter_mut()
+        .find(|u| u.name == target)
+        .ok_or_else(|| anyhow::anyhow!("upstream '{target}' not found"))?;
+    upstream.enabled = enabled;
+    next.publish_models();
+    next.validate()?;
+    app.store.save_engine_config(&next)?;
+    let catalog = next.model_catalog.clone();
+    *app.cfg.write().unwrap() = next;
+    if enabled {
+        app.health.clear_health(target);
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "name": target,
+        "enabled": enabled,
+        "upstreams": sanitized_upstreams_json(app),
+        "models": list_public_models(app),
+        "model_catalog": catalog,
+    }))
+}
+
+/// Send a minimal live inference probe (`max_tokens: 1`) against a single configured upstream.
+/// - On 2xx: marks upstream healthy & records latency (clearing any previous hold/cooldown).
+/// - On 401/402/403/quota-exhausted: holds upstream so dead models are auto-excluded from `/v1/models`.
+/// - On other errors: records failure and returns structured diagnostic details.
+pub async fn test_upstream_health(
+    app: &GatewayState,
+    name: &str,
+    model_override: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let cfg = app.cfg.read().unwrap().clone();
+    let upstream = cfg
+        .upstreams
+        .iter()
+        .find(|u| u.name == name.trim())
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("upstream '{}' not found", name.trim()))?;
+
+    let probe_model = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            upstream
+                .models
+                .iter()
+                .find(|m| !m.trim().is_empty() && !m.contains('*') && !upstream.is_model_excluded(m))
+                .cloned()
+        })
+        .or_else(|| {
+            cfg.model_routes
+                .iter()
+                .flat_map(|r| r.hop_list())
+                .find(|h| h.upstream == upstream.name)
+                .map(|h| h.model)
+        })
+        .unwrap_or_else(|| "gpt-4o-mini".to_string());
+
+    let dispatch = upstream
+        .dispatch(config::EndpointKind::Generic)
+        .ok_or_else(|| anyhow::anyhow!("upstream '{}' has no usable endpoint URL", upstream.name))?;
+
+    let started = std::time::Instant::now();
+    let (token, account_id) = if let Some(path) = upstream.credential_path() {
+        match app
+            .accounts
+            .bearer(&app.client, path, upstream.credential_account.as_deref())
+            .await
+        {
+            Ok(issued) => (issued.access_token, issued.account_id),
+            Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                app.health
+                    .hold(&upstream.name, upstream_hold::BAN_HOLD, 401);
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "upstream": upstream.name,
+                    "model": probe_model,
+                    "status": 401,
+                    "latency_ms": latency_ms,
+                    "held": true,
+                    "error": format!("OAuth 凭证刷新失败: {err}"),
+                }));
+            }
+        }
+    } else {
+        (upstream.api_key.clone(), String::new())
+    };
+
+    let (path, payload, is_anthropic) = match dispatch.protocol {
+        config::Protocol::Anthropic => (
+            "/v1/messages",
+            serde_json::json!({
+                "model": probe_model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            true,
+        ),
+        config::Protocol::Responses => (
+            "/v1/responses",
+            serde_json::json!({
+                "model": probe_model,
+                "input": "hi",
+                "max_output_tokens": 16
+            }),
+            false,
+        ),
+        config::Protocol::OpenAi => (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": probe_model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            false,
+        ),
+    };
+
+    let url = translate::join_upstream_url(&dispatch.base_url, path);
+    let mut req = app.client.post(&url).json(&payload);
+    req = if upstream.credential_path().is_some()
+        || matches!(upstream.auth_mode, config::AuthMode::Bearer)
+    {
+        req.bearer_auth(&token)
+    } else {
+        req.header("x-api-key", &token)
+    };
+    if is_anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    match upstream.header_profile {
+        config::HeaderProfile::GrokCli => {
+            req = accounts::apply_grok_cli_headers(req);
+        }
+        config::HeaderProfile::OpenAiCodex => {
+            req = accounts::apply_openai_codex_headers(req, &account_id);
+        }
+        config::HeaderProfile::Browser => {
+            req = req.header("user-agent", "astmora-hub/0.1");
+        }
+        config::HeaderProfile::None => {}
+    }
+
+    let timeout = Duration::from_secs(12);
+    match tokio::time::timeout(timeout, req.send()).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(upstream_hold::parse_retry_after);
+            let body = resp.bytes().await.unwrap_or_default();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            if (200..300).contains(&status) {
+                app.health.record_success(&upstream.name, latency_ms);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "upstream": upstream.name,
+                    "model": probe_model,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "held": false,
+                }))
+            } else {
+                let snippet: String = String::from_utf8_lossy(&body)
+                    .replace('\n', " ")
+                    .chars()
+                    .take(200)
+                    .collect();
+                let held = if let Some(decision) =
+                    upstream_hold::classify(status, retry_after, &body)
+                {
+                    app.health.hold(&upstream.name, decision.duration, status);
+                    true
+                } else if status == 401 {
+                    app.health
+                        .hold(&upstream.name, upstream_hold::BAN_HOLD, 401);
+                    true
+                } else {
+                    app.health.record_failure(
+                        &upstream.name,
+                        Duration::from_millis(upstream.cooldown_ms),
+                    );
+                    false
+                };
+                Ok(serde_json::json!({
+                    "ok": false,
+                    "upstream": upstream.name,
+                    "model": probe_model,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "held": held,
+                    "error": if snippet.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {snippet}") },
+                }))
+            }
+        }
+        Ok(Err(err)) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            app.health.record_failure(
+                &upstream.name,
+                Duration::from_millis(upstream.cooldown_ms),
+            );
+            Ok(serde_json::json!({
+                "ok": false,
+                "upstream": upstream.name,
+                "model": probe_model,
+                "status": null,
+                "latency_ms": latency_ms,
+                "held": false,
+                "error": format!("连接失败: {err}"),
+            }))
+        }
+        Err(_) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            app.health.record_failure(
+                &upstream.name,
+                Duration::from_millis(upstream.cooldown_ms),
+            );
+            Ok(serde_json::json!({
+                "ok": false,
+                "upstream": upstream.name,
+                "model": probe_model,
+                "status": null,
+                "latency_ms": latency_ms,
+                "held": false,
+                "error": "探活超时（>12s）",
+            }))
+        }
+    }
+}
+
+/// Query live upstream quota snapshots + local token usage + active alerts.
+pub async fn upstream_quotas_json(app: &GatewayState, force_refresh: bool) -> serde_json::Value {
+    let cfg = app.cfg.read().unwrap().clone();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let since_30d = now_unix.saturating_sub(30 * 86400);
+    let local_usage: HashMap<String, store::UpstreamUsage> = app
+        .store
+        .upstream_usage_totals(since_30d)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| (u.upstream.clone(), u))
+        .collect();
+
+    let health_map: HashMap<String, router::UpstreamState> =
+        app.health.snapshot().into_iter().collect();
+    let now_inst = std::time::Instant::now();
+    let fetched = futures_util::future::join_all(cfg.upstreams.iter().map(|u| async move {
+        if !u.enabled {
+            return (u, None, None, None);
+        }
+        let plan = quota::plan_for(u);
+        let (snapshot, error) =
+            quota::fetch_upstream_quota(&app.client, &app.quotas, u, force_refresh).await;
+        (u, plan.provider, snapshot, error)
+    }))
+    .await;
+
+    let mut rows = Vec::with_capacity(fetched.len());
+    for (u, provider, snapshot, error) in fetched {
+        let level = quota_alert::classify(snapshot.as_ref(), &cfg.quota_alerts);
+        let hold_status = app.health.active_hold(&u.name);
+        let cooling = health_map
+            .get(&u.name)
+            .and_then(|s| s.cooldown_until)
+            .is_some_and(|until| now_inst < until);
+        let label = if !u.enabled {
+            "disabled"
+        } else {
+            quota::status_label(
+                provider.is_some(),
+                snapshot.as_ref(),
+                hold_status.is_some(),
+                cooling,
+                error.as_deref(),
+            )
+        };
+        let local = local_usage.get(&u.name);
+        rows.push(serde_json::json!({
+            "upstream": u.name,
+            "base_url": u.base_url,
+            "priority": u.priority,
+            "enabled": u.enabled,
+            "provider": provider.map(|p| p.as_str()),
+            "status": label,
+            "alert_level": level.as_str(),
+            "hold": hold_status.is_some(),
+            "hold_status": hold_status,
+            "snapshot": snapshot.as_ref().map(|s| s.to_json()),
+            "error": error,
+            "local_30d": local,
+        }));
+    }
+    let (alerts, depleted_upstreams, recommended_tier) = quota_alert::alerts_summary(app);
+    serde_json::json!({
+        "upstreams": rows,
+        "alerts": alerts,
+        "depleted_upstreams": depleted_upstreams,
+        "recommended_tier": recommended_tier,
+    })
+}
+
 /// Live upstream health / alerts / recommended_tier status snapshot.
 pub fn status_snapshot_json(app: &GatewayState) -> serde_json::Value {
     let cfg = app.cfg.read().unwrap().clone();
@@ -320,23 +708,51 @@ pub fn status_snapshot_json(app: &GatewayState) -> serde_json::Value {
     })
 }
 
-/// Recent persisted gateway requests & aggregate token/request totals for Hub Admin UI.
-pub fn recent_requests_json(app: &GatewayState, limit: usize) -> serde_json::Value {
+/// Recent persisted gateway requests & aggregate token/request summaries for Hub Admin UI.
+pub fn recent_requests_json(
+    app: &GatewayState,
+    limit: usize,
+    before_id: Option<i64>,
+    since: i64,
+) -> serde_json::Value {
     let limit = limit.clamp(1, 200);
-    let rows = app
+    let mut rows = app
         .store
-        .list_requests(0, None, limit as i64)
+        .list_requests(since, before_id, (limit + 1) as i64)
         .unwrap_or_default();
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
     let (total_requests, total_input, total_output, total_tokens) =
-        app.store.usage_totals(0).unwrap_or((0, 0, 0, 0));
+        app.store.usage_totals(since).unwrap_or((0, 0, 0, 0));
+    let fmt_usage = |by: &str| -> Vec<serde_json::Value> {
+        app.store
+            .usage_summary(by, since)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "dim": r.dim,
+                    "requests": r.requests,
+                    "avg_latency_ms": if r.requests > 0 { r.latency_sum / r.requests } else { 0 },
+                    "input_tokens": r.input_tokens,
+                    "output_tokens": r.output_tokens,
+                    "total_tokens": r.total_tokens,
+                })
+            })
+            .collect()
+    };
     serde_json::json!({
         "requests": rows,
+        "has_more": has_more,
         "totals": {
             "requests": total_requests,
             "input_tokens": total_input,
             "output_tokens": total_output,
             "total_tokens": total_tokens,
-        }
+        },
+        "by_model": fmt_usage("model"),
+        "by_upstream": fmt_usage("upstream"),
+        "by_key": fmt_usage("key"),
     })
 }
 

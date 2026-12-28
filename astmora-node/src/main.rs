@@ -302,6 +302,24 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "remote-control")]
+    {
+        if let Some(res) = astmora_control::maybe_run_vdd_maintenance_from_env() {
+            if let Err(err) = res {
+                eprintln!("[vdd-maintenance] {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let Some(res) = astmora_control::maybe_run_display_watchdog_from_env() {
+            if let Err(err) = res {
+                eprintln!("[display-watchdog] {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

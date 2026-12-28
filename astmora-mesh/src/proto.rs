@@ -287,6 +287,9 @@ pub struct HubInfoResponse {
     /// Commercial & billing switch status (`free_all` vs `subscription`).
     #[serde(default)]
     pub billing: BillingPublicInfo,
+    /// Public Web Remote Control entry page URL served by this Hub (e.g. `https://hub.example.com/remote`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_remote_url: Option<String>,
 }
 
 // ============================================================================
@@ -1557,6 +1560,21 @@ pub enum HubBellEvent {
         session_id: String,
         reason: String,
     },
+    /// WebRTC P2P signaling frame pushed from Hub to the controlled host for browser remote control.
+    WebRtcSignal {
+        session_id: String,
+        signal_id: String,
+        /// `"offer"`, `"candidate"`, or `"close"`.
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<SignedControlTicket>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<String>,
+    },
     RelaysChanged {
         reason: String,
     },
@@ -1899,6 +1917,21 @@ pub struct ControlSessionView {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ControlSessionsResponse {
     pub sessions: Vec<ControlSessionView>,
+}
+
+/// Host -> Hub signed signaling frame for WebRTC P2P browser remote control.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWebRtcSignalRequest {
+    pub session_id: String,
+    pub signal_id: String,
+    /// `"answer"`, `"candidate"`, `"error"`, or `"close"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn ed25519_x25519_ecdh(seed: &[u8; 32], peer: &EndpointId) -> Result<[u8; 32], ProtoError> {

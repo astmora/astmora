@@ -183,6 +183,7 @@ impl SqliteHubStore {
                             (SELECT s.current_period_end FROM account_subscriptions s WHERE s.account_id = a.id) AS sub_end,
                             COALESCE((SELECT SUM(delta) FROM billing_credit_ledger l WHERE l.account_id = a.id), 0) AS credits_bal
                      FROM accounts a
+                     WHERE a.auth_kind != 'system'
                      ORDER BY CASE a.auth_kind WHEN 'password' THEN 0 ELSE 1 END ASC,
                               a.created_at DESC",
                 )
@@ -366,6 +367,7 @@ impl SqliteHubStore {
                      LEFT JOIN accounts a ON a.id = d.account_id
                      LEFT JOIN device_endpoints e ON e.node_id = d.node_id
                      LEFT JOIN relay_nodes r ON r.node_id = d.node_id
+                     WHERE COALESCE(a.auth_kind, '') != 'system'
                      ORDER BY
                         CASE WHEN d.revoked_at IS NULL AND e.expires_at > ?1 THEN 0
                              WHEN d.revoked_at IS NULL THEN 1

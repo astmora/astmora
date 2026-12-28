@@ -36,17 +36,57 @@ pub fn init_platform_desktop() {
     #[cfg(all(feature = "desktop-host", windows))]
     {
         winmedia::ensure_dpi_awareness();
-        // Run %TEMP% watchdog flag scan off the startup thread so large temp directories
-        // on Windows never delay HTTP listener bind.
+        // Run %TEMP% watchdog flag scan & ZakoVDD preflight off the startup thread so large temp
+        // directories or PnP checks on Windows never delay HTTP listener bind.
         let _ = std::thread::Builder::new()
             .name("astmora-display-watchdog-recover".into())
-            .spawn(winmedia::recover_stale_display_watchdogs);
+            .spawn(winmedia::prepare_virtual_display_driver);
     }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     {
         let _ = std::thread::Builder::new()
             .name("astmora-display-watchdog-recover".into())
             .spawn(capture::recover_stale_display_watchdogs);
+    }
+}
+
+/// If launched with `--install-vdd-driver`, `--repair-vdd-acl`, or `--uninstall-vdd-driver`
+/// (typically via UAC elevation from `winmedia::launch_elevated_vdd_action`), performs the
+/// requested ZakoVDD virtual-display driver maintenance and returns `Some(result)`.
+pub fn maybe_run_vdd_maintenance_from_env() -> Option<Result<(), String>> {
+    let args: Vec<String> = std::env::args().collect();
+    let action = args.get(1).map(String::as_str)?;
+    if !matches!(
+        action,
+        "--install-vdd-driver" | "--repair-vdd-acl" | "--uninstall-vdd-driver"
+    ) {
+        return None;
+    }
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        let res = match action {
+            "--install-vdd-driver" => {
+                let dir = winmedia::default_bundled_driver_dir().ok_or_else(|| {
+                    "未找到内置 ZakoVDD 驱动目录（drivers\\zakovdd）".to_owned()
+                });
+                dir.and_then(|d| {
+                    winmedia::install_bundled_virtual_display_driver(&d)
+                        .map_err(|e| format!("{e:#}"))
+                })
+            }
+            "--repair-vdd-acl" => {
+                winmedia::repair_virtual_display_driver_acl().map_err(|e| format!("{e:#}"))
+            }
+            "--uninstall-vdd-driver" => {
+                winmedia::uninstall_virtual_display_driver(None).map_err(|e| format!("{e:#}"))
+            }
+            _ => Ok(()),
+        };
+        return Some(res);
+    }
+    #[cfg(not(all(feature = "desktop-host", windows)))]
+    {
+        Some(Err("ZakoVDD 虚拟屏驱动维护仅支持 Windows".to_owned()))
     }
 }
 
@@ -558,13 +598,24 @@ pub fn active_virtual_display_rect() -> Option<(String, i32, i32, u32, u32)> {
     #[cfg(all(feature = "desktop-host", any(target_os = "linux", windows)))]
     {
         let virtuals = SharedDesktopHub::global().virtual_displays();
-        let target = virtuals.first()?;
-        return display_rect_for_name(target);
+        if let Some(target) = virtuals.first() {
+            if let Some(rect) = display_rect_for_name(target) {
+                return Some(rect);
+            }
+        }
     }
-    #[cfg(not(all(feature = "desktop-host", any(target_os = "linux", windows))))]
-    {
-        None
+    #[cfg(all(feature = "desktop-host", windows))]
+    if crate::isolated_win::is_active() {
+        let (w, h) = crate::isolated_win::dimensions();
+        return Some((
+            crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME.to_owned(),
+            0,
+            0,
+            w,
+            h,
+        ));
     }
+    None
 }
 
 pub fn targets_isolated_display(params: &Value) -> bool {
@@ -572,20 +623,42 @@ pub fn targets_isolated_display(params: &Value) -> bool {
     if crate::isolated_x11::is_main_screen_alias(raw) {
         return false;
     }
-    if crate::isolated_x11::is_isolated_display_alias(raw) {
+    if crate::isolated_x11::is_isolated_display_alias(raw)
+        || crate::isolated_win::is_isolated_win_alias(raw)
+    {
         return true;
     }
     if let Some(s) = raw.map(str::trim) {
-        if (s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual"))
-            && crate::isolated_x11::is_active()
-        {
+        if s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual") {
             #[cfg(feature = "desktop-host")]
             {
                 if !SharedDesktopHub::global().virtual_displays().is_empty() {
                     return false;
                 }
             }
-            return true;
+            #[cfg(target_os = "linux")]
+            if crate::isolated_x11::is_active() {
+                return true;
+            }
+            #[cfg(all(feature = "desktop-host", windows))]
+            {
+                return true;
+            }
+        }
+    }
+    // Also honor an explicitly pinned `agent_display` pointing to the OS isolated desktop
+    // when no explicit `display` parameter was provided.
+    #[cfg(feature = "desktop-host")]
+    if raw
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"))
+    {
+        if let Some(pinned) = SharedDesktopHub::global().agent_display() {
+            if crate::isolated_x11::is_isolated_display_alias(Some(&pinned))
+                || crate::isolated_win::is_isolated_win_alias(Some(&pinned))
+            {
+                return true;
+            }
         }
     }
     false
@@ -598,8 +671,10 @@ pub(crate) fn resolve_effective_desktop_display(requested: Option<&str>) -> Opti
     if crate::isolated_x11::is_main_screen_alias(explicit) {
         return None;
     }
-    if crate::isolated_x11::is_isolated_display_alias(explicit) {
-        return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+    if crate::isolated_x11::is_isolated_display_alias(explicit)
+        || crate::isolated_win::is_isolated_win_alias(explicit)
+    {
+        return Some(crate::isolated_x11::platform_isolated_display_name().to_owned());
     }
     if explicit.is_some_and(|s| s.eq_ignore_ascii_case("@virtual") || s.eq_ignore_ascii_case("virtual")) {
         #[cfg(feature = "desktop-host")]
@@ -608,8 +683,13 @@ pub(crate) fn resolve_effective_desktop_display(requested: Option<&str>) -> Opti
                 return Some(virt);
             }
         }
+        #[cfg(target_os = "linux")]
         if crate::isolated_x11::is_active() {
             return Some(crate::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned());
+        }
+        #[cfg(all(feature = "desktop-host", windows))]
+        {
+            return Some(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME.to_owned());
         }
     }
     #[cfg(feature = "desktop-host")]
@@ -1272,6 +1352,8 @@ pub fn supported_actions_for(platform: &str) -> Vec<String> {
             "desktop.open_app".to_owned(),
             "display.virtual.status".to_owned(),
             "display.virtual.apply".to_owned(),
+            "display.virtual.install".to_owned(),
+            "display.virtual.uninstall".to_owned(),
             "desktop.windows".to_owned(),
             "desktop.window.shuttle".to_owned(),
             "desktop.ui".to_owned(),
@@ -1338,6 +1420,8 @@ pub async fn execute_local_action(
         "desktop.open_app" => desktop_open_app(platform, &effective_params).await,
         "display.virtual.status" => virtual_display_status().await,
         "display.virtual.apply" => virtual_display_apply(&effective_params).await,
+        "display.virtual.install" => virtual_display_install(&effective_params).await,
+        "display.virtual.uninstall" => virtual_display_uninstall().await,
         "desktop.windows" => desktop_windows_list(platform).await,
         "desktop.window.shuttle" => desktop_window_shuttle(platform, &effective_params).await,
         "screen.capture" => capture_screen(platform, &effective_params).await,
@@ -1509,6 +1593,23 @@ async fn desktop_open_url(platform: &str, params: &Value) -> Result<Value, Strin
                 "platform": platform,
             }));
         }
+    }
+
+    #[cfg(all(feature = "desktop-host", windows))]
+    if targets_isolated_display(params)
+        || resolved_disp.as_deref().is_some_and(|d| {
+            d.eq_ignore_ascii_case(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME)
+        })
+    {
+        crate::isolated_win::spawn_url_in_isolated(&url).await?;
+        return Ok(json!({
+            "ok": true,
+            "opened": true,
+            "isolated": true,
+            "url": url,
+            "display": crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME,
+            "platform": platform,
+        }));
     }
 
     if let Some((vname, left, top, w, h)) = active_virtual_display_rect() {
@@ -1970,6 +2071,31 @@ async fn desktop_open_app(platform: &str, params: &Value) -> Result<Value, Strin
 
     #[cfg(target_os = "windows")]
     {
+        #[cfg(feature = "desktop-host")]
+        if targets_isolated_display(params)
+            || resolved_disp.as_deref().is_some_and(|d| {
+                d.eq_ignore_ascii_case(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME)
+            })
+        {
+            let (resolved_name, pid) =
+                crate::isolated_win::spawn_app_in_isolated(&app, &aliases).await?;
+            return Ok(json!({
+                "ok": true,
+                "opened": true,
+                "isolated": true,
+                "app": app,
+                "resolved": resolved_name,
+                "pid": pid,
+                "display": crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME,
+                "platform": platform,
+            }));
+        }
+
+        let before_ids = if virt_target_name.is_some() {
+            Some(snapshot_window_ids())
+        } else {
+            None
+        };
         let joined = aliases.join("\n");
         let ps_script = r#"
 $ErrorActionPreference = 'Stop'
@@ -2008,7 +2134,9 @@ exit 2
             return Err(format!("未在 Windows 找到或启动应用「{app}」"));
         }
         let _ = &virt_browser_args;
-        let _ = virt_target_name;
+        if let (Some(ids), Some(disp)) = (before_ids, virt_target_name.clone()) {
+            spawn_move_new_windows_to_display(ids, disp);
+        }
         let resolved_name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         return Ok(json!({
             "ok": true,
@@ -2045,6 +2173,79 @@ async fn virtual_display_apply(params: &Value) -> Result<Value, String> {
     }
     let _ = params;
     Err(format!("当前平台 ({}) 不支持桌面虚拟屏", host_platform()))
+}
+
+async fn virtual_display_install(params: &Value) -> Result<Value, String> {
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        let repair_only = params
+            .get("repairOnly")
+            .or_else(|| params.get("repair_only"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let action_arg = if repair_only {
+            "--repair-vdd-acl"
+        } else {
+            let status = tokio::task::spawn_blocking(winmedia::virtual_display_driver_status)
+                .await
+                .map_err(|e| format!("检测 ZakoVDD 状态失败: {e}"))?;
+            if status.needs_acl_repair {
+                "--repair-vdd-acl"
+            } else {
+                "--install-vdd-driver"
+            }
+        };
+        tokio::task::spawn_blocking(move || winmedia::launch_elevated_vdd_action(action_arg))
+            .await
+            .map_err(|e| format!("虚拟屏驱动安装任务失败: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        let vd = virtual_display_status_value_inner(true).await;
+        let displays = list_local_displays().await;
+        return Ok(json!({
+            "ok": true,
+            "action": action_arg,
+            "virtualDisplay": vd,
+            "displays": displays,
+        }));
+    }
+    #[cfg(not(all(feature = "desktop-host", windows)))]
+    {
+        let _ = params;
+        Err(format!(
+            "display.virtual.install 仅支持 Windows ZakoVDD，当前平台: {}",
+            host_platform()
+        ))
+    }
+}
+
+async fn virtual_display_uninstall() -> Result<Value, String> {
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = host_virtual_display::apply_sync(&json!({ "mode": "off" }));
+        })
+        .await;
+        tokio::task::spawn_blocking(|| {
+            winmedia::launch_elevated_vdd_action("--uninstall-vdd-driver")
+        })
+        .await
+        .map_err(|e| format!("虚拟屏驱动卸载任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))?;
+        let vd = virtual_display_status_value_inner(true).await;
+        let displays = list_local_displays().await;
+        return Ok(json!({
+            "ok": true,
+            "virtualDisplay": vd,
+            "displays": displays,
+        }));
+    }
+    #[cfg(not(all(feature = "desktop-host", windows)))]
+    {
+        Err(format!(
+            "display.virtual.uninstall 仅支持 Windows ZakoVDD，当前平台: {}",
+            host_platform()
+        ))
+    }
 }
 
 async fn virtual_display_ensure(platform: &str, params: &Value) -> Result<Value, String> {
@@ -2184,6 +2385,57 @@ async fn virtual_display_ensure(platform: &str, params: &Value) -> Result<Value,
             }
         }
 
+        // On Windows, prefer native zero-driver hidden desktop (`ISO-WIN` / `AstmoraIsolated`)
+        // for zero-mouse-hijack AI execution unless the caller explicitly asked for a ZakoVDD
+        // hardware virtual monitor (`backend: "vdd" | "zako" | "display"`) or one is already active.
+        #[cfg(windows)]
+        {
+            let backend_req = params
+                .get("backend")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let want_vdd = matches!(
+                backend_req.as_deref(),
+                Some("vdd" | "zako" | "zakovdd" | "display")
+            );
+            let explicit_iso = crate::isolated_win::is_isolated_win_alias(
+                params.get("display").and_then(Value::as_str),
+            ) || crate::isolated_x11::is_isolated_display_alias(
+                params.get("display").and_then(Value::as_str),
+            ) || matches!(backend_req.as_deref(), Some("iso" | "hidden" | "desktop"));
+            let has_active_vdd = !SharedDesktopHub::global().virtual_displays().is_empty();
+            if explicit_iso || (!want_vdd && !has_active_vdd) {
+                let iso_w = width.or(Some(1280));
+                let iso_h = height.or(Some(720));
+                match tokio::task::spawn_blocking(move || {
+                    crate::isolated_win::ensure_started(iso_w, iso_h)
+                })
+                .await
+                {
+                    Ok(Ok((disp, w, h))) => {
+                        SharedDesktopHub::global().set_agent_display(Some(disp.clone()));
+                        let displays = list_local_displays().await;
+                        return Ok(json!({
+                            "ok": true,
+                            "active": true,
+                            "isolated": true,
+                            "isolation_kind": "isolated_win",
+                            "display": disp,
+                            "display_id": 0,
+                            "bounds": { "name": disp, "left": 0, "top": 0, "width": w, "height": h },
+                            "displays": displays,
+                        }));
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "Windows isolated hidden desktop (ISO-WIN) failed; falling through to ZakoVDD");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "Windows isolated hidden desktop task failed; falling through to ZakoVDD");
+                    }
+                }
+            }
+        }
+
         let res = tokio::task::spawn_blocking(move || {
             ensure_extend_virtual_display_sync(width, height, scale_percent)
         })
@@ -2290,12 +2542,49 @@ pub async fn list_local_displays() -> Value {
     #[cfg(all(feature = "desktop-host", windows))]
     {
         let hub = Arc::clone(SharedDesktopHub::global());
+        let active_disp = hub.agent_display();
         let list = tokio::task::spawn_blocking(move || winmedia::desktop::list_displays(&hub).ok())
             .await
             .ok()
             .flatten()
             .unwrap_or_default();
-        return serde_json::to_value(list).unwrap_or_else(|_| json!([]));
+        let mut mapped: Vec<Value> = list
+            .into_iter()
+            .map(|d| {
+                let is_active = active_disp
+                    .as_deref()
+                    .map(|sel| sel.eq_ignore_ascii_case(&d.name))
+                    .unwrap_or(d.primary);
+                json!({
+                    "name": d.name,
+                    "left": d.left,
+                    "top": d.top,
+                    "width": d.width,
+                    "height": d.height,
+                    "primary": d.primary,
+                    "active": is_active,
+                    "is_virtual": d.is_virtual,
+                })
+            })
+            .collect();
+        if crate::isolated_win::is_active() {
+            let (iw, ih) = crate::isolated_win::dimensions();
+            let iso_active = active_disp.as_deref().is_some_and(|sel| {
+                sel.eq_ignore_ascii_case(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME)
+            });
+            mapped.push(json!({
+                "name": crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME,
+                "description": "Windows 隐藏隔离桌面 (零驱动/零抢占)",
+                "left": 0,
+                "top": 0,
+                "width": iw,
+                "height": ih,
+                "primary": false,
+                "active": iso_active,
+                "is_virtual": true,
+            }));
+        }
+        return Value::Array(mapped);
     }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     {
@@ -2532,10 +2821,6 @@ pub async fn capture_screen_raw(params: &Value) -> Result<RawScreenCapture, Stri
     let platform = host_platform();
     #[cfg(all(feature = "desktop-host", windows))]
     if platform == "windows" {
-        let display = params
-            .get("display")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let max_edge = params
             .get("max_long_edge")
             .or_else(|| params.get("maxLongEdge"))
@@ -2547,6 +2832,27 @@ pub async fn capture_screen_raw(params: &Value) -> Result<RawScreenCapture, Stri
             .and_then(Value::as_u64)
             .unwrap_or(78)
             .clamp(30, 95) as u8;
+        if targets_isolated_display(params) {
+            let (bytes, width, height, screen_width, screen_height) =
+                crate::isolated_win::capture_jpeg(max_edge, quality).await?;
+            if bytes.len() > 2_500_000 {
+                return Err("screenshot is too large".into());
+            }
+            return Ok(RawScreenCapture {
+                is_png: false,
+                bytes,
+                width,
+                height,
+                screen_width,
+                screen_height,
+                display: Some(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME.to_owned()),
+                control_state: serde_json::to_value(SharedDesktopHub::global().status()).ok(),
+            });
+        }
+        let display = params
+            .get("display")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let hub = Arc::clone(SharedDesktopHub::global());
         let shot = tokio::task::spawn_blocking(move || {
             winmedia::snapshot::capture_display_jpeg(&hub, display.as_deref(), max_edge, quality)
@@ -3440,6 +3746,9 @@ async fn macos_ax_ui_action(params: &Value) -> Result<Value, String> {
 async fn desktop_ui_snapshot(platform: &str, params: &Value) -> Result<Value, String> {
     #[cfg(all(feature = "desktop-host", windows))]
     if platform == "windows" {
+        if targets_isolated_display(params) {
+            return Ok(crate::isolated_win::snapshot_windows().await);
+        }
         let params = params.clone();
         let hub = Arc::clone(SharedDesktopHub::global());
         return tokio::task::spawn_blocking(move || {
@@ -3871,7 +4180,7 @@ fn niri_windows_snapshot() -> Vec<(u64, u32, Option<u64>)> {
         .unwrap_or_default()
 }
 
-/// Captures current Wayland/Niri top-level window IDs for post-spawn diffing.
+/// Captures current top-level window IDs (Niri IDs on Linux, HWNDs on Windows) for post-spawn diffing.
 pub fn snapshot_window_ids() -> HashSet<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -3880,13 +4189,17 @@ pub fn snapshot_window_ids() -> HashSet<u64> {
             .map(|(id, _, _)| id)
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        winmedia::window_mgmt::snapshot_window_hwnds()
+    }
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-host", windows))))]
     {
         HashSet::new()
     }
 }
 
-/// Moves every existing Niri window owned by `pid` onto `target_output` without stealing focus.
+/// Moves every existing top-level window owned by `pid` onto `target_output` without stealing focus.
 pub fn move_pid_windows_to_display(pid: u32, target_output: &str) -> usize {
     #[cfg(target_os = "linux")]
     {
@@ -3922,7 +4235,11 @@ pub fn move_pid_windows_to_display(pid: u32, target_output: &str) -> usize {
         }
         moved
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        winmedia::window_mgmt::move_pid_windows_to_display(pid, target_output)
+    }
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-host", windows))))]
     {
         let _ = (pid, target_output);
         0
@@ -3974,7 +4291,24 @@ pub fn spawn_move_new_windows_to_display(before_ids: HashSet<u64>, target_output
             }
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "desktop-host", windows))]
+    {
+        let target = target_output.trim().to_owned();
+        if target.is_empty()
+            || target.eq_ignore_ascii_case(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME)
+        {
+            return;
+        }
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(200));
+                if winmedia::window_mgmt::move_new_windows_to_display(&before_ids, &target) > 0 {
+                    break;
+                }
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-host", windows))))]
     {
         let _ = (before_ids, target_output);
     }
@@ -4432,8 +4766,31 @@ async fn linux_clip_set_for_seat(text: &str, seat: Option<&str>) -> Result<Value
 }
 
 async fn desktop_windows_list(platform: &str) -> Result<Value, String> {
+    #[cfg(all(feature = "desktop-host", windows))]
+    if platform == "windows" {
+        let virtual_displays = SharedDesktopHub::global().virtual_displays();
+        let vd_clone = virtual_displays.clone();
+        let mut windows = tokio::task::spawn_blocking(move || {
+            winmedia::window_mgmt::windows_list_json(&vd_clone)
+        })
+        .await
+        .map_err(|e| format!("枚举 Windows 窗口失败: {e}"))?;
+        if crate::isolated_win::is_active() {
+            let iso_snap = crate::isolated_win::snapshot_windows().await;
+            if let Some(arr) = iso_snap.get("windows").and_then(Value::as_array) {
+                windows.extend(arr.iter().cloned());
+            }
+        }
+        return Ok(json!({
+            "ok": true,
+            "compositor": "win32",
+            "multiSeatAi": crate::isolated_win::is_active(),
+            "virtualDisplays": virtual_displays,
+            "windows": windows,
+        }));
+    }
     if platform != "linux" {
-        return Err(format!("desktop.windows 暂仅支持 Linux Wayland (niri)，当前平台: {platform}"));
+        return Err(format!("desktop.windows 暂仅支持 Linux / Windows，当前平台: {platform}"));
     }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     {
@@ -4502,8 +4859,157 @@ async fn desktop_windows_list(platform: &str) -> Result<Value, String> {
 }
 
 async fn desktop_window_shuttle(platform: &str, params: &Value) -> Result<Value, String> {
+    #[cfg(all(feature = "desktop-host", windows))]
+    if platform == "windows" {
+        let snapshot = desktop_windows_list(platform).await?;
+        let windows = snapshot
+            .get("windows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let explicit_id = params.get("id").and_then(Value::as_u64);
+        let query = params
+            .get("app")
+            .or_else(|| params.get("title"))
+            .or_else(|| params.get("query"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let matched = if let Some(id) = explicit_id {
+            windows
+                .iter()
+                .find(|w| w.get("id").and_then(Value::as_u64) == Some(id))
+                .cloned()
+        } else if let Some(q) = query {
+            let mut terms: Vec<String> = vec![q.to_ascii_lowercase()];
+            for alias in desktop_app_aliases(q) {
+                let al = alias.to_ascii_lowercase();
+                if !terms.contains(&al) {
+                    terms.push(al);
+                }
+            }
+            windows
+                .iter()
+                .find(|w| {
+                    let app_l = w
+                        .get("appId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let title_l = w
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    terms.iter().any(|t| {
+                        !t.is_empty() && (app_l.contains(t.as_str()) || title_l.contains(t.as_str()))
+                    })
+                })
+                .cloned()
+        } else {
+            windows
+                .iter()
+                .find(|w| w.get("isFocused").and_then(Value::as_bool) == Some(true))
+                .cloned()
+        };
+
+        let Some(win) = matched else {
+            return Err("未找到匹配的 Windows 应用窗口（请提供 id 或 app/title）".to_owned());
+        };
+        let win_id = win
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "窗口缺少有效句柄 id".to_owned())?;
+        let win_title = win.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+        let win_app = win.get("appId").and_then(Value::as_str).unwrap_or("").to_owned();
+        if win
+            .get("output")
+            .and_then(Value::as_str)
+            .is_some_and(|o| o.eq_ignore_ascii_case(crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME))
+        {
+            return Err(
+                "该窗口运行在 Windows 隐藏隔离桌面 (ISO-WIN) 内，Windows 内核禁止跨 Desktop 句柄迁移窗口"
+                    .to_owned(),
+            );
+        }
+
+        let raw_target = params
+            .get("target")
+            .or_else(|| params.get("output"))
+            .or_else(|| params.get("display"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("virtual");
+        let want_virtual = raw_target.eq_ignore_ascii_case("virtual")
+            || raw_target.eq_ignore_ascii_case("@virtual")
+            || raw_target == "虚拟屏";
+        let want_main = raw_target.eq_ignore_ascii_case("main")
+            || raw_target.eq_ignore_ascii_case("primary")
+            || raw_target == "主屏";
+
+        let target_output = if want_virtual {
+            let existing = SharedDesktopHub::global().virtual_displays();
+            if let Some(first) = existing.first() {
+                first.clone()
+            } else {
+                let res = tokio::task::spawn_blocking(|| {
+                    ensure_extend_virtual_display_sync(Some(1920), Some(1080), Some(100))
+                })
+                .await
+                .map_err(|e| format!("创建 Windows 虚拟屏失败: {e}"))??;
+                res.get("virtualDisplays")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| SharedDesktopHub::global().virtual_displays().into_iter().next())
+                    .ok_or_else(|| "未检测到可用的 Windows 虚拟显示器（请先启用 ZakoVDD 扩展屏）".to_owned())?
+            }
+        } else if want_main {
+            let caps = tokio::task::spawn_blocking(winmedia::capture_displays)
+                .await
+                .map_err(|e| format!("枚举 Windows 显示器失败: {e}"))?
+                .map_err(|e| format!("枚举 Windows 显示器失败: {e:#}"))?;
+            caps.iter()
+                .find(|d| d.primary)
+                .or_else(|| caps.first())
+                .map(|d| d.device_name.clone())
+                .ok_or_else(|| "未找到 Windows 物理主屏幕".to_owned())?
+        } else {
+            raw_target.to_owned()
+        };
+
+        let no_focus = params
+            .get("noFocus")
+            .or_else(|| params.get("no_focus"))
+            .and_then(Value::as_bool)
+            .unwrap_or(want_virtual);
+        let out_c = target_output.clone();
+        tokio::task::spawn_blocking(move || {
+            winmedia::window_mgmt::move_window_to_display(win_id, &out_c, no_focus)
+        })
+        .await
+        .map_err(|e| format!("Windows 窗口移动任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))?;
+
+        if want_virtual {
+            SharedDesktopHub::global().set_agent_display(Some(target_output.clone()));
+        }
+        return Ok(json!({
+            "ok": true,
+            "id": win_id,
+            "title": win_title,
+            "appId": win_app,
+            "targetOutput": target_output,
+            "noFocus": no_focus,
+            "multiSeatAi": false,
+        }));
+    }
     if platform != "linux" {
-        return Err(format!("desktop.window.shuttle 暂仅支持 Linux Wayland (niri)，当前平台: {platform}"));
+        return Err(format!("desktop.window.shuttle 暂仅支持 Linux / Windows，当前平台: {platform}"));
     }
     #[cfg(all(feature = "desktop-host", target_os = "linux"))]
     {
@@ -4846,10 +5352,6 @@ async fn macos_clip_set(text: &str) -> Result<Value, String> {
 async fn windows_capture(params: &Value) -> Result<Value, String> {
     #[cfg(all(feature = "desktop-host", windows))]
     {
-        let display = params
-            .get("display")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let max_edge = params
             .get("max_long_edge")
             .or_else(|| params.get("maxLongEdge"))
@@ -4861,6 +5363,37 @@ async fn windows_capture(params: &Value) -> Result<Value, String> {
             .and_then(Value::as_u64)
             .unwrap_or(78)
             .clamp(30, 95) as u8;
+        if targets_isolated_display(params) {
+            let (jpeg_bytes, width, height, screen_width, screen_height) =
+                crate::isolated_win::capture_jpeg(max_edge, quality).await?;
+            if jpeg_bytes.len() > 2_500_000 {
+                return Err("screenshot is too large".into());
+            }
+            return Ok(json!({
+                "ok": true,
+                "mime": "image/jpeg",
+                "width": width,
+                "height": height,
+                "screen_width": screen_width,
+                "screen_height": screen_height,
+                "image_b64": B64.encode(&jpeg_bytes),
+                "display": {
+                    "name": crate::isolated_win::ISOLATED_WIN_DISPLAY_NAME,
+                    "left": 0,
+                    "top": 0,
+                    "width": screen_width,
+                    "height": screen_height,
+                    "primary": false,
+                    "is_virtual": true,
+                },
+                "source": "isolated_win",
+                "controlState": SharedDesktopHub::global().status(),
+            }));
+        }
+        let display = params
+            .get("display")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let hub = Arc::clone(SharedDesktopHub::global());
         let shot = tokio::task::spawn_blocking(move || {
             winmedia::snapshot::capture_display_jpeg(&hub, display.as_deref(), max_edge, quality)
@@ -4894,6 +5427,10 @@ async fn windows_capture(params: &Value) -> Result<Value, String> {
 async fn windows_input(params: &Value) -> Result<Value, String> {
     #[cfg(all(feature = "desktop-host", windows))]
     {
+        if targets_isolated_display(params) {
+            authorize_desktop_input(params)?;
+            return crate::isolated_win::dispatch_input(params).await;
+        }
         let params = params.clone();
         let hub = Arc::clone(SharedDesktopHub::global());
         tokio::task::spawn_blocking(move || winmedia::desktop::perform_agent_input(&hub, &params))
@@ -4969,6 +5506,15 @@ pub(crate) fn execute_stream_input_sync(params: &Value) -> SyncInputResult {
 
     #[cfg(all(feature = "desktop-host", windows))]
     if platform == "windows" {
+        if targets_isolated_display(&effective_params) {
+            if let Err(err) = authorize_desktop_input(&effective_params) {
+                return SyncInputResult::Err(err);
+            }
+            return match winmedia::isolated_desktop::dispatch_input(&effective_params) {
+                Ok(_) => SyncInputResult::Ok,
+                Err(err) => SyncInputResult::Err(format!("{err:#}")),
+            };
+        }
         let hub = Arc::clone(SharedDesktopHub::global());
         return match winmedia::desktop::perform_agent_input(&hub, &effective_params) {
             Ok(_) => SyncInputResult::Ok,
@@ -5218,13 +5764,30 @@ mod tests {
         assert!(supported_actions_for("linux").iter().any(|a| a == "virtual.ensure"));
         assert!(supported_actions_for("windows").iter().any(|a| a == "virtual.ensure"));
         assert!(supported_actions_for("android").iter().any(|a| a == "virtual.ensure"));
+        assert!(supported_actions_for("windows")
+            .iter()
+            .any(|a| a == "display.virtual.install"));
+        assert!(supported_actions_for("windows")
+            .iter()
+            .any(|a| a == "display.virtual.uninstall"));
 
-        assert_eq!(resolve_effective_desktop_display(None), None);
-        assert_eq!(resolve_effective_desktop_display(Some("auto")), None);
-        assert_eq!(
-            resolve_effective_desktop_display(Some("DP-2")).as_deref(),
-            Some("DP-2")
-        );
+        {
+            let _lock = global_hub_test_lock();
+            assert_eq!(resolve_effective_desktop_display(None), None);
+            assert_eq!(resolve_effective_desktop_display(Some("auto")), None);
+            assert_eq!(resolve_effective_desktop_display(Some("main")), None);
+            assert_eq!(resolve_effective_desktop_display(Some("主屏幕")), None);
+            assert_eq!(
+                resolve_effective_desktop_display(Some("DP-2")).as_deref(),
+                Some("DP-2")
+            );
+            assert!(targets_isolated_display(&json!({ "display": "ISO-WIN" })));
+            assert!(targets_isolated_display(&json!({ "display": "ISO-X11" })));
+            assert!(targets_isolated_display(&json!({ "display": "@isolated" })));
+            assert!(targets_isolated_display(&json!({ "display": "隔离屏" })));
+            assert!(!targets_isolated_display(&json!({ "display": "main" })));
+            assert!(!targets_isolated_display(&json!({ "display": "主屏幕" })));
+        }
 
         assert!(is_password_ui_role("password text"));
         assert!(is_password_ui_role("AXSecureTextField"));
@@ -5270,8 +5833,16 @@ mod tests {
         assert_eq!(list, vec![(58, 225591, Some(1)), (99, 1234, None)]);
     }
 
+    fn global_hub_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[tokio::test]
     async fn release_inputs_leaves_display_topology_untouched() {
+        let _lock = global_hub_test_lock();
         let hub = SharedDesktopHub::global();
         let virtuals_before = hub.virtual_displays();
         let agent_display_before = hub.agent_display();
@@ -5292,6 +5863,7 @@ mod tests {
 
     #[tokio::test]
     async fn display_restore_resets_agent_display_without_virtual_mutation() {
+        let _lock = global_hub_test_lock();
         let hub = SharedDesktopHub::global();
         let agent_display_saved = hub.agent_display();
         hub.set_agent_display(Some("DP-TEST".to_owned()));

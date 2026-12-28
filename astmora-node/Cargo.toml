@@ -98,4 +98,5 @@ astmora-control = { path = "../astmora-control", default-features = false, optio
 [dev-dependencies]
 astmora-hub = { path = "../astmora-hub" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 tempfile = "3"

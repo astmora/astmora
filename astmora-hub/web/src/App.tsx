@@ -14,6 +14,7 @@ import {
   Radio,
   RefreshCw,
   Save,
+  Sparkles,
   Sun,
   Users,
   X,
@@ -30,7 +31,6 @@ import {
   type AdminControlSession,
   type AdminDevice,
   type AdminDomainRoute,
-  type AdminGatewayLogsResponse,
   type AdminGatewayStatus,
   type AdminMeshGroup,
   type AdminOverview,
@@ -47,6 +47,7 @@ import {
 } from './components/AccountsRoutesAudit'
 import { BillingPanel } from './components/BillingPanel'
 import { DevicesPanel, GroupsPanel } from './components/DevicesAndGroups'
+import { GatewayPanel } from './components/GatewayPanel'
 import { LoginGate } from './components/LoginGate'
 import { OverviewPanel, RelaysPanel } from './components/OverviewAndRelays'
 import { AstmoraLogo, ConfirmDialog, InputDialog } from './components/ui'
@@ -56,6 +57,7 @@ const THEME_STORAGE = 'astmora_hub_theme_v1'
 
 type TabId =
   | 'overview'
+  | 'gateway'
   | 'billing'
   | 'relays'
   | 'devices'
@@ -405,6 +407,12 @@ export function App() {
     count?: number
   }> = [
     { id: 'overview', label: '运行总览', icon: LayoutDashboard },
+    {
+      id: 'gateway',
+      label: 'AI 网关与渠道',
+      icon: Sparkles,
+      count: gatewayStatus?.embedded?.upstreams?.length,
+    },
     { id: 'billing', label: '订阅与开关', icon: CreditCard },
     { id: 'relays', label: '中继与出口池', icon: Radio, count: relays.length },
     { id: 'devices', label: '设备与虚拟 IP', icon: Cpu, count: devices.length },
@@ -492,6 +500,18 @@ export function App() {
       </nav>
 
       <div className="space-y-2 border-t border-line p-3">
+        <a
+          href="/remote"
+          target="_blank"
+          rel="noreferrer"
+          className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11.5px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
+        >
+          <span className="flex items-center gap-2">
+            <MonitorPlay className="size-3.5" />
+            <span>Web 浏览器远控入口</span>
+          </span>
+          <span className="font-mono text-[10px] opacity-80">/remote ↗</span>
+        </a>
         <label className="flex cursor-pointer items-center justify-between rounded-xl border border-line bg-bg/60 px-3 py-2 text-[11.5px] text-fg-secondary select-none">
           <span>每 15 秒自动刷新</span>
           <input
@@ -848,11 +868,9 @@ export function App() {
             />
           )}
 
-          {tab === 'billing' && (
-            <BillingPanel
-              billing={billingConfig}
-              plans={billingPlans}
-              enterpriseLicense={enterpriseLicense}
+          {tab === 'gateway' && (
+            <GatewayPanel
+              adminKey={adminKey}
               gatewayStatus={gatewayStatus}
               busy={modalBusy}
               onSaveGateway={async (patch) => {
@@ -870,7 +888,7 @@ export function App() {
                     method: 'PUT',
                     body: JSON.stringify(payload),
                   })
-                  showToast('已保存内置网关上游与计费规则并刷新模型列表')
+                  showToast('已保存网关上游与计费配置')
                 })
               }}
               onScanEmbeddedModels={async () => {
@@ -878,7 +896,7 @@ export function App() {
                   await adminApi(adminKey, '/api/v1/admin/gateway/models/scan', {
                     method: 'POST',
                   })
-                  showToast('已完成上游模型扫描并更新目录')
+                  showToast('已完成全量上游模型扫描并更新目录')
                 })
               }}
               onImportGatewayYaml={async (payload) => {
@@ -890,16 +908,21 @@ export function App() {
                   showToast('已导入旧版 Router 配置到 Hub 数据库并刷新模型列表')
                 })
               }}
-              onFetchGatewayLogs={async () => {
-                try {
-                  return await adminApi<AdminGatewayLogsResponse>(
-                    adminKey,
-                    '/api/v1/admin/gateway/logs?limit=25',
-                  )
-                } catch {
-                  return null
-                }
+              onRefresh={async () => {
+                await loadAll(adminKey, true)
               }}
+              onNotify={(msg, isError) => showToast(msg, isError)}
+            />
+          )}
+
+          {tab === 'billing' && (
+            <BillingPanel
+              billing={billingConfig}
+              plans={billingPlans}
+              enterpriseLicense={enterpriseLicense}
+              gatewayStatus={gatewayStatus}
+              busy={modalBusy}
+              onOpenGatewayTab={() => setTab('gateway')}
               onSaveConfig={async (patch) => {
                 await runAction(async () => {
                   await adminApi(adminKey, '/api/v1/admin/billing/config', {

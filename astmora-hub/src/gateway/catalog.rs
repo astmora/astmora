@@ -89,11 +89,14 @@ pub async fn model_catalog(
 
     let config = app.cfg.read().unwrap().clone();
     let mut models = BTreeMap::<String, String>::new();
-    for entry in config.model_catalog {
+    for entry in &config.model_catalog {
         if entry.provider.is_empty() || entry.id.contains('*') {
             continue;
         }
-        models.insert(entry.id, entry.provider);
+        if !crate::gateway::router::has_available_upstream(&config, &app.health, &entry.id) {
+            continue;
+        }
+        models.insert(entry.id.clone(), entry.provider.clone());
     }
 
     let data: Vec<_> = models
@@ -300,7 +303,7 @@ async fn scan_upstream_models(
         tasks.spawn(async move {
             let name = upstream.name.clone();
             let previous = upstream.models.clone();
-            if upstream.lock_models {
+            if !upstream.enabled || upstream.lock_models {
                 return (
                     index,
                     ProviderScan {
@@ -360,7 +363,7 @@ fn upstream_models_url(upstream: &Upstream) -> String {
     join_upstream_url(upstream.models_base(), &path)
 }
 
-async fn fetch_upstream_model_ids(
+pub(crate) async fn fetch_upstream_model_ids(
     client: &reqwest::Client,
     accounts: &AccountStore,
     upstream: &Upstream,

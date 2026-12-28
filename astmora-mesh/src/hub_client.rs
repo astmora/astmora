@@ -1219,6 +1219,16 @@ impl HubClient {
         Ok(())
     }
 
+    pub async fn send_control_webrtc_signal(
+        &self,
+        req: &crate::proto::ControlWebRtcSignalRequest,
+    ) -> Result<(), HubClientError> {
+        let _: Value = self
+            .send_signed(Method::POST, "/api/v1/control/webrtc/signal", Some(req), false)
+            .await?;
+        Ok(())
+    }
+
     async fn send_admin<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,

@@ -663,6 +663,251 @@ async fn embedded_router_end_to_end_streaming_cache_auto_credits_and_402() {
         .any(|m| m.as_str() == Some("legacy-model-x")));
     assert_eq!(imp_json["pricing"]["web_search_credits"], 80);
 
+    // 12. Verify full Gateway Admin console endpoints (probe-models, model routes, keys CRUD, quotas, log detail).
+    let probe: Value = http
+        .post(format!("{hub_url}/api/v1/admin/gateway/upstreams/probe-models"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({
+            "name": "probe-draft",
+            "base_url": up_base,
+            "api_key": "probe-key"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["ok"], true);
+    assert!(probe["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m.as_str() == Some("gpt-test")));
+
+    let route_set: Value = http
+        .put(format!("{hub_url}/api/v1/admin/gateway/routes/gpt-test"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({
+            "strategy": "failover",
+            "hops": [
+                { "upstream": "mock-openai", "model": "gpt-test" },
+                { "upstream": "legacy-imported", "model": "gpt-test" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(route_set["ok"], true);
+
+    let gw_state: Value = http
+        .get(format!("{hub_url}/api/v1/admin/gateway"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gw_state["embedded"]["model_routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["public_model"] == "gpt-test"));
+    assert!(gw_state["embedded"]["model_catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "gpt-test"));
+
+    let created_key: Value = http
+        .post(format!("{hub_url}/api/v1/admin/gateway/keys"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({ "name": "ci-standalone-key", "daily_limit": 500 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_key["ok"], true);
+    let created_key_id = created_key["key"]["id"].as_i64().unwrap();
+    assert!(created_key["plaintext"].as_str().unwrap().len() >= 16);
+
+    let key_list: Value = http
+        .get(format!("{hub_url}/api/v1/admin/gateway/keys"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(key_list["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k["id"].as_i64() == Some(created_key_id)));
+
+    assert_eq!(
+        http.delete(format!(
+            "{hub_url}/api/v1/admin/gateway/keys/{created_key_id}"
+        ))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    let quotas: Value = http
+        .get(format!("{hub_url}/api/v1/admin/gateway/quotas"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(quotas["upstreams"].as_array().unwrap().len() >= 2);
+
+    let first_log_id = logs["requests"][0]["id"].as_i64().unwrap();
+    let log_detail: Value = http
+        .get(format!(
+            "{hub_url}/api/v1/admin/gateway/logs/{first_log_id}"
+        ))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(log_detail["ok"], true);
+    assert_eq!(log_detail["detail"]["id"].as_i64(), Some(first_log_id));
+
+    // 13. Verify upstream live health test, exclude_models wildcard filtering, and toggle off/on!
+    let test_res: Value = http
+        .post(format!(
+            "{hub_url}/api/v1/admin/gateway/upstreams/mock-openai/test"
+        ))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_res["ok"], true);
+    assert_eq!(test_res["status"], 200);
+
+    // Save exclude_models rule on legacy-imported -> legacy-model-x must vanish from /v1/models
+    let excl_resp = http
+        .put(format!("{hub_url}/api/v1/admin/gateway/upstreams"))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({
+            "upstreams": [
+                {
+                    "name": "mock-openai",
+                    "base_url": up_base,
+                    "api_key": "",
+                    "models": ["gpt-test", "deepseek-chat"],
+                    "exclude_models": ["deepseek-*"],
+                    "enabled": true,
+                    "priority": 10
+                },
+                {
+                    "name": "legacy-imported",
+                    "base_url": up_base,
+                    "api_key": "",
+                    "models": ["legacy-model-x", "token:noisy-1"],
+                    "exclude_models": ["token:*"],
+                    "enabled": true,
+                    "priority": 20
+                }
+            ],
+            "scan_after_save": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(excl_resp.status(), 200);
+
+    let v1_models: Value = http
+        .get(format!("{hub_url}/v1/models"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v1_ids: Vec<&str> = v1_models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(v1_ids.contains(&"gpt-test"));
+    assert!(v1_ids.contains(&"legacy-model-x"));
+    assert!(!v1_ids.contains(&"deepseek-chat"));
+    assert!(!v1_ids.contains(&"token:noisy-1"));
+
+    // Toggle legacy-imported OFF -> legacy-model-x disappears automatically from /v1/models!
+    let toggle_off: Value = http
+        .post(format!(
+            "{hub_url}/api/v1/admin/gateway/upstreams/legacy-imported/toggle"
+        ))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggle_off["ok"], true);
+    assert_eq!(toggle_off["enabled"], false);
+
+    let v1_after_off: Value = http
+        .get(format!("{hub_url}/v1/models"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v1_after_off_ids: Vec<&str> = v1_after_off["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(v1_after_off_ids.contains(&"gpt-test"));
+    assert!(!v1_after_off_ids.contains(&"legacy-model-x"));
+
+    // Toggle legacy-imported back ON -> legacy-model-x reappears automatically!
+    let toggle_on: Value = http
+        .post(format!(
+            "{hub_url}/api/v1/admin/gateway/upstreams/legacy-imported/toggle"
+        ))
+        .header("X-Astmora-Hub-Key", admin_key)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggle_on["ok"], true);
+    assert_eq!(toggle_on["enabled"], true);
+
     up_task.abort();
     hub.shutdown().await;
 }

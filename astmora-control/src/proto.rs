@@ -49,6 +49,12 @@ pub const WS_BIN_AUDIO_MAGIC: u8 = 0x03;
 pub const AUDIO_CODEC_PCM16LE: u8 = 0x01;
 pub const AUDIO_HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 4 + 8;
 
+/// Binary WebRTC DataChannel chunk envelope prefix for binary payloads > 15 KiB.
+/// Layout: `[0x05][msg_id: u32 BE][chunk_idx: u16 BE][chunk_total: u16 BE][chunk_bytes...]`
+pub const WEBRTC_CHUNK_MAGIC: u8 = 0x05;
+pub const WEBRTC_CHUNK_HEADER_BYTES: usize = 1 + 4 + 2 + 2;
+pub const WEBRTC_MAX_CHUNK_PAYLOAD: usize = 15_360;
+
 /// Maximum accepted wire frame payload size (24 MiB; covers 4K keyframes and screenshots).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
