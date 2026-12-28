@@ -906,8 +906,19 @@ pub async fn run_companion_outreach(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
     };
-    let turn_res = tokio::time::timeout(Duration::from_secs(150), runtime.run_turn(req, None)).await;
+    let bg_turn_budget_secs = std::env::var("ASTMORA_BG_TURN_BUDGET_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(150);
+    let turn_res = tokio::time::timeout(
+        Duration::from_secs(bg_turn_budget_secs),
+        runtime.run_turn(req, None),
+    )
+    .await;
     if turn_res.is_err() {
+        // Turn-budget envelope: distinguish this from real storage/gateway faults
+        // (the timeout is ours, not an upstream cancellation).
+        tracing::warn!(budget_secs = bg_turn_budget_secs, "bg turn hit budget wall");
         let _ = runtime.stop(HUB_AGENT_ID, &temp_sid);
     }
     let _ = runtime.clear_window_attention(HUB_AGENT_ID, &temp_sid, None);
@@ -918,7 +929,11 @@ pub async fn run_companion_outreach(
     let outcome = match turn_res {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(format!("companion compose error: {e}")),
-        Err(_) => return Err("companion compose timed out".to_owned()),
+        Err(_) => {
+            return Err(format!(
+                "companion compose turn budget exceeded ({bg_turn_budget_secs}s) [timed_out]"
+            ));
+        }
     };
 
     let msg = outcome.content.trim().to_owned();
