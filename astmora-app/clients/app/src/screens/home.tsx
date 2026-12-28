@@ -34,6 +34,7 @@ import {
   type SecurityPermissionMode,
   type UploadedChatFile,
   composeAttachmentMessage,
+  effectiveGroupKind,
   getHubGatekeeper,
   getSecurityPolicy,
   listAgents,
@@ -51,6 +52,7 @@ import {
 import { listClients, type WorkClient } from '@/client'
 import { AstmoraRobotAvatar } from '@/components/astmora-robot-avatar'
 import { openCommandMenu } from '@/components/command-menu'
+import { AppErrorBoundary } from '@/components/error-boundary'
 import { GroupChatPane } from '@/components/group-chat-pane'
 import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
@@ -138,19 +140,21 @@ function StandaloneGroupView({ groupId }: { groupId: string }) {
   const group = (groupsQuery.data?.groups ?? []).find((g) => g.id === groupId) ?? null
   return (
     <main className="flex h-full min-h-0 flex-1 bg-background text-foreground">
-      <GroupChatPane
-        groupId={groupId}
-        group={group}
-        selfNodeId={groupsQuery.data?.selfNodeId}
-        selfDeviceName={groupsQuery.data?.selfDeviceName}
-        rosterOpen={true}
-        onOpenRoster={() => {}}
-        onBackMobile={() => void navigate({ to: '/home', search: {} })}
-        onGroupRemoved={() => {
-          void queryClient.invalidateQueries({ queryKey: ['groups'] })
-          void navigate({ to: '/home', search: {} })
-        }}
-      />
+      <AppErrorBoundary scope="panel" label="群聊" resetKeys={[groupId]}>
+        <GroupChatPane
+          groupId={groupId}
+          group={group}
+          selfNodeId={groupsQuery.data?.selfNodeId}
+          selfDeviceName={groupsQuery.data?.selfDeviceName}
+          rosterOpen={true}
+          onOpenRoster={() => {}}
+          onBackMobile={() => void navigate({ to: '/home', search: {} })}
+          onGroupRemoved={() => {
+            void queryClient.invalidateQueries({ queryKey: ['groups'] })
+            void navigate({ to: '/home', search: {} })
+          }}
+        />
+      </AppErrorBoundary>
     </main>
   )
 }
@@ -301,7 +305,10 @@ function HomeLauncher() {
   })
 
   const sortedAgents = useMemo(() => sortAgents(agentsQuery.data ?? []), [agentsQuery.data])
-  const groups = useMemo(() => groupsQuery.data?.groups ?? [], [groupsQuery.data?.groups])
+  const groups = useMemo(
+    () => (groupsQuery.data?.groups ?? []).filter((g) => effectiveGroupKind(g) !== 'state_machine'),
+    [groupsQuery.data?.groups],
+  )
   const filteredPickerAgents = useMemo(() => {
     const q = agentSearch.trim().toLowerCase()
     if (!q) return sortedAgents

@@ -906,7 +906,19 @@ export function GlobalGroupVoiceController() {
 
       {/* 2. Member Picker Dialog (WeChat-style start / invite selector) */}
       {picker && (
-        <div className="fixed inset-0 z-[85] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[4px]">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={picker.mode === 'start' ? '发起群语音通话' : '邀请成员加入通话'}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setPicker(null)
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPicker(null)
+          }}
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[4px]"
+        >
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-border-accent/90 bg-popover text-popover-foreground shadow-[var(--shadow-popover)]">
             <div className="flex items-center justify-between border-b border-border px-4 py-3">
               <div>
@@ -1739,7 +1751,19 @@ export function GlobalGroupVoiceController() {
 
       {/* 5. Desktop Multi-Monitor Picker Dialog */}
       {displayPickerOpen && (
-        <div className="fixed inset-0 z-[95] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="选择要共享的屏幕"
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setDisplayPickerOpen(false)
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDisplayPickerOpen(false)
+          }}
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-zinc-900 text-zinc-100 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
               <div className="flex items-center gap-2 text-[15px] font-semibold">

@@ -423,6 +423,17 @@ async fn handle_socket(
                 res = rt_rx.recv(), if rt_open => {
                     match res {
                         Ok(BroadcastEvent { agent_id, event }) => {
+                            if !allow_group_push {
+                                let is_group_session = event
+                                    .session_id()
+                                    .is_some_and(|s| s.starts_with("group-"))
+                                    || event
+                                        .parent_session_id()
+                                        .is_some_and(|s| s.starts_with("group-"));
+                                if is_group_session {
+                                    continue;
+                                }
+                            }
                             if matches!(
                                 event,
                                 RuntimeEvent::ApprovalRequired { .. }
@@ -562,6 +573,9 @@ async fn handle_socket(
                 res = replay_rx.recv(), if replay_open => {
                     match res {
                         Ok(frame) => {
+                            if !allow_group_push && frame.session_id.starts_with("group-") {
+                                continue;
+                            }
                             let payload = json!({
                                 "type": "session",
                                 "message": {

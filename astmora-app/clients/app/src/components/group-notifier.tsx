@@ -50,6 +50,17 @@ type GroupToastItem = {
   isJoinRequest: boolean
 }
 
+function extractActiveGroupId(loc: { pathname: string; search: unknown }): string | null {
+  const s = (loc.search ?? {}) as { agent?: unknown; group?: unknown }
+  if (loc.pathname === '/home' && typeof s.group === 'string' && s.group.trim()) {
+    return s.group.trim()
+  }
+  if (loc.pathname === '/' && typeof s.agent === 'string') {
+    return parseGroupChatId(s.agent) || null
+  }
+  return null
+}
+
 export function GlobalGroupNotifier() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
@@ -76,15 +87,8 @@ export function GlobalGroupNotifier() {
     syncDocumentGroupUnreadBadge(loudUnread)
   }, [loudUnread])
 
-  // Clear mention flag when user opens a group chat.
-  const activeGroupId =
-    location.pathname === '/'
-      ? parseGroupChatId(
-          typeof (location.search as { agent?: unknown }).agent === 'string'
-            ? (location.search as { agent: string }).agent
-            : '',
-        ) || null
-      : null
+  // Clear mention flag when user opens a group chat (supports both /home?group= and /?agent=group:).
+  const activeGroupId = extractActiveGroupId(location)
 
   useEffect(() => {
     if (!activeGroupId) return
@@ -114,11 +118,7 @@ export function GlobalGroupNotifier() {
       if (ev.selfSent) return
 
       const loc = locationRef.current
-      const curAgent =
-        loc.pathname === '/' && typeof (loc.search as { agent?: unknown }).agent === 'string'
-          ? (loc.search as { agent: string }).agent
-          : ''
-      const curGroupId = parseGroupChatId(curAgent) || null
+      const curGroupId = extractActiveGroupId(loc)
       const isFocused =
         typeof document !== 'undefined' &&
         document.visibilityState === 'visible' &&
@@ -148,10 +148,17 @@ export function GlobalGroupNotifier() {
 
       const openTargetGroup = () => {
         dismissToast(toastKey)
-        void navigate({
-          to: '/',
-          search: { agent: makeGroupAgentParam(ev.groupId), window: '' },
-        })
+        if (locationRef.current.pathname.startsWith('/home')) {
+          void navigate({
+            to: '/home',
+            search: { group: ev.groupId },
+          })
+        } else {
+          void navigate({
+            to: '/',
+            search: { agent: makeGroupAgentParam(ev.groupId), window: '' },
+          })
+        }
       }
 
       playGroupMessageChime(mentionedMe)
@@ -218,10 +225,17 @@ export function GlobalGroupNotifier() {
             type="button"
             onClick={() => {
               setToasts((prev) => prev.filter((t) => t.key !== item.key))
-              void navigate({
-                to: '/',
-                search: { agent: makeGroupAgentParam(item.groupId), window: '' },
-              })
+              if (locationRef.current.pathname.startsWith('/home')) {
+                void navigate({
+                  to: '/home',
+                  search: { group: item.groupId },
+                })
+              } else {
+                void navigate({
+                  to: '/',
+                  search: { agent: makeGroupAgentParam(item.groupId), window: '' },
+                })
+              }
             }}
             className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
           >

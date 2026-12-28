@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Bell,
+  BellOff,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react'
@@ -28,8 +30,9 @@ import {
   type GroupKind,
   type GroupView,
 } from '@/api'
-import { CreateGroupDialog } from '@/components/group-chat-pane'
-import { Face } from '@/face'
+import { CreateGroupDialog, JoinGroupDialog } from '@/components/group-chat-pane'
+import { GROUP_MENTIONS_EVENT, getMentionedGroupIds } from '@/components/group-notifier'
+import { Face, GroupAvatar } from '@/face'
 import {
   buildAgentDirectoryEntries,
   formatRelativeSessionTime,
@@ -64,6 +67,7 @@ export function HomeConversationRail() {
 
   const [activeTab, setActiveTab] = useState<RailTab>(() => (routeGroup ? 'groups' : 'agents'))
   const [agentQuery, setAgentQuery] = useState('')
+  const [groupQuery, setGroupQuery] = useState('')
   const [includeSystem, setIncludeSystem] = useState(false)
   const [runningOnly, setRunningOnly] = useState(false)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -72,6 +76,16 @@ export function HomeConversationRail() {
   const [creatingForAgent, setCreatingForAgent] = useState('')
   const [createGroupOpen, setCreateGroupOpen] = useState(false)
   const [createGroupKind, setCreateGroupKind] = useState<GroupKind>('local_chat')
+  const [joinGroupOpen, setJoinGroupOpen] = useState(false)
+  const [mentionedGroupIds, setMentionedGroupIds] = useState<Set<string>>(() =>
+    getMentionedGroupIds(),
+  )
+
+  useEffect(() => {
+    const sync = () => setMentionedGroupIds(getMentionedGroupIds())
+    window.addEventListener(GROUP_MENTIONS_EVENT, sync)
+    return () => window.removeEventListener(GROUP_MENTIONS_EVENT, sync)
+  }, [])
 
   const openGroupCreator = (kind: GroupKind) => {
     setCreateGroupKind(kind)
@@ -173,13 +187,25 @@ export function HomeConversationRail() {
   const noticeUnread = noticesQuery.data?.unreadCount ?? 0
 
   const groupsList = useMemo(() => {
-    const raw = groupsQuery.data?.groups ?? []
+    const raw = (groupsQuery.data?.groups ?? []).filter(
+      (g) => effectiveGroupKind(g) !== 'state_machine',
+    )
     const readSeqs = groupsQuery.data?.readSeqs ?? {}
     const pinnedSet = new Set(groupsQuery.data?.pinnedGroups ?? [])
+    const mutedSet = new Set(groupsQuery.data?.mutedGroups ?? [])
+    const avatars = groupsQuery.data?.groupAvatars ?? {}
+    const q = groupQuery.trim().toLowerCase()
     return [...raw]
+      .filter((g) => {
+        if (!q) return true
+        return `${g.name || ''} ${g.description || ''} ${g.id}`.toLowerCase().includes(q)
+      })
       .map((g) => ({
         group: g,
         pinned: pinnedSet.has(g.id) || Boolean(g.is_account_mesh_all),
+        muted: mutedSet.has(g.id),
+        mentioned: mentionedGroupIds.has(g.id),
+        avatarMembers: avatars[g.id] ?? [],
         unread: Math.max(0, (g.latest_seq ?? 0) - (readSeqs[g.id] ?? 0)),
       }))
       .sort((a, b) => {
@@ -191,7 +217,7 @@ export function HomeConversationRail() {
           a.group.updated_at || a.group.created_at || '',
         )
       })
-  }, [groupsQuery.data])
+  }, [groupsQuery.data, groupQuery, mentionedGroupIds])
 
   const renderGroupBadge = (group: GroupView) => {
     if (group.is_account_mesh_all) {
@@ -634,23 +660,57 @@ export function HomeConversationRail() {
           aria-label="协作群聊列表"
           className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto"
         >
-          <div className="grid shrink-0 grid-cols-2 gap-1.5 px-0.5">
-            <button
-              type="button"
-              onClick={() => openGroupCreator('local_chat')}
-              className="inline-flex h-[28px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-2 text-[11.5px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
-            >
-              <Plus size={12} strokeWidth={2} />
-              <span>本地群</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openGroupCreator('mesh_e2ee')}
-              className="inline-flex h-[28px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-2 text-[11.5px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
-            >
-              <Lock size={11} strokeWidth={1.9} />
-              <span>加密群</span>
-            </button>
+          <div className="space-y-1.5 px-0.5">
+            <div className="relative">
+              <Search
+                size={12.5}
+                className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/65"
+              />
+              <input
+                type="text"
+                value={groupQuery}
+                onChange={(e) => setGroupQuery(e.target.value)}
+                placeholder="搜索群聊…"
+                aria-label="搜索群聊"
+                className="h-7 w-full rounded-[8px] border border-border/60 bg-background/70 pe-6 ps-7 text-[11.5px] text-foreground outline-none transition-colors placeholder:text-muted-foreground/60 focus:border-brand/50"
+              />
+              {groupQuery && (
+                <button
+                  type="button"
+                  aria-label="清空群聊搜索"
+                  onClick={() => setGroupQuery('')}
+                  className="absolute end-1.5 top-1/2 inline-flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+            <div className="grid shrink-0 grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() => openGroupCreator('local_chat')}
+                className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+              >
+                <Plus size={11.5} strokeWidth={2} />
+                <span>本地群</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openGroupCreator('mesh_e2ee')}
+                className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+              >
+                <Lock size={10.5} strokeWidth={1.9} />
+                <span>加密群</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setJoinGroupOpen(true)}
+                className="inline-flex h-[27px] items-center justify-center gap-1 rounded-[8px] bg-foreground/[0.04] px-1.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-sidebar-accent hover:text-foreground dark:bg-white/[0.04]"
+              >
+                <UserPlus size={11} strokeWidth={1.9} />
+                <span>加入</span>
+              </button>
+            </div>
           </div>
 
           {groupsQuery.isError && (
@@ -674,8 +734,9 @@ export function HomeConversationRail() {
                 </button>
               </div>
               <div className="flex flex-col gap-0.5">
-                {pinnedGroups.map(({ group, unread }) => {
+                {pinnedGroups.map(({ group, unread, muted, mentioned, avatarMembers }) => {
                   const selected = routeGroup === group.id
+                  const label = group.name || `群聊 ${group.id.slice(0, 6)}`
                   return (
                     <button
                       key={group.id}
@@ -684,27 +745,53 @@ export function HomeConversationRail() {
                       onClick={() =>
                         void navigate({ to: '/home', search: { group: group.id } })
                       }
-                      className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2.5 text-left text-[12.5px] transition-colors ${
+                      className={`flex h-9 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2 text-left text-[12.5px] transition-colors ${
                         selected
                           ? 'bg-sidebar-accent font-medium text-foreground'
                           : 'text-muted-foreground hover:bg-sidebar-accent/55 hover:text-foreground'
                       }`}
                     >
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <span className="truncate">
-                          {group.name || `群聊 ${group.id.slice(0, 6)}`}
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <GroupAvatar
+                          members={avatarMembers}
+                          fallbackName={label}
+                          fallbackSeed={group.id}
+                          size={22}
+                          className="shrink-0"
+                        />
+                        <span className="flex min-w-0 flex-1 items-center gap-1">
+                          {mentioned && (
+                            <span className="shrink-0 text-[10.5px] font-semibold text-destructive">
+                              [@我]
+                            </span>
+                          )}
+                          <span className="truncate">{label}</span>
+                          {renderGroupBadge(group)}
                         </span>
-                        {renderGroupBadge(group)}
                       </span>
-                      {unread > 0 ? (
-                        <span className="inline-flex h-[15px] min-w-[15px] shrink-0 items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
-                          {unread > 99 ? '99+' : unread}
-                        </span>
-                      ) : (
-                        <span className="shrink-0 text-[10.5px] text-muted-foreground/60">
-                          {formatRelativeSessionTime(group.updated_at || group.created_at)}
-                        </span>
-                      )}
+                      <span className="flex shrink-0 items-center gap-1">
+                        {muted && (
+                          <BellOff
+                            size={11}
+                            strokeWidth={1.7}
+                            className="text-muted-foreground/55"
+                          />
+                        )}
+                        {unread > 0 && (!muted || mentioned) ? (
+                          <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
+                            {unread > 99 ? '99+' : unread}
+                          </span>
+                        ) : unread > 0 && muted ? (
+                          <span
+                            title={`${unread} 条未读（免打扰）`}
+                            className="size-1.5 rounded-full bg-muted-foreground/60"
+                          />
+                        ) : (
+                          <span className="text-[10.5px] text-muted-foreground/60">
+                            {formatRelativeSessionTime(group.updated_at || group.created_at)}
+                          </span>
+                        )}
+                      </span>
                     </button>
                   )
                 })}
@@ -729,8 +816,9 @@ export function HomeConversationRail() {
             </div>
             <div className="flex flex-col gap-0.5">
               {regularGroups.length > 0 ? (
-                regularGroups.map(({ group, unread }) => {
+                regularGroups.map(({ group, unread, muted, mentioned, avatarMembers }) => {
                   const selected = routeGroup === group.id
+                  const label = group.name || `群聊 ${group.id.slice(0, 6)}`
                   return (
                     <button
                       key={group.id}
@@ -739,33 +827,61 @@ export function HomeConversationRail() {
                       onClick={() =>
                         void navigate({ to: '/home', search: { group: group.id } })
                       }
-                      className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2.5 text-left text-[12.5px] transition-colors ${
+                      className={`flex h-9 w-full items-center justify-between gap-1.5 rounded-[8.5px] px-2 text-left text-[12.5px] transition-colors ${
                         selected
                           ? 'bg-sidebar-accent font-medium text-foreground'
                           : 'text-muted-foreground hover:bg-sidebar-accent/55 hover:text-foreground'
                       }`}
                     >
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <span className="truncate">
-                          {group.name || `群聊 ${group.id.slice(0, 6)}`}
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <GroupAvatar
+                          members={avatarMembers}
+                          fallbackName={label}
+                          fallbackSeed={group.id}
+                          size={22}
+                          className="shrink-0"
+                        />
+                        <span className="flex min-w-0 flex-1 items-center gap-1">
+                          {mentioned && (
+                            <span className="shrink-0 text-[10.5px] font-semibold text-destructive">
+                              [@我]
+                            </span>
+                          )}
+                          <span className="truncate">{label}</span>
+                          {renderGroupBadge(group)}
                         </span>
-                        {renderGroupBadge(group)}
                       </span>
-                      {unread > 0 ? (
-                        <span className="inline-flex h-[15px] min-w-[15px] shrink-0 items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
-                          {unread > 99 ? '99+' : unread}
-                        </span>
-                      ) : (
-                        <span className="shrink-0 text-[10.5px] text-muted-foreground/60">
-                          {formatRelativeSessionTime(group.updated_at || group.created_at)}
-                        </span>
-                      )}
+                      <span className="flex shrink-0 items-center gap-1">
+                        {muted && (
+                          <BellOff
+                            size={11}
+                            strokeWidth={1.7}
+                            className="text-muted-foreground/55"
+                          />
+                        )}
+                        {unread > 0 && (!muted || mentioned) ? (
+                          <span className="inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-brand/12 px-1 text-[10px] font-semibold text-brand tabular-nums dark:bg-brand/18 dark:text-brand-bright">
+                            {unread > 99 ? '99+' : unread}
+                          </span>
+                        ) : unread > 0 && muted ? (
+                          <span
+                            title={`${unread} 条未读（免打扰）`}
+                            className="size-1.5 rounded-full bg-muted-foreground/60"
+                          />
+                        ) : (
+                          <span className="text-[10.5px] text-muted-foreground/60">
+                            {formatRelativeSessionTime(group.updated_at || group.created_at)}
+                          </span>
+                        )}
+                      </span>
                     </button>
                   )
                 })
               ) : pinnedGroups.length === 0 ? (
                 <p className="px-2.5 py-2 text-[11.5px] text-muted-foreground/55">
-                  暂无协作群聊，点击上方「本地群」或「加密群」创建
+                  {groupQuery.trim()
+                    ? `未找到包含「${groupQuery.trim()}」的群聊`
+                    : '暂无协作群聊，点击上方「本地群」「加密群」或「加入」'}
                 </p>
               ) : null}
             </div>
@@ -819,6 +935,14 @@ export function HomeConversationRail() {
         onCreated={(group) => {
           void queryClient.invalidateQueries({ queryKey: ['groups'] })
           void navigate({ to: '/home', search: { group: group.id } })
+        }}
+      />
+      <JoinGroupDialog
+        open={joinGroupOpen}
+        onOpenChange={setJoinGroupOpen}
+        onJoined={(groupId) => {
+          void queryClient.invalidateQueries({ queryKey: ['groups'] })
+          void navigate({ to: '/home', search: { group: groupId } })
         }}
       />
     </aside>

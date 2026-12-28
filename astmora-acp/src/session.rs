@@ -51,6 +51,7 @@ pub(crate) struct LiveAcpSession {
     pub workspace_read_only: bool,
     pub remote_hands_only: bool,
     pub mcp_servers: Vec<AcpMcpServer>,
+    pub extra_writable_roots: Vec<PathBuf>,
     pub supports_image: bool,
     supports_mcp_http: bool,
     supports_close: bool,
@@ -80,6 +81,7 @@ impl LiveAcpSession {
         workspace_read_only: bool,
         remote_hands_only: bool,
         mcp_servers: &[AcpMcpServer],
+        extra_writable_roots: &[PathBuf],
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Self, AcpError> {
         let mut command = crate::spawn_command(program);
@@ -151,6 +153,7 @@ impl LiveAcpSession {
             workspace_read_only,
             remote_hands_only,
             mcp_servers: mcp_servers.to_vec(),
+            extra_writable_roots: extra_writable_roots.to_vec(),
             supports_image: false,
             supports_mcp_http: false,
             supports_close: false,

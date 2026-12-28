@@ -2,9 +2,11 @@ package ai.astmora.workbench
 
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,12 +14,15 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -32,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -246,6 +252,56 @@ private object CredentialsVaultApi {
             )
             if (status !in 200..299) error(rvErr(body, "解密读取凭证失败"))
             rvParseObj(body).rvStrMap("secrets")
+        }
+    }
+
+    suspend fun upsert(
+        editingId: String?,
+        name: String,
+        kind: String,
+        system: String,
+        baseUrl: String,
+        description: String,
+        secretKey: String,
+        secretValue: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                if (!editingId.isNullOrBlank()) put("id", editingId)
+                put("name", name.trim())
+                put("kind", kind)
+                if (system.isNotBlank()) put("system", system.trim())
+                if (baseUrl.isNotBlank()) put("base_url", baseUrl.trim())
+                if (description.isNotBlank()) put("description", description.trim())
+                put("scope", "global")
+                put("merge_secrets", true)
+                if (secretKey.isNotBlank() && secretValue.isNotBlank()) {
+                    put(
+                        "secrets",
+                        buildJsonObject {
+                            put(secretKey.trim(), secretValue.trim())
+                        },
+                    )
+                }
+            }
+            val path = if (editingId.isNullOrBlank()) {
+                "/api/credentials"
+            } else {
+                "/api/credentials/${Uri.encode(editingId)}"
+            }
+            val method = if (editingId.isNullOrBlank()) "POST" else "PUT"
+            val (status, body) = WorkbenchApi.request(path, method, payload)
+            if (status !in 200..299) error(rvErr(body, "保存凭证失败 (HTTP $status)"))
+        }
+    }
+
+    suspend fun delete(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (status, body) = WorkbenchApi.request(
+                "/api/credentials/${Uri.encode(id)}",
+                "DELETE",
+            )
+            if (status !in 200..299 && status != 404) error(rvErr(body, "删除凭证失败"))
         }
     }
 }
@@ -599,10 +655,48 @@ private fun InviteCodeChip(
     }
 }
 
+@Composable
+internal fun CredentialsVaultOverlayScreen(
+    onBack: () -> Unit,
+) {
+    val colors = LocalWorkbenchColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background),
+    ) {
+        PhoneBar(
+            bottomBorder = true,
+            navigation = {
+                WorkbenchBarIconButton(
+                    iconRes = R.drawable.ic_lucide_chevron_left,
+                    contentDescription = "返回",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    modifier = Modifier.padding(end = 6.dp),
+                    onClick = onBack,
+                )
+            },
+            title = "外部系统凭证 (Vault)",
+            subtitle = "AES-256-GCM 静态加密托管 · 增删改与解密复制",
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 28.dp),
+        ) {
+            CredentialsVaultPanel()
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CredentialsVaultPanel() {
     val colors = LocalWorkbenchColors.current
+    val context = LocalContext.current
     val haptics = rememberWorkbenchHaptics()
     val copyText = rememberCopyTextAction()
     val scope = rememberCoroutineScope()
@@ -614,6 +708,9 @@ internal fun CredentialsVaultPanel() {
     var notice by remember { mutableStateOf("") }
     var revealedById by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
     var revealingId by remember { mutableStateOf("") }
+    var busyId by remember { mutableStateOf("") }
+    var createOpen by remember { mutableStateOf(false) }
+    var editingCred by remember { mutableStateOf<MobileCredentialItem?>(null) }
 
     suspend fun reload() {
         loading = true
@@ -664,10 +761,15 @@ internal fun CredentialsVaultPanel() {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("AES-256-GCM 静态加密托管", color = colors.foreground, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "共 ${items.size} 项凭证 · ${items.count { it.enabled }} 项已启用 · 点击可安全解密复制",
+                        text = "共 ${items.size} 项凭证 · ${items.count { it.enabled }} 项已启用",
                         color = colors.mutedForeground,
                         fontSize = 11.5.sp,
                     )
+                }
+                SmallButton(label = "+ 新建", enabled = true) {
+                    haptics.tick()
+                    editingCred = null
+                    createOpen = true
                 }
             }
         }
@@ -866,24 +968,159 @@ internal fun CredentialsVaultPanel() {
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "调用 ${cred.useCount} 次 · ${cred.id}",
+                                text = "调用 ${cred.useCount} 次" + if (cred.lastUsedAt.isNotBlank()) " · ${shortUpdatedAt(cred.lastUsedAt)}" else "",
                                 color = colors.extraMuted,
                                 fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            if (cred.lastUsedAt.isNotBlank()) {
-                                Text(
-                                    text = shortUpdatedAt(cred.lastUsedAt),
-                                    color = colors.extraMuted,
-                                    fontSize = 11.sp,
-                                )
+                            TextButton(
+                                label = "编辑",
+                                enabled = busyId != cred.id,
+                            ) {
+                                haptics.tick()
+                                editingCred = cred
+                                createOpen = true
+                            }
+                            TextButton(
+                                label = if (busyId == cred.id) "删除中…" else "删除",
+                                color = colors.destructive,
+                                enabled = busyId != cred.id,
+                            ) {
+                                busyId = cred.id
+                                scope.launch {
+                                    CredentialsVaultApi.delete(cred.id).fold(
+                                        onSuccess = {
+                                            notice = "已删除凭证「${cred.name}」"
+                                            reload()
+                                        },
+                                        onFailure = { error = it.message ?: "删除失败" },
+                                    )
+                                    busyId = ""
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (createOpen) {
+        UpsertCredentialSheet(
+            editing = editingCred,
+            onDismiss = {
+                createOpen = false
+                editingCred = null
+            },
+            onSave = { name, kind, system, baseUrl, desc, secretKey, secretValue ->
+                scope.launch {
+                    CredentialsVaultApi.upsert(
+                        editingId = editingCred?.id,
+                        name = name,
+                        kind = kind,
+                        system = system,
+                        baseUrl = baseUrl,
+                        description = desc,
+                        secretKey = secretKey,
+                        secretValue = secretValue,
+                    ).fold(
+                        onSuccess = {
+                            createOpen = false
+                            editingCred = null
+                            notice = "已保存凭证「$name」"
+                            reload()
+                        },
+                        onFailure = {
+                            Toast.makeText(context, it.message ?: "保存凭证失败", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun UpsertCredentialSheet(
+    editing: MobileCredentialItem?,
+    onDismiss: () -> Unit,
+    onSave: (
+        name: String,
+        kind: String,
+        system: String,
+        baseUrl: String,
+        desc: String,
+        secretKey: String,
+        secretValue: String,
+    ) -> Unit,
+) {
+    val colors = LocalWorkbenchColors.current
+    var name by remember(editing) { mutableStateOf(editing?.name.orEmpty()) }
+    var kind by remember(editing) { mutableStateOf(editing?.kind?.ifBlank { "api_key" } ?: "api_key") }
+    var system by remember(editing) { mutableStateOf(editing?.system.orEmpty()) }
+    var baseUrl by remember(editing) { mutableStateOf(editing?.baseUrl.orEmpty()) }
+    var desc by remember(editing) { mutableStateOf(editing?.description.orEmpty()) }
+    var secretKey by remember(editing) { mutableStateOf("api_key") }
+    var secretValue by remember(editing) { mutableStateOf("") }
+
+    WorkbenchBottomSheetDialog(
+        onDismiss = onDismiss,
+        title = if (editing != null) "编辑凭证" else "新建加密凭证",
+        subtitle = "密钥字段将使用 AES-256-GCM 加密写入主机保险库",
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+            ) {
+                listOf(
+                    "api_key" to "API Key",
+                    "bearer_token" to "Bearer",
+                    "basic_auth" to "账号密码",
+                    "database" to "数据库",
+                    "custom" to "自定义",
+                ).forEach { (k, label) ->
+                    AnimatedFilterChip(label, selected = kind == k) { kind = k }
+                }
+            }
+            MobileFormField(value = name, onValueChange = { name = it }, placeholder = "凭证名称（如 GitHub Token / 生产库）")
+            MobileFormField(value = system, onValueChange = { system = it }, placeholder = "所属系统标识（可选，如 github / aliyun）")
+            MobileFormField(value = baseUrl, onValueChange = { baseUrl = it }, placeholder = "服务地址（可选，如 https://api.github.com）", monospace = true)
+            MobileFormField(value = desc, onValueChange = { desc = it }, placeholder = "用途说明（可选）")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(modifier = Modifier.weight(0.42f)) {
+                    MobileFormField(value = secretKey, onValueChange = { secretKey = it }, placeholder = "密钥键名", monospace = true)
+                }
+                Box(modifier = Modifier.weight(0.58f)) {
+                    MobileFormField(
+                        value = secretValue,
+                        onValueChange = { secretValue = it },
+                        placeholder = if (editing != null) "留空保留原密钥" else "密钥明文值",
+                        monospace = true,
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            ) {
+                Box(modifier = Modifier.weight(1f)) { TextButton(label = "取消", onClick = onDismiss) }
+                TonalPillButton(
+                    label = "加密保存",
+                    enabled = name.isNotBlank() && (editing != null || secretValue.isNotBlank()),
+                    container = colors.brand,
+                    content = colors.onBrand,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSave(name, kind, system, baseUrl, desc, secretKey, secretValue) },
+                )
             }
         }
     }

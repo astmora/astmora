@@ -34,6 +34,7 @@ import {
   installAppStoreItem,
   removeWorkbenchApp,
   restartWorkbenchAppRuntime,
+  syncAppStore,
   uninstallAppStoreItem,
   updateWorkbenchAppConfig,
 } from '@/components/apps/workbench-api'
@@ -44,6 +45,7 @@ import {
   refreshExternalPlugin,
   removePlugin,
   restartPluginRuntime,
+  syncPluginMarket,
   uninstallMarketPlugin,
   updatePluginRuntimeLocation,
   updateUnifiedPluginConfig,
@@ -64,23 +66,13 @@ import {
 } from '@/components/plugins/plugin-visuals'
 import { categoryLabel } from '@/lib/categories'
 import { pluginKindLabel, resolvePluginKind } from '@/lib/plugin-kind'
+import {
+  compareVersions,
+  findRollbackVersion,
+  hasNewerVersion,
+  sortVersionsDesc,
+} from '@/lib/plugin-versions'
 import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
-
-/** Lenient semver-ish comparison: numeric dot segments, then string tail. */
-function compareVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .split('.')
-      .map((seg) => Number.parseInt(seg.replace(/\D.*$/, ''), 10) || 0)
-  const sa = parse(a)
-  const sb = parse(b)
-  for (let i = 0; i < Math.max(sa.length, sb.length); i += 1) {
-    const na = sa[i] ?? 0
-    const nb = sb[i] ?? 0
-    if (na !== nb) return na - nb
-  }
-  return a.localeCompare(b)
-}
 
 function buildFormDefaults(
   schema: PluginConfigField[],
@@ -135,41 +127,59 @@ export function PluginDetailPane({
   const [publishingModal, setPublishingModal] = useState(false)
   const [copiedCli, setCopiedCli] = useState(false)
 
-  // Store/Market lifecycle data (upgrade / rollback / uninstall).
+  // Store/Market lifecycle data (check updates / upgrade / version switch / rollback / uninstall).
   // Workbench Apps use the independent App Store (`/api/apps/store`), while Skills/Extensions use `/api/plugins/market`.
+  const supportsStoreLifecycle = manifest.origin !== 'builtin'
   const appStoreQuery = useQuery({
     queryKey: APP_STORE_QUERY_KEY,
     queryFn: fetchAppStore,
-    enabled: isApp,
+    enabled: isApp && supportsStoreLifecycle,
     staleTime: 15_000,
     retry: false,
   })
   const marketQuery = useQuery({
     queryKey: ['plugin-market'],
     queryFn: fetchPluginMarket,
-    enabled: !isApp,
+    enabled: !isApp && supportsStoreLifecycle,
     staleTime: 15_000,
     retry: false,
   })
   const marketEntry = useMemo(() => {
-    if (manifest.origin !== 'market') return undefined
-    if (isApp) {
-      return (appStoreQuery.data?.apps ?? []).find((a) => a.id === manifest.id && a.installed)
-    }
-    return (marketQuery.data?.plugins ?? []).find((p) => p.id === manifest.id && p.installed)
-  }, [appStoreQuery.data?.apps, isApp, manifest.id, manifest.origin, marketQuery.data?.plugins])
+    if (!supportsStoreLifecycle) return undefined
+    const candidates = isApp
+      ? (appStoreQuery.data?.apps ?? []).filter((a) => a.id === manifest.id)
+      : (marketQuery.data?.plugins ?? []).filter((p) => p.id === manifest.id)
+    if (candidates.length === 0) return undefined
+    return [...candidates].sort((a, b) => compareVersions(b.version, a.version))[0]
+  }, [appStoreQuery.data?.apps, isApp, manifest.id, marketQuery.data?.plugins, supportsStoreLifecycle])
+  const showVersionControls = manifest.origin === 'market' || Boolean(marketEntry)
+  const storeSourceError = useMemo(() => {
+    const sources = isApp ? appStoreQuery.data?.sources : marketQuery.data?.sources
+    const errSrc = (sources ?? []).find((s) => Boolean(s.last_error))
+    return errSrc ? `${errSrc.name}：${errSrc.last_error}` : ''
+  }, [appStoreQuery.data?.sources, isApp, marketQuery.data?.sources])
   const installedVersion = marketEntry?.installed_version ?? manifest.version
   const latestVersion = marketEntry?.version
-  const hasNewer = Boolean(
-    marketEntry && latestVersion && compareVersions(latestVersion, installedVersion) > 0,
+  const hasNewer = Boolean(marketEntry && hasNewerVersion(latestVersion, installedVersion))
+  const availableVersions = useMemo(
+    () => sortVersionsDesc(marketEntry?.available_versions),
+    [marketEntry?.available_versions],
   )
-  const rollbackTarget = useMemo(() => {
-    if (!marketEntry?.available_versions?.length) return undefined
-    const older = marketEntry.available_versions.filter(
-      (v) => compareVersions(v, installedVersion) < 0,
-    )
-    return older.length > 0 ? older[older.length - 1] : undefined
-  }, [marketEntry?.available_versions, installedVersion])
+  const rollbackTarget = useMemo(
+    () => findRollbackVersion(marketEntry?.available_versions, installedVersion),
+    [marketEntry?.available_versions, installedVersion],
+  )
+  const [selectedVersion, setSelectedVersion] = useState<string>('')
+
+  useEffect(() => {
+    if (hasNewer && latestVersion) {
+      setSelectedVersion(latestVersion)
+    } else if (availableVersions.includes(installedVersion)) {
+      setSelectedVersion(installedVersion)
+    } else {
+      setSelectedVersion(availableVersions[0] ?? installedVersion)
+    }
+  }, [availableVersions, hasNewer, installedVersion, latestVersion, manifest.id])
 
   useEffect(() => {
     setFormState(buildFormDefaults(manifest.config_schema, status.config_values))
@@ -404,6 +414,46 @@ export function PluginDetailPane({
     },
   })
 
+  const checkUpdatesMutation = useMutation({
+    mutationFn: async () => {
+      if (isApp) {
+        const res = await syncAppStore()
+        queryClient.setQueryData(APP_STORE_QUERY_KEY, res)
+        return { sources: res.sources, items: res.apps }
+      }
+      const res = await syncPluginMarket()
+      queryClient.setQueryData(['plugin-market'], res)
+      return { sources: res.sources, items: res.plugins }
+    },
+    onSuccess: async (synced) => {
+      const matched = synced.items
+        .filter((it) => it.id === manifest.id)
+        .sort((a, b) => compareVersions(b.version, a.version))[0]
+      const currentVer = matched?.installed_version ?? manifest.version
+      if (matched && hasNewerVersion(matched.version, currentVer)) {
+        setError('')
+        setNotice(`发现新版本 v${matched.version}（当前 v${currentVer}），可点击升级`)
+      } else if (matched) {
+        setError('')
+        setNotice(`当前已是最新版本 v${currentVer}`)
+      } else {
+        const errSrc = synced.sources.find((s) => Boolean(s.last_error))
+        if (errSrc) {
+          setNotice('')
+          setError(`检查更新失败：${errSrc.name} — ${errSrc.last_error}`)
+        } else {
+          setError('')
+          setNotice(`${isApp ? '应用商店' : '插件市场'}中暂无「${manifest.id}」的更新记录`)
+        }
+      }
+      await invalidateAll()
+    },
+    onError: (err: Error) => {
+      setNotice('')
+      setError(`检查更新失败：${err.message}`)
+    },
+  })
+
   const busy =
     toggleMutation.isPending ||
     toggleSidebarVisibilityMutation.isPending ||
@@ -411,7 +461,8 @@ export function PluginDetailPane({
     refreshMutation.isPending ||
     removeMutation.isPending ||
     installVersionMutation.isPending ||
-    uninstallMutation.isPending
+    uninstallMutation.isPending ||
+    checkUpdatesMutation.isPending
 
   const navIconSpec = navEntry
     ? inferPluginIconSpec(manifest.icon_url || navEntry.icon || manifest.icon)
@@ -490,6 +541,37 @@ export function PluginDetailPane({
               <span>编辑</span>
             </button>
           )}
+          {showVersionControls && (
+            <button
+              type="button"
+              disabled={busy}
+              title={`从${isApp ? '应用商店' : '插件市场'}检查最新可用版本`}
+              onClick={() => checkUpdatesMutation.mutate()}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              <RefreshCw
+                size={11.5}
+                className={checkUpdatesMutation.isPending ? 'animate-spin' : ''}
+              />
+              <span>{checkUpdatesMutation.isPending ? '检查中…' : '检查更新'}</span>
+            </button>
+          )}
+          {hasNewer && marketEntry && (
+            <button
+              type="button"
+              disabled={busy}
+              title={`升级到 v${latestVersion}`}
+              onClick={() =>
+                installVersionMutation.mutate(latestVersion ?? marketEntry.version)
+              }
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/12 px-2.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+            >
+              <ArrowUpCircle size={12} />
+              <span>
+                {installVersionMutation.isPending ? '升级中…' : `升级到 v${latestVersion}`}
+              </span>
+            </button>
+          )}
           {(manifest.origin === 'custom' || manifest.origin === 'market') && (
             <button
               type="button"
@@ -545,6 +627,7 @@ export function PluginDetailPane({
             </span>
           </div>
           {manifest.removable &&
+            !marketEntry &&
             (confirmingRemove ? (
               <div className="inline-flex items-center gap-1">
                 <button
@@ -575,40 +658,8 @@ export function PluginDetailPane({
               </button>
             ))}
 
-          {marketEntry && (
+          {marketEntry && manifest.origin === 'market' && (
             <div className="inline-flex items-center gap-1">
-              {hasNewer && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  title={`升级到 v${latestVersion}`}
-                  onClick={() =>
-                    installVersionMutation.mutate(latestVersion ?? marketEntry.version)
-                  }
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border-accent bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-foreground hover:text-background disabled:opacity-50 dark:bg-muted/40 dark:hover:bg-foreground"
-                >
-                  <ArrowUpCircle size={12} />
-                  <span>
-                    {installVersionMutation.isPending ? '升级中…' : `升级到 v${latestVersion}`}
-                  </span>
-                </button>
-              )}
-              {rollbackTarget && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  title={`回滚到 v${rollbackTarget}`}
-                  onClick={() => installVersionMutation.mutate(rollbackTarget)}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50 dark:bg-card"
-                >
-                  <History size={12} />
-                  <span>
-                    {installVersionMutation.isPending
-                      ? '回滚中…'
-                      : `回滚到 v${rollbackTarget}`}
-                  </span>
-                </button>
-              )}
               {confirmingUninstall ? (
                 <div className="inline-flex items-center gap-1">
                   <button
@@ -648,6 +699,22 @@ export function PluginDetailPane({
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-6 md:py-6">
         <div className="w-full max-w-5xl space-y-4">
           {banner}
+          {notice && (
+            <div
+              className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+              role="status"
+            >
+              {notice}
+            </div>
+          )}
+          {error && (
+            <div
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-destructive"
+              role="alert"
+            >
+              {error}
+            </div>
+          )}
           {/* Overview Card */}
           <div className="space-y-3.5 rounded-xl border border-border bg-card p-5">
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -690,6 +757,130 @@ export function PluginDetailPane({
 
             {manifest.description && (
               <p className="text-[13px] leading-6 text-foreground/90">{manifest.description}</p>
+            )}
+
+            {showVersionControls && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-xs ${
+                  hasNewer
+                    ? 'border-emerald-500/35 bg-emerald-500/8'
+                    : 'border-border/70 bg-muted/20'
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-foreground">版本与更新</span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                      当前 v{installedVersion}
+                    </span>
+                    {checkUpdatesMutation.isPending ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        正在同步{isApp ? '应用商店' : '插件市场'}并检查更新…
+                      </span>
+                    ) : hasNewer && latestVersion ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                        <ArrowUpCircle size={11} />
+                        <span>发现新版本 v{latestVersion}</span>
+                      </span>
+                    ) : marketEntry ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        已是商店最新版本（来源：{marketEntry.source_name}）
+                      </span>
+                    ) : storeSourceError ? (
+                      <span className="text-[11px] text-destructive">{storeSourceError}</span>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">
+                        点击右侧检查{isApp ? '应用商店' : '插件市场'}更新
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {availableVersions.length > 1 && marketEntry && (
+                    <div className="inline-flex items-center gap-1.5">
+                      <Select
+                        aria-label="选择目标版本"
+                        value={selectedVersion}
+                        onChange={(e) => setSelectedVersion(e.target.value)}
+                        className="h-7 w-auto min-w-[116px] rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground"
+                      >
+                        {availableVersions.map((ver) => (
+                          <option key={ver} value={ver}>
+                            v{ver}
+                            {ver === latestVersion ? ' (最新)' : ''}
+                            {ver === installedVersion ? ' (当前)' : ''}
+                          </option>
+                        ))}
+                      </Select>
+                      {selectedVersion && selectedVersion !== installedVersion && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => installVersionMutation.mutate(selectedVersion)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-brand px-2.5 text-[11.5px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
+                        >
+                          {compareVersions(selectedVersion, installedVersion) > 0 ? (
+                            <ArrowUpCircle size={12} />
+                          ) : (
+                            <History size={12} />
+                          )}
+                          <span>
+                            {installVersionMutation.isPending
+                              ? '切换中…'
+                              : compareVersions(selectedVersion, installedVersion) > 0
+                                ? `升级到 v${selectedVersion}`
+                                : `回滚到 v${selectedVersion}`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {availableVersions.length <= 1 && hasNewer && marketEntry && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        installVersionMutation.mutate(latestVersion ?? marketEntry.version)
+                      }
+                      className="inline-flex h-7 items-center gap-1 rounded-md bg-brand px-2.5 text-[11.5px] font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
+                    >
+                      <ArrowUpCircle size={12} />
+                      <span>
+                        {installVersionMutation.isPending ? '升级中…' : `升级到 v${latestVersion}`}
+                      </span>
+                    </button>
+                  )}
+
+                  {availableVersions.length <= 1 && rollbackTarget && marketEntry && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => installVersionMutation.mutate(rollbackTarget)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                    >
+                      <History size={12} />
+                      <span>
+                        {installVersionMutation.isPending ? '回滚中…' : `回滚到 v${rollbackTarget}`}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => checkUpdatesMutation.mutate()}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      size={11.5}
+                      className={checkUpdatesMutation.isPending ? 'animate-spin' : ''}
+                    />
+                    <span>{checkUpdatesMutation.isPending ? '检查中…' : '检查更新'}</span>
+                  </button>
+                </div>
+              </div>
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
@@ -1058,20 +1249,6 @@ export function PluginDetailPane({
               </div>
             )}
           </div>
-
-          {notice && (
-            <div className="rounded-lg border border-border-accent bg-background px-3.5 py-2 text-xs text-foreground dark:bg-card">
-              {notice}
-            </div>
-          )}
-          {error && (
-            <div
-              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-destructive"
-              role="alert"
-            >
-              {error}
-            </div>
-          )}
 
           {/* Optional Vault-backed Config Form */}
           {configuring && !unsupported && hasConfig && (

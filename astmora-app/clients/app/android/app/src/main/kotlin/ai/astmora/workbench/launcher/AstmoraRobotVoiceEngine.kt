@@ -997,6 +997,7 @@ internal class AstmoraRobotVoiceEngine(context: Context) {
                 val asrOk = obj.optBoolean("asr_configured", false)
                 val vadMode = obj.optString("vad_mode", "").trim()
                 continuousServerVad = (vadMode == "silero_server")
+                continuousActiveTurnId = 0L
                 if (!asrOk) {
                     teardownContinuousTransportOnly()
                     fallbackToOfflineContinuousLoop(sessionGen)
@@ -2212,6 +2213,7 @@ internal class AstmoraRobotVoiceEngine(context: Context) {
                     if (voiceWs === webSocket) {
                         voiceWsReady = true
                         voiceWsTtsConfigured = ttsOk
+                        activeWsTurnServerId = 0L
                         voiceWsReadyLatch?.countDown()
                     }
                 }

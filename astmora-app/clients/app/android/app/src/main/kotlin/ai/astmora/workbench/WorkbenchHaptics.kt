@@ -639,14 +639,9 @@ internal fun AnimatedFilterChip(
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
     val containerColor by animateColorAsState(
-        targetValue = if (selected) colors.brand else colors.card,
+        targetValue = if (selected) colors.brand else colors.muted.copy(alpha = 0.72f),
         animationSpec = tween(durationMillis = 170),
         label = "filter-chip-bg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) colors.brand else colors.border,
-        animationSpec = tween(durationMillis = 170),
-        label = "filter-chip-border",
     )
     val textColor by animateColorAsState(
         targetValue = if (selected) colors.onBrand else colors.mutedForeground,
@@ -657,15 +652,14 @@ internal fun AnimatedFilterChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
-            .height(30.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(containerColor)
-            .border(1.dp, borderColor, RoundedCornerShape(999.dp))
             .bouncyClickable(pressedScale = 0.94f) {
                 haptics.tick()
                 onClick()
             }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 14.dp),
     ) {
         if (highlightDot != null) {
             Box(
@@ -678,15 +672,15 @@ internal fun AnimatedFilterChip(
         Text(
             text = label,
             color = textColor,
-            fontSize = 12.5.sp,
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
         if (count != null) {
             Text(
                 text = count.toString(),
-                color = textColor.copy(alpha = if (selected) 0.78f else 0.7f),
-                fontSize = 11.sp,
+                color = textColor.copy(alpha = if (selected) 0.82f else 0.72f),
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )

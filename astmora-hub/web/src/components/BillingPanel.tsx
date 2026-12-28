@@ -16,6 +16,7 @@ import {
 import { useEffect, useState } from 'react'
 
 import type {
+  AdminGatewayStatus,
   BillingConfig,
   BillingPlan,
   EnterpriseLicenseStatus,
@@ -34,15 +35,18 @@ export function BillingPanel({
   billing,
   plans,
   enterpriseLicense,
+  gatewayStatus,
   busy,
   onSaveConfig,
   onSavePlan,
+  onSaveGateway,
   onInstallLicense,
   onDeleteLicense,
 }: {
   billing: BillingConfig | null
   plans: BillingPlan[]
   enterpriseLicense: EnterpriseLicenseStatus | null
+  gatewayStatus: AdminGatewayStatus | null
   busy: boolean
   onSaveConfig: (patch: {
     edition?: 'personal_saas' | 'enterprise'
@@ -62,6 +66,15 @@ export function BillingPanel({
       is_public?: boolean
     },
   ) => Promise<void>
+  onSaveGateway: (patch: {
+    enabled?: boolean
+    router_url?: string
+    router_public_url?: string
+    router_admin_token?: string
+    internal_token?: string
+    default_model?: string
+    models?: string[]
+  }) => Promise<void>
   onInstallLicense: (signed: SignedEnterpriseLicense) => Promise<void>
   onDeleteLicense: () => Promise<void>
 }) {
@@ -81,6 +94,28 @@ export function BillingPanel({
   const [editingPlan, setEditingPlan] = useState<BillingPlan | null>(null)
   const [licenseDraft, setLicenseDraft] = useState('')
   const [licenseError, setLicenseError] = useState('')
+  const [gwEnabled, setGwEnabled] = useState<boolean>(gatewayStatus?.config.enabled ?? false)
+  const [gwRouterUrl, setGwRouterUrl] = useState<string>(gatewayStatus?.config.router_url ?? '')
+  const [gwPublicUrl, setGwPublicUrl] = useState<string>(
+    gatewayStatus?.config.router_public_url ?? '',
+  )
+  const [gwAdminToken, setGwAdminToken] = useState<string>('')
+  const [gwInternalToken, setGwInternalToken] = useState<string>('')
+  const [gwDefaultModel, setGwDefaultModel] = useState<string>(
+    gatewayStatus?.config.default_model ?? '',
+  )
+  const [gwModelsCsv, setGwModelsCsv] = useState<string>(
+    (gatewayStatus?.config.models ?? []).join(', '),
+  )
+
+  useEffect(() => {
+    if (!gatewayStatus) return
+    setGwEnabled(gatewayStatus.config.enabled)
+    setGwRouterUrl(gatewayStatus.config.router_url || '')
+    setGwPublicUrl(gatewayStatus.config.router_public_url || '')
+    setGwDefaultModel(gatewayStatus.config.default_model || '')
+    setGwModelsCsv((gatewayStatus.config.models || []).join(', '))
+  }, [gatewayStatus])
 
   useEffect(() => {
     if (!billing) return
@@ -452,6 +487,176 @@ export function BillingPanel({
               <span>验签并安装证书</span>
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Official AI Gateway (astmora-router bridge) Card */}
+      <div className="rounded-2xl border border-line bg-elevated p-5 shadow-[var(--shadow-card)]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="size-4 text-brand" />
+              <h2 className="text-sm font-semibold text-fg">
+                官方 AI 模型网关桥接（astmora-router）
+              </h2>
+              <Badge
+                tone={
+                  gatewayStatus?.active && gatewayStatus.router_reachable
+                    ? 'jade'
+                    : gatewayStatus?.active
+                      ? 'amber'
+                      : 'neutral'
+                }
+                dot={gatewayStatus?.active && gatewayStatus.router_reachable ? 'on' : 'off'}
+              >
+                {gatewayStatus?.active && gatewayStatus.router_reachable
+                  ? `已连通 · ${gatewayStatus.provisioned_accounts} 账号已发 Key`
+                  : gatewayStatus?.active
+                    ? '已启用但 Router 不可达'
+                    : '未启用（纯 BYOK 模式）'}
+              </Badge>
+            </div>
+            <p className="mt-1.5 text-xs text-fg-secondary">
+              连接独立部署的 <code className="font-mono">astmora-router</code>：用户登录 Hub
+              后自动签发专属 Key 并注入工作台，免配置 API Key 即可对话与联网；Token 消耗实时回传至
+              Hub Credits 账本。
+            </p>
+          </div>
+          {gatewayStatus?.router_status && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Badge tone="sky">
+                上游渠道 {gatewayStatus.router_status.upstreams?.length ?? 0} 条
+              </Badge>
+              {(gatewayStatus.router_status.alerts?.length ?? 0) > 0 && (
+                <Badge tone="amber">
+                  额度预警 {gatewayStatus.router_status.alerts?.length} 条
+                </Badge>
+              )}
+            </div>
+          )}
+        </div>
+
+        {gatewayStatus?.router_error && (
+          <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300">
+            Router 连通探针异常：{gatewayStatus.router_error}
+          </div>
+        )}
+
+        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">Router 内网管理地址（Hub 调签发 API 用）</span>
+            <input
+              type="text"
+              value={gwRouterUrl}
+              onChange={(e) => setGwRouterUrl(e.target.value)}
+              placeholder="http://astmora-router:20168"
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">Router 公网推理地址（发给客户端工作台用）</span>
+            <input
+              type="text"
+              value={gwPublicUrl}
+              onChange={(e) => setGwPublicUrl(e.target.value)}
+              placeholder="https://router.astmora.ai"
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">
+              Router Admin Token
+              {gatewayStatus?.config.router_admin_token_configured
+                ? `（已配置：${gatewayStatus.config.router_admin_token_masked}，留空保持不变）`
+                : ''}
+            </span>
+            <input
+              type="password"
+              value={gwAdminToken}
+              onChange={(e) => setGwAdminToken(e.target.value)}
+              placeholder={
+                gatewayStatus?.config.router_admin_token_configured
+                  ? '留空保留现有密钥'
+                  : '填入 astmora-router 的 admin_token'
+              }
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">
+              内部扣费回调密钥（与 Router ROUTER_HUB_INTERNAL_TOKEN 一致）
+              {gatewayStatus?.config.internal_token_configured
+                ? ` · 已配置：${gatewayStatus.config.internal_token_masked}`
+                : ''}
+            </span>
+            <input
+              type="password"
+              value={gwInternalToken}
+              onChange={(e) => setGwInternalToken(e.target.value)}
+              placeholder={
+                gatewayStatus?.config.internal_token_configured
+                  ? '留空保留现有密钥'
+                  : '自定义共享密钥'
+              }
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">默认推荐模型（可选，留空自动取首个可用模型）</span>
+            <input
+              type="text"
+              value={gwDefaultModel}
+              onChange={(e) => setGwDefaultModel(e.target.value)}
+              placeholder="deepseek-chat"
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-fg-secondary">优先展示模型列表（逗号分隔，可选）</span>
+            <input
+              type="text"
+              value={gwModelsCsv}
+              onChange={(e) => setGwModelsCsv(e.target.value)}
+              placeholder="deepseek-chat, claude-sonnet-4"
+              className="h-8 w-full rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg outline-none focus:border-brand"
+            />
+          </label>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-fg">
+            <input
+              type="checkbox"
+              checked={gwEnabled}
+              onChange={(e) => setGwEnabled(e.target.checked)}
+              className="size-3.5 accent-brand"
+            />
+            <span>启用 Hub ↔ Router 官方托管模型网关</span>
+          </label>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              await onSaveGateway({
+                enabled: gwEnabled,
+                router_url: gwRouterUrl.trim(),
+                router_public_url: gwPublicUrl.trim() || gwRouterUrl.trim(),
+                ...(gwAdminToken.trim() ? { router_admin_token: gwAdminToken.trim() } : {}),
+                ...(gwInternalToken.trim() ? { internal_token: gwInternalToken.trim() } : {}),
+                default_model: gwDefaultModel.trim(),
+                models: gwModelsCsv
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              })
+              setGwAdminToken('')
+              setGwInternalToken('')
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-xs font-medium text-white hover:opacity-95 disabled:opacity-50"
+          >
+            <Save className="size-3.5" />
+            <span>保存网关桥接配置</span>
+          </button>
         </div>
       </div>
 

@@ -8,10 +8,10 @@ use tauri::{
 };
 
 const PET_PAGE: &str = "pet.html";
-const WIDTH_COMPACT: f64 = 232.0;
-const HEIGHT_COMPACT: f64 = 268.0;
-const WIDTH_EXPANDED: f64 = 588.0;
-const HEIGHT_EXPANDED: f64 = 368.0;
+const WIDTH_COMPACT: f64 = 276.0;
+const HEIGHT_COMPACT: f64 = 88.0;
+const WIDTH_EXPANDED: f64 = 540.0;
+const HEIGHT_EXPANDED: f64 = 440.0;
 const WING_SHIFT_X: f64 = WIDTH_EXPANDED - WIDTH_COMPACT;
 const WING_SHIFT_Y: f64 = HEIGHT_EXPANDED - HEIGHT_COMPACT;
 

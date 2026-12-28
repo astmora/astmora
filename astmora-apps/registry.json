@@ -3,8 +3,8 @@
   "store_name": "Astmora 官方应用商店",
   "repo_name": "astmora-apps",
   "repo_url": "https://github.com/astmora/astmora-apps",
-  "generated_at": "2026-12-26T17:51:54Z",
-  "git_commit": "d17cb76120dddf31ff3251a011b65b59e1ea38dc",
+  "generated_at": "2026-12-28T06:38:08Z",
+  "git_commit": "97d4e8f90154ca7969acb5c3ac30cca46afa9868",
   "apps": {
     "astmora-pm": {
       "name": "Astmora 项目管理",
@@ -158,7 +158,7 @@
     },
     "ops-studio": {
       "name": "运维工作台 (SSH · SQL · Redis · ES)",
-      "latest": "1.1.1",
+      "latest": "1.1.2",
       "category": "ops",
       "tags": [
         "ops",
@@ -184,6 +184,12 @@
           "git_tag": "apps/ops-studio/v1.1.1",
           "path": "apps/ops-studio",
           "tree_sha256": "sha256:9cfe16e38a2aeb275671e0dde188f1078c3c03957471715b305d81016b42b2b9",
+          "min_core_version": "0.1.0"
+        },
+        "1.1.2": {
+          "git_tag": "apps/ops-studio/v1.1.2",
+          "path": "apps/ops-studio",
+          "tree_sha256": "sha256:12902fa2b3ded034d1827542035de5e0a90720230c3725d03c312ea0a419e3c2",
           "min_core_version": "0.1.0"
         }
       },

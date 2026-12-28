@@ -1,4 +1,4 @@
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, process::Stdio, sync::OnceLock, time::{Duration, Instant}};
 
 use axum::{
     body::Body,
@@ -16,11 +16,22 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{mpsc, Mutex as TokioMutex},
+};
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, http::HeaderValue as WsHeaderValue, Message as UpstreamWsMsg,
 };
 
-use crate::config::UpsertConfigItem;
+use crate::{
+    config::UpsertConfigItem,
+    devices::live_realtime::{
+        f32_le_b64_to_pcm16_le_bytes, minicpm_omni_health_and_host, pcm16_le_bytes_to_f32_le_b64,
+        resolve_local_minicpm_omni_ws_url,
+    },
+};
 use super::{
     robot_voice_dsp::{process_wav_pcm16_if_valid, CuteRobotVoicePreset, CuteRobotVoiceProcessor},
     ApiError, AppState,
@@ -31,10 +42,695 @@ pub const MAX_TTS_INPUT_CHARS: usize = 4096;
 const DEFAULT_ASR_MODEL: &str = "qwen3-asr-1.7b";
 const DEFAULT_TTS_MODEL: &str = "qwen3-tts-1.7b";
 const DEFAULT_TTS_VOICE: &str = "Vivian";
+pub(crate) const LOCAL_OMNI_MODEL: &str = "MiniCPM-o-4.5";
+pub(crate) const LOCAL_OMNI_VOICE_ID: &str = "minicpm_default";
 const ASR_REQUEST_TIMEOUT_SECS: u64 = 120;
 const TTS_REQUEST_TIMEOUT_SECS: u64 = 90;
 const ASR_PROBE_TIMEOUT_SECS: u64 = 3;
 const CLOUD_METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
+
+static LOCAL_OMNI_UNARY_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
+
+pub(crate) fn resolve_local_omni_audio(state: &AppState) -> Option<(String, String, String)> {
+    if is_voice_master_disabled(state) {
+        return None;
+    }
+    let ws_url = resolve_local_minicpm_omni_ws_url()?;
+    let (health_url, host) = minicpm_omni_health_and_host(&ws_url);
+    Some((ws_url, health_url, host))
+}
+
+pub(crate) fn wrap_pcm16_as_wav(pcm16: &[u8], sample_rate: u32) -> Vec<u8> {
+    let data_len = pcm16.len() as u32;
+    let file_size = 36u32.saturating_add(data_len);
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + pcm16.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&file_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm16);
+    wav
+}
+
+/// Fast-path extracts raw 16kHz mono signed 16-bit PCM from a standard WAV container; returns None if conversion is needed.
+fn try_extract_16k_mono_pcm16_from_wav(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut fmt_ok = false;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let sz = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        let data_start = off + 8;
+        let data_end = data_start.saturating_add(sz).min(bytes.len());
+        if id == b"fmt " && sz >= 16 && data_start + 16 <= bytes.len() {
+            let fmt_tag = u16::from_le_bytes([bytes[data_start], bytes[data_start + 1]]);
+            let channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
+            let sr = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+            let bps = u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+            fmt_ok = fmt_tag == 1 && channels == 1 && sr == 16000 && bps == 16;
+        } else if id == b"data" && fmt_ok {
+            return Some(bytes[data_start..data_end].to_vec());
+        }
+        off = data_start.saturating_add(sz + (sz & 1));
+    }
+    None
+}
+
+async fn decode_audio_bytes_to_16k_pcm16(audio_bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
+    if let Some(pcm) = try_extract_16k_mono_pcm16_from_wav(audio_bytes) {
+        return Ok(pcm);
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("audio_decode_failed: 启动 ffmpeg 转码失败 ({e})"),
+            )
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(audio_bytes).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child.wait_with_output().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("audio_decode_failed: ffmpeg 转码等待失败 ({e})"),
+        )
+    })?;
+    if !out.status.success() || out.stdout.is_empty() {
+        let err_msg = String::from_utf8_lossy(&out.stderr);
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("audio_decode_failed: 无法解码上传音频 ({})", err_msg.trim()),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn omni_tts_max_new_tokens(trimmed: &str) -> usize {
+    trimmed
+        .chars()
+        .count()
+        .saturating_mul(2)
+        .saturating_add(32)
+        .clamp(48, 512)
+}
+
+async fn close_and_drain_omni_ws<S>(ws: &mut S)
+where
+    S: futures::Sink<UpstreamWsMsg> + futures::Stream<Item = Result<UpstreamWsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = ws.send(UpstreamWsMsg::Close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(UpstreamWsMsg::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+}
+
+/// Streams 24kHz mono signed 16-bit PCM chunks from local `llama.cpp-omni` (`turn_based` mode)
+/// as soon as each Token2Wav window arrives (~450ms TTFA) instead of buffering until `response.done`.
+/// Dropping the returned receiver immediately cancels the upstream WS session and releases the lock.
+pub(crate) async fn omni_synthesize_pcm16_stream(
+    ws_url: &str,
+    text: &str,
+) -> Result<mpsc::Receiver<Result<Vec<u8>, ApiError>>, ApiError> {
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tts_empty_input: 语音合成文本不能为空",
+        ));
+    }
+    if trimmed.chars().count() > MAX_TTS_INPUT_CHARS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("tts_input_too_long: 单次合成文本不能超过 {MAX_TTS_INPUT_CHARS} 字"),
+        ));
+    }
+    let _ = ws_url.into_client_request().map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("omni_tts_bad_url: {e}"),
+        )
+    })?;
+    let ws_url_owned = ws_url.to_owned();
+
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, ApiError>>(32);
+    tokio::spawn(async move {
+        let _guard = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            guard = LOCAL_OMNI_UNARY_LOCK.get_or_init(|| TokioMutex::new(())).lock() => guard,
+        };
+        if tx.is_closed() {
+            return;
+        }
+
+        let mut ws_opt = None;
+        let mut last_init_err: Option<ApiError> = None;
+        for attempt in 0..5 {
+            if tx.is_closed() {
+                return;
+            }
+            let req = match ws_url_owned.clone().into_client_request() {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            format!("omni_tts_bad_url: {e}"),
+                        )))
+                        .await;
+                    return;
+                }
+            };
+            let ws_res = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async(req),
+                ) => res,
+            };
+            let mut ws = match ws_res {
+                Ok(Ok((ws, _))) => ws,
+                Ok(Err(e)) => {
+                    last_init_err = Some(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("omni_tts_connect_failed: 无法连接本地 MiniCPM-o 服务 ({e})"),
+                    ));
+                    break;
+                }
+                Err(_) => {
+                    last_init_err = Some(ApiError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "omni_tts_connect_timeout",
+                    ));
+                    break;
+                }
+            };
+
+            if let Err(e) = ws
+                .send(UpstreamWsMsg::Text(
+                    json!({
+                        "type": "session.init",
+                        "payload": {
+                            "mode": "turn_based",
+                            "use_tts": true,
+                            "config": { "temperature": 0.1 }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+            {
+                last_init_err = Some(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    format!("omni_tts_init_send: {e}"),
+                ));
+                break;
+            }
+
+            let init_res = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    close_and_drain_omni_ws(&mut ws).await;
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_secs(30), async {
+                    while let Some(msg) = ws.next().await {
+                        match msg {
+                            Ok(UpstreamWsMsg::Text(raw)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                                    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                                        "session.created" => return Ok(()),
+                                        "session.closed" => {
+                                            return Err(v
+                                                .pointer("/diagnostic/message")
+                                                .or_else(|| v.get("reason"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("session closed")
+                                                .to_owned());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Ok(UpstreamWsMsg::Close(_)) | Err(_) => {
+                                return Err("upstream closed before session.created".to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err("upstream EOF before session.created".to_owned())
+                }) => res,
+            };
+            match init_res {
+                Ok(Ok(())) => {
+                    ws_opt = Some(ws);
+                    break;
+                }
+                Ok(Err(reason)) => {
+                    close_and_drain_omni_ws(&mut ws).await;
+                    last_init_err = Some(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("omni_tts_busy_or_failed: {reason}"),
+                    ));
+                    if attempt < 4 {
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))) => {}
+                        }
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    close_and_drain_omni_ws(&mut ws).await;
+                    last_init_err = Some(ApiError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "omni_tts_init_timeout",
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let Some(mut ws) = ws_opt else {
+            if let Some(err) = last_init_err {
+                let _ = tx.send(Err(err)).await;
+            }
+            return;
+        };
+
+        let max_new_tokens = omni_tts_max_new_tokens(&trimmed);
+        let prompt = format!("请直接原样朗读下面这段话，不要添加、删改或解释任何字：\n{trimmed}");
+        if let Err(e) = ws
+            .send(UpstreamWsMsg::Text(
+                json!({
+                    "type": "input.append",
+                    "input": {
+                        "streaming": true,
+                        "use_tts_template": true,
+                        "generation": { "max_new_tokens": max_new_tokens },
+                        "messages": [{ "role": "user", "content": prompt }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+        {
+            close_and_drain_omni_ws(&mut ws).await;
+            let _ = tx
+                .send(Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    format!("omni_tts_input_send: {e}"),
+                )))
+                .await;
+            return;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(TTS_REQUEST_TIMEOUT_SECS);
+        let mut emitted_any = false;
+        let mut sent_error = false;
+        let mut cancelled = false;
+
+        loop {
+            let next_msg = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    cancelled = true;
+                    break;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = tx
+                        .send(Err(ApiError::new(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "omni_tts_timeout",
+                        )))
+                        .await;
+                    sent_error = true;
+                    break;
+                }
+                msg = ws.next() => msg,
+            };
+            match next_msg {
+                Some(Ok(UpstreamWsMsg::Text(raw))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "response.output.delta"
+                                if v.get("kind").and_then(Value::as_str) == Some("audio") =>
+                            {
+                                if let Some(chunk) = v
+                                    .get("audio")
+                                    .and_then(Value::as_str)
+                                    .and_then(f32_le_b64_to_pcm16_le_bytes)
+                                {
+                                    if !chunk.is_empty() {
+                                        emitted_any = true;
+                                        if tx.send(Ok(chunk)).await.is_err() {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            "response.done" => {
+                                if !emitted_any {
+                                    if let Some(chunk) = v
+                                        .get("audio")
+                                        .and_then(Value::as_str)
+                                        .and_then(f32_le_b64_to_pcm16_le_bytes)
+                                    {
+                                        if !chunk.is_empty() {
+                                            emitted_any = true;
+                                            let _ = tx.send(Ok(chunk)).await;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            "session.closed" => {
+                                let reason = v
+                                    .pointer("/diagnostic/message")
+                                    .or_else(|| v.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("session closed")
+                                    .to_owned();
+                                let _ = tx
+                                    .send(Err(ApiError::new(
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("omni_tts_failed: {reason}"),
+                                    )))
+                                    .await;
+                                sent_error = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Ok(UpstreamWsMsg::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+
+        close_and_drain_omni_ws(&mut ws).await;
+        if !cancelled && !sent_error && !emitted_any {
+            let _ = tx
+                .send(Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "omni_tts_empty: 本地 MiniCPM-o 未返回语音数据",
+                )))
+                .await;
+        }
+    });
+
+    Ok(rx)
+}
+
+/// Synthesizes text to 24kHz mono signed 16-bit PCM via local `llama.cpp-omni` (`turn_based` mode).
+pub(crate) async fn omni_synthesize_pcm16(ws_url: &str, text: &str) -> Result<Vec<u8>, ApiError> {
+    let mut rx = omni_synthesize_pcm16_stream(ws_url, text).await?;
+    let mut pcm16 = Vec::<u8>::new();
+    while let Some(item) = rx.recv().await {
+        let chunk = item?;
+        pcm16.extend_from_slice(&chunk);
+    }
+    if pcm16.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "omni_tts_empty: 本地 MiniCPM-o 未返回语音数据",
+        ));
+    }
+    Ok(pcm16)
+}
+
+fn clean_omni_asr_transcript(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() || s.contains("<|SOA|>") || s.contains("<|EOA|>") {
+        return String::new();
+    }
+    const PREFIXES: &[&str] = &[
+        "the text of the given speech is:",
+        "the transcription is:",
+        "transcription:",
+        "transcript:",
+        "the speech says:",
+        "answer:",
+        "转写结果：",
+        "转写结果:",
+        "语音内容：",
+        "语音内容:",
+        "识别结果：",
+        "识别结果:",
+    ];
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut matched = false;
+        for prefix in PREFIXES {
+            if lower.starts_with(prefix) {
+                s = s[prefix.len()..].trim();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = s[1..s.len() - 1].trim();
+    } else if let Some(inner) = s.strip_prefix('“').and_then(|t| t.strip_suffix('”')) {
+        s = inner.trim();
+    }
+    if s.contains("<|SOA|>") || s.contains("<|EOA|>") {
+        return String::new();
+    }
+    s.to_owned()
+}
+
+/// Transcribes 16kHz mono signed 16-bit PCM verbatim via local `llama.cpp-omni` (`turn_based` mode).
+pub(crate) async fn omni_transcribe_pcm16_16k(
+    ws_url: &str,
+    pcm16_bytes: &[u8],
+) -> Result<String, ApiError> {
+    if pcm16_bytes.len() < 320 {
+        return Ok(String::new());
+    }
+    let _guard = LOCAL_OMNI_UNARY_LOCK
+        .get_or_init(|| TokioMutex::new(()))
+        .lock()
+        .await;
+
+    let mut ws_opt = None;
+    let mut last_err: Option<ApiError> = None;
+    for attempt in 0..5 {
+        let req = ws_url.into_client_request().map_err(|e| {
+            ApiError::new(StatusCode::BAD_GATEWAY, format!("omni_asr_bad_url: {e}"))
+        })?;
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "omni_asr_connect_timeout"))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("omni_asr_connect_failed: 无法连接本地 MiniCPM-o 服务 ({e})"),
+            )
+        })?;
+
+        ws.send(UpstreamWsMsg::Text(
+            json!({
+                "type": "session.init",
+                "payload": {
+                    "mode": "turn_based",
+                    "use_tts": true,
+                    "config": { "temperature": 0.1 }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("omni_asr_init_send: {e}")))?;
+
+        let init_ok = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(UpstreamWsMsg::Text(raw)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "session.created" => return Ok(()),
+                                "session.closed" => {
+                                    return Err(v
+                                        .pointer("/diagnostic/message")
+                                        .or_else(|| v.get("reason"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("session closed")
+                                        .to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(UpstreamWsMsg::Close(_)) | Err(_) => {
+                        return Err("upstream closed before session.created".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            Err("upstream EOF before session.created".to_owned())
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "omni_asr_init_timeout"))?;
+        match init_ok {
+            Ok(()) => {
+                ws_opt = Some(ws);
+                break;
+            }
+            Err(reason) => {
+                close_and_drain_omni_ws(&mut ws).await;
+                last_err = Some(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("omni_asr_busy_or_failed: {reason}"),
+                ));
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+            }
+        }
+    }
+    let mut ws = match ws_opt {
+        Some(ws) => ws,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "omni_asr_busy_or_failed")
+            }));
+        }
+    };
+
+    let aud_b64 = pcm16_le_bytes_to_f32_le_b64(pcm16_bytes);
+    ws.send(UpstreamWsMsg::Text(
+        json!({
+            "type": "input.append",
+            "input": {
+                "streaming": false,
+                "use_tts_template": false,
+                "generation": { "max_new_tokens": 256 },
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": "Please listen to the audio snippet carefully and transcribe the content." },
+                            { "type": "audio", "data": aud_b64 }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("omni_asr_input_send: {e}")))?;
+
+    let mut transcript = String::new();
+    let res = tokio::time::timeout(Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS), async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(UpstreamWsMsg::Text(raw)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "response.done" => {
+                                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                                    transcript = clean_omni_asr_transcript(t);
+                                }
+                                return Ok(());
+                            }
+                            "session.closed" => {
+                                return Err(v
+                                    .pointer("/diagnostic/message")
+                                    .or_else(|| v.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("session closed")
+                                    .to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(UpstreamWsMsg::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "omni_asr_timeout"))?;
+    close_and_drain_omni_ws(&mut ws).await;
+    if let Err(reason) = res {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("omni_asr_failed: {reason}"),
+        ));
+    }
+    Ok(transcript)
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AudioStatusQuery {
@@ -626,10 +1322,25 @@ pub(crate) fn read_robot_profile_json(state: &AppState) -> Value {
     let sfx_enabled = read_effective_config(state, "ASTMORA_ROBOT_SFX_ENABLED")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
         .unwrap_or(true);
+    let omni_only = resolve_tts_config(state).ok().flatten().is_none()
+        && resolve_local_omni_audio(state).is_some();
     let voice_style_raw = read_effective_config(state, "ASTMORA_ROBOT_VOICE_STYLE");
-    let voice_style = normalize_robot_voice_style(voice_style_raw.as_deref());
-    let tts_voice = read_effective_config(state, "ASTMORA_TTS_VOICE")
-        .unwrap_or_else(|| if persona == "girl" { "Serena" } else { "Dylan" }.to_owned());
+    let voice_style = if omni_only && voice_style_raw.is_none() {
+        "natural"
+    } else {
+        normalize_robot_voice_style(voice_style_raw.as_deref())
+    };
+    let tts_voice = if omni_only {
+        LOCAL_OMNI_VOICE_ID.to_owned()
+    } else {
+        read_effective_config(state, "ASTMORA_TTS_VOICE").unwrap_or_else(|| {
+            if persona == "girl" {
+                "Serena".to_owned()
+            } else {
+                "Dylan".to_owned()
+            }
+        })
+    };
     let (accent_hex, label) = if persona == "girl" {
         ("#FB7185", "小柠 · 女款猫耳")
     } else {
@@ -704,13 +1415,15 @@ pub async fn set_robot_profile(
         let st = normalize_robot_voice_style(Some(raw_style));
         save_kv("ASTMORA_ROBOT_VOICE_STYLE", st.to_owned())?;
     }
+    let omni_only = resolve_tts_config(&state).ok().flatten().is_none()
+        && resolve_local_omni_audio(&state).is_some();
     if let Some(ref explicit_voice) = payload.tts_voice {
         let clean = explicit_voice.trim();
-        if !clean.is_empty() {
+        if !clean.is_empty() && !omni_only {
             save_kv("ASTMORA_TTS_VOICE", clean.to_owned())?;
         }
     } else if let Some(p) = target_persona {
-        if payload.sync_voice.unwrap_or(true) {
+        if !omni_only && payload.sync_voice.unwrap_or(true) {
             let default_speaker = if p == "girl" { "Serena" } else { "Dylan" };
             save_kv("ASTMORA_TTS_VOICE", default_speaker.to_owned())?;
         }
@@ -824,6 +1537,19 @@ pub async fn status(
     Query(query): Query<AudioStatusQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let (vp_enabled, vp_threshold) = resolve_voiceprint_settings(&state);
+    let local_omni = resolve_local_omni_audio(&state);
+    let omni_probe = if let Some((_, ref health_url, _)) = local_omni {
+        if query.probe {
+            let (avail, perr, _) = probe_health_endpoint(health_url, None).await;
+            Some((avail, perr))
+        } else {
+            Some((true, None))
+        }
+    } else {
+        None
+    };
+
+    let mut asr_via_omni = false;
     let (
         asr_configured,
         asr_available,
@@ -873,7 +1599,24 @@ pub async fn status(
                 vp,
             )
         }
-        Ok(None) => (false, false, None, None, None, None, None, None, None),
+        Ok(None) => {
+            if let (Some((_, _, host)), Some((avail, perr))) = (&local_omni, &omni_probe) {
+                asr_via_omni = true;
+                (
+                    true,
+                    *avail,
+                    Some(LOCAL_OMNI_MODEL.to_owned()),
+                    Some(host.clone()),
+                    perr.clone(),
+                    None,
+                    Some(true),
+                    Some("omni_duplex".to_owned()),
+                    None,
+                )
+            } else {
+                (false, false, None, None, None, None, None, None, None)
+            }
+        }
         Err(err) => (
             false,
             false,
@@ -915,27 +1658,47 @@ pub async fn status(
                     streaming,
                 )
             }
-            Ok(None) => (false, false, None, None, None, None, None, None, None),
+            Ok(None) => {
+                if let (Some((_, _, host)), Some((avail, perr))) = (&local_omni, &omni_probe) {
+                    (
+                        true,
+                        *avail,
+                        Some(LOCAL_OMNI_MODEL.to_owned()),
+                        Some(LOCAL_OMNI_VOICE_ID.to_owned()),
+                        Some(host.clone()),
+                        perr.clone(),
+                        None,
+                        Some(json!([LOCAL_OMNI_VOICE_ID])),
+                        Some(true),
+                    )
+                } else {
+                    (false, false, None, None, None, None, None, None, None)
+                }
+            }
             Err(err) => (false, false, None, None, None, None, Some(err.message), None, None),
         };
 
     let asr_mode = resolve_asr_transport_mode(&state);
     let voice_enabled = !is_voice_master_disabled(&state);
-    let asr_transport = match asr_mode {
-        AsrTransportMode::Http => "http",
-        AsrTransportMode::StreamWs => "stream_ws",
-        AsrTransportMode::Auto => {
-            if asr_streaming == Some(true)
-                || asr_vad.is_some()
-                || resolve_asr_config(&state)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| is_local_or_private_endpoint(&c.transcriptions_url))
-                    && asr_streaming != Some(false)
-            {
-                "stream_ws"
-            } else {
-                "http"
+    let asr_transport = if asr_via_omni {
+        "omni_duplex"
+    } else {
+        match asr_mode {
+            AsrTransportMode::Http => "http",
+            AsrTransportMode::StreamWs => "stream_ws",
+            AsrTransportMode::Auto => {
+                if asr_streaming == Some(true)
+                    || asr_vad.is_some()
+                    || resolve_asr_config(&state)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| is_local_or_private_endpoint(&c.transcriptions_url))
+                        && asr_streaming != Some(false)
+                {
+                    "stream_ws"
+                } else {
+                    "http"
+                }
             }
         }
     };
@@ -975,6 +1738,17 @@ pub async fn status(
             "error": tts_error,
         },
     });
+    if let (Some((ws_url, _, host)), Some((avail, perr))) = (local_omni, omni_probe) {
+        payload["omni"] = json!({
+            "configured": true,
+            "available": avail,
+            "model": LOCAL_OMNI_MODEL,
+            "voice": LOCAL_OMNI_VOICE_ID,
+            "endpoint_host": host,
+            "ws_url": ws_url,
+            "probe_error": perr,
+        });
+    }
     if let Some(err) = asr_error {
         payload["error"] = Value::String(err);
     }
@@ -1233,6 +2007,64 @@ pub async fn speech(
     Json(payload): Json<SpeechRequest>,
 ) -> Result<Response, ApiError> {
     let Some(cfg) = resolve_tts_config(&state)? else {
+        if let Some((omni_ws_url, _, _)) = resolve_local_omni_audio(&state) {
+            let want_pcm = payload
+                .response_format
+                .as_deref()
+                .is_some_and(|f| f.trim().eq_ignore_ascii_case("pcm"));
+            if payload.stream && want_pcm {
+                let mut rx = omni_synthesize_pcm16_stream(&omni_ws_url, &payload.input).await?;
+                let first_chunk = match rx.recv().await {
+                    Some(Ok(bytes)) => bytes,
+                    Some(Err(err)) => return Err(err),
+                    None => {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "omni_tts_empty: 本地 MiniCPM-o 未返回语音数据",
+                        ));
+                    }
+                };
+                let body_stream = futures::stream::unfold(
+                    (Some(first_chunk), rx),
+                    |(first_opt, mut rx)| async move {
+                        if let Some(first) = first_opt {
+                            return Some((Ok::<Vec<u8>, std::io::Error>(first), (None, rx)));
+                        }
+                        match rx.recv().await {
+                            Some(Ok(chunk)) => Some((Ok(chunk), (None, rx))),
+                            Some(Err(err)) => {
+                                Some((Err(std::io::Error::other(err.message)), (None, rx)))
+                            }
+                            None => None,
+                        }
+                    },
+                );
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "audio/pcm")
+                    .header(
+                        HeaderName::from_static("x-audio-sample-rate"),
+                        HeaderValue::from_static("24000"),
+                    )
+                    .body(Body::from_stream(body_stream))
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            let pcm16 = omni_synthesize_pcm16(&omni_ws_url, &payload.input).await?;
+            let (content_type, out_bytes) = if want_pcm {
+                ("audio/pcm", pcm16)
+            } else {
+                ("audio/wav", wrap_pcm16_as_wav(&pcm16, 24000))
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(
+                    HeaderName::from_static("x-audio-sample-rate"),
+                    HeaderValue::from_static("24000"),
+                )
+                .body(Body::from(out_bytes))
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "tts_not_configured: 服务端尚未配置语音合成地址 (ASTMORA_TTS_ENDPOINT)",
@@ -1311,9 +2143,23 @@ pub async fn speech(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// `GET /api/audio/voices` — lists selectable TTS voices from the upstream TTS server.
+/// `GET /api/audio/voices` — lists selectable TTS voices from the upstream TTS server (or local MiniCPM-o).
 pub async fn voices(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let Some(cfg) = resolve_tts_config(&state)? else {
+        if resolve_local_omni_audio(&state).is_some() {
+            return Ok(Json(json!({
+                "configured": true,
+                "default_voice": LOCAL_OMNI_VOICE_ID,
+                "voices": [
+                    {
+                        "id": LOCAL_OMNI_VOICE_ID,
+                        "name": "MiniCPM-o 4.5 · 原生全双工女声（本地默认）",
+                        "language": "zh",
+                        "description": "本机 MiniCPM-o 4.5 端到端全模态原生语音（中英双语）"
+                    }
+                ],
+            })));
+        }
         return Ok(Json(json!({
             "configured": false,
             "default_voice": DEFAULT_TTS_VOICE,
@@ -1357,12 +2203,18 @@ pub async fn transcribe(
     Query(query): Query<TranscribeQuery>,
     req: Request<Body>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some(cfg) = resolve_asr_config(&state)? else {
+    let asr_cfg_opt = resolve_asr_config(&state)?;
+    let local_omni_opt = if asr_cfg_opt.is_none() {
+        resolve_local_omni_audio(&state)
+    } else {
+        None
+    };
+    if asr_cfg_opt.is_none() && local_omni_opt.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "asr_not_configured: 服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)",
         ));
-    };
+    }
 
     let content_type = req
         .headers()
@@ -1470,6 +2322,23 @@ pub async fn transcribe(
             "audio_empty: 音频内容为空",
         ));
     }
+
+    if let Some((omni_ws_url, _, _)) = local_omni_opt {
+        let t0 = Instant::now();
+        let pcm16 = decode_audio_bytes_to_16k_pcm16(&audio_bytes).await?;
+        let duration = (pcm16.len() as f64) / 32000.0;
+        let text = omni_transcribe_pcm16_16k(&omni_ws_url, &pcm16).await?;
+        let elapsed_seconds = t0.elapsed().as_secs_f64();
+        return Ok(Json(json!({
+            "ok": true,
+            "text": text,
+            "language": language.unwrap_or_else(|| "zh".to_owned()),
+            "duration": duration,
+            "model": LOCAL_OMNI_MODEL,
+            "elapsed_seconds": elapsed_seconds,
+        })));
+    }
+    let cfg = asr_cfg_opt.expect("asr_cfg_opt checked above");
 
     let safe_name = sanitize_filename(filename.as_deref(), &file_mime);
     let effective_model = model
@@ -1589,6 +2458,11 @@ pub async fn stream(
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(cfg) = resolve_asr_config(&state)? else {
+        if let Some((omni_ws_url, _, _)) = resolve_local_omni_audio(&state) {
+            return Ok(ws.on_upgrade(move |client_socket| async move {
+                omni_audio_stream_ws(client_socket, omni_ws_url).await;
+            }));
+        }
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "asr_not_configured: 服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)",
@@ -1646,6 +2520,77 @@ pub async fn stream(
     Ok(ws.on_upgrade(move |client_socket| async move {
         proxy_audio_stream_ws(client_socket, upstream_url_str, api_key).await;
     }))
+}
+
+async fn omni_audio_stream_ws(mut client_socket: WebSocket, omni_ws_url: String) {
+    let _ = client_socket
+        .send(AxumWsMsg::Text(
+            json!({
+                "type": "ready",
+                "streaming": true,
+                "model": LOCAL_OMNI_MODEL,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let mut pcm16_buf: Vec<u8> = Vec::with_capacity(64_000);
+    while let Some(msg) = client_socket.next().await {
+        match msg {
+            Ok(AxumWsMsg::Binary(bytes)) => {
+                if pcm16_buf.len().saturating_add(bytes.len()) <= MAX_AUDIO_UPLOAD_BYTES {
+                    pcm16_buf.extend_from_slice(&bytes);
+                }
+            }
+            Ok(AxumWsMsg::Text(raw)) => {
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "cancel" => {
+                        pcm16_buf.clear();
+                    }
+                    "finish" => {
+                        let audio = std::mem::take(&mut pcm16_buf);
+                        match omni_transcribe_pcm16_16k(&omni_ws_url, &audio).await {
+                            Ok(text) => {
+                                let _ = client_socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "type": "final",
+                                            "text": text,
+                                            "model": LOCAL_OMNI_MODEL,
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = client_socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "type": "error",
+                                            "code": "omni_asr_failed",
+                                            "message": err.message,
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(AxumWsMsg::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = client_socket.close().await;
 }
 
 async fn proxy_audio_stream_ws(
@@ -2548,5 +3493,25 @@ mod tests {
 
         let seen = captured_instructions.lock().unwrap().clone();
         assert_eq!(seen, vec![None, None], "must never inject unstable hidden TTS instructions");
+    }
+
+    #[test]
+    fn clean_omni_asr_transcript_strips_wrappers_and_dataset_leaks() {
+        assert_eq!(
+            clean_omni_asr_transcript("The text of the given speech is: 帮我看看现在几点了"),
+            "帮我看看现在几点了"
+        );
+        assert_eq!(
+            clean_omni_asr_transcript("The transcription is: \"好的知道了\""),
+            "好的知道了"
+        );
+        assert_eq!(
+            clean_omni_asr_transcript("Answer: 外卖还没到呢。"),
+            "外卖还没到呢。"
+        );
+        assert_eq!(
+            clean_omni_asr_transcript("Answer: <|SOA|>10_aidatatang_200zh<|EOA|>"),
+            ""
+        );
     }
 }

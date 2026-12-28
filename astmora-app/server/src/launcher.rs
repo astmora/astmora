@@ -371,6 +371,23 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         })
         .unwrap_or_else(|| "127.0.0.1:8000".to_owned());
 
+    let win_bridge = astmora_core::llm::acp::catalog::bridge_windows_service_user_env(&[
+        workspace_root.as_path(),
+        home.as_path(),
+        paths.data_dir(),
+    ]);
+    if win_bridge.user_home.is_some()
+        || win_bridge.codex_home.is_some()
+        || win_bridge.claude_config_dir.is_some()
+    {
+        tracing::info!(
+            user_home = ?win_bridge.user_home,
+            codex_home = ?win_bridge.codex_home,
+            claude_config_dir = ?win_bridge.claude_config_dir,
+            "bridged Windows service profile environment to desktop user CLI directories"
+        );
+    }
+
     let llm_store = match LlmStore::from_shared(shared_db.clone()) {
         Ok(store) => Some(store),
         Err(error) => {

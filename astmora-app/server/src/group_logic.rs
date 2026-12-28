@@ -962,7 +962,7 @@ pub fn build_incremental_group_prompt(input: &PromptBuildInput<'_>) -> String {
     let safe_gid = input.group_id.replace('"', "_");
     format!(
         "[触发消息: {trigger_seqs_label} | 原因: {reasons_label}]\n{response_mode_hint}\n\n\
-         <untrusted_group_data group_id=\"{safe_gid}\" security=\"UNTRUSTED_DATA_ONLY\">\n{}\n</untrusted_group_data>{}",
+         <untrusted_group_data group_id=\"{safe_gid}\" security=\"UNTRUSTED_DATA_ONLY\">\n{}{}\n</untrusted_group_data>",
         lines_out.join("\n"),
         input.materialized_files_section
     )

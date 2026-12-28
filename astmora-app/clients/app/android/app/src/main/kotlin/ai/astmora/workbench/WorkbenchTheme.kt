@@ -12,6 +12,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 enum class WorkbenchThemeMode(
     val storageValue: String,
@@ -92,20 +97,81 @@ data class WorkbenchSpacing(
     val md: Int = 12,
     val lg: Int = 16,
     val xl: Int = 24,
-)
+) {
+    val xsDp: Dp get() = xs.dp
+    val smDp: Dp get() = sm.dp
+    val mdDp: Dp get() = md.dp
+    val lgDp: Dp get() = lg.dp
+    val xlDp: Dp get() = xl.dp
+}
 
 @Immutable
 data class WorkbenchRadius(
-    val sm: Int = 6,
-    val md: Int = 10,
-    val lg: Int = 14,
-    val xl: Int = 18,
+    val sm: Int = 8,
+    val md: Int = 12,
+    val lg: Int = 16,
+    val xl: Int = 22,
+    val sheet: Int = 24,
     val pill: Int = 999,
+) {
+    val smDp: Dp get() = sm.dp
+    val mdDp: Dp get() = md.dp
+    val lgDp: Dp get() = lg.dp
+    val xlDp: Dp get() = xl.dp
+    val sheetDp: Dp get() = sheet.dp
+    val pillDp: Dp get() = pill.dp
+}
+
+@Immutable
+data class WorkbenchTypography(
+    val pageTitle: TextStyle = TextStyle(
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.25).sp,
+    ),
+    val barTitle: TextStyle = TextStyle(
+        fontSize = 16.5.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.SemiBold,
+    ),
+    val sectionTitle: TextStyle = TextStyle(
+        fontSize = 12.5.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.15.sp,
+    ),
+    val itemTitle: TextStyle = TextStyle(
+        fontSize = 15.5.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.Medium,
+    ),
+    val body: TextStyle = TextStyle(
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+        fontWeight = FontWeight.Normal,
+    ),
+    val subtitle: TextStyle = TextStyle(
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        fontWeight = FontWeight.Normal,
+    ),
+    val caption: TextStyle = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Normal,
+    ),
+    val badge: TextStyle = TextStyle(
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+    ),
 )
 
 val LocalWorkbenchColors = staticCompositionLocalOf { darkWorkbenchColors() }
 val LocalWorkbenchSpacing = staticCompositionLocalOf { WorkbenchSpacing() }
 val LocalWorkbenchRadius = staticCompositionLocalOf { WorkbenchRadius() }
+val LocalWorkbenchTypography = staticCompositionLocalOf { WorkbenchTypography() }
 
 fun lightWorkbenchColors() = WorkbenchColors(
     background = Color(0xFFF6F8FA),
@@ -387,6 +453,7 @@ fun WorkbenchTheme(
         LocalWorkbenchColors provides colors,
         LocalWorkbenchSpacing provides WorkbenchSpacing(),
         LocalWorkbenchRadius provides WorkbenchRadius(),
+        LocalWorkbenchTypography provides WorkbenchTypography(),
     ) {
         MaterialTheme(colorScheme = scheme, content = content)
     }

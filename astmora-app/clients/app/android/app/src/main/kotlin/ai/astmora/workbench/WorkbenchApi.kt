@@ -1289,6 +1289,55 @@ object WorkbenchApi {
         }
     }
 
+    internal fun proxyHttpStream(
+        method: String,
+        pathAndQuery: String,
+        contentType: String = "",
+        bodyBytes: ByteArray? = null,
+        accept: String = "*/*",
+        readTimeoutMs: Long = 30_000L,
+        onResponse: (status: Int, contentType: String, location: String, isHead: Boolean, bodyStream: java.io.InputStream) -> Unit,
+    ) {
+        val normMethod = method.uppercase()
+        val idempotent = normMethod == "GET" || normMethod == "HEAD"
+        val cleanPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
+        executeWithFailover(idempotent = idempotent, readTimeoutMs = readTimeoutMs) { attemptClient, baseUrl ->
+            val reqBody = when {
+                normMethod == "GET" || normMethod == "HEAD" -> null
+                bodyBytes != null -> {
+                    val mediaType = runCatching {
+                        contentType.ifBlank { "application/json" }.toMediaType()
+                    }.getOrElse { "application/octet-stream".toMediaType() }
+                    bodyBytes.toRequestBody(mediaType)
+                }
+                normMethod == "POST" || normMethod == "PUT" || normMethod == "PATCH" -> {
+                    ByteArray(0).toRequestBody("application/octet-stream".toMediaType())
+                }
+                else -> null
+            }
+            val builder = Request.Builder()
+                .url(baseUrl + cleanPath)
+                .method(normMethod, reqBody)
+                .header("accept", accept.ifBlank { "*/*" })
+            if (contentType.isNotBlank() && reqBody != null) {
+                builder.header("content-type", contentType)
+            }
+            val noRedirectClient = attemptClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            noRedirectClient.newCall(builder.build()).execute().use { response ->
+                if (isGatewayProxyFailure(response, idempotent)) {
+                    throw EndpointUnreachableException(IOException("HTTP ${response.code}"))
+                }
+                ServerEndpointStore.markSuccess(baseUrl)
+                val respContentType = response.header("content-type").orEmpty().ifBlank { "application/octet-stream" }
+                val location = response.header("location").orEmpty()
+                onResponse(response.code, respContentType, location, normMethod == "HEAD", response.body.byteStream())
+            }
+        }
+    }
+
     internal fun rawBytesGet(
         path: String,
         readTimeoutMs: Long = 60_000L,

@@ -17,6 +17,7 @@ use super::{
 };
 
 const BILLING_CONFIG_KEY: &str = "billing_config";
+const GATEWAY_BRIDGE_CONFIG_KEY: &str = "gateway_bridge_config";
 
 pub(super) const BILLING_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hub_settings (
@@ -70,6 +71,17 @@ CREATE TABLE IF NOT EXISTS billing_credit_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_credit_ledger_account
     ON billing_credit_ledger(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_billing_credit_ledger_ref
+    ON billing_credit_ledger(account_id, ref_id) WHERE ref_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS account_gateway_keys (
+    account_id    TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    router_key_id INTEGER NOT NULL DEFAULT 0,
+    api_key       TEXT NOT NULL,
+    key_prefix    TEXT NOT NULL DEFAULT '',
+    depleted      INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS enterprise_licenses (
     id            TEXT PRIMARY KEY,
@@ -1074,6 +1086,223 @@ impl SqliteHubStore {
             )
             .map_err(map_sqlite_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn get_gateway_bridge_config_impl(
+        &self,
+        fallback: &super::GatewayBridgeConfig,
+    ) -> Result<super::GatewayBridgeConfig, StoreError> {
+        let fb = fallback.clone();
+        self.run(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM hub_settings WHERE key = ?1",
+                    params![GATEWAY_BRIDGE_CONFIG_KEY],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            match raw {
+                Some(s) => serde_json::from_str(&s).or(Ok(fb)),
+                None => Ok(fb),
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn save_gateway_bridge_config_impl(
+        &self,
+        cfg: &super::GatewayBridgeConfig,
+        now: DateTime<Utc>,
+    ) -> Result<super::GatewayBridgeConfig, StoreError> {
+        let saved = cfg.clone();
+        let raw = serde_json::to_string(&saved)
+            .map_err(|e| StoreError::Storage(format!("serialize gateway config: {e}")))?;
+        let now_str = now.to_rfc3339();
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO hub_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at",
+                params![GATEWAY_BRIDGE_CONFIG_KEY, raw, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(saved)
+        })
+        .await
+    }
+
+    pub(super) async fn get_account_gateway_key_impl(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<super::AccountGatewayKeyRecord>, StoreError> {
+        let account_id = account_id.trim().to_owned();
+        self.run(move |conn| {
+            conn.query_row(
+                "SELECT account_id, router_key_id, api_key, key_prefix, depleted, updated_at
+                 FROM account_gateway_keys WHERE account_id = ?1",
+                params![account_id],
+                |r| {
+                    Ok(super::AccountGatewayKeyRecord {
+                        account_id: r.get(0)?,
+                        router_key_id: r.get(1)?,
+                        api_key: r.get(2)?,
+                        key_prefix: r.get(3)?,
+                        depleted: r.get::<_, i64>(4)? != 0,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    pub(super) async fn upsert_account_gateway_key_impl(
+        &self,
+        rec: &super::AccountGatewayKeyRecord,
+    ) -> Result<(), StoreError> {
+        let rec = rec.clone();
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO account_gateway_keys (account_id, router_key_id, api_key, key_prefix, depleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    router_key_id = excluded.router_key_id,
+                    api_key = excluded.api_key,
+                    key_prefix = excluded.key_prefix,
+                    depleted = excluded.depleted,
+                    updated_at = excluded.updated_at",
+                params![
+                    rec.account_id,
+                    rec.router_key_id,
+                    rec.api_key,
+                    rec.key_prefix,
+                    if rec.depleted { 1 } else { 0 },
+                    rec.updated_at
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn count_account_gateway_keys_impl(&self) -> Result<usize, StoreError> {
+        self.run(|conn| {
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM account_gateway_keys", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok(n.max(0) as usize)
+        })
+        .await
+    }
+
+    pub(super) async fn list_provisioned_gateway_account_ids_impl(
+        &self,
+    ) -> Result<Vec<String>, StoreError> {
+        self.run(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT account_id FROM account_gateway_keys ORDER BY updated_at DESC")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(map_sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    pub(super) async fn consume_account_credits_impl(
+        &self,
+        account_id: &str,
+        credits: i64,
+        reason: &str,
+        ref_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(CreditLedgerEntryDto, bool), StoreError> {
+        let account_id = account_id.trim().to_owned();
+        let reason = reason.trim().to_owned();
+        let ref_id = ref_id.trim().to_owned();
+        if credits <= 0 {
+            return Err(StoreError::InvalidInput("credits must be > 0".into()));
+        }
+        if ref_id.is_empty() {
+            return Err(StoreError::InvalidInput("ref_id cannot be empty".into()));
+        }
+        let now_str = now.to_rfc3339();
+        let id = format!("cl_{}", Uuid::new_v4().simple());
+
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let existing: Option<CreditLedgerEntryDto> = tx
+                .query_row(
+                    "SELECT id, account_id, delta, balance_after, reason, ref_id, created_at
+                     FROM billing_credit_ledger
+                     WHERE account_id = ?1 AND ref_id = ?2
+                     LIMIT 1",
+                    params![account_id, ref_id],
+                    |r| {
+                        Ok(CreditLedgerEntryDto {
+                            id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            delta: r.get(2)?,
+                            balance_after: r.get(3)?,
+                            reason: r.get(4)?,
+                            ref_id: r.get(5)?,
+                            created_at: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some(entry) = existing {
+                return Ok((entry, false));
+            }
+            let acc_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM accounts WHERE id = ?1",
+                    params![account_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if acc_exists.is_none() {
+                return Err(StoreError::NotFound("account not found".into()));
+            }
+            let current: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(delta), 0) FROM billing_credit_ledger WHERE account_id = ?1",
+                    params![account_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            let delta = -credits;
+            let balance_after = current.saturating_add(delta);
+            tx.execute(
+                "INSERT INTO billing_credit_ledger (id, account_id, delta, balance_after, reason, ref_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, account_id, delta, balance_after, reason, Some(ref_id.clone()), now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok((
+                CreditLedgerEntryDto {
+                    id,
+                    account_id,
+                    delta,
+                    balance_after,
+                    reason,
+                    ref_id: Some(ref_id),
+                    created_at: now_str,
+                },
+                true,
+            ))
         })
         .await
     }

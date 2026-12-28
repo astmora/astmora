@@ -361,6 +361,7 @@ fn sanitize_acp_turn_request(
         );
         req.mcp_servers.clear();
     }
+    req.extra_writable_roots.clear();
 
     Ok(req)
 }
@@ -522,6 +523,7 @@ mod tests {
                     env: Vec::new(),
                 },
             }],
+            extra_writable_roots: vec![PathBuf::from("/tmp/untrusted-extra")],
         }
     }
 
@@ -556,6 +558,7 @@ mod tests {
         assert!(ok.read_only);
         assert!(ok.workspace_read_only);
         assert!(ok.mcp_servers.is_empty());
+        assert!(ok.extra_writable_roots.is_empty());
 
         // Even with full_disk = true, untrusted mcp_servers are stripped.
         let ok_full = sanitize_acp_turn_request(&ws, true, false, sample_req(outside.clone()))
@@ -563,5 +566,6 @@ mod tests {
         assert_eq!(ok_full.cwd, outside);
         assert!(!ok_full.read_only);
         assert!(ok_full.mcp_servers.is_empty());
+        assert!(ok_full.extra_writable_roots.is_empty());
     }
 }

@@ -18,26 +18,29 @@ use gtk::cairo::{
 use super::live_client::ControlMode;
 use super::sys_metrics::SystemMetrics;
 
-pub const ROBOT_CANVAS_W: i32 = 588;
-pub const ROBOT_CANVAS_H: i32 = 368;
-pub const ROBOT_COL_W: i32 = 232;
+pub const ROBOT_CANVAS_W: i32 = 540;
+pub const ROBOT_CANVAS_H: i32 = 440;
+pub const ROBOT_COL_W: i32 = 76;
 pub const WING_SHIFT_X: i32 = ROBOT_CANVAS_W - ROBOT_COL_W;
-pub const WING_W: i32 = 336;
+pub const WING_W: i32 = 344;
 pub const WING_EDGE_PAD: i32 = 10;
+pub const INPUT_BAR_W: i32 = 250;
+pub const INPUT_BAR_EDGE_PAD: i32 = 16;
+pub const CAPSULE_BOTTOM_CLEARANCE: i32 = 66;
 
-const BOY_ROBOT_PNG_BYTES: &[u8] = include_bytes!("../../assets/astmora_living_robot.png");
-const GIRL_ROBOT_PNG_BYTES: &[u8] = include_bytes!("../../assets/astmora_girl_living_robot.png");
+const BOY_ROBOT_PNG_BYTES: &[u8] = include_bytes!("../../assets/astmora_head_robot.png");
+const GIRL_ROBOT_PNG_BYTES: &[u8] = include_bytes!("../../assets/astmora_girl_head_robot.png");
 
-// Calibrated exact front obsidian visor planes inside 384x480 (4:5) Boy & Girl Living Hoodie sprites
-// (1:1 parity with Web/Windows `astmora-robot-avatar.tsx` `FORM_SPECS.*.living`).
-const BOY_VISOR_CX_FRAC: f64 = 0.5065;
-const BOY_VISOR_CY_FRAC: f64 = 0.2680;
-const BOY_VISOR_W_FRAC: f64 = 0.3776;
-const BOY_VISOR_H_FRAC: f64 = 0.1833;
-const GIRL_VISOR_CX_FRAC: f64 = 0.50775;
-const GIRL_VISOR_CY_FRAC: f64 = 0.2700;
-const GIRL_VISOR_W_FRAC: f64 = 0.3854;
-const GIRL_VISOR_H_FRAC: f64 = 0.1875;
+// Calibrated exact front obsidian visor planes inside 256x256 (1:1) Boy & Girl Ceramic Head sprites
+// (1:1 parity with Web/Windows `astmora-robot-avatar.tsx` `FORM_SPECS.*.head`).
+const BOY_VISOR_CX_FRAC: f64 = 0.488;
+const BOY_VISOR_CY_FRAC: f64 = 0.508;
+const BOY_VISOR_W_FRAC: f64 = 0.570;
+const BOY_VISOR_H_FRAC: f64 = 0.359;
+const GIRL_VISOR_CX_FRAC: f64 = 0.496;
+const GIRL_VISOR_CY_FRAC: f64 = 0.516;
+const GIRL_VISOR_W_FRAC: f64 = 0.586;
+const GIRL_VISOR_H_FRAC: f64 = 0.391;
 const VISOR_TILT_RAD: f64 = 0.0;
 
 thread_local! {
@@ -154,18 +157,14 @@ impl RobotMood {
 pub enum RobotHit {
     None,
     Robot,
-    // Bottom Unified Obsidian Dynamic Capsule (1:1 parity with Windows `pet-window.tsx`)
-    DockPersona,
-    DockTts,
+    // Single-Row Unified Obsidian Liquid-Glass Capsule (1:1 parity with Windows `pet-window.tsx`)
     DockMode,
-    DockWorkbench,
     DockCommandHub,
     DockScreenshot,
     DockVoice,
-    DockContinuous,
     DockMore,
     DockBody,
-    // Custom Obsidian Liquid Glass right-click command card
+    // Custom Obsidian Liquid Glass right-click / capability command card
     MenuBody,
     MenuClose,
     MenuSwitchMonitor,
@@ -178,6 +177,7 @@ pub enum RobotHit {
     MenuScreenshot,
     MenuTogglePip,
     MenuToggleTts,
+    MenuToggleContinuous,
     MenuToggleWake,
     MenuToggleProactive,
     MenuTogglePersona,
@@ -217,6 +217,7 @@ pub struct MenuLayout {
     pub tile_screenshot: RectF,
     pub tile_pip: RectF,
     pub row_tts: RectF,
+    pub row_continuous: RectF,
     pub row_wake: RectF,
     pub row_proactive: RectF,
     pub row_persona: RectF,
@@ -232,17 +233,18 @@ pub struct MenuLayout {
 pub struct RobotLayout {
     pub dock_on_left: bool,
     pub robot_rect: RectF,
+    /// Compact single-row hover capsule (cradles the robot head + quick actions)
     pub dock_rect: RectF,
+    /// Full single-row unified input capsule (seamlessly extends `dock_rect` for typing)
+    pub expanded_bar_rect: RectF,
+    /// Floating card region directly above the bottom capsule (chat drawer / subtitle card)
     pub wing_rect: RectF,
+    /// Exact inline GTK input_bar slot nested inside `expanded_bar_rect`
     pub wing_input_pill: RectF,
-    pub dock_persona: RectF,
-    pub dock_tts: RectF,
     pub dock_mode: RectF,
-    pub dock_workbench: RectF,
     pub dock_hub: RectF,
     pub dock_screenshot: RectF,
     pub dock_voice: RectF,
-    pub dock_continuous: RectF,
     pub dock_more: RectF,
     pub menu: MenuLayout,
 }
@@ -254,118 +256,181 @@ impl RobotLayout {
         dock_on_left: bool,
         has_confirm: bool,
     ) -> Self {
-        // Refined Compact Desktop Side-Wing Stage (588x368):
-        // - `dock_on_left == true`  -> Compact 136x170 robot anchored on RIGHT column [356..588], Side Wing LEFT [10..346]
-        // - `dock_on_left == false` -> Compact 136x170 robot anchored on LEFT column  [0..232],   Side Wing RIGHT [242..578]
-        let robot_col_w = (ROBOT_COL_W as f64).min(width);
-        let wing_w = (WING_W as f64).min((width - robot_col_w - 20.0).max(220.0));
-        let (robot_col_x, wing_x) = if dock_on_left {
-            ((width - robot_col_w).max(0.0), WING_EDGE_PAD as f64)
+        // Ultra-Compact Dynamic Head + Single-Row Unified Liquid-Glass Capsule (540x440):
+        // - Idle: ONLY a sleek 58x58 living ceramic robot head on the anchor edge (~83% smaller!)
+        // - Hover: Single-row 262x46 obsidian glass capsule glides out horizontally beside the head
+        // - Keyboard: The SAME 46px single-row capsule extends to 522x46 with inline composer
+        // - Cards (Menu / Chat / Subtitle): Bloom cleanly directly ABOVE the capsule
+        let edge_pad = 8.0;
+        let bar_h = 46.0;
+        let bar_y = (height - bar_h - edge_pad).max(80.0);
+        let bar_cy = bar_y + bar_h * 0.5;
+
+        let robot_w = 54.0;
+        let robot_h = 54.0;
+        // Chin rests neatly INSIDE the 46px glass capsule; antenna/cat-ears peek 5px above the top rim
+        let robot_y = bar_cy - 28.5;
+
+        let voice_d = 34.0;
+        let mode_w = 46.0;
+        let mode_h = 26.0;
+        let icon_d = 28.0;
+        let input_w = (INPUT_BAR_W as f64).min((width - 280.0).max(160.0));
+        let input_h = 38.0;
+        let input_y = bar_y + (bar_h - input_h) * 0.5;
+
+        let (
+            robot_x,
+            dock_voice,
+            dock_mode,
+            dock_hub,
+            dock_screenshot,
+            dock_more,
+            dock_rect,
+            expanded_bar_rect,
+            wing_input_pill,
+        ) = if dock_on_left {
+            // Anchored RIGHT -> single-row capsule extends LEFT
+            let rx = width - edge_pad - robot_w - 2.0;
+            let voice = RectF {
+                x: rx - 38.0,
+                y: bar_cy - voice_d * 0.5,
+                w: voice_d,
+                h: voice_d,
+            };
+            let mode = RectF {
+                x: voice.x - 52.0,
+                y: bar_cy - mode_h * 0.5,
+                w: mode_w,
+                h: mode_h,
+            };
+            let hub = RectF {
+                x: mode.x - 41.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let shot = RectF {
+                x: hub.x - 32.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let more = RectF {
+                x: shot.x - 32.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let hover_x = (more.x - 9.0).max(WING_EDGE_PAD as f64);
+            let bar_right = width - edge_pad + 1.0;
+            let dock_r = RectF {
+                x: hover_x,
+                y: bar_y,
+                w: (bar_right - hover_x).max(180.0),
+                h: bar_h,
+            };
+            let exp_x = WING_EDGE_PAD as f64;
+            let exp_r = RectF {
+                x: exp_x,
+                y: bar_y,
+                w: (bar_right - exp_x).max(dock_r.w),
+                h: bar_h,
+            };
+            let inp_x = INPUT_BAR_EDGE_PAD as f64;
+            let inp_r = RectF {
+                x: inp_x,
+                y: input_y,
+                w: input_w.min((more.x - 13.0 - inp_x).max(120.0)),
+                h: input_h,
+            };
+            (rx, voice, mode, hub, shot, more, dock_r, exp_r, inp_r)
         } else {
-            (0.0, robot_col_w + WING_EDGE_PAD as f64)
+            // Anchored LEFT -> single-row capsule extends RIGHT (exact mirror)
+            let rx = edge_pad + 2.0;
+            let voice = RectF {
+                x: rx + robot_w + 4.0,
+                y: bar_cy - voice_d * 0.5,
+                w: voice_d,
+                h: voice_d,
+            };
+            let mode = RectF {
+                x: voice.x + voice.w + 6.0,
+                y: bar_cy - mode_h * 0.5,
+                w: mode_w,
+                h: mode_h,
+            };
+            let hub = RectF {
+                x: mode.x + mode.w + 13.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let shot = RectF {
+                x: hub.x + 32.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let more = RectF {
+                x: shot.x + 32.0,
+                y: bar_cy - icon_d * 0.5,
+                w: icon_d,
+                h: icon_d,
+            };
+            let hover_right = (more.x + more.w + 9.0).min(width - WING_EDGE_PAD as f64);
+            let bar_left = (edge_pad - 1.0).max(2.0);
+            let dock_r = RectF {
+                x: bar_left,
+                y: bar_y,
+                w: (hover_right - bar_left).max(180.0),
+                h: bar_h,
+            };
+            let exp_right = width - WING_EDGE_PAD as f64;
+            let exp_r = RectF {
+                x: bar_left,
+                y: bar_y,
+                w: (exp_right - bar_left).max(dock_r.w),
+                h: bar_h,
+            };
+            let inp_right = width - INPUT_BAR_EDGE_PAD as f64;
+            let avail_w = (inp_right - (more.x + more.w + 13.0)).max(120.0);
+            let actual_inp_w = input_w.min(avail_w);
+            let inp_r = RectF {
+                x: inp_right - actual_inp_w,
+                y: input_y,
+                w: actual_inp_w,
+                h: input_h,
+            };
+            (rx, voice, mode, hub, shot, more, dock_r, exp_r, inp_r)
         };
 
-        let dock_w = (robot_col_w - 16.0).clamp(200.0, 216.0);
-        let dock_h = 74.0;
-        let dock_x = robot_col_x + (robot_col_w - dock_w) * 0.5;
-        let dock_y = (height - dock_h - 8.0).max(150.0);
-
-        // Sleek, unobtrusive 4:5 Living Hoodie Robot (136x170 — ~45% visual footprint vs 204x255!)
-        let robot_w = 136.0;
-        let robot_h = 170.0;
-        let robot_x = robot_col_x + (robot_col_w - robot_w) * 0.5;
-        let robot_y = (dock_y - robot_h - 6.0).max(12.0);
-
+        // Above-capsule floating cards (aligned flush with anchor edge, 14px above the 46px bar)
+        let card_bottom = bar_y - 14.0;
+        let wing_w = (WING_W as f64).min(width - edge_pad * 2.0);
+        let wing_x = if dock_on_left {
+            width - edge_pad - wing_w
+        } else {
+            edge_pad
+        };
+        let wing_h = (card_bottom - 10.0).min(308.0).max(180.0);
         let wing_rect = RectF {
             x: wing_x,
-            y: 10.0,
+            y: (card_bottom - wing_h).max(8.0),
             w: wing_w,
-            h: (height - 18.0).max(200.0),
-        };
-        let wing_input_pill = RectF {
-            x: wing_x,
-            y: (height - 54.0).max(120.0),
-            w: wing_w,
-            h: 46.0,
+            h: wing_h,
         };
 
-        // Row 1: Ultra-lightweight floating frosted micro-pills (y = dock_y .. dock_y + 22)
-        let header_y = dock_y;
-        let header_h = 22.0;
-        let dock_workbench = RectF {
-            x: dock_x + dock_w - 24.0,
-            y: header_y,
-            w: 22.0,
-            h: header_h,
-        };
-        let dock_mode = RectF {
-            x: dock_workbench.x - 45.0,
-            y: header_y,
-            w: 44.0,
-            h: header_h,
-        };
-        let dock_tts = RectF {
-            x: dock_mode.x - 23.0,
-            y: header_y,
-            w: 22.0,
-            h: header_h,
-        };
-        let dock_persona = RectF {
-            x: dock_x,
-            y: header_y,
-            w: 114.0_f64.min((dock_tts.x - dock_x - 6.0).max(90.0)),
-            h: header_h,
-        };
-
-        // Row 2: Sculpted Jewel-Compact Floating Glass Orb Cluster below robot sneakers:
-        // [💬 32]  [✂ 32]   (( 🎤 44px Hero Orb ))   [∞ 32]  [⚡ 32]
-        let row_cy = dock_y + 22.0 + 27.0;
-        let orb_d = 44.0;
-        let orb_x = dock_x + (dock_w - orb_d) * 0.5;
-        let dock_voice = RectF {
-            x: orb_x,
-            y: row_cy - orb_d * 0.5,
-            w: orb_d,
-            h: orb_d,
-        };
-
-        let side_d = 32.0;
-        let dock_hub = RectF {
-            x: dock_x + 4.0,
-            y: row_cy - side_d * 0.5,
-            w: side_d,
-            h: side_d,
-        };
-        let dock_screenshot = RectF {
-            x: dock_x + 42.0,
-            y: row_cy - side_d * 0.5,
-            w: side_d,
-            h: side_d,
-        };
-        let dock_continuous = RectF {
-            x: dock_x + dock_w - 42.0 - side_d,
-            y: row_cy - side_d * 0.5,
-            w: side_d,
-            h: side_d,
-        };
-        let dock_more = RectF {
-            x: dock_x + dock_w - 4.0 - side_d,
-            y: row_cy - side_d * 0.5,
-            w: side_d,
-            h: side_d,
-        };
-
-        // Side-Wing Obsidian Capabilities Sheet (blooms inward beside the robot!)
-        let menu_w = 296.0_f64.min(wing_w);
-        let menu_h = if has_confirm { 358.0 } else { 324.0 };
+        // Above-capsule Obsidian Capabilities Sheet (includes 连续对话 toggle!)
+        let menu_w = 304.0_f64.min(width - edge_pad * 2.0);
+        let menu_h = if has_confirm { 364.0 } else { 326.0 };
         let menu_x = if dock_on_left {
-            wing_x + wing_w - menu_w
+            width - edge_pad - menu_w
         } else {
-            wing_x
+            edge_pad
         };
-        let menu_y = (height - menu_h - 8.0).max(4.0);
+        let menu_y = (card_bottom - menu_h).max(6.0);
 
-        // Custom Obsidian Right-Click Command Card geometry
         let pad = 11.0;
         let inner_w = menu_w - pad * 2.0;
         let mut cursor_y = menu_y + 10.0;
@@ -382,11 +447,11 @@ impl RobotLayout {
             w: 38.0,
             h: 21.0,
         };
-        cursor_y += 30.0;
+        cursor_y += 28.0;
 
         let (confirm_approve, confirm_deny) = if has_confirm {
             let bw = (inner_w - 8.0) * 0.5;
-            let row_y = cursor_y + 15.0;
+            let row_y = cursor_y + 14.0;
             let appr = RectF {
                 x: menu_x + pad,
                 y: row_y,
@@ -399,14 +464,14 @@ impl RobotLayout {
                 w: bw,
                 h: 20.0,
             };
-            cursor_y += 40.0;
+            cursor_y += 38.0;
             (Some(appr), Some(deny))
         } else {
             (None, None)
         };
 
         // Segmented control: 隔离屏 | 主屏幕
-        let seg_h = 26.0;
+        let seg_h = 25.0;
         let seg_half = (inner_w - 4.0) * 0.5;
         let mode_bg = RectF {
             x: menu_x + pad + 2.0,
@@ -420,12 +485,12 @@ impl RobotLayout {
             w: seg_half - 2.0,
             h: seg_h - 4.0,
         };
-        cursor_y += seg_h + 7.0;
+        cursor_y += seg_h + 6.0;
 
         // 2x2 Core Action Tiles
-        let tile_gap = 6.0;
+        let tile_gap = 5.0;
         let tile_w = (inner_w - tile_gap) * 0.5;
-        let tile_h = 30.0;
+        let tile_h = 28.0;
         let tile_workbench = RectF {
             x: menu_x + pad,
             y: cursor_y,
@@ -451,12 +516,19 @@ impl RobotLayout {
             w: tile_w,
             h: tile_h,
         };
-        cursor_y += tile_h + 7.0;
+        cursor_y += tile_h + 6.0;
 
-        // 6 Inline Toggle / Device Rows
-        let row_h = 22.0;
+        // 7 Compact Inline Toggle / Device Rows (including 连续对话!)
+        let row_h = 20.5;
         let row_gap = 1.0;
         let row_tts = RectF {
+            x: menu_x + pad,
+            y: cursor_y,
+            w: inner_w,
+            h: row_h,
+        };
+        cursor_y += row_h + row_gap;
+        let row_continuous = RectF {
             x: menu_x + pad,
             y: cursor_y,
             w: inner_w,
@@ -497,7 +569,7 @@ impl RobotLayout {
             w: inner_w,
             h: row_h,
         };
-        cursor_y += row_h + 7.0;
+        cursor_y += row_h + 6.0;
 
         // Bottom 4-button compact footer strip
         let foot_gap = 5.0;
@@ -536,22 +608,14 @@ impl RobotLayout {
                 w: robot_w,
                 h: robot_h,
             },
-            dock_rect: RectF {
-                x: dock_x,
-                y: dock_y,
-                w: dock_w,
-                h: dock_h,
-            },
+            dock_rect,
+            expanded_bar_rect,
             wing_rect,
             wing_input_pill,
-            dock_persona,
-            dock_tts,
             dock_mode,
-            dock_workbench,
             dock_hub,
             dock_screenshot,
             dock_voice,
-            dock_continuous,
             dock_more,
             menu: MenuLayout {
                 card: RectF {
@@ -571,6 +635,7 @@ impl RobotLayout {
                 tile_screenshot,
                 tile_pip,
                 row_tts,
+                row_continuous,
                 row_wake,
                 row_proactive,
                 row_persona,
@@ -624,6 +689,9 @@ impl RobotLayout {
             if m.row_tts.contains(px, py) {
                 return RobotHit::MenuToggleTts;
             }
+            if m.row_continuous.contains(px, py) {
+                return RobotHit::MenuToggleContinuous;
+            }
             if m.row_wake.contains(px, py) {
                 return RobotHit::MenuToggleWake;
             }
@@ -654,12 +722,24 @@ impl RobotLayout {
             if m.card.contains(px, py) {
                 return RobotHit::MenuBody;
             }
-            // Fall through so user can still interact with the robot & orbs beside the side menu!
+            // Fall through so user can still interact with the head & capsule below the menu!
+        }
+
+        // Robot head anchor ALWAYS takes priority on the outer end (drag / click / double-click / right-click)
+        let rcx = self.robot_rect.x + self.robot_rect.w * 0.5;
+        let rcy = self.robot_rect.y + self.robot_rect.h * 0.5;
+        let dx = (px - rcx) / (self.robot_rect.w * 0.50);
+        let dy = (py - rcy) / (self.robot_rect.h * 0.50);
+        if dx * dx + dy * dy <= 1.0 {
+            return RobotHit::Robot;
         }
 
         if dock_open > 0.15 || menu_open {
             if self.dock_voice.contains(px, py) {
                 return RobotHit::DockVoice;
+            }
+            if self.dock_mode.contains(px, py) {
+                return RobotHit::DockMode;
             }
             if self.dock_hub.contains(px, py) {
                 return RobotHit::DockCommandHub;
@@ -667,47 +747,14 @@ impl RobotLayout {
             if self.dock_screenshot.contains(px, py) {
                 return RobotHit::DockScreenshot;
             }
-            if self.dock_continuous.contains(px, py) {
-                return RobotHit::DockContinuous;
-            }
             if self.dock_more.contains(px, py) {
                 return RobotHit::DockMore;
-            }
-            if self.dock_persona.contains(px, py) {
-                return RobotHit::DockPersona;
-            }
-            if self.dock_tts.contains(px, py) {
-                return RobotHit::DockTts;
-            }
-            if self.dock_mode.contains(px, py) {
-                return RobotHit::DockMode;
-            }
-            if self.dock_workbench.contains(px, py) {
-                return RobotHit::DockWorkbench;
             }
             if self.dock_rect.contains(px, py) {
                 return RobotHit::DockBody;
             }
         }
 
-        // Tight silhouette test for the full-body living hoodie robot (4:5)
-        let rcx = self.robot_rect.x + self.robot_rect.w * 0.5;
-        let rcy = self.robot_rect.y + self.robot_rect.h * 0.5;
-        let dx = (px - rcx) / (self.robot_rect.w * 0.44);
-        let dy = (py - rcy) / (self.robot_rect.h * 0.49);
-        if dx * dx + dy * dy <= 1.0 {
-            return RobotHit::Robot;
-        }
-
-        // Seamless vertical hover bridge between the sneakers and the bottom glass orbs
-        if (dock_open > 0.15 || menu_open)
-            && px >= self.dock_rect.x + 12.0
-            && px <= self.dock_rect.x + self.dock_rect.w - 12.0
-            && py >= self.robot_rect.y + self.robot_rect.h - 20.0
-            && py <= self.dock_rect.y + 8.0
-        {
-            return RobotHit::DockBody;
-        }
         RobotHit::None
     }
 }
@@ -731,6 +778,7 @@ pub struct RobotRenderState {
     pub menu_open: bool,
     pub keyboard_mode: bool,
     pub chat_expanded: bool,
+    pub bubble_visible: bool,
     #[allow(dead_code)]
     pub subtitle_shift: f64,
     pub metrics: SystemMetrics,
@@ -771,6 +819,7 @@ impl Default for RobotRenderState {
             menu_open: false,
             keyboard_mode: false,
             chat_expanded: false,
+            bubble_visible: false,
             subtitle_shift: 0.0,
             metrics: SystemMetrics::default(),
             telemetry_mode: 0,
@@ -801,6 +850,7 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
+#[allow(dead_code)]
 fn fill_ellipse(cr: &Context, cx: f64, cy: f64, rx: f64, ry: f64) {
     let _ = cr.save();
     cr.translate(cx, cy);
@@ -856,12 +906,12 @@ pub fn build_robot_input_region(width: i32, height: i32) -> Region {
     build_robot_input_region_ex(width, height, true, false, false, false, false, false)
 }
 
-/// Dynamic shaped click-through region for the Desktop Side-Wing Stage:
-/// - Idle: ONLY the tight living hoodie robot silhouette on the edge column captures input;
-///   the entire side wing is 100% transparent & click-through!
-/// - Hover dock: expands strictly to the robot's bottom floating glass controls + bridge.
-/// - Side Wing open (subtitle / pill input / multi-turn drawer / capability menu):
-///   adds ONLY the active side-wing rectangle on the inward edge (`dock_on_left` = LEFT, else RIGHT).
+/// Dynamic shaped click-through region for the Ultra-Compact Head + Single-Row Capsule:
+/// - Idle: ONLY the tiny 62x62 ceramic robot head pod captures input; 97% of canvas is click-through!
+/// - Hover / Menu: adds ONLY the single-row 262x46 liquid-glass capsule.
+/// - Keyboard / Chat: adds the unified 522x46 single-row input capsule.
+/// - Above-Capsule Cards (subtitle / multi-turn drawer / capability menu):
+///   adds ONLY the active card's exact rectangle right above the capsule.
 #[allow(clippy::too_many_arguments)]
 pub fn build_robot_input_region_ex(
     width: i32,
@@ -874,33 +924,33 @@ pub fn build_robot_input_region_ex(
     chat_expanded: bool,
 ) -> Region {
     let layout = RobotLayout::for_canvas_with_confirm(width as f64, height as f64, dock_on_left, true);
-    let mut rects = Vec::with_capacity(6);
+    let mut rects = Vec::with_capacity(5);
 
-    // 1. Robot silhouette on edge column is ALWAYS interactive
-    let rx = (layout.robot_rect.x as i32 + 16).clamp(0, width);
-    let ry = (layout.robot_rect.y as i32 + 6).clamp(0, height);
-    let rw = (layout.robot_rect.w as i32 - 32).max(40).min(width - rx);
-    let rh = (layout.robot_rect.h as i32 - 6).max(40).min(height - ry);
+    // 1. Compact Ceramic Robot Head Pod is ALWAYS interactive
+    let rx = (layout.robot_rect.x as i32 - 3).clamp(0, width);
+    let ry = (layout.robot_rect.y as i32 - 3).clamp(0, height);
+    let rw = (layout.robot_rect.w as i32 + 6).max(40).min(width - rx);
+    let rh = (layout.robot_rect.h as i32 + 6).max(40).min(height - ry);
     rects.push(RectangleInt::new(rx, ry, rw, rh));
 
-    // 2. Floating glass controls below robot sneakers
-    if dock_active || menu_open || keyboard_mode || chat_expanded {
+    // 2. Single-Row Unified Obsidian Capsule (hover width vs expanded keyboard width)
+    if keyboard_mode || chat_expanded {
+        let e = layout.expanded_bar_rect;
+        let ex = (e.x as i32 - 4).clamp(0, width);
+        let ey = (e.y as i32 - 4).clamp(0, height);
+        let ew = (e.w as i32 + 8).max(80).min(width - ex);
+        let eh = (e.h as i32 + 8).max(44).min(height - ey);
+        rects.push(RectangleInt::new(ex, ey, ew, eh));
+    } else if dock_active || menu_open {
         let d = layout.dock_rect;
-        let dx = (d.x as i32 - 6).clamp(0, width);
-        let dy = (d.y as i32 - 6).clamp(0, height);
-        let dw = (d.w as i32 + 12).max(40).min(width - dx);
-        let dh = (d.h as i32 + 12).max(40).min(height - dy);
+        let dx = (d.x as i32 - 4).clamp(0, width);
+        let dy = (d.y as i32 - 4).clamp(0, height);
+        let dw = (d.w as i32 + 8).max(80).min(width - dx);
+        let dh = (d.h as i32 + 8).max(44).min(height - dy);
         rects.push(RectangleInt::new(dx, dy, dw, dh));
-
-        // Vertical hover bridge between robot sneakers and floating controls
-        let bx = (dx + 20).clamp(0, width);
-        let bw = (dw - 40).max(40).min(width - bx);
-        let by = (ry + rh - 20).clamp(0, height);
-        let bh = (dy - by + 12).max(16).min(height - by);
-        rects.push(RectangleInt::new(bx, by, bw, bh));
     }
 
-    // 3. Adaptive Side Wing (opens LEFT when docked right, RIGHT when docked left)
+    // 3. Above-Capsule Floating Cards
     if menu_open {
         let c = layout.menu.card;
         let mx = (c.x as i32 - 4).clamp(0, width);
@@ -915,28 +965,14 @@ pub fn build_robot_input_region_ex(
         let ww = (w.w as i32 + 8).max(80).min(width - wx);
         let wh = (w.h as i32 + 8).max(120).min(height - wy);
         rects.push(RectangleInt::new(wx, wy, ww, wh));
-    } else {
-        if keyboard_mode {
-            let p = layout.wing_input_pill;
-            let px = (p.x as i32 - 4).clamp(0, width);
-            let py = (p.y as i32 - 4).clamp(0, height);
-            let pw = (p.w as i32 + 8).max(80).min(width - px);
-            let ph = (p.h as i32 + 8).max(44).min(height - py);
-            rects.push(RectangleInt::new(px, py, pw, ph));
-        }
-        if bubble_visible {
-            let w = layout.wing_rect;
-            let bx = (w.x as i32 - 4).clamp(0, width);
-            let bw = (w.w as i32 + 8).max(80).min(width - bx);
-            let bottom_y = if keyboard_mode {
-                layout.wing_input_pill.y as i32 - 6
-            } else {
-                height - 84
-            };
-            let by = (bottom_y - 168).clamp(8, height);
-            let bh = (bottom_y - by + 8).clamp(52, 180).min(height - by);
-            rects.push(RectangleInt::new(bx, by, bw, bh));
-        }
+    } else if bubble_visible {
+        let w = layout.wing_rect;
+        let bx = (w.x as i32 - 4).clamp(0, width);
+        let bw = (w.w as i32 + 8).max(80).min(width - bx);
+        let bottom_y = (layout.dock_rect.y as i32 - 8).max(80);
+        let by = (bottom_y - 168).clamp(8, height);
+        let bh = (bottom_y - by + 8).clamp(52, 180).min(height - by);
+        rects.push(RectangleInt::new(bx, by, bw, bh));
     }
 
     Region::create_rectangles(&rects)
@@ -955,61 +991,117 @@ pub fn draw_astmora_robot(cr: &Context, width: f64, height: f64, state: &RobotRe
     let has_confirm = state.confirm_summary.is_some();
     let layout = RobotLayout::for_canvas_with_confirm(width, height, state.dock_on_left, has_confirm);
 
-    // 1. Full-Size Living Hoodie Robot stays stately on the edge column — NEVER shrinks or jumps!
-    draw_unified_ceramic_robot(cr, &layout.robot_rect, state);
-
-    // 2. Sculpted Floating Glass Controls below the robot sneakers (100% pure silhouette when idle!)
-    let dock_t = if state.menu_open || state.keyboard_mode || state.chat_expanded {
+    let capsule_t = if state.menu_open || state.keyboard_mode || state.chat_expanded || state.voice_active {
         1.0
     } else {
         state.dock_open.clamp(0.0, 1.0)
     };
-    if dock_t > 0.01 {
-        draw_obsidian_hover_pill(cr, &layout, state, dock_t);
+
+    // 1. Unified Single-Row Obsidian Liquid-Glass Capsule (glides horizontally beside the head!)
+    if capsule_t > 0.01 {
+        draw_obsidian_hover_pill(cr, &layout, state, capsule_t);
     }
 
-    // 3. Adaptive Side Wing: Capability Sheet OR Seamless Single-Pill Liquid-Glass Input
+    // 2. Ultra-Compact Living Ceramic Robot Head anchored on the outer end (NEVER jumps!)
+    draw_unified_ceramic_robot(cr, &layout.robot_rect, state, capsule_t);
+
+    // 3. Razor-clean floating micro-tooltip when hovering a capsule button (hidden if any above-capsule card is open)
+    if capsule_t > 0.7 && !state.menu_open && !state.chat_expanded && !state.bubble_visible {
+        draw_hover_micro_tooltip(cr, &layout, state);
+    }
+
+    // 4. Above-Capsule Obsidian Capability & Settings Card
     if state.menu_open {
         draw_obsidian_command_menu(cr, &layout.menu, state);
-    } else if state.keyboard_mode || state.chat_expanded {
-        draw_side_wing_input_pill(cr, &layout, state);
     }
 }
 
-fn draw_side_wing_input_pill(cr: &Context, layout: &RobotLayout, state: &RobotRenderState) {
-    let p = layout.wing_input_pill;
-    let pill_r = p.h * 0.5;
-    let (ar, ag, ab) = if state.persona_girl {
+fn draw_hover_micro_tooltip(cr: &Context, layout: &RobotLayout, state: &RobotRenderState) {
+    let (anchor, text) = match state.hovered_hit {
+        RobotHit::DockMode => (layout.dock_mode, if state.mode == ControlMode::Drive { "物理主屏 · 点切隔离" } else { "隔离屏 · 点切主屏" }),
+        RobotHit::DockCommandHub => (layout.dock_hub, if state.keyboard_mode || state.chat_expanded { "收起文字对话" } else { "文字对话" }),
+        RobotHit::DockScreenshot => (layout.dock_screenshot, "区域截图"),
+        RobotHit::DockMore => (layout.dock_more, "能力与设置"),
+        RobotHit::DockVoice => (
+            layout.dock_voice,
+            if state.mood == RobotMood::Speaking {
+                "打断播报"
+            } else if state.voice_active {
+                "结束对话"
+            } else if state.continuous_mode {
+                "连续语音对话"
+            } else {
+                "单轮语音"
+            },
+        ),
+        RobotHit::Robot => {
+            let name = if state.persona_girl { "小柠" } else { "小墨" };
+            let status = if state.human_takeover {
+                "已接管"
+            } else if state.sleeping {
+                "休眠中"
+            } else if state.mood == RobotMood::Speaking {
+                "播报中"
+            } else if state.mood == RobotMood::Thinking {
+                "思考中"
+            } else if state.voice_active {
+                if state.continuous_mode { "连续聆听" } else { "聆听中" }
+            } else if state.ws_connected {
+                "在线"
+            } else {
+                "重连中"
+            };
+            // Render name · status cleanly above the head
+            let label = format!("{name} · {status}");
+            draw_tooltip_pill(cr, layout.robot_rect.x + layout.robot_rect.w * 0.5, layout.dock_rect.y - 16.0, &label, state.persona_girl, ROBOT_CANVAS_W as f64);
+            return;
+        }
+        _ => return,
+    };
+    draw_tooltip_pill(
+        cr,
+        anchor.x + anchor.w * 0.5,
+        layout.dock_rect.y - 10.0,
+        text,
+        state.persona_girl,
+        ROBOT_CANVAS_W as f64,
+    );
+}
+
+fn draw_tooltip_pill(
+    cr: &Context,
+    anchor_cx: f64,
+    bottom_y: f64,
+    text: &str,
+    is_girl: bool,
+    canvas_w: f64,
+) {
+    cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(9.8);
+    let tw = cr.text_extents(text).map(|e| e.width()).unwrap_or(48.0);
+    let pw = (tw + 16.0).max(44.0);
+    let ph = 20.0;
+    let px = (anchor_cx - pw * 0.5).clamp(8.0, (canvas_w - pw - 8.0).max(8.0));
+    let py = bottom_y - ph;
+
+    rounded_rect(cr, px, py + 2.0, pw, ph, ph * 0.5);
+    cr.set_source_rgba(0.01, 0.02, 0.06, 0.45);
+    let _ = cr.fill();
+
+    rounded_rect(cr, px, py, pw, ph, ph * 0.5);
+    cr.set_source_rgba(0.055, 0.086, 0.155, 0.94);
+    let _ = cr.fill_preserve();
+    let (ar, ag, ab) = if is_girl {
         (0.984, 0.443, 0.522)
     } else {
         (0.220, 0.741, 0.973)
     };
-
-    // Soft floating drop shadow
-    rounded_rect(cr, p.x - 1.5, p.y + 4.5, p.w + 3.0, p.h + 2.0, pill_r + 1.0);
-    cr.set_source_rgba(0.01, 0.02, 0.06, 0.56);
-    let _ = cr.fill();
-
-    // Sculpted single-surface obsidian liquid glass pill
-    let pbg = cairo::LinearGradient::new(p.x, p.y, p.x, p.y + p.h);
-    pbg.add_color_stop_rgba(0.0, 0.070, 0.102, 0.178, 0.94);
-    pbg.add_color_stop_rgba(1.0, 0.045, 0.068, 0.128, 0.96);
-    rounded_rect(cr, p.x, p.y, p.w, p.h, pill_r);
-    let _ = cr.set_source(&pbg);
-    let _ = cr.fill_preserve();
-
-    // Directional Aurora specular rim (brighter toward the robot side!)
-    let prim = if layout.dock_on_left {
-        cairo::LinearGradient::new(p.x, p.y, p.x + p.w, p.y)
-    } else {
-        cairo::LinearGradient::new(p.x + p.w, p.y, p.x, p.y)
-    };
-    prim.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.18);
-    prim.add_color_stop_rgba(0.55, 1.0, 1.0, 1.0, 0.24);
-    prim.add_color_stop_rgba(1.0, ar, ag, ab, 0.62);
-    let _ = cr.set_source(&prim);
-    cr.set_line_width(1.05);
+    cr.set_source_rgba(ar, ag, ab, 0.36);
+    cr.set_line_width(0.8);
     let _ = cr.stroke();
+
+    cr.set_source_rgba(0.92, 0.96, 1.0, 0.96);
+    draw_centered_text(cr, px + pw * 0.5, py + ph * 0.5 + 3.4, text);
 }
 
 fn draw_obsidian_hover_pill(
@@ -1019,21 +1111,31 @@ fn draw_obsidian_hover_pill(
     dock_t: f64,
 ) {
     let eased = 1.0 - (1.0 - dock_t).powi(3);
-    let slide_dy = (1.0 - eased) * 10.0;
     let alpha = eased;
+    let expanded = state.keyboard_mode || state.chat_expanded;
+    let target_bar = if expanded {
+        layout.expanded_bar_rect
+    } else {
+        layout.dock_rect
+    };
 
-    let _ = cr.save();
-    cr.translate(0.0, slide_dy);
+    // Smooth horizontal unfurl anchored on the robot head end
+    let min_w = layout.robot_rect.w;
+    let cur_w = min_w + (target_bar.w - min_w) * eased;
+    let cur_x = if layout.dock_on_left {
+        (target_bar.x + target_bar.w) - cur_w
+    } else {
+        target_bar.x
+    };
+    let bar_y = target_bar.y;
+    let bar_h = target_bar.h;
+    let bar_r = bar_h * 0.5;
 
-    // Accent RGB matching Boy / Girl persona
     let (ar, ag, ab) = if state.persona_girl {
         (0.984, 0.443, 0.522)
     } else {
         (0.220, 0.741, 0.973)
     };
-
-    // --- Row 1: Ultra-Clean Floating Translucent Micro-Pills (Zero heavy slab!) ---
-    let header_mid_y = layout.dock_persona.y + layout.dock_persona.h * 0.5;
     let (dot_r, dot_g, dot_b) = if state.human_takeover || state.mood == RobotMood::Stopped {
         (0.957, 0.247, 0.369)
     } else if state.mood == RobotMood::Speaking {
@@ -1048,161 +1150,104 @@ fn draw_obsidian_hover_pill(
         (0.580, 0.639, 0.722)
     };
 
-    let persona_name = if state.persona_girl { "小柠" } else { "小墨" };
-    let status_hint = match state.hovered_hit {
-        RobotHit::DockPersona => "切换形象",
-        RobotHit::DockTts => {
-            if state.tts_enabled { "播报：开" } else { "播报：关" }
-        }
-        RobotHit::DockMode => "主屏 / 隔离",
-        RobotHit::DockWorkbench => "打开工作台",
-        RobotHit::DockCommandHub => "文字对话",
-        RobotHit::DockScreenshot => "区域截图",
-        RobotHit::DockVoice => {
-            if state.mood == RobotMood::Speaking {
-                "打断播报"
-            } else if state.voice_active {
-                "结束对话"
-            } else if state.continuous_mode {
-                "连续对话"
-            } else {
-                "单轮语音"
-            }
-        }
-        RobotHit::DockContinuous => {
-            if !state.voice_active {
-                "开启连续"
-            } else if state.continuous_mode {
-                "连续：开"
-            } else {
-                "单轮：开"
-            }
-        }
-        RobotHit::DockMore => "能力面板",
-        _ => {
-            if state.human_takeover {
-                "已接管"
-            } else if state.sleeping {
-                "休眠"
-            } else if state.mood == RobotMood::Speaking {
-                "播报中"
-            } else if state.mood == RobotMood::Thinking {
-                "思考中"
-            } else if state.voice_active {
-                if state.continuous_mode { "LIVE · 倾听" } else { "聆听中" }
-            } else if state.keyboard_mode {
-                "文字对话"
-            } else if state.ws_connected {
-                "在线"
-            } else {
-                "重连中"
-            }
-        }
+    // 1. Soft floating ambient drop shadow
+    rounded_rect(cr, cur_x - 1.5, bar_y + 4.5, cur_w + 3.0, bar_h + 2.0, bar_r + 1.0);
+    cr.set_source_rgba(0.01, 0.02, 0.06, 0.52 * alpha);
+    let _ = cr.fill();
+
+    // 2. Unified Obsidian Liquid-Glass Single-Row Surface
+    let bg = cairo::LinearGradient::new(cur_x, bar_y, cur_x, bar_y + bar_h);
+    bg.add_color_stop_rgba(0.0, 0.075, 0.110, 0.192, 0.93 * alpha);
+    bg.add_color_stop_rgba(1.0, 0.043, 0.067, 0.125, 0.96 * alpha);
+    rounded_rect(cr, cur_x, bar_y, cur_w, bar_h, bar_r);
+    let _ = cr.set_source(&bg);
+    let _ = cr.fill_preserve();
+
+    // Specular directional rim glowing softly toward the robot head anchor
+    let rim = if layout.dock_on_left {
+        cairo::LinearGradient::new(cur_x, bar_y, cur_x + cur_w, bar_y)
+    } else {
+        cairo::LinearGradient::new(cur_x + cur_w, bar_y, cur_x, bar_y)
     };
-
-    // Left Floating Status Pill
-    let lp = layout.dock_persona;
-    rounded_rect(cr, lp.x, lp.y, lp.w, lp.h, lp.h * 0.5);
-    cr.set_source_rgba(0.039, 0.063, 0.125, 0.84 * alpha);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(
-        ar,
-        ag,
-        ab,
-        (if state.hovered_hit == RobotHit::DockPersona { 0.62 } else { 0.34 }) * alpha,
-    );
-    cr.set_line_width(0.85);
+    rim.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, (if expanded { 0.20 } else { 0.16 }) * alpha);
+    rim.add_color_stop_rgba(0.65, 1.0, 1.0, 1.0, 0.24 * alpha);
+    rim.add_color_stop_rgba(1.0, ar, ag, ab, (if expanded || state.voice_active { 0.68 } else { 0.45 }) * alpha);
+    let _ = cr.set_source(&rim);
+    cr.set_line_width(1.0);
     let _ = cr.stroke();
 
-    cr.new_sub_path();
-    cr.arc(lp.x + 9.5, header_mid_y, 2.7, 0.0, 2.0 * PI);
-    cr.set_source_rgba(dot_r, dot_g, dot_b, 0.96 * alpha);
-    let _ = cr.fill();
-
-    cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Bold);
-    cr.set_font_size(9.8);
-    cr.set_source_rgba(0.96, 0.98, 1.0, 0.96 * alpha);
-    draw_left_text(cr, lp.x + 16.5, header_mid_y + 3.4, persona_name);
-
-    cr.new_sub_path();
-    cr.arc(lp.x + 42.0, header_mid_y, 1.15, 0.0, 2.0 * PI);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.32 * alpha);
-    let _ = cr.fill();
-
-    cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
-    cr.set_font_size(9.4);
-    cr.set_source_rgba(0.75, 0.82, 0.92, 0.95 * alpha);
-    draw_left_text(cr, lp.x + 47.5, header_mid_y + 3.3, status_hint);
-
-    // Right Floating Utility Glass Pill (TTS | Mode | Workbench)
-    let rp_x = layout.dock_tts.x - 4.0;
-    let rp_w = (layout.dock_workbench.x + layout.dock_workbench.w + 4.0) - rp_x;
-    rounded_rect(cr, rp_x, lp.y, rp_w, lp.h, lp.h * 0.5);
-    cr.set_source_rgba(0.039, 0.063, 0.125, 0.84 * alpha);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18 * alpha);
-    cr.set_line_width(0.8);
-    let _ = cr.stroke();
-
-    let tts_r = layout.dock_tts;
-    if state.hovered_hit == RobotHit::DockTts {
-        rounded_rect(cr, tts_r.x + 1.0, tts_r.y + 2.0, tts_r.w - 2.0, tts_r.h - 4.0, 9.0);
+    // Subtle inner top sheen highlight
+    if cur_w > 90.0 {
+        cr.move_to(cur_x + bar_r, bar_y + 1.0);
+        cr.line_to(cur_x + cur_w - bar_r, bar_y + 1.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
-        let _ = cr.fill();
+        cr.set_line_width(0.8);
+        let _ = cr.stroke();
     }
-    draw_icon_speaker(
-        cr,
-        tts_r.x + tts_r.w * 0.5,
-        tts_r.y + tts_r.h * 0.5,
-        state.tts_enabled,
-        (ar, ag, ab),
-        alpha,
-    );
 
-    let mode_r = layout.dock_mode;
-    if state.hovered_hit == RobotHit::DockMode {
-        rounded_rect(cr, mode_r.x + 1.0, mode_r.y + 2.0, mode_r.w - 2.0, mode_r.h - 4.0, 9.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
-        let _ = cr.fill();
-    }
+    // Clip contents neatly to the unfurling capsule width during transition
+    let _ = cr.save();
+    rounded_rect(cr, cur_x, bar_y, cur_w, bar_h, bar_r);
+    cr.clip();
+
+    let bar_cy = bar_y + bar_h * 0.5;
+    let slide_dx = (1.0 - eased) * if layout.dock_on_left { 14.0 } else { -14.0 };
+    cr.translate(slide_dx, 0.0);
+
+    // 3. Compact Mode Toggle Chip: [• 主屏] / [• 隔离]
+    let mr = layout.dock_mode;
+    let mode_hov = state.hovered_hit == RobotHit::DockMode;
     let (md_r, md_g, md_b) = if state.mode == ControlMode::Drive {
         (0.204, 0.827, 0.600)
     } else {
         (0.220, 0.741, 0.973)
     };
+    rounded_rect(cr, mr.x, mr.y, mr.w, mr.h, mr.h * 0.5);
+    cr.set_source_rgba(
+        md_r,
+        md_g,
+        md_b,
+        (if mode_hov { 0.22 } else { 0.11 }) * alpha,
+    );
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(
+        md_r,
+        md_g,
+        md_b,
+        (if mode_hov { 0.62 } else { 0.32 }) * alpha,
+    );
+    cr.set_line_width(0.85);
+    let _ = cr.stroke();
+
     cr.new_sub_path();
-    cr.arc(mode_r.x + 8.0, header_mid_y, 2.5, 0.0, 2.0 * PI);
-    cr.set_source_rgba(md_r, md_g, md_b, 0.95 * alpha);
+    cr.arc(mr.x + 10.5, mr.y + mr.h * 0.5, 2.7, 0.0, 2.0 * PI);
+    cr.set_source_rgba(md_r, md_g, md_b, 0.98 * alpha);
     let _ = cr.fill();
-    cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
-    cr.set_font_size(9.4);
-    cr.set_source_rgba(0.88, 0.93, 0.98, 0.94 * alpha);
+
+    cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Bold);
+    cr.set_font_size(10.0);
+    cr.set_source_rgba(0.93, 0.97, 1.0, 0.95 * alpha);
     draw_left_text(
         cr,
-        mode_r.x + 13.8,
-        header_mid_y + 3.3,
+        mr.x + 16.5,
+        mr.y + mr.h * 0.5 + 3.5,
         if state.mode == ControlMode::Drive { "主屏" } else { "隔离" },
     );
 
-    let wb_r = layout.dock_workbench;
-    if state.hovered_hit == RobotHit::DockWorkbench {
-        rounded_rect(cr, wb_r.x + 1.0, wb_r.y + 2.0, wb_r.w - 2.0, wb_r.h - 4.0, 9.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
-        let _ = cr.fill();
-    }
-    let _ = cr.save();
-    cr.translate(wb_r.x + wb_r.w * 0.5, wb_r.y + wb_r.h * 0.5);
-    cr.scale(0.78, 0.78);
-    draw_icon_grid(
-        cr,
-        0.0,
-        0.0,
-        (if state.hovered_hit == RobotHit::DockWorkbench { 0.98 } else { 0.74 }) * alpha,
-    );
-    let _ = cr.restore();
+    // Subtle vertical divider between Mode chip and Ghost icon actions
+    let div_x = if layout.dock_on_left {
+        mr.x - 7.0
+    } else {
+        mr.x + mr.w + 7.0
+    };
+    cr.move_to(div_x, bar_cy - 8.5);
+    cr.line_to(div_x, bar_cy + 8.5);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.12 * alpha);
+    cr.set_line_width(0.9);
+    let _ = cr.stroke();
 
-    // --- Row 2: Floating Frosted Glass Orbs (always stay accessible alongside the Side Wing!) ---
-    draw_floating_glass_orb(
+    // 4. Clean Borderless Ghost Icon Buttons inside the capsule (💬, ✂️, ⚡)
+    draw_capsule_ghost_icon(
         cr,
         layout.dock_hub,
         state.hovered_hit == RobotHit::DockCommandHub,
@@ -1211,7 +1256,7 @@ fn draw_obsidian_hover_pill(
         alpha,
         draw_icon_chat_bubble,
     );
-    draw_floating_glass_orb(
+    draw_capsule_ghost_icon(
         cr,
         layout.dock_screenshot,
         state.hovered_hit == RobotHit::DockScreenshot,
@@ -1220,54 +1265,53 @@ fn draw_obsidian_hover_pill(
         alpha,
         draw_icon_crop,
     );
+    draw_capsule_ghost_icon(
+        cr,
+        layout.dock_more,
+        state.hovered_hit == RobotHit::DockMore,
+        state.menu_open,
+        (ar, ag, ab),
+        alpha,
+        draw_icon_zap,
+    );
 
-    // Center Hero Luminous Voice Orb (44px outer frosted aura ring + 35px luminous gradient core)
+    // Divider separating the inline text composer slot when expanded
+    if expanded {
+        let inp_div_x = if layout.dock_on_left {
+            layout.dock_more.x - 6.5
+        } else {
+            layout.dock_more.x + layout.dock_more.w + 6.5
+        };
+        cr.move_to(inp_div_x, bar_cy - 9.5);
+        cr.line_to(inp_div_x, bar_cy + 9.5);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
+        cr.set_line_width(0.9);
+        let _ = cr.stroke();
+    }
+
+    // 5. Compact Hero Luminous Voice Button (34px) right beside the robot head
     let vo = layout.dock_voice;
     let vcx = vo.x + vo.w * 0.5;
     let vcy = vo.y + vo.h * 0.5;
-    let outer_r = vo.w * 0.5;
-    let core_r = (vo.w * 0.40)
+    let core_r = (vo.w * 0.46)
         * (1.0
             + if state.voice_active {
-                state.voice_level.clamp(0.0, 1.0) * 0.09
+                state.voice_level.clamp(0.0, 1.0) * 0.08
             } else {
                 0.0
             });
 
-    // Ambient halo glow
-    let orb_glow = cairo::RadialGradient::new(vcx, vcy, core_r * 0.5, vcx, vcy, outer_r * 1.48);
-    orb_glow.add_color_stop_rgba(0.0, ar, ag, ab, (if state.voice_active { 0.42 } else { 0.24 }) * alpha);
-    orb_glow.add_color_stop_rgba(1.0, ar, ag, ab, 0.0);
-    cr.new_sub_path();
-    cr.arc(vcx, vcy, outer_r * 1.48, 0.0, 2.0 * PI);
-    let _ = cr.set_source(&orb_glow);
-    let _ = cr.fill();
+    if state.voice_active || state.hovered_hit == RobotHit::DockVoice {
+        let glow_r = core_r * 1.45;
+        let orb_glow = cairo::RadialGradient::new(vcx, vcy, core_r * 0.4, vcx, vcy, glow_r);
+        orb_glow.add_color_stop_rgba(0.0, dot_r, dot_g, dot_b, (if state.voice_active { 0.45 } else { 0.25 }) * alpha);
+        orb_glow.add_color_stop_rgba(1.0, dot_r, dot_g, dot_b, 0.0);
+        cr.new_sub_path();
+        cr.arc(vcx, vcy, glow_r, 0.0, 2.0 * PI);
+        let _ = cr.set_source(&orb_glow);
+        let _ = cr.fill();
+    }
 
-    // Outer frosted glass ring (1:1 AstmoraHubPage 66dp ring)
-    cr.new_sub_path();
-    cr.arc(vcx, vcy + 3.0, outer_r, 0.0, 2.0 * PI);
-    cr.set_source_rgba(0.01, 0.02, 0.06, 0.46 * alpha);
-    let _ = cr.fill();
-
-    cr.new_sub_path();
-    cr.arc(vcx, vcy, outer_r, 0.0, 2.0 * PI);
-    cr.set_source_rgba(
-        0.06,
-        0.09,
-        0.16,
-        (if state.voice_active { 0.72 } else { 0.62 }) * alpha,
-    );
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(
-        if state.voice_active { dot_r } else { 1.0 },
-        if state.voice_active { dot_g } else { 1.0 },
-        if state.voice_active { dot_b } else { 1.0 },
-        (if state.voice_active || state.hovered_hit == RobotHit::DockVoice { 0.68 } else { 0.28 }) * alpha,
-    );
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    // Inner luminous gradient sphere (1:1 AstmoraHubPage 54dp orb)
     let orb_grad = cairo::LinearGradient::new(vcx - core_r, vcy - core_r, vcx + core_r, vcy + core_r);
     if state.mood == RobotMood::Speaking {
         orb_grad.add_color_stop_rgba(0.0, 0.078, 0.722, 0.651, alpha);
@@ -1293,47 +1337,28 @@ fn draw_obsidian_hover_pill(
     let _ = cr.fill();
 
     if state.voice_active && state.mood != RobotMood::Speaking {
-        rounded_rect(cr, vcx - 5.0, vcy - 5.0, 10.0, 10.0, 2.2);
+        rounded_rect(cr, vcx - 4.4, vcy - 4.4, 8.8, 8.8, 2.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * alpha);
         let _ = cr.fill();
     } else if state.mood == RobotMood::Speaking {
         let _ = cr.save();
         cr.translate(vcx, vcy);
-        cr.scale(1.0, 1.0);
+        cr.scale(0.92, 0.92);
         draw_icon_speaker(cr, 0.0, 0.0, true, (1.0, 1.0, 1.0), alpha);
         let _ = cr.restore();
     } else {
         let _ = cr.save();
         cr.translate(vcx, vcy);
-        cr.scale(0.96, 0.96);
+        cr.scale(0.86, 0.86);
         draw_icon_mic_dark(cr, 0.0, 0.0, alpha);
         let _ = cr.restore();
     }
-
-    draw_floating_glass_orb(
-        cr,
-        layout.dock_continuous,
-        state.hovered_hit == RobotHit::DockContinuous,
-        state.continuous_mode,
-        (0.204, 0.827, 0.600),
-        alpha,
-        draw_icon_infinity,
-    );
-    draw_floating_glass_orb(
-        cr,
-        layout.dock_more,
-        state.hovered_hit == RobotHit::DockMore,
-        state.menu_open,
-        (ar, ag, ab),
-        alpha,
-        draw_icon_zap,
-    );
 
     let _ = cr.restore();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_floating_glass_orb<F>(
+fn draw_capsule_ghost_icon<F>(
     cr: &Context,
     rect: RectF,
     hovered: bool,
@@ -1348,40 +1373,29 @@ fn draw_floating_glass_orb<F>(
     let cy = rect.y + rect.h * 0.5;
     let r = rect.w * 0.5;
 
-    // Soft floating drop shadow
-    cr.new_sub_path();
-    cr.arc(cx, cy + 3.0, r, 0.0, 2.0 * PI);
-    cr.set_source_rgba(0.01, 0.02, 0.06, 0.44 * alpha);
-    let _ = cr.fill();
-
-    // Frosted translucent glass circle matching AstmoraHubPage 46dp side orbs
-    cr.new_sub_path();
-    cr.arc(cx, cy, r, 0.0, 2.0 * PI);
-    if hovered {
-        cr.set_source_rgba(0.10, 0.145, 0.24, 0.92 * alpha);
-    } else {
-        cr.set_source_rgba(0.055, 0.086, 0.155, 0.84 * alpha);
-    }
-    let _ = cr.fill_preserve();
     if hovered || active {
-        cr.set_source_rgba(accent.0, accent.1, accent.2, (if hovered { 0.68 } else { 0.42 }) * alpha);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 * alpha);
+        cr.new_sub_path();
+        cr.arc(cx, cy, r, 0.0, 2.0 * PI);
+        if active {
+            cr.set_source_rgba(accent.0, accent.1, accent.2, (if hovered { 0.28 } else { 0.18 }) * alpha);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.12 * alpha);
+        }
+        let _ = cr.fill_preserve();
+        if active {
+            cr.set_source_rgba(accent.0, accent.1, accent.2, 0.55 * alpha);
+            cr.set_line_width(0.85);
+            let _ = cr.stroke();
+        } else {
+            cr.new_path();
+        }
     }
-    cr.set_line_width(0.95);
-    let _ = cr.stroke();
 
     let _ = cr.save();
     cr.translate(cx, cy);
-    cr.scale(0.84, 0.84);
-    draw_icon(cr, 0.0, 0.0, (if hovered || active { 0.98 } else { 0.88 }) * alpha);
+    cr.scale(0.78, 0.78);
+    draw_icon(cr, 0.0, 0.0, (if hovered || active { 0.98 } else { 0.78 }) * alpha);
     let _ = cr.restore();
-    if active {
-        cr.new_sub_path();
-        cr.arc(cx, rect.y + rect.h - 3.8, 1.9, 0.0, 2.0 * PI);
-        cr.set_source_rgba(accent.0, accent.1, accent.2, 0.96 * alpha);
-        let _ = cr.fill();
-    }
 }
 
 /// Custom-drawn Obsidian Liquid Glass Right-Click Command Card (replaces ugly native grey GTK3 menu).
@@ -1605,6 +1619,13 @@ fn draw_obsidian_command_menu(cr: &Context, m: &MenuLayout, state: &RobotRenderS
     );
     draw_menu_toggle_row(
         cr,
+        m.row_continuous,
+        state.hovered_hit == RobotHit::MenuToggleContinuous,
+        "连续语音对话",
+        state.continuous_mode,
+    );
+    draw_menu_toggle_row(
+        cr,
         m.row_wake,
         state.hovered_hit == RobotHit::MenuToggleWake,
         "语音唤醒 · Astmora",
@@ -1628,7 +1649,7 @@ fn draw_obsidian_command_menu(cr: &Context, m: &MenuLayout, state: &RobotRenderS
     cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(10.5);
     cr.set_source_rgba(0.84, 0.89, 0.96, 0.92);
-    draw_left_text(cr, m.row_persona.x + 6.0, m.row_persona.y + 15.2, "伴侣形象");
+    draw_left_text(cr, m.row_persona.x + 6.0, m.row_persona.y + m.row_persona.h * 0.5 + 3.6, "伴侣形象");
     let per_badge = if state.persona_girl { "小柠 · 女款" } else { "小墨 · 男款" };
     let (pr, pg, pb) = if state.persona_girl {
         (0.984, 0.443, 0.522) // #FB7185 sakura-pink
@@ -1674,7 +1695,7 @@ fn draw_obsidian_command_menu(cr: &Context, m: &MenuLayout, state: &RobotRenderS
     cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(10.5);
     cr.set_source_rgba(0.84, 0.89, 0.96, 0.92);
-    draw_left_text(cr, m.row_device.x + 6.0, m.row_device.y + 15.2, "目标设备");
+    draw_left_text(cr, m.row_device.x + 6.0, m.row_device.y + m.row_device.h * 0.5 + 3.6, "目标设备");
 
     let dev_badge = truncate_chars(&state.device_label, 11);
     cr.set_font_size(10.0);
@@ -1682,7 +1703,7 @@ fn draw_obsidian_command_menu(cr: &Context, m: &MenuLayout, state: &RobotRenderS
     let chevron_space = if state.device_count > 1 { 12.0 } else { 0.0 };
     if let Ok(ext) = cr.text_extents(&dev_badge) {
         let tx = m.row_device.x + m.row_device.w - ext.width() - 6.0 - chevron_space;
-        draw_left_text(cr, tx, m.row_device.y + 15.0, &dev_badge);
+        draw_left_text(cr, tx, m.row_device.y + m.row_device.h * 0.5 + 3.5, &dev_badge);
     }
     if state.device_count > 1 {
         let cx = m.row_device.x + m.row_device.w - 9.0;
@@ -1813,7 +1834,7 @@ fn draw_menu_toggle_row(cr: &Context, rect: RectF, hovered: bool, label: &str, c
     cr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(10.5);
     cr.set_source_rgba(0.86, 0.91, 0.97, if hovered { 0.98 } else { 0.90 });
-    draw_left_text(cr, rect.x + 6.0, rect.y + 15.2, label);
+    draw_left_text(cr, rect.x + 6.0, rect.y + rect.h * 0.5 + 3.6, label);
 
     // Compact iOS-style switch pill
     let sw_w = 27.0;
@@ -1925,6 +1946,7 @@ fn draw_icon_crop(cr: &Context, cx: f64, cy: f64, alpha: f64) {
     let _ = cr.stroke();
 }
 
+#[allow(dead_code)]
 fn draw_icon_infinity(cr: &Context, cx: f64, cy: f64, alpha: f64) {
     cr.set_source_rgba(0.93, 0.96, 1.0, alpha);
     cr.set_line_width(1.75);
@@ -2033,8 +2055,11 @@ fn draw_icon_more_dots(cr: &Context, cx: f64, cy: f64, alpha: f64) {
     }
 }
 
-/// Renders the Unified Photorealistic Full-Body Living Hoodie Robot + 60fps Volumetric OLED Visor!
-fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderState) {
+/// Renders the Ultra-Compact Living Ceramic Robot Head (58x58) + 60fps Volumetric OLED Visor!
+/// - Idle (`capsule_t ≈ 0`): sits cleanly inside a sleek 50px Obsidian Liquid-Glass Pod with
+///   a subtle status micro-dot so it reads crisply on BOTH dark IDEs and bright web pages.
+/// - Capsule Open (`capsule_t → 1`): pod backing melts seamlessly into the single-row capsule.
+fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderState, capsule_t: f64) {
     let (ar, ag, ab) = if state.persona_girl
         && matches!(
             state.mood,
@@ -2059,71 +2084,75 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
 
     let rcx = rect.x + rect.w * 0.5;
     let rcy = rect.y + rect.h * 0.5;
+    let pod_cy = rcy + 2.5;
+    let pod_r = rect.w * 0.43;
 
+    // 1. Standalone Obsidian Liquid-Glass Anchor Pod (fades seamlessly when horizontal capsule opens!)
+    let solo_alpha = (1.0 - capsule_t * 1.2).clamp(0.0, 1.0);
+    if solo_alpha > 0.01 {
+        // Soft circular drop shadow
+        cr.new_sub_path();
+        cr.arc(rcx, pod_cy + 3.2, pod_r + 0.8, 0.0, 2.0 * PI);
+        cr.set_source_rgba(0.01, 0.02, 0.06, 0.48 * solo_alpha);
+        let _ = cr.fill();
+
+        // Frosted dark circular pod
+        let pbg = cairo::LinearGradient::new(rcx, pod_cy - pod_r, rcx, pod_cy + pod_r);
+        pbg.add_color_stop_rgba(0.0, 0.075, 0.112, 0.195, 0.90 * solo_alpha);
+        pbg.add_color_stop_rgba(1.0, 0.039, 0.062, 0.118, 0.95 * solo_alpha);
+        cr.new_sub_path();
+        cr.arc(rcx, pod_cy, pod_r, 0.0, 2.0 * PI);
+        let _ = cr.set_source(&pbg);
+        let _ = cr.fill_preserve();
+
+        // Specular mood-colored rim
+        let prim = cairo::LinearGradient::new(rcx, pod_cy - pod_r, rcx, pod_cy + pod_r);
+        prim.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.28 * solo_alpha);
+        prim.add_color_stop_rgba(1.0, ar, ag, ab, 0.62 * solo_alpha);
+        let _ = cr.set_source(&prim);
+        cr.set_line_width(1.05);
+        let _ = cr.stroke();
+    }
+
+    // 2. Subtle circular acoustic / thinking aura ring around the head when active
+    if is_alert_or_active || click > 0.02 {
+        let pulse_r = pod_r + 2.5 + lvl * 4.5 + (state.phase * 2.4).sin().abs() * 2.0;
+        let aura = cairo::RadialGradient::new(rcx, pod_cy, pod_r * 0.72, rcx, pod_cy, pulse_r + 5.0);
+        aura.add_color_stop_rgba(0.0, ar, ag, ab, 0.28 + lvl * 0.20);
+        aura.add_color_stop_rgba(1.0, ar, ag, ab, 0.0);
+        cr.new_sub_path();
+        cr.arc(rcx, pod_cy, pulse_r + 5.0, 0.0, 2.0 * PI);
+        let _ = cr.set_source(&aura);
+        let _ = cr.fill();
+
+        cr.new_sub_path();
+        cr.arc(rcx, pod_cy, pulse_r, 0.0, 2.0 * PI);
+        cr.set_source_rgba(ar, ag, ab, 0.55 + lvl * 0.30);
+        cr.set_line_width(1.2);
+        let _ = cr.stroke();
+    }
+
+    // 3. Organic micro-breathing float, subtle hover lift & click squish bounce
     let bob_y = if is_stopped {
         0.0
     } else if is_sleeping {
-        (state.phase * 0.65).sin() * 1.4
+        (state.phase * 0.65).sin() * 0.7
     } else {
-        (state.phase * 1.25).sin() * 2.2
+        (state.phase * 1.25).sin() * 1.1
     };
-    let hover_lift = -2.4 * hover;
-
-    // 1. True Studio Dual-Foot Physical Contact Grounding (ZERO background fog / ZERO muddy halo!)
-    let float_factor = (1.0 - (bob_y + hover_lift) / 52.0).clamp(0.88, 1.08);
-    let sole_y = rect.y + rect.h * 0.968;
-    // Soft ambient base shadow connecting both sneakers
-    let base_rx = rect.w * 0.30 * float_factor;
-    let base_shadow = cairo::RadialGradient::new(rcx, sole_y + 1.2, 1.5, rcx, sole_y + 1.2, base_rx);
-    base_shadow.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.16);
-    base_shadow.add_color_stop_rgba(0.65, 0.0, 0.0, 0.0, 0.06);
-    base_shadow.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
-    fill_ellipse(cr, rcx, sole_y + 1.2, base_rx, 3.8);
-    let _ = cr.set_source(&base_shadow);
-    let _ = cr.fill();
-
-    // Tight left & right sneaker sole ambient-occlusion contact shadows
-    let foot_rx = rect.w * 0.148 * float_factor;
-    for frac_x in [0.364_f64, 0.633_f64] {
-        let fx = rect.x + rect.w * frac_x;
-        let fsh = cairo::RadialGradient::new(fx, sole_y, 0.8, fx, sole_y, foot_rx);
-        fsh.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.28);
-        fsh.add_color_stop_rgba(0.55, 0.0, 0.0, 0.0, 0.11);
-        fsh.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
-        fill_ellipse(cr, fx, sole_y, foot_rx, 2.7);
-        let _ = cr.set_source(&fsh);
-        let _ = cr.fill();
-    }
-
-    // 2. Back Half of 3D Perspective Holographic Floor Ring (passes physically BEHIND sneakers!)
-    let ring_cy = rect.y + rect.h * 0.955;
-    if is_alert_or_active || click > 0.02 {
-        draw_floor_holo_ring_half(
-            cr,
-            rcx,
-            ring_cy,
-            rect.w,
-            state,
-            (ar, ag, ab),
-            lvl,
-            click,
-            false,
-        );
-    }
-
-    // 3. Organic breathing float, hover scale & click bounce (front-facing, crystal-clear cutout!)
+    let hover_lift = -1.2 * hover;
     let click_wave = if click > 0.01 {
         ((1.0 - click) * PI * 2.0).sin() * click
     } else {
         0.0
     };
-    let s_base = 1.0 + 0.028 * hover;
-    let sx = s_base * (1.0 + 0.04 * click_wave);
-    let sy = s_base * (1.0 - 0.04 * click_wave);
+    let s_base = 1.0 + 0.03 * hover;
+    let sx = s_base * (1.0 + 0.045 * click_wave);
+    let sy = s_base * (1.0 - 0.045 * click_wave);
     let sway = if is_stopped {
         0.0
     } else {
-        (state.phase * 0.58).sin() * 0.010 + state.gaze_x.clamp(-3.0, 3.0) * 0.004
+        (state.phase * 0.58).sin() * 0.014 + state.gaze_x.clamp(-3.0, 3.0) * 0.008
     };
 
     let _ = cr.save();
@@ -2132,7 +2161,7 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
     cr.scale(sx, sy);
     cr.translate(-rect.w * 0.5, -rect.h * 0.5);
 
-    // Paint embedded Living Boy or Girl Hoodie Robot sprite from pre-scaled 2x HiDPI cache
+    // Paint crisp 256x256 Ceramic Boy or Cat-Ear Girl Head sprite from pre-scaled 2x HiDPI cache
     let painted = with_scaled_robot_surface(state.persona_girl, rect.w, rect.h, |surf| {
         let sw = surf.width() as f64;
         let sh = surf.height() as f64;
@@ -2146,12 +2175,12 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
         }
     });
     if !painted {
-        rounded_rect(cr, rect.w * 0.16, rect.h * 0.10, rect.w * 0.68, rect.h * 0.78, rect.w * 0.34);
+        rounded_rect(cr, rect.w * 0.10, rect.h * 0.14, rect.w * 0.80, rect.h * 0.72, rect.w * 0.36);
         cr.set_source_rgb(0.92, 0.94, 0.97);
         let _ = cr.fill();
     }
 
-    // 4. Pixel-Locked 60fps Volumetric OLED Visor HUD
+    // 4. Pixel-Locked 60fps Volumetric OLED Visor HUD (generous & expressive at 58px!)
     let (v_cx_f, v_cy_f, v_w_f, v_h_f) = if state.persona_girl {
         (GIRL_VISOR_CX_FRAC, GIRL_VISOR_CY_FRAC, GIRL_VISOR_W_FRAC, GIRL_VISOR_H_FRAC)
     } else {
@@ -2163,19 +2192,19 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
     let v_h = rect.h * v_h_f;
     draw_atlas_optical_visor(cr, v_cx, v_cy, v_w, v_h, state, (ar, ag, ab), lvl, 1.0);
 
-    // 5. Boy Robot Physical Antenna Tip Micro-LED Beacon (calibrated to pixel 0.8112, 0.0438)
+    // 5. Boy Robot Antenna Tip Micro-LED Beacon (pixel-calibrated to 0.9459, 0.0859)
     if !state.persona_girl && (is_alert_or_active || state.ws_connected) {
-        let ax = rect.w * 0.8112;
-        let ay = rect.h * 0.0438;
+        let ax = rect.w * 0.9459;
+        let ay = rect.h * 0.0859;
         let pulse = 0.5 + 0.5 * (state.phase * if is_alert_or_active { 3.2 } else { 1.1 }).sin();
         let (glint_r, glint_a, core_r) = if is_alert_or_active {
-            (5.5 + lvl * 2.0, 0.54 + pulse * 0.30, 1.45)
+            (4.8 + lvl * 1.8, 0.56 + pulse * 0.30, 1.35)
         } else {
-            (3.6, 0.18 + pulse * 0.22, 1.0)
+            (3.2, 0.22 + pulse * 0.24, 0.95)
         };
-        let aglow = cairo::RadialGradient::new(ax, ay, 0.4, ax, ay, glint_r);
+        let aglow = cairo::RadialGradient::new(ax, ay, 0.3, ax, ay, glint_r);
         aglow.add_color_stop_rgba(0.0, 0.96, 0.99, 1.0, glint_a);
-        aglow.add_color_stop_rgba(0.38, ar, ag, ab, glint_a * 0.65);
+        aglow.add_color_stop_rgba(0.40, ar, ag, ab, glint_a * 0.65);
         aglow.add_color_stop_rgba(1.0, ar, ag, ab, 0.0);
         cr.new_sub_path();
         cr.arc(ax, ay, glint_r, 0.0, 2.0 * PI);
@@ -2190,26 +2219,36 @@ fn draw_unified_ceramic_robot(cr: &Context, rect: &RectF, state: &RobotRenderSta
 
     let _ = cr.restore();
 
-    // 6. Front Half of 3D Perspective Holographic Floor Ring (passes physically IN FRONT OF sneakers!)
-    if is_alert_or_active || click > 0.02 {
-        draw_floor_holo_ring_half(
-            cr,
-            rcx,
-            ring_cy,
-            rect.w,
-            state,
-            (ar, ag, ab),
-            lvl,
-            click,
-            true,
-        );
+    // 6. Idle Status Micro-Dot at bottom-right of the pod (emerald=主屏, sky=隔离, amber=待确认, rose=急停)
+    if solo_alpha > 0.05 {
+        let (dr, dg, db) = if state.human_takeover || is_stopped {
+            (0.957, 0.247, 0.369)
+        } else if is_confirm {
+            (0.961, 0.620, 0.043)
+        } else if !state.ws_connected {
+            (0.580, 0.639, 0.722)
+        } else if state.mode == ControlMode::Drive {
+            (0.204, 0.827, 0.600)
+        } else {
+            (ar, ag, ab)
+        };
+        let dx = rcx + pod_r * 0.70;
+        let dy = pod_cy + pod_r * 0.70;
+        cr.new_sub_path();
+        cr.arc(dx, dy, 4.9, 0.0, 2.0 * PI);
+        cr.set_source_rgba(0.035, 0.055, 0.105, 0.96 * solo_alpha);
+        let _ = cr.fill();
+        cr.new_sub_path();
+        cr.arc(dx, dy, 3.3, 0.0, 2.0 * PI);
+        cr.set_source_rgba(dr, dg, db, 0.98 * solo_alpha);
+        let _ = cr.fill();
     }
 }
 
 /// Draws either the back half (`PI..2*PI`, behind the sneakers) or front half (`0..PI`, in front of
 /// the sneakers) of a razor-clean 3D perspective holographic floor ring. Stays strictly inside the
 /// robot column so it NEVER clips against window edges or muddies desktop content behind the robot.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn draw_floor_holo_ring_half(
     cr: &Context,
     cx: f64,
@@ -2725,23 +2764,26 @@ mod tests {
 
     #[test]
     fn robot_input_region_handles_idle_hover_and_obsidian_menu() {
-        // Right-docked (side wing opens LEFT)
+        // Right-docked (single-row capsule expands LEFT, cards stack cleanly above)
         let layout_l = RobotLayout::for_canvas_with_confirm(
             ROBOT_CANVAS_W as f64,
             ROBOT_CANVAS_H as f64,
             true,
             true,
         );
-        assert!(layout_l.wing_rect.x + layout_l.wing_rect.w < layout_l.robot_rect.x);
+        assert!(layout_l.dock_voice.x + layout_l.dock_voice.w <= layout_l.robot_rect.x);
+        assert!(layout_l.menu.card.y + layout_l.menu.card.h < layout_l.dock_rect.y);
         let rcx = (layout_l.robot_rect.x + layout_l.robot_rect.w * 0.5) as i32;
         let rcy = (layout_l.robot_rect.y + layout_l.robot_rect.h * 0.5) as i32;
-        let dcx = (layout_l.dock_rect.x + layout_l.dock_rect.w * 0.5) as i32;
-        let dcy = (layout_l.dock_rect.y + layout_l.dock_rect.h * 0.5) as i32;
+        let dcx = (layout_l.dock_more.x + layout_l.dock_more.w * 0.5) as i32;
+        let dcy = (layout_l.dock_more.y + layout_l.dock_more.h * 0.5) as i32;
         let mcx = (layout_l.menu.card.x + layout_l.menu.card.w * 0.5) as i32;
         let mcy = (layout_l.menu.card.y + layout_l.menu.card.h * 0.5) as i32;
         let wcx = (layout_l.wing_rect.x + layout_l.wing_rect.w * 0.5) as i32;
+        let icx = (layout_l.wing_input_pill.x + layout_l.wing_input_pill.w * 0.5) as i32;
+        let icy = (layout_l.wing_input_pill.y + layout_l.wing_input_pill.h * 0.5) as i32;
 
-        // Idle: ONLY robot silhouette captures input; entire side wing is 100% click-through!
+        // Idle: ONLY compact 58x58 robot head captures input; rest of canvas is click-through!
         let idle = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
             ROBOT_CANVAS_H,
@@ -2754,9 +2796,10 @@ mod tests {
         );
         assert!(idle.contains_point(rcx, rcy));
         assert!(!idle.contains_point(dcx, dcy));
-        assert!(!idle.contains_point(wcx, 200));
+        assert!(!idle.contains_point(icx, icy));
+        assert!(!idle.contains_point(wcx, 180));
 
-        // Hover pill active: robot + glass orbs capture input; side wing stays click-through
+        // Hover pill active: robot + single-row capsule capture input; upper & input zones stay click-through
         let hover_reg = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
             ROBOT_CANVAS_H,
@@ -2769,9 +2812,10 @@ mod tests {
         );
         assert!(hover_reg.contains_point(rcx, rcy));
         assert!(hover_reg.contains_point(dcx, dcy));
-        assert!(!hover_reg.contains_point(wcx, 200));
+        assert!(!hover_reg.contains_point(icx, icy));
+        assert!(!hover_reg.contains_point(wcx, 180));
 
-        // Side Obsidian Command Card open: BOTH side menu and robot capture input cleanly
+        // Above-Capsule Obsidian Command Card open: BOTH menu and bottom capsule capture input cleanly
         let menu_reg = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
             ROBOT_CANVAS_H,
@@ -2784,8 +2828,9 @@ mod tests {
         );
         assert!(menu_reg.contains_point(mcx, mcy));
         assert!(menu_reg.contains_point(rcx, rcy));
+        assert!(menu_reg.contains_point(dcx, dcy));
 
-        // Side keyboard pill & expanded conversation drawer: captures left wing + robot
+        // Unified keyboard capsule & expanded chat drawer
         let kb_reg = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
             ROBOT_CANVAS_H,
@@ -2796,9 +2841,9 @@ mod tests {
             true,
             false,
         );
-        let py = (layout_l.wing_input_pill.y + layout_l.wing_input_pill.h * 0.5) as i32;
-        assert!(kb_reg.contains_point(wcx, py));
-        assert!(!kb_reg.contains_point(wcx, 120));
+        assert!(kb_reg.contains_point(icx, icy));
+        assert!(kb_reg.contains_point(dcx, dcy));
+        assert!(!kb_reg.contains_point(wcx, 180));
 
         let chat_reg = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
@@ -2811,19 +2856,20 @@ mod tests {
             true,
         );
         assert!(chat_reg.contains_point(wcx, 180));
-        assert!(chat_reg.contains_point(wcx, py));
+        assert!(chat_reg.contains_point(icx, icy));
         assert!(chat_reg.contains_point(dcx, dcy));
 
-        // Left-docked (side wing flips RIGHT!)
+        // Left-docked mirror (single-row capsule expands RIGHT!)
         let layout_r = RobotLayout::for_canvas_with_confirm(
             ROBOT_CANVAS_W as f64,
             ROBOT_CANVAS_H as f64,
             false,
             true,
         );
-        assert!(layout_r.wing_rect.x > layout_r.robot_rect.x + layout_r.robot_rect.w);
-        let right_wing_cx = (layout_r.wing_rect.x + layout_r.wing_rect.w * 0.5) as i32;
-        let chat_right = build_robot_input_region_ex(
+        assert!(layout_r.dock_voice.x >= layout_r.robot_rect.x + layout_r.robot_rect.w);
+        assert!(layout_r.wing_input_pill.x > layout_r.dock_more.x + layout_r.dock_more.w);
+        let right_icx = (layout_r.wing_input_pill.x + layout_r.wing_input_pill.w * 0.5) as i32;
+        let kb_right = build_robot_input_region_ex(
             ROBOT_CANVAS_W,
             ROBOT_CANVAS_H,
             false,
@@ -2831,34 +2877,34 @@ mod tests {
             false,
             false,
             true,
-            true,
+            false,
         );
-        assert!(chat_right.contains_point(right_wing_cx, 180));
+        assert!(kb_right.contains_point(right_icx, icy));
 
-        // Verify precise hit-testing on unified bottom capsule & Side Obsidian menu controls
+        // Verify precise hit-testing on unified single-row capsule & above-capsule Obsidian menu controls
         assert_eq!(
-            layout_l.hit_test(layout_l.dock_hub.x + 15.0, layout_l.dock_hub.y + 15.0, 1.0, false),
+            layout_l.hit_test(layout_l.dock_hub.x + 14.0, layout_l.dock_hub.y + 14.0, 1.0, false),
             RobotHit::DockCommandHub
         );
         assert_eq!(
-            layout_l.hit_test(layout_l.dock_voice.x + 15.0, layout_l.dock_voice.y + 15.0, 1.0, false),
+            layout_l.hit_test(layout_l.dock_voice.x + 16.0, layout_l.dock_voice.y + 16.0, 1.0, false),
             RobotHit::DockVoice
         );
         assert_eq!(
-            layout_l.hit_test(layout_l.dock_continuous.x + 15.0, layout_l.dock_continuous.y + 15.0, 1.0, false),
-            RobotHit::DockContinuous
+            layout_l.hit_test(layout_l.dock_mode.x + 20.0, layout_l.dock_mode.y + 13.0, 1.0, false),
+            RobotHit::DockMode
         );
         assert_eq!(
-            layout_l.hit_test(layout_l.dock_persona.x + 15.0, layout_l.dock_persona.y + 10.0, 1.0, false),
-            RobotHit::DockPersona
-        );
-        assert_eq!(
-            layout_l.hit_test(layout_l.dock_more.x + 15.0, layout_l.dock_more.y + 15.0, 1.0, false),
+            layout_l.hit_test(layout_l.dock_more.x + 14.0, layout_l.dock_more.y + 14.0, 1.0, false),
             RobotHit::DockMore
         );
         assert_eq!(
             layout_l.hit_test(layout_l.menu.mode_drive.x + 15.0, layout_l.menu.mode_drive.y + 10.0, 0.0, true),
             RobotHit::MenuModeDrive
+        );
+        assert_eq!(
+            layout_l.hit_test(layout_l.menu.row_continuous.x + 20.0, layout_l.menu.row_continuous.y + 10.0, 0.0, true),
+            RobotHit::MenuToggleContinuous
         );
         assert_eq!(
             layout_l.hit_test(layout_l.menu.row_wake.x + 20.0, layout_l.menu.row_wake.y + 10.0, 0.0, true),
@@ -2881,14 +2927,14 @@ mod tests {
             tx_bytes_per_sec: 102_092.8,
         };
 
-        let cases: [(&str, RobotRenderState, Option<&str>); 4] = [
+        let cases: [(&str, RobotRenderState, Option<&str>); 6] = [
             (
-                "1. 静止态（与 Win 统一卫衣小墨）",
+                "1. 静默态（仅 58px 瓷白大头 + 状态微点，几乎零遮挡）",
                 RobotRenderState {
-                    mood: RobotMood::Background,
-                    mode: ControlMode::Background,
+                    mood: RobotMood::Drive,
+                    mode: ControlMode::Drive,
                     phase: 1.1,
-                    gaze_x: 0.5,
+                    gaze_x: 0.4,
                     gaze_y: -0.2,
                     metrics: sample_metrics,
                     ..Default::default()
@@ -2896,10 +2942,10 @@ mod tests {
                 None,
             ),
             (
-                "2. 悬停态（与 Win 统一底部一体化灵动胶囊）",
+                "2. 悬停态（单行 46px 融合液态玻璃胶囊）",
                 RobotRenderState {
-                    mood: RobotMood::Background,
-                    mode: ControlMode::Background,
+                    mood: RobotMood::Drive,
+                    mode: ControlMode::Drive,
                     phase: 1.6,
                     gaze_x: -0.6,
                     gaze_y: -0.1,
@@ -2912,14 +2958,32 @@ mod tests {
                 None,
             ),
             (
-                "3. 同宽居中黑曜石命令面板",
+                "3. 文字指令态（同一行 46px 胶囊无缝伸展，不再双层堆叠）",
+                RobotRenderState {
+                    mood: RobotMood::Drive,
+                    mode: ControlMode::Drive,
+                    phase: 1.8,
+                    gaze_x: -0.8,
+                    gaze_y: 0.0,
+                    hover_t: 1.0,
+                    dock_open: 1.0,
+                    keyboard_mode: true,
+                    hovered_hit: RobotHit::DockCommandHub,
+                    metrics: sample_metrics,
+                    ..Default::default()
+                },
+                Some("INPUT_MOCK"),
+            ),
+            (
+                "4. 能力与设置面板（收纳低频开关，含连续语音对话）",
                 RobotRenderState {
                     mood: RobotMood::Background,
                     mode: ControlMode::Background,
                     phase: 2.0,
-                    hover_t: 0.6,
+                    hover_t: 0.8,
+                    dock_open: 1.0,
                     menu_open: true,
-                    hovered_hit: RobotHit::MenuCommandHub,
+                    hovered_hit: RobotHit::MenuToggleContinuous,
                     pip_open: true,
                     device_label: "home-server".to_owned(),
                     device_count: 3,
@@ -2929,7 +2993,7 @@ mod tests {
                 None,
             ),
             (
-                "4. 女款猫耳小柠 + 语音聆听态",
+                "5. 女款猫耳小柠 + 语音聆听态",
                 RobotRenderState {
                     mood: RobotMood::Listening,
                     mode: ControlMode::Drive,
@@ -2939,11 +3003,29 @@ mod tests {
                     hover_t: 1.0,
                     dock_open: 1.0,
                     voice_active: true,
+                    bubble_visible: true,
                     hovered_hit: RobotHit::DockVoice,
                     metrics: sample_metrics,
                     ..Default::default()
                 },
                 Some("正在聆听你的指令…"),
+            ),
+            (
+                "6. 左侧停靠镜像态（向右展开单行指令胶囊）",
+                RobotRenderState {
+                    mood: RobotMood::Background,
+                    mode: ControlMode::Background,
+                    dock_on_left: false,
+                    phase: 1.5,
+                    gaze_x: 0.9,
+                    gaze_y: 0.0,
+                    hover_t: 1.0,
+                    dock_open: 1.0,
+                    keyboard_mode: true,
+                    metrics: sample_metrics,
+                    ..Default::default()
+                },
+                Some("INPUT_MOCK"),
             ),
         ];
 
@@ -2956,60 +3038,120 @@ mod tests {
 
         if let Ok(out_path) = std::env::var("ASTMORA_PET_STATES_PREVIEW_PNG") {
             let cols = 2;
-            let rows = 2;
+            let rows = 3;
             let cell_w = ROBOT_CANVAS_W + 44;
             let cell_h = ROBOT_CANVAS_H + 56;
             let sheet =
                 ImageSurface::create(cairo::Format::ARgb32, cols * cell_w, rows * cell_h).unwrap();
             let scr = Context::new(&sheet).unwrap();
-            scr.set_source_rgb(0.055, 0.075, 0.115);
+            scr.set_source_rgb(0.085, 0.095, 0.112);
             let _ = scr.paint();
 
-            for (i, (title, state, bubble)) in cases.iter().enumerate() {
+            let ide_lines = [
+                "  v app/src/main/kotlin/ai/astmora/w...   +5.6k -1.3k",
+                "    v launcher                               +2   -0",
+                "      K AstmoraRobotVoiceEngine.kt           +2   -0",
+                "    K ChatBoardSheet.kt                     +49  -38",
+                "    K GroupChatUi.kt                       +255 -330",
+                "    K MobileAppHostServer.kt               +677   -0",
+                "    K WorkbenchApi.kt                       +58   -0",
+                "    K WorkbenchApps.kt                    +1.5k   -0",
+                "    K WorkbenchCapabilitiesAndNot...        +32  -23",
+                "    K WorkbenchContacts.kt                  +43 -110",
+                "    K WorkbenchDesignSystem.kt             +420   -0",
+                "    K WorkbenchRemoteAndVault.kt            +91  -14",
+            ];
+
+            for (i, (title, state, extra)) in cases.iter().enumerate() {
                 let col = (i as i32) % cols;
                 let row = (i as i32) / cols;
+                let ox = (col * cell_w + 22) as f64;
+                let oy = (row * cell_h + 14) as f64;
+
+                // Simulated dark IDE file tree backdrop so screen-occlusion reduction is immediately visible!
+                rounded_rect(
+                    &scr,
+                    ox - 6.0,
+                    oy - 4.0,
+                    ROBOT_CANVAS_W as f64 + 12.0,
+                    ROBOT_CANVAS_H as f64 + 8.0,
+                    16.0,
+                );
+                scr.set_source_rgb(0.115, 0.120, 0.132);
+                let _ = scr.fill_preserve();
+                scr.set_source_rgba(1.0, 1.0, 1.0, 0.09);
+                scr.set_line_width(1.0);
+                let _ = scr.stroke();
+
+                scr.select_font_face("Monospace", FontSlant::Normal, FontWeight::Normal);
+                scr.set_font_size(12.0);
+                for (li, line) in ide_lines.iter().enumerate() {
+                    let ly = oy + 46.0 + (li as f64) * 32.0;
+                    scr.set_source_rgba(0.76, 0.80, 0.86, 0.62);
+                    draw_left_text(&scr, ox + 18.0, ly, line);
+                }
+
                 let tile =
                     ImageSurface::create(cairo::Format::ARgb32, ROBOT_CANVAS_W, ROBOT_CANVAS_H).unwrap();
                 let tcr = Context::new(&tile).unwrap();
                 draw_astmora_robot(&tcr, ROBOT_CANVAS_W as f64, ROBOT_CANVAS_H as f64, state);
 
-                if let Some(msg) = bubble {
-                    let bw = 156.0;
-                    let bx = (ROBOT_CANVAS_W as f64 - bw) * 0.5;
-                    rounded_rect(&tcr, bx, 102.0, bw, 30.0, 15.0);
+                // Preview mock of inline GTK input bar or floating whisper card
+                let layout = RobotLayout::for_canvas_with_confirm(
+                    ROBOT_CANVAS_W as f64,
+                    ROBOT_CANVAS_H as f64,
+                    state.dock_on_left,
+                    false,
+                );
+                if extra == &Some("INPUT_MOCK") {
+                    let ip = layout.wing_input_pill;
+                    let cy = ip.y + ip.h * 0.5;
+                    // Close button (crisp vector X)
+                    tcr.new_sub_path();
+                    tcr.arc(ip.x + 14.0, cy, 13.0, 0.0, 2.0 * PI);
+                    tcr.set_source_rgba(1.0, 1.0, 1.0, 0.11);
+                    let _ = tcr.fill();
+                    tcr.set_source_rgba(0.95, 0.97, 1.0, 0.92);
+                    tcr.set_line_width(1.4);
+                    tcr.move_to(ip.x + 10.5, cy - 3.5);
+                    tcr.line_to(ip.x + 17.5, cy + 3.5);
+                    tcr.move_to(ip.x + 17.5, cy - 3.5);
+                    tcr.line_to(ip.x + 10.5, cy + 3.5);
+                    let _ = tcr.stroke();
+                    // Placeholder text
+                    tcr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Normal);
+                    tcr.set_font_size(12.0);
+                    tcr.set_source_rgba(0.80, 0.85, 0.92, 0.58);
+                    draw_left_text(&tcr, ip.x + 36.0, cy + 4.2, "和 小墨 对话，或下达控屏指令…");
+                    // Send button
+                    tcr.new_sub_path();
+                    tcr.arc(ip.x + ip.w - 14.0, cy, 13.0, 0.0, 2.0 * PI);
+                    tcr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                    let _ = tcr.fill();
+                    tcr.set_source_rgba(0.70, 0.76, 0.85, 0.9);
+                    draw_centered_text(&tcr, ip.x + ip.w - 14.0, cy + 4.2, "↑");
+                } else if let Some(msg) = extra {
+                    let bw = 220.0;
+                    let bx = ROBOT_CANVAS_W as f64 - bw - 8.0;
+                    let by = layout.dock_rect.y - 54.0;
+                    rounded_rect(&tcr, bx, by, bw, 38.0, 16.0);
                     tcr.set_source_rgba(0.047, 0.075, 0.133, 0.95);
                     let _ = tcr.fill_preserve();
                     tcr.set_source_rgba(0.984, 0.443, 0.522, 0.55);
                     tcr.set_line_width(1.1);
                     let _ = tcr.stroke();
                     tcr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Bold);
-                    tcr.set_font_size(10.8);
-                    tcr.set_source_rgba(0.92, 0.97, 1.0, 0.96);
-                    draw_centered_text(&tcr, bx + bw * 0.5, 121.0, msg);
+                    tcr.set_font_size(11.5);
+                    tcr.set_source_rgba(0.94, 0.97, 1.0, 0.96);
+                    draw_left_text(&tcr, bx + 14.0, by + 23.0, msg);
                 }
-
-                let ox = (col * cell_w + 22) as f64;
-                let oy = (row * cell_h + 14) as f64;
-                rounded_rect(
-                    &scr,
-                    ox - 8.0,
-                    oy - 6.0,
-                    ROBOT_CANVAS_W as f64 + 16.0,
-                    ROBOT_CANVAS_H as f64 + 12.0,
-                    18.0,
-                );
-                scr.set_source_rgba(1.0, 1.0, 1.0, 0.035);
-                let _ = scr.fill_preserve();
-                scr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
-                scr.set_line_width(1.0);
-                let _ = scr.stroke();
 
                 let _ = scr.set_source_surface(&tile, ox, oy);
                 let _ = scr.paint();
 
                 scr.select_font_face("Noto Sans CJK SC", FontSlant::Normal, FontWeight::Bold);
-                scr.set_font_size(13.0);
-                scr.set_source_rgba(0.88, 0.93, 0.98, 0.94);
+                scr.set_font_size(12.5);
+                scr.set_source_rgba(0.90, 0.94, 0.99, 0.95);
                 draw_centered_text(
                     &scr,
                     ox + ROBOT_CANVAS_W as f64 * 0.5,

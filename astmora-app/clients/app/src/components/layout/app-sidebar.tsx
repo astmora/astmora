@@ -584,6 +584,15 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     () => capabilityList.some((p) => p.status.enabled && p.status.tone === 'online'),
     [capabilityList],
   )
+  const onlineClientCount = useMemo(
+    () => (clientsQuery.data ?? []).filter((c) => c.online).length,
+    [clientsQuery.data],
+  )
+  const recentSidebarSessions = useMemo(
+    () => selectCleanRecentSessions(agents.data ?? [], 6),
+    [agents.data],
+  )
+  const [closingSessionKey, setClosingSessionKey] = useState('')
   const pluginsLabel =
     pluginsSummaryQuery.data !== undefined
       ? `能力中心（${capabilityEnabledCount}/${capabilityList.length} 项能力已启用）`
@@ -855,17 +864,6 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
       </Sidebar>
     )
   }
-
-  const onlineClientCount = useMemo(
-    () => (clientsQuery.data ?? []).filter((c) => c.online).length,
-    [clientsQuery.data],
-  )
-
-  const recentSidebarSessions = useMemo(
-    () => selectCleanRecentSessions(agents.data ?? [], 6),
-    [agents.data],
-  )
-  const [closingSessionKey, setClosingSessionKey] = useState('')
 
   const handleCloseRecentSession = async (
     e: ReactMouseEvent,

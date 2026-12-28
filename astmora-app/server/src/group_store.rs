@@ -383,8 +383,25 @@ impl GroupEnhancedStore {
     }
 
     pub fn try_consume_wake_quota(&self, group_id: &str, agent_id: &str) -> Result<bool, String> {
-        let mut settings = self.get_agent_settings(group_id, agent_id)?;
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "group_store sqlite mutex poisoned".to_owned())?;
+        let mut settings = conn
+            .query_row(
+                "SELECT group_id, agent_id, trigger_mode, reply_on_reply_to_me, allow_silent_skip,
+                        subscriptions_json, cooldown_secs, daily_wake_limit, wakes_today,
+                        wakes_date, max_chain_depth, updated_at
+                 FROM group_agent_settings
+                 WHERE group_id = ?1 AND agent_id = ?2",
+                params![group_id, agent_id],
+                read_settings_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| GroupAgentSettings::default_for(group_id, agent_id));
         if settings.wakes_date != today {
             settings.wakes_date = today;
             settings.wakes_today = 0;
@@ -393,7 +410,35 @@ impl GroupEnhancedStore {
             return Ok(false);
         }
         settings.wakes_today += 1;
-        let _ = self.put_agent_settings(group_id, agent_id, settings)?;
+        settings.updated_at = now;
+        let subs_json =
+            serde_json::to_string(&settings.subscriptions).unwrap_or_else(|_| "[]".to_owned());
+        conn.execute(
+            "INSERT INTO group_agent_settings
+             (group_id, agent_id, trigger_mode, reply_on_reply_to_me, allow_silent_skip,
+              subscriptions_json, cooldown_secs, daily_wake_limit, wakes_today, wakes_date,
+              max_chain_depth, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(group_id, agent_id) DO UPDATE SET
+               wakes_today = excluded.wakes_today,
+               wakes_date = excluded.wakes_date,
+               updated_at = excluded.updated_at",
+            params![
+                settings.group_id,
+                settings.agent_id,
+                settings.trigger_mode.as_str(),
+                if settings.reply_on_reply_to_me { 1i64 } else { 0i64 },
+                if settings.allow_silent_skip { 1i64 } else { 0i64 },
+                subs_json,
+                settings.cooldown_secs as i64,
+                settings.daily_wake_limit as i64,
+                settings.wakes_today as i64,
+                settings.wakes_date,
+                settings.max_chain_depth as i64,
+                settings.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(true)
     }
 

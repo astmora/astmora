@@ -57,10 +57,12 @@ use crate::{
 
 use super::{
     audio::{
-        apply_robot_dsp_to_audio, is_local_or_private_endpoint, resolve_asr_config,
-        resolve_asr_transport_mode, resolve_tts_config, resolve_voiceprint_settings,
-        synthesize_speech_stream_upstream, synthesize_speech_upstream,
-        transcribe_pcm16_http_upstream, AsrTransportMode, SpeechRequest,
+        apply_robot_dsp_to_audio, is_local_or_private_endpoint, omni_synthesize_pcm16,
+        omni_synthesize_pcm16_stream, omni_transcribe_pcm16_16k, resolve_asr_config,
+        resolve_asr_transport_mode, resolve_local_omni_audio, resolve_tts_config,
+        resolve_voiceprint_settings, synthesize_speech_stream_upstream,
+        synthesize_speech_upstream, transcribe_pcm16_http_upstream, wrap_pcm16_as_wav,
+        AsrTransportMode, SpeechRequest, LOCAL_OMNI_VOICE_ID,
     },
     robot_voice_dsp::CuteRobotVoiceProcessor,
     ApiError, AppState,
@@ -974,28 +976,35 @@ fn send_json(out_tx: &mpsc::UnboundedSender<OutboundWs>, val: Value) {
     let _ = out_tx.send(OutboundWs::Text(val.to_string()));
 }
 
+/// Seeds per-connection `turn_id` from Unix epoch milliseconds so reconnecting to a freshly
+/// restarted server NEVER emits a `turn_id` lower than a mobile client's cached `activeWsTurnServerId`.
+fn initial_monotonic_turn_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
 fn resolve_voice_session_omni_url() -> Option<String> {
-    if let Ok(flag) = std::env::var("ASTMORA_VOICE_SESSION_USE_OMNI") {
-        let lower = flag.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
-            return None;
-        }
-        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
-            return Some(
-                std::env::var("ASTMORA_MINICPM_OMNI_URL")
-                    .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "ws://127.0.0.1:11441/backend".to_owned()),
-            );
-        }
+    // Only bypass `intelligence-hub` (LLM + memory + tools) into raw MiniCPM-o full-duplex when
+    // explicitly opted in via `ASTMORA_VOICE_SESSION_USE_OMNI=1`. By default, continuous voice
+    // sessions use MiniCPM-o for local ASR + streaming TTS while keeping `intelligence-hub` as
+    // the brain so full memory, persona, and tool calling always work.
+    let flag = std::env::var("ASTMORA_VOICE_SESSION_USE_OMNI").ok()?;
+    let lower = flag.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+        Some(
+            std::env::var("ASTMORA_MINICPM_OMNI_URL")
+                .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "ws://127.0.0.1:11441/backend".to_owned()),
+        )
+    } else {
+        None
     }
-    std::env::var("ASTMORA_MINICPM_OMNI_URL")
-        .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 /// Bridges `/api/voice/session?continuous=true` (Android launcher minus-one screen & mobile/web
@@ -1170,6 +1179,14 @@ async fn handle_omni_voice_session(
         .clone()
         .unwrap_or_else(|| "本机".to_owned());
 
+    tracing::info!(
+        origin_device = ?initial_cfg.origin_device_name,
+        origin_platform = ?initial_cfg.origin_platform,
+        is_pet = initial_cfg.is_pet_client,
+        omni_url = %omni_url,
+        "voice/session bridged to local MiniCPM-o 4.5 full-duplex"
+    );
+
     send_json(
         &out_tx,
         json!({
@@ -1178,7 +1195,7 @@ async fn handle_omni_voice_session(
             "session_id": initial_cfg.session_id,
             "asr_configured": true,
             "tts_configured": true,
-            "voice": "MiniCPM-o-4.5",
+            "voice": LOCAL_OMNI_VOICE_ID,
             "tts_format": "pcm",
             "vad_mode": "silero_server",
             "asr_transport": "omni_duplex",
@@ -1208,7 +1225,9 @@ async fn handle_omni_voice_session(
     let mut pcm16_buf: Vec<u8> = Vec::with_capacity(MINICPM_DUPLEX_UNIT_PCM16_BYTES * 2);
     let mut tts_enabled = initial_cfg.tts_enabled;
     let mut force_listen_units: u8 = 0;
-    let mut turn_id: u64 = 0;
+    let mut turn_id: u64 = initial_monotonic_turn_id();
+    let mut turns_spoken: u64 = 0;
+    let mut audio_units_sent: u64 = 0;
     let mut in_response = false;
     let mut response_text = String::new();
     let mut emitted_audio = false;
@@ -1276,6 +1295,7 @@ async fn handle_omni_voice_session(
                                             if !in_response {
                                                 in_response = true;
                                                 turn_id += 1;
+                                                turns_spoken += 1;
                                                 response_text.clear();
                                                 emitted_audio = false;
                                                 send_json(
@@ -1310,6 +1330,7 @@ async fn handle_omni_voice_session(
                                             if !in_response {
                                                 in_response = true;
                                                 turn_id += 1;
+                                                turns_spoken += 1;
                                                 response_text.clear();
                                                 emitted_audio = false;
                                                 send_json(
@@ -1378,6 +1399,7 @@ async fn handle_omni_voice_session(
                             };
                             let f32_b64 = pcm16_le_bytes_to_f32_le_b64(&unit);
                             let frame = build_minicpm_omni_input_append(&f32_b64, None, force_listen);
+                            audio_units_sent += 1;
                             if up_out_tx
                                 .send(UpstreamWsMsg::Text(frame.to_string().into()))
                                 .is_err()
@@ -1428,6 +1450,11 @@ async fn handle_omni_voice_session(
         }
     }
 
+    tracing::info!(
+        audio_units_sent,
+        turns_spoken,
+        "voice/session MiniCPM-o full-duplex ended"
+    );
     drop(up_out_tx);
     up_writer.abort();
     drop(out_tx);
@@ -1477,7 +1504,8 @@ async fn handle_voice_session(
     });
 
     let asr_cfg_init = resolve_asr_config(&state).ok().flatten();
-    let asr_configured = asr_cfg_init.is_some();
+    let local_omni_available = resolve_local_omni_audio(&state).is_some();
+    let asr_configured = asr_cfg_init.is_some() || local_omni_available;
     let asr_transport_mode = resolve_asr_transport_mode(&state);
     let prefer_http_asr = match asr_transport_mode {
         AsrTransportMode::Http => true,
@@ -1486,19 +1514,27 @@ async fn handle_voice_session(
             .as_ref()
             .is_some_and(|c| !is_local_or_private_endpoint(&c.transcriptions_url)),
     };
+    let use_omni_asr = asr_cfg_init.is_none() && local_omni_available;
     let mut initial_cfg = initial_cfg;
-    if prefer_http_asr {
-        // Standard OpenAI HTTP `/v1/audio/transcriptions` has no server-side Silero VAD stream;
-        // negotiate `vad_mode: "client"` so the client's built-in VAD / push-to-talk frames turns.
+    if prefer_http_asr || use_omni_asr {
+        // Turn-based HTTP or local MiniCPM-o ASR has no server-side Silero VAD stream;
+        // negotiate `vad_mode: "client"` so the client's built-in VAD / push-to-talk frames turns
+        // while keeping full `intelligence-hub` LLM + tool calling + MiniCPM-o streaming TTS.
         initial_cfg.continuous = false;
     }
     let tts_cfg_init = resolve_tts_config(&state).ok().flatten();
-    let tts_configured = tts_cfg_init.is_some();
+    let tts_configured = tts_cfg_init.is_some() || local_omni_available;
     let effective_voice = initial_cfg
         .voice
         .clone()
         .or_else(|| tts_cfg_init.as_ref().map(|c| c.voice.clone()))
-        .unwrap_or_else(|| "Vivian".to_owned());
+        .unwrap_or_else(|| {
+            if local_omni_available {
+                LOCAL_OMNI_VOICE_ID.to_owned()
+            } else {
+                "Vivian".to_owned()
+            }
+        });
 
     // Resolve initial speaking device (`origin_device`) and sticky target device (`active_target_device`).
     let local_node_id = match mesh.as_ref() {
@@ -1571,7 +1607,7 @@ async fn handle_voice_session(
             "voice": effective_voice,
             "tts_format": initial_cfg.tts_format,
             "vad_mode": if initial_cfg.continuous { "silero_server" } else { "client" },
-            "asr_transport": if prefer_http_asr { "http" } else { "stream_ws" },
+            "asr_transport": if use_omni_asr { "omni_asr" } else if prefer_http_asr { "http" } else { "stream_ws" },
             "voiceprint_enabled": initial_cfg.voiceprint_enabled,
             "voiceprint_threshold": initial_cfg.voiceprint_threshold,
             "origin_device_id": initial_cfg.origin_device_id,
@@ -1588,8 +1624,9 @@ async fn handle_voice_session(
     let client_has_aec = initial_cfg.client_has_aec;
     let echo_guard = Arc::new(StdMutex::new(VoiceEchoGuard::new(client_has_aec)));
     let cfg = Arc::new(Mutex::new(initial_cfg));
-    let active_turn_gen = Arc::new(AtomicU64::new(0));
-    let (gen_tx, gen_rx) = watch::channel(0u64);
+    let initial_turn_seed = initial_monotonic_turn_id();
+    let active_turn_gen = Arc::new(AtomicU64::new(initial_turn_seed));
+    let (gen_tx, gen_rx) = watch::channel(initial_turn_seed);
     let (tts_tx, tts_rx) = mpsc::unbounded_channel::<TtsJob>();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mut confirm_req_rx = LiveConfirmBroker::global().subscribe_requests();
@@ -3009,6 +3046,79 @@ fn open_http_asr_handle(
     }
 }
 
+fn open_omni_asr_handle(
+    omni_ws_url: String,
+    asr_gen: u64,
+    language: Option<String>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+) -> ActiveAsrHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UpstreamWsMsg>();
+    let reader_task = tokio::spawn(async move {
+        let mut pcm_buf: Vec<u8> = Vec::with_capacity(64_000);
+        let mut emitted_final = false;
+        while let Some(msg) = cmd_rx.recv().await {
+            match msg {
+                UpstreamWsMsg::Binary(bytes) => {
+                    if pcm_buf.len() < HTTP_ASR_MAX_PCM_BYTES {
+                        let remaining = HTTP_ASR_MAX_PCM_BYTES - pcm_buf.len();
+                        let take = bytes.len().min(remaining);
+                        pcm_buf.extend_from_slice(&bytes[..take]);
+                    }
+                }
+                UpstreamWsMsg::Text(raw) => {
+                    let kind = serde_json::from_str::<Value>(raw.as_str())
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or_default();
+                    match kind.as_str() {
+                        "cancel" => {
+                            pcm_buf.clear();
+                        }
+                        "finish" => {
+                            let audio = std::mem::take(&mut pcm_buf);
+                            match omni_transcribe_pcm16_16k(&omni_ws_url, &audio).await {
+                                Ok(text) => {
+                                    emitted_final = true;
+                                    let _ = internal_tx.send(InternalEvent::AsrFinal {
+                                        asr_gen,
+                                        text,
+                                        language: language.unwrap_or_else(|| "zh".to_owned()),
+                                        speaker_verified: None,
+                                        speaker_score: None,
+                                        speaker_name: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = internal_tx.send(InternalEvent::AsrClosed {
+                                        asr_gen,
+                                        error: Some(err.message),
+                                    });
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                UpstreamWsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+        if !emitted_final {
+            let _ = internal_tx.send(InternalEvent::AsrClosed {
+                asr_gen,
+                error: None,
+            });
+        }
+    });
+    ActiveAsrHandle {
+        asr_gen,
+        tx: cmd_tx,
+        reader_task,
+    }
+}
+
 async fn open_upstream_asr(
     state: &AppState,
     asr_gen: u64,
@@ -3019,9 +3129,17 @@ async fn open_upstream_asr(
     out_tx: mpsc::UnboundedSender<OutboundWs>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 ) -> Result<ActiveAsrHandle, String> {
-    let asr_cfg = resolve_asr_config(state)
-        .map_err(|e| e.message)?
-        .ok_or_else(|| "服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)".to_owned())?;
+    let Some(asr_cfg) = resolve_asr_config(state).map_err(|e| e.message)? else {
+        if let Some((omni_ws_url, _, _)) = resolve_local_omni_audio(state) {
+            return Ok(open_omni_asr_handle(
+                omni_ws_url,
+                asr_gen,
+                language,
+                internal_tx,
+            ));
+        }
+        return Err("服务端尚未配置语音识别地址 (ASTMORA_ASR_ENDPOINT)".to_owned());
+    };
 
     let transport_mode = resolve_asr_transport_mode(state);
     let force_http = match transport_mode {
@@ -4933,6 +5051,185 @@ async fn run_tts_worker(
         let tts_cfg = match resolve_tts_config(&state) {
             Ok(Some(c)) => c,
             Ok(None) => {
+                if let Some((omni_ws_url, _, _)) = resolve_local_omni_audio(&state) {
+                    let want_pcm = job.response_format.eq_ignore_ascii_case("pcm");
+                    if want_pcm {
+                        match omni_synthesize_pcm16_stream(&omni_ws_url, &job.text).await {
+                            Ok(mut rx) => {
+                                let mut sub_seq: u32 = 0;
+                                loop {
+                                    let next_item = tokio::select! {
+                                        item = rx.recv() => Some(item),
+                                        _ = wait_until_generation_changes(&mut gen_rx, job.turn_id) => None,
+                                    };
+                                    let Some(item) = next_item else {
+                                        speaking_turn_id = None;
+                                        break;
+                                    };
+                                    if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+                                        speaking_turn_id = None;
+                                        break;
+                                    }
+                                    match item {
+                                        Some(Ok(raw_pcm)) => {
+                                            let mut offset = 0usize;
+                                            while offset < raw_pcm.len() {
+                                                if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+                                                    speaking_turn_id = None;
+                                                    break;
+                                                }
+                                                let frame_size = if job.seq == 0 && sub_seq == 0 {
+                                                    4800
+                                                } else {
+                                                    9600
+                                                };
+                                                let end = (offset + frame_size).min(raw_pcm.len());
+                                                let out_bytes = raw_pcm[offset..end].to_vec();
+                                                offset = end;
+                                                if out_bytes.is_empty() {
+                                                    continue;
+                                                }
+                                                {
+                                                    let mut guard = echo_guard
+                                                        .lock()
+                                                        .expect("voice echo_guard poisoned");
+                                                    guard.note_tts_audio_chunk(
+                                                        out_bytes.len(),
+                                                        "audio/pcm",
+                                                        24000,
+                                                        Instant::now(),
+                                                    );
+                                                }
+                                                if speaking_turn_id != Some(job.turn_id) {
+                                                    speaking_turn_id = Some(job.turn_id);
+                                                    let _ = internal_tx.send(
+                                                        InternalEvent::TtsStarted {
+                                                            _turn_id: job.turn_id,
+                                                        },
+                                                    );
+                                                    send_json(
+                                                        &out_tx,
+                                                        json!({
+                                                            "type": "state",
+                                                            "state": "speaking",
+                                                            "turn_id": job.turn_id,
+                                                        }),
+                                                    );
+                                                }
+                                                let meta = json!({
+                                                    "type": "tts_chunk_meta",
+                                                    "turn_id": job.turn_id,
+                                                    "seq": job.seq * 1000 + sub_seq,
+                                                    "text": if sub_seq == 0 { job.text.as_str() } else { "" },
+                                                    "mime": "audio/pcm",
+                                                    "sample_rate": 24000,
+                                                })
+                                                .to_string();
+                                                sub_seq = sub_seq.saturating_add(1);
+                                                let _ = out_tx.send(OutboundWs::AudioChunk {
+                                                    meta,
+                                                    bytes: out_bytes,
+                                                });
+                                            }
+                                        }
+                                        Some(Err(err)) => {
+                                            send_json(
+                                                &out_tx,
+                                                json!({
+                                                    "type": "error",
+                                                    "code": "tts_synthesis_failed",
+                                                    "message": err.message,
+                                                    "turn_id": job.turn_id,
+                                                }),
+                                            );
+                                            break;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": "tts_synthesis_failed",
+                                        "message": err.message,
+                                        "turn_id": job.turn_id,
+                                    }),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    let synth_res = tokio::select! {
+                        res = omni_synthesize_pcm16(&omni_ws_url, &job.text) => Some(res),
+                        _ = wait_until_generation_changes(&mut gen_rx, job.turn_id) => None,
+                    };
+                    let Some(res) = synth_res else {
+                        speaking_turn_id = None;
+                        continue;
+                    };
+                    if active_turn_gen.load(Ordering::SeqCst) != job.turn_id {
+                        speaking_turn_id = None;
+                        continue;
+                    }
+                    match res {
+                        Ok(pcm16) => {
+                            let out_bytes = wrap_pcm16_as_wav(&pcm16, 24000);
+                            {
+                                let mut guard = echo_guard
+                                    .lock()
+                                    .expect("voice echo_guard poisoned");
+                                guard.note_tts_audio_chunk(
+                                    out_bytes.len(),
+                                    "audio/wav",
+                                    24000,
+                                    Instant::now(),
+                                );
+                            }
+                            if speaking_turn_id != Some(job.turn_id) {
+                                speaking_turn_id = Some(job.turn_id);
+                                let _ = internal_tx.send(InternalEvent::TtsStarted {
+                                    _turn_id: job.turn_id,
+                                });
+                                send_json(
+                                    &out_tx,
+                                    json!({
+                                        "type": "state",
+                                        "state": "speaking",
+                                        "turn_id": job.turn_id,
+                                    }),
+                                );
+                            }
+                            let meta = json!({
+                                "type": "tts_chunk_meta",
+                                "turn_id": job.turn_id,
+                                "seq": job.seq * 1000,
+                                "text": job.text.as_str(),
+                                "mime": "audio/wav",
+                                "sample_rate": 24000,
+                            })
+                            .to_string();
+                            let _ = out_tx.send(OutboundWs::AudioChunk {
+                                meta,
+                                bytes: out_bytes,
+                            });
+                        }
+                        Err(err) => {
+                            send_json(
+                                &out_tx,
+                                json!({
+                                    "type": "error",
+                                    "code": "tts_synthesis_failed",
+                                    "message": err.message,
+                                    "turn_id": job.turn_id,
+                                }),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 send_json(
                     &out_tx,
                     json!({

@@ -113,10 +113,18 @@ internal fun SettingsScreen(
     onThemeModeChange: (WorkbenchThemeMode) -> Unit,
     serverConfigRevision: Int,
     onServerConfigChanged: () -> Unit,
+    requestedSubPage: SettingsSubPage? = null,
+    onConsumeRequestedSubPage: () -> Unit = {},
 ) {
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
     var subPage by remember { mutableStateOf(SettingsSubPage.Home) }
+    LaunchedEffect(requestedSubPage) {
+        if (requestedSubPage != null) {
+            subPage = requestedSubPage
+            onConsumeRequestedSubPage()
+        }
+    }
     var endpointCount by remember { mutableStateOf(ServerEndpointStore.hostSpaces(context).size) }
     var activeServerName by remember { mutableStateOf("") }
     var overlayRunning by remember { mutableStateOf(AstmoraOverlayService.running()) }
@@ -197,33 +205,94 @@ internal fun SettingsScreen(
                 val themeLabel = if (themeMode == WorkbenchThemeMode.Dark) "青松" else themeMode.label
                 Column(modifier = Modifier.fillMaxSize()) {
                     PhoneBar(
+                        largeTitle = true,
                         title = "设置",
-                        subtitle = "工作台偏好、悬浮副驾驶与连接设备",
+                        subtitle = "主机连接、工作台配置与系统增强",
                     )
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
                             .verticalScroll(rememberScrollState())
-                            .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 28.dp),
+                            .padding(start = 14.dp, top = 8.dp, end = 14.dp, bottom = 28.dp),
                     ) {
-                        SectionLabel("连接与外观")
+                        // Top Active Host & Network Status Hero Card
+                        WorkbenchGroupedSurface(
+                            containerColor = colors.card,
+                            borderColor = if (endpointCount > 0) colors.brand.copy(alpha = 0.25f) else colors.border.copy(alpha = 0.65f),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .bouncyClickable(pressedScale = 0.985f) { openSubPage(SettingsSubPage.Server) }
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(colors.brand.copy(alpha = 0.14f)),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_lucide_server),
+                                        contentDescription = null,
+                                        tint = colors.brandBright,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = activeServerName,
+                                            color = colors.foreground,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (endpointCount > 0) colors.statusOnline else colors.mutedForeground),
+                                        )
+                                    }
+                                    Text(
+                                        text = "设备与远程操控 · $endpointCount 台主机 · $networkBadge",
+                                        color = colors.mutedForeground,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                                    contentDescription = null,
+                                    tint = colors.extraMuted.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+                        SectionLabel("工作台与连接")
                         CardShell {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 SettingsNavRow(
-                                    icon = R.drawable.ic_lucide_server,
-                                    title = "设备与远程操控",
-                                    subtitle = "$activeServerName · 主机切换 / 远控 / 组网 / 多端",
-                                    badge = "$endpointCount 台主机",
-                                    active = endpointCount > 0,
-                                    onClick = { openSubPage(SettingsSubPage.Server) },
-                                )
-                                CopilotDivider(colors)
-                                SettingsNavRow(
                                     icon = R.drawable.ic_lucide_globe,
                                     title = "网络管理",
-                                    subtitle = "虚拟网卡 (TUN)、出口代理、子网路由与内网跳板",
+                                    subtitle = "虚拟网卡 (TUN)、出口代理与内网路由",
                                     badge = networkBadge,
                                     active = networkActive,
                                     onClick = { openSubPage(SettingsSubPage.Network) },
@@ -232,7 +301,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_message_square,
                                     title = "消息通道",
-                                    subtitle = "个人微信扫码、企业微信、飞书、Telegram 与 Webhook",
+                                    subtitle = "个人微信、企业微信、飞书、Telegram 与 Webhook",
                                     badge = "多通道",
                                     active = false,
                                     onClick = { openSubPage(SettingsSubPage.Channels) },
@@ -241,7 +310,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_settings,
                                     title = "系统配置中心",
-                                    subtitle = "API 渠道、启动环境变量与运行安全策略",
+                                    subtitle = "API 渠道、环境变量与安全策略",
                                     badge = "配置",
                                     active = true,
                                     onClick = { openSubPage(SettingsSubPage.ConfigCenter) },
@@ -250,7 +319,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_shield_check,
                                     title = "外部系统凭证 (Vault)",
-                                    subtitle = "AES-256 托管 API Key、数据库与密码安全查看复制",
+                                    subtitle = "AES-256 加密托管密钥与密码",
                                     badge = "加密库",
                                     active = false,
                                     onClick = { openSubPage(SettingsSubPage.Vault) },
@@ -259,24 +328,15 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_layout_grid,
                                     title = "插件与官方市场",
-                                    subtitle = "已安装插件开关、官方市场安装与能力扩展",
+                                    subtitle = "已安装插件开关与能力扩展",
                                     badge = "扩展",
                                     active = false,
                                     onClick = { openSubPage(SettingsSubPage.Plugins) },
                                 )
-                                CopilotDivider(colors)
-                                SettingsNavRow(
-                                    icon = R.drawable.ic_lucide_palette,
-                                    title = "外观与主题",
-                                    subtitle = "浅色、暖纸与 6 套深色原生主题",
-                                    badge = themeLabel,
-                                    active = false,
-                                    onClick = { openSubPage(SettingsSubPage.Appearance) },
-                                )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         SectionLabel("智能助手与系统增强")
                         CardShell {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -289,7 +349,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_sparkles,
                                     title = "Astmora 智能中枢与桌面",
-                                    subtitle = "AI 机器人智能中枢、全局悬浮核心与旗舰系统主屏幕",
+                                    subtitle = "AI 机器人智能中枢、全局悬浮核心与旗舰主屏幕",
                                     badge = hubLauncherBadge,
                                     active = launcherState == LauncherHomeState.ActiveDefault || (overlayRunning && coreRobotEnabled),
                                     onClick = { openSubPage(SettingsSubPage.PetAndLauncher) },
@@ -298,7 +358,7 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_sparkles,
                                     title = "悬浮副驾驶与手势",
-                                    subtitle = "智能悬浮球、半弧应用圈、手势映射与高危审批",
+                                    subtitle = "悬浮球、半弧应用圈与手势映射",
                                     badge = if (overlayRunning) "运行中" else "未开启",
                                     active = overlayRunning,
                                     onClick = { openSubPage(SettingsSubPage.Copilot) },
@@ -307,8 +367,8 @@ internal fun SettingsScreen(
                                 SettingsNavRow(
                                     icon = R.drawable.ic_lucide_bell,
                                     title = "灵动通知胶囊",
-                                    subtitle = "仅显示 Astmora 助理与任务胶囊提醒",
-                                    badge = "仅助理消息",
+                                    subtitle = "仅显示 Astmora 助理与任务提醒",
+                                    badge = "仅助理",
                                     active = overlayRunning,
                                     onClick = { openSubPage(SettingsSubPage.Notifications) },
                                 )
@@ -317,24 +377,35 @@ internal fun SettingsScreen(
                                     icon = R.drawable.ic_lucide_monitor_smartphone,
                                     title = "本机权限与无障碍",
                                     subtitle = "无障碍识屏手势与本机远控权限",
-                                    badge = if (accessibilityEnabled) "无障碍已开" else "待开启",
+                                    badge = if (accessibilityEnabled) "已开启" else "待开启",
                                     active = accessibilityEnabled,
                                     onClick = { openSubPage(SettingsSubPage.Devices) },
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
-                        SectionLabel("关于")
+                        Spacer(modifier = Modifier.height(4.dp))
+                        SectionLabel("外观与关于")
                         CardShell {
-                            SettingsNavRow(
-                                icon = R.drawable.ic_lucide_info,
-                                title = "关于 Astmora",
-                                subtitle = "版本信息、发布通道与软件更新检查",
-                                badge = "v${BuildConfig.VERSION_NAME}",
-                                active = false,
-                                onClick = { openSubPage(SettingsSubPage.About) },
-                            )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_palette,
+                                    title = "外观与主题",
+                                    subtitle = "浅色、暖纸与 6 套深色原生主题",
+                                    badge = themeLabel,
+                                    active = false,
+                                    onClick = { openSubPage(SettingsSubPage.Appearance) },
+                                )
+                                CopilotDivider(colors)
+                                SettingsNavRow(
+                                    icon = R.drawable.ic_lucide_info,
+                                    title = "关于 Astmora",
+                                    subtitle = "版本信息、发布通道与更新检查",
+                                    badge = "v${BuildConfig.VERSION_NAME}",
+                                    active = false,
+                                    onClick = { openSubPage(SettingsSubPage.About) },
+                                )
+                            }
                         }
                     }
                 }
@@ -564,17 +635,14 @@ private fun SettingsSubScreen(
         PhoneBar(
             bottomBorder = true,
             navigation = {
-                IconButton(
-                    tint = colors.foreground,
+                WorkbenchBarIconButton(
+                    iconRes = R.drawable.ic_lucide_chevron_left,
+                    contentDescription = "返回设置",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    modifier = Modifier.padding(end = 6.dp),
                     onClick = onBack,
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_chevron_left),
-                        contentDescription = "返回设置",
-                        tint = colors.foreground,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                )
             },
             title = title,
             subtitle = subtitle,
@@ -606,21 +674,21 @@ private fun SettingsNavRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .bouncyClickable(pressedScale = 0.98f, onClick = onClick)
+            .bouncyClickable(pressedScale = 0.99f, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 13.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(if (active) colors.brand.copy(alpha = 0.14f) else colors.muted),
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (active) colors.brand.copy(alpha = 0.14f) else colors.muted.copy(alpha = 0.85f)),
         ) {
             Icon(
                 painter = painterResource(icon),
                 contentDescription = null,
                 tint = if (active) colors.brandBright else colors.foreground,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
         Column(
@@ -638,7 +706,7 @@ private fun SettingsNavRow(
             Text(
                 text = subtitle,
                 color = colors.mutedForeground,
-                fontSize = 12.sp,
+                fontSize = 12.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -647,7 +715,7 @@ private fun SettingsNavRow(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(if (active) colors.brand.copy(alpha = 0.14f) else colors.muted)
+                    .background(if (active) colors.brand.copy(alpha = 0.13f) else colors.muted.copy(alpha = 0.8f))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
                 Text(
@@ -662,8 +730,8 @@ private fun SettingsNavRow(
         Icon(
             painter = painterResource(R.drawable.ic_lucide_chevron_right),
             contentDescription = null,
-            tint = colors.extraMuted,
-            modifier = Modifier.size(16.dp),
+            tint = colors.extraMuted.copy(alpha = 0.7f),
+            modifier = Modifier.size(15.dp),
         )
     }
 }
@@ -1752,13 +1820,12 @@ private fun ThemeModeCard(
 @Composable
 private fun SectionLabel(text: String) {
     val colors = LocalWorkbenchColors.current
+    val typo = LocalWorkbenchTypography.current
     Text(
         text = text,
-        color = colors.foreground,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 2.dp),
+        color = colors.mutedForeground,
+        style = typo.sectionTitle,
+        modifier = Modifier.padding(start = 6.dp, top = 2.dp),
     )
 }
 
@@ -2730,10 +2797,10 @@ private fun FloatingCopilotControlCard(context: Context) {
 private fun CopilotDivider(colors: WorkbenchColors) {
     Box(
         modifier = Modifier
-            .padding(horizontal = 14.dp)
+            .padding(start = 62.dp, end = 14.dp)
             .fillMaxWidth()
-            .height(1.dp)
-            .background(colors.border.copy(alpha = 0.58f)),
+            .height(0.6.dp)
+            .background(colors.border.copy(alpha = 0.52f)),
     )
 }
 

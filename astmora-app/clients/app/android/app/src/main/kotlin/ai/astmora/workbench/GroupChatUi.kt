@@ -43,13 +43,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -67,6 +70,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -97,6 +101,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -162,12 +168,16 @@ internal data class GroupItemData(
     val visibility: String = "invite_only",
     val requireApproval: Boolean = true,
     val isDefault: Boolean = false,
+    val isAccountMeshAll: Boolean = false,
+    val groupKind: String = "",
     val latestSeq: Long = 0L,
     val memberCount: Long = 0L,
     val updatedAt: String = "",
 ) {
     val isOpenPublic: Boolean
         get() = isDefault || (visibility == "public" && !requireApproval)
+    val isLocalOnly: Boolean
+        get() = groupKind == "local_chat" || id.startsWith("lgrp_") || id.startsWith("local_")
 }
 
 @Immutable
@@ -179,6 +189,7 @@ internal data class GroupListMetaData(
     val e2eeGroups: Set<String> = emptySet(),
     val pinnedGroups: Set<String> = emptySet(),
     val mutedGroups: Set<String> = emptySet(),
+    val avatars: Map<String, List<Pair<String, String>>> = emptyMap(),
 ) {
     fun loudUnreadCount(): Int {
         var total = 0L
@@ -366,6 +377,7 @@ internal data class GroupEventsPageData(
     val hasKey: Boolean,
     val latestSeq: Long,
     val readSeq: Long,
+    val hasMore: Boolean = false,
     val events: List<GroupMessageItem>,
     val failedTurns: List<GroupFailedTurnItem> = emptyList(),
     val pendingTurns: List<GroupPendingTurnItem> = emptyList(),
@@ -441,11 +453,13 @@ internal object GroupChatApi {
                     visibility = g.strVal("visibility").ifBlank { "invite_only" },
                     requireApproval = (g["require_approval"] as? JsonPrimitive)?.booleanOrNull ?: true,
                     isDefault = g.boolVal("is_default"),
+                    isAccountMeshAll = g.boolVal("is_account_mesh_all"),
+                    groupKind = g.strVal("group_kind"),
                     latestSeq = g.longVal("latest_seq"),
                     memberCount = g.longVal("member_count"),
                     updatedAt = g.strVal("updated_at"),
                 )
-            }.orEmpty()
+            }.orEmpty().filterNot { it.groupKind == "state_machine" }
             val readSeqs = (obj["read_seqs"] as? JsonObject)?.mapNotNull { (k, v) ->
                 val n = (v as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
                 k to n
@@ -459,6 +473,16 @@ internal object GroupChatApi {
             val mutedGroups = (obj["muted_groups"] as? JsonArray)?.mapNotNull {
                 (it as? JsonPrimitive)?.contentOrNull
             }?.toSet().orEmpty()
+            val avatars = (obj["avatars"] as? JsonObject)?.mapNotNull { (gid, el) ->
+                val arr = el as? JsonArray ?: return@mapNotNull null
+                val membersList = arr.mapNotNull { mEl ->
+                    val m = mEl as? JsonObject ?: return@mapNotNull null
+                    val mid = m.strVal("agent_id").ifBlank { m.strVal("id") }
+                    val mname = m.strVal("name").ifBlank { mid }
+                    if (mid.isBlank() && mname.isBlank()) null else (mid to mname)
+                }
+                gid to membersList
+            }?.toMap().orEmpty()
             GroupListMetaData(
                 groups = groups,
                 selfNodeId = obj.strVal("self_node_id"),
@@ -467,6 +491,7 @@ internal object GroupChatApi {
                 e2eeGroups = e2eeGroups,
                 pinnedGroups = pinnedGroups,
                 mutedGroups = mutedGroups,
+                avatars = avatars,
             )
         }
     }
@@ -512,10 +537,21 @@ internal object GroupChatApi {
             }
         }
 
-    suspend fun getEvents(groupId: String): Result<GroupEventsPageData> = withContext(Dispatchers.IO) {
+    suspend fun getEvents(
+        groupId: String,
+        afterSeq: Long = 0L,
+        beforeSeq: Long? = null,
+        limit: Int = 80,
+    ): Result<GroupEventsPageData> = withContext(Dispatchers.IO) {
         runCatching {
             val enc = Uri.encode(groupId)
-            val (status, raw) = WorkbenchApi.rawJsonRequest("/api/groups/$enc/events?after_seq=0&limit=200", "GET")
+            val qs = buildString {
+                append("after_seq=${afterSeq.coerceAtLeast(0L)}&limit=${limit.coerceIn(1, 200)}")
+                if (beforeSeq != null && beforeSeq > 0L) {
+                    append("&before_seq=$beforeSeq")
+                }
+            }
+            val (status, raw) = WorkbenchApi.rawJsonRequest("/api/groups/$enc/events?$qs", "GET")
             if (status !in 200..299) error(extractError(raw, "拉取群消息失败 (HTTP $status)"))
             val obj = parseObj(raw)
             val events = (obj["events"] as? JsonArray)?.mapNotNull { el ->
@@ -612,6 +648,7 @@ internal object GroupChatApi {
                 hasKey = obj.boolVal("has_key"),
                 latestSeq = obj.longVal("latest_seq"),
                 readSeq = obj.longVal("read_seq"),
+                hasMore = obj.boolVal("has_more"),
                 events = events,
                 failedTurns = failedTurns,
                 pendingTurns = pendingTurns,
@@ -1237,197 +1274,222 @@ internal fun GroupChatRosterSection(
     val colors = LocalWorkbenchColors.current
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp),
-        ) {
-            Text(
-                text = if (meta.groups.isNotEmpty()) "端到端群聊 (${meta.groups.size})" else "端到端群聊",
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "扫码",
-                    color = colors.foreground,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.muted)
-                        .clickable(onClick = onScanClick)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
-                Text(
-                    text = "加入",
-                    color = colors.foreground,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.muted)
-                        .clickable(onClick = onJoinClick)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
-                Text(
-                    text = "+ 新建",
-                    color = colors.brandBright,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.brand.copy(alpha = 0.14f))
-                        .clickable(onClick = onCreateClick)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
-            }
-        }
+        WorkbenchSectionHeader(
+            title = "端到端群聊",
+            count = meta.groups.size.takeIf { it > 0 },
+            trailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .bouncyClickable(pressedScale = 0.90f, onClick = onScanClick),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_scan),
+                            contentDescription = "扫码加群",
+                            tint = colors.mutedForeground,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Text(
+                        text = "加入",
+                        color = colors.mutedForeground,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .bouncyClickable(pressedScale = 0.94f, onClick = onJoinClick)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                    Text(
+                        text = "+ 新建",
+                        color = colors.brandBright,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .bouncyClickable(pressedScale = 0.94f, onClick = onCreateClick)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            },
+        )
 
-        if (meta.groups.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.card.copy(alpha = 0.6f))
-                    .border(1.dp, colors.border.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                Text(
-                    text = if (meta.selfDeviceName.isNotBlank()) {
-                        "当前主机「${meta.selfDeviceName}」暂无群聊，点右上角可扫码或新建端到端群聊。"
-                    } else {
-                        "暂无群聊，可扫码、粘贴链接或新建端到端群聊。"
-                    },
-                    color = colors.mutedForeground,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                )
-            }
-        } else {
-            val sortedGroups = meta.groups.sortedWith(
-                compareByDescending<GroupItemData> { if (meta.pinnedGroups.contains(it.id)) 1 else 0 }
-                    .thenByDescending { if (it.isDefault) 1 else 0 }
-                    .thenByDescending { it.updatedAt },
-            )
-            sortedGroups.forEach { g ->
-                val readSeq = meta.readSeqs[g.id] ?: 0L
-                val unread = (g.latestSeq - readSeq).coerceAtLeast(0L)
-                val encrypted = meta.e2eeGroups.contains(g.id)
-                val muted = meta.mutedGroups.contains(g.id)
+        WorkbenchGroupedSurface {
+            if (meta.groups.isEmpty()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.card)
-                        .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
-                        .clickable { onOpenGroup(g) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .bouncyClickable(pressedScale = 0.99f, onClick = onCreateClick)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        GroupAvatar(
-                            members = emptyList(),
-                            fallbackName = g.name,
-                            fallbackSeed = g.id,
-                            size = 40.dp,
-                        )
-                        if (encrypted) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .size(15.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.statusOnline),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_lucide_shield_check),
-                                    contentDescription = "已加密",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(9.dp),
-                                )
-                            }
-                        }
-                    }
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.weight(1f),
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.muted.copy(alpha = 0.8f)),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = g.name,
-                                color = colors.foreground,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_users),
+                            contentDescription = null,
+                            tint = colors.mutedForeground,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = "暂无群聊 · 扫码、加入或新建端到端群聊",
+                        color = colors.mutedForeground,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                        contentDescription = null,
+                        tint = colors.extraMuted.copy(alpha = 0.7f),
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            } else {
+                val sortedGroups = remember(meta.groups, meta.pinnedGroups) {
+                    meta.groups.sortedWith(
+                        compareByDescending<GroupItemData> { if (it.isAccountMeshAll) 1 else 0 }
+                            .thenByDescending { if (meta.pinnedGroups.contains(it.id)) 1 else 0 }
+                            .thenByDescending { if (it.isDefault) 1 else 0 }
+                            .thenByDescending { it.updatedAt },
+                    )
+                }
+                sortedGroups.forEachIndexed { idx, g ->
+                    val readSeq = meta.readSeqs[g.id] ?: 0L
+                    val unread = (g.latestSeq - readSeq).coerceAtLeast(0L)
+                    val encrypted = meta.e2eeGroups.contains(g.id)
+                    val muted = meta.mutedGroups.contains(g.id)
+                    val avatarMembers = meta.avatars[g.id].orEmpty()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .bouncyClickable(pressedScale = 0.99f) { onOpenGroup(g) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            GroupAvatar(
+                                members = avatarMembers,
+                                fallbackName = g.name,
+                                fallbackSeed = g.id,
+                                size = 44.dp,
                             )
-                            if (g.isDefault) {
+                            if (encrypted) {
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(colors.brandBright.copy(alpha = 0.14f))
-                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        .align(Alignment.BottomEnd)
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.statusOnline)
+                                        .border(1.5.dp, colors.card, CircleShape),
                                 ) {
-                                    Text(
-                                        text = "官方",
-                                        color = colors.brandBright,
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_lucide_shield_check),
+                                        contentDescription = "已加密",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(9.dp),
                                     )
-                                }
-                            }
-                            if (unread > 0) {
-                                if (muted) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.mutedForeground.copy(alpha = 0.65f)),
-                                    )
-                                } else {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(colors.destructive)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                                    ) {
-                                        Text(
-                                            text = if (unread > 99) "99+" else "$unread",
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
                                 }
                             }
                         }
-                        Text(
-                            text = buildString {
-                                append("${g.memberCount} 成员")
-                                if (encrypted) append(" · 端到端加密")
-                                if (g.description.isNotBlank()) append(" · ${g.description}")
-                            },
-                            color = colors.mutedForeground,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = g.name,
+                                    color = colors.foreground,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                val badgeLabel = when {
+                                    g.isAccountMeshAll -> "组网全员"
+                                    g.isLocalOnly -> "本地"
+                                    g.isDefault -> "官方"
+                                    else -> ""
+                                }
+                                if (badgeLabel.isNotBlank()) {
+                                    Text(
+                                        text = badgeLabel,
+                                        color = colors.brandBright,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.brand.copy(alpha = 0.13f))
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = buildString {
+                                    if (g.isLocalOnly) {
+                                        append("本地多智能体群")
+                                    } else {
+                                        append("${g.memberCount} 成员")
+                                        if (encrypted) append(" · 端到端加密")
+                                    }
+                                    if (g.description.isNotBlank()) append(" · ${g.description}")
+                                },
+                                color = colors.mutedForeground,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (unread > 0) {
+                            if (muted) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.mutedForeground.copy(alpha = 0.65f)),
+                                )
+                            } else {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.destructive)
+                                        .padding(horizontal = 6.5.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = if (unread > 99) "99+" else "$unread",
+                                        color = Color.White,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (idx < sortedGroups.lastIndex) {
+                        WorkbenchInsetDivider(startIndent = 70.dp)
                     }
                 }
             }
@@ -1439,9 +1501,21 @@ private object GroupImageCache {
     private val map = ConcurrentHashMap<String, Bitmap>()
     fun get(key: String): Bitmap? = map[key]
     fun put(key: String, bmp: Bitmap) {
-        if (map.size > 48) map.clear()
+        if (map.size > 36) map.clear()
         map[key] = bmp
     }
+}
+
+private fun decodeScaledGroupBitmap(bytes: ByteArray, maxDim: Int = 1280): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    val largest = maxOf(bounds.outWidth, bounds.outHeight)
+    while (largest > 0 && largest / sample > maxDim) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
 }
 
 private fun groupFileBadgeInfo(fileName: String, mimeType: String): Pair<String, Color> {
@@ -1536,7 +1610,7 @@ private enum class AndroidInspectorTab {
     Settings,
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun GroupChatOverlayScreen(
     group: GroupItemData,
@@ -1549,7 +1623,11 @@ internal fun GroupChatOverlayScreen(
     val copyText = rememberCopyTextAction()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val imeVisible = WindowInsets.isImeVisible
 
+    var displayGroupName by remember(group.id) { mutableStateOf(group.name) }
+    var displayGroupDesc by remember(group.id) { mutableStateOf(group.description) }
+    var announcementDismissed by remember(group.id) { mutableStateOf(false) }
     var page by remember(group.id) { mutableStateOf<GroupEventsPageData?>(null) }
     var members by remember(group.id) { mutableStateOf<List<GroupMemberItem>>(emptyList()) }
     var groupAgents by remember(group.id) { mutableStateOf<List<GroupAgentItem>>(emptyList()) }
@@ -1558,6 +1636,7 @@ internal fun GroupChatOverlayScreen(
     var typingAgents by remember(group.id) { mutableStateOf<Map<String, GroupActiveTypingItem>>(emptyMap()) }
     var requests by remember(group.id) { mutableStateOf<List<GroupJoinRequestItem>>(emptyList()) }
     var loading by remember(group.id) { mutableStateOf(true) }
+    var loadingOlder by remember(group.id) { mutableStateOf(false) }
     var error by remember(group.id) { mutableStateOf("") }
     var draft by remember(group.id) { mutableStateOf("") }
     var selectedMentions by remember(group.id) { mutableStateOf<List<GroupMentionTarget>>(emptyList()) }
@@ -1579,17 +1658,24 @@ internal fun GroupChatOverlayScreen(
     var reloadSeq by remember(group.id) { mutableIntStateOf(0) }
     var unseenCount by remember(group.id) { mutableIntStateOf(0) }
     var prevLastSeq by remember(group.id) { mutableStateOf(0L) }
+    var initialReadSeq by remember(group.id) { mutableStateOf<Long?>(null) }
     var initialScrollDone by remember(group.id) { mutableStateOf(false) }
     var activeVoiceRoom by remember(group.id) { mutableStateOf<GroupVoiceRoomState?>(null) }
     var voicePickerOpen by remember(group.id) { mutableStateOf(false) }
     var voiceSheetOpen by remember(group.id) { mutableStateOf(false) }
+    var voiceMinimized by remember(group.id) { mutableStateOf(false) }
+    var searchOpen by remember(group.id) { mutableStateOf(false) }
+    var searchQuery by remember(group.id) { mutableStateOf("") }
 
     LaunchedEffect(group.id, reloadSeq, voiceSheetOpen) {
-        activeVoiceRoom = GroupVoiceApi.fetchRoom(group.id)
+        if (!group.isLocalOnly) {
+            activeVoiceRoom = GroupVoiceApi.fetchRoom(group.id)
+        }
     }
     LaunchedEffect(group.id) {
+        if (group.isLocalOnly) return@LaunchedEffect
         while (true) {
-            delay(8_000)
+            delay(12_000)
             activeVoiceRoom = GroupVoiceApi.fetchRoom(group.id)
         }
     }
@@ -1675,7 +1761,7 @@ internal fun GroupChatOverlayScreen(
                     GroupChatApi.downloadFileBytes(group.id, file.id).fold(
                         onSuccess = { bytes ->
                             val bmp = withContext(Dispatchers.Default) {
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                decodeScaledGroupBitmap(bytes, maxDim = 2048)
                             }
                             if (bmp != null) {
                                 GroupImageCache.put(cacheKey, bmp)
@@ -1734,19 +1820,6 @@ internal fun GroupChatOverlayScreen(
         }
     }
 
-    BackHandler(enabled = true) {
-        when {
-            previewImageFile != null -> {
-                previewImageFile = null
-                previewImageBitmap = null
-            }
-            actionTarget != null -> actionTarget = null
-            inspectorOpen -> inspectorOpen = false
-            inviteDialog != null -> inviteDialog = null
-            else -> onBack()
-        }
-    }
-
     DisposableEffect(group.id) {
         val unsubscribe = GroupWsBus.subscribeSignals { sig ->
             if (sig.groupId == group.id || sig.groupId.isEmpty()) {
@@ -1791,31 +1864,89 @@ internal fun GroupChatOverlayScreen(
 
     LaunchedEffect(group.id) {
         while (true) {
-            delay(5000)
+            delay(15_000)
             reloadSeq += 1
         }
     }
 
     LaunchedEffect(group.id, reloadSeq) {
         if (page == null) loading = true
-        GroupChatApi.getEvents(group.id).fold(
-            onSuccess = { data ->
-                page = data
-                error = ""
-                if (data.latestSeq > data.readSeq && data.latestSeq > 0L) {
-                    GroupChatApi.markRead(group.id, data.latestSeq)
-                    onGroupsChanged()
-                }
-            },
-            onFailure = { err ->
-                error = err.message ?: "读取群消息失败"
-            },
-        )
-        GroupChatApi.listMembers(group.id).onSuccess { members = it }
-        GroupChatApi.listAgents(group.id).onSuccess { groupAgents = it }
-        GroupChatApi.listFiles(group.id).onSuccess { groupFilesPage = it }
-        GroupChatApi.listJoinRequests(group.id).onSuccess { requests = it.filter { r -> r.status == "pending" } }
+        coroutineScope {
+            val eventsJob = async { GroupChatApi.getEvents(group.id, afterSeq = 0L, beforeSeq = null, limit = 80) }
+            val membersJob = async { GroupChatApi.listMembers(group.id) }
+            val agentsJob = async { GroupChatApi.listAgents(group.id) }
+            val filesJob = async { GroupChatApi.listFiles(group.id) }
+            val reqsJob = async {
+                if (group.isLocalOnly) Result.success(emptyList()) else GroupChatApi.listJoinRequests(group.id)
+            }
+            eventsJob.await().fold(
+                onSuccess = { data ->
+                    val prevPage = page
+                    val mergedPage = if (prevPage != null && prevPage.events.isNotEmpty() && data.events.isNotEmpty()) {
+                        val prevOldest = prevPage.events.first().seq
+                        val freshOldest = data.events.first().seq
+                        if (prevOldest < freshOldest) {
+                            val bySeq = linkedMapOf<Long, GroupMessageItem>()
+                            prevPage.events.forEach { bySeq[it.seq] = it }
+                            data.events.forEach { bySeq[it.seq] = it }
+                            val merged = bySeq.values.sortedBy { it.seq }
+                            data.copy(
+                                events = merged,
+                                hasMore = if (merged.firstOrNull()?.seq?.let { it <= 1L } == true) false else prevPage.hasMore,
+                            )
+                        } else {
+                            data
+                        }
+                    } else {
+                        data
+                    }
+                    if (initialReadSeq == null && mergedPage.events.isNotEmpty()) {
+                        initialReadSeq = if (mergedPage.readSeq in 1L until mergedPage.latestSeq) mergedPage.readSeq else 0L
+                    }
+                    page = mergedPage
+                    error = ""
+                    if (mergedPage.latestSeq > mergedPage.readSeq && mergedPage.latestSeq > 0L) {
+                        GroupChatApi.markRead(group.id, mergedPage.latestSeq)
+                        onGroupsChanged()
+                    }
+                },
+                onFailure = { err ->
+                    error = err.message ?: "读取群消息失败"
+                },
+            )
+            membersJob.await().onSuccess { members = it }
+            agentsJob.await().onSuccess { groupAgents = it }
+            filesJob.await().onSuccess { groupFilesPage = it }
+            reqsJob.await().onSuccess { requests = it.filter { r -> r.status == "pending" } }
+        }
         loading = false
+    }
+
+    fun loadOlderEvents() {
+        val cur = page ?: return
+        val oldestSeq = cur.events.firstOrNull()?.seq ?: return
+        if (!cur.hasMore || oldestSeq <= 1L || loadingOlder) return
+        loadingOlder = true
+        scope.launch {
+            GroupChatApi.getEvents(group.id, afterSeq = 0L, beforeSeq = oldestSeq, limit = 80).fold(
+                onSuccess = { older ->
+                    val currentPage = page ?: cur
+                    val bySeq = linkedMapOf<Long, GroupMessageItem>()
+                    older.events.forEach { bySeq[it.seq] = it }
+                    currentPage.events.forEach { bySeq[it.seq] = it }
+                    val merged = bySeq.values.sortedBy { it.seq }
+                    page = currentPage.copy(
+                        latestSeq = maxOf(currentPage.latestSeq, older.latestSeq),
+                        hasMore = older.hasMore && (merged.firstOrNull()?.seq ?: 0L) > 1L,
+                        events = merged,
+                    )
+                },
+                onFailure = { err ->
+                    Toast.makeText(context, err.message ?: "加载更早消息失败", Toast.LENGTH_SHORT).show()
+                },
+            )
+            loadingOlder = false
+        }
     }
 
     LaunchedEffect(inspectorOpen) {
@@ -1933,6 +2064,12 @@ internal fun GroupChatOverlayScreen(
             .groupBy { it.triggerSeq }
     }
 
+    val chatScrolled by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 8
+        }
+    }
+
     val isNearBottom by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -1947,9 +2084,10 @@ internal fun GroupChatOverlayScreen(
         if (isNearBottom) unseenCount = 0
     }
 
-    LaunchedEffect(group.id, lastEventSeq, activeTypingAgents.size) {
+    LaunchedEffect(group.id, lastEventSeq, activeTypingAgents.size, backgroundTasks.size) {
         if (events.isEmpty()) return@LaunchedEffect
-        val targetIndex = (events.size + activeTypingAgents.size - 1).coerceAtLeast(0)
+        val headerOffset = if (page?.hasMore == true) 1 else 0
+        val targetIndex = (headerOffset + events.size + activeTypingAgents.size + backgroundTasks.size - 1).coerceAtLeast(0)
         if (!initialScrollDone) {
             initialScrollDone = true
             prevLastSeq = lastEventSeq
@@ -1964,7 +2102,7 @@ internal fun GroupChatOverlayScreen(
             } else if (delta > 0) {
                 unseenCount += delta
             }
-        } else if (activeTypingAgents.isNotEmpty() && isNearBottom) {
+        } else if ((activeTypingAgents.isNotEmpty() || backgroundTasks.isNotEmpty()) && isNearBottom) {
             runCatching { listState.animateScrollToItem(targetIndex) }
         }
     }
@@ -2117,10 +2255,11 @@ internal fun GroupChatOverlayScreen(
     }
 
     fun jumpToSeq(targetSeq: Long) {
+        val headerOffset = if (page?.hasMore == true) 1 else 0
         val idx = events.indexOfFirst { it.seq == targetSeq }
         if (idx >= 0) {
             scope.launch {
-                runCatching { listState.animateScrollToItem(idx) }
+                runCatching { listState.animateScrollToItem(headerOffset + idx) }
                 highlightedSeq = targetSeq
                 delay(1600)
                 if (highlightedSeq == targetSeq) highlightedSeq = null
@@ -2128,32 +2267,108 @@ internal fun GroupChatOverlayScreen(
         }
     }
 
+    val headerAvatarMembers = remember(groupAgents, members) {
+        buildList {
+            for (ga in groupAgents) {
+                if (size >= 9) break
+                add(ga.agentId to ga.displayName)
+            }
+            for (m in members) {
+                if (size >= 9) break
+                add(m.nodeId to m.deviceName.ifBlank { m.nodeId })
+            }
+        }
+    }
+
+    val searchHits = remember(searchOpen, searchQuery, events) {
+        val q = searchQuery.trim().lowercase()
+        if (!searchOpen || q.isEmpty()) {
+            emptyList()
+        } else {
+            events.filter { ev ->
+                ev.kind == "message" &&
+                    ev.e2eeStatus != "locked" &&
+                    ev.e2eeStatus != "decrypt_failed" &&
+                    (ev.body.lowercase().contains(q) || ev.senderDisplayName().lowercase().contains(q))
+            }.reversed()
+        }
+    }
+
+    BackHandler(enabled = true) {
+        when {
+            previewImageFile != null -> {
+                previewImageFile = null
+                previewImageBitmap = null
+            }
+            actionTarget != null -> actionTarget = null
+            inspectorOpen -> inspectorOpen = false
+            inviteDialog != null -> inviteDialog = null
+            searchOpen -> {
+                searchOpen = false
+                searchQuery = ""
+            }
+            mentionMenuOpen -> {
+                // Trim trailing @query to close autocomplete cleanly
+                val m = inlineMention
+                if (m != null && m.start in 0..draft.length) {
+                    draft = draft.substring(0, m.start)
+                }
+            }
+            else -> onBack()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.background),
+            .background(colors.chat),
     ) {
         // Calm Mobile Header (matching Astmora 1v1 PhoneBar)
         PhoneBar(
-            title = group.name,
+            surface = colors.chat,
+            bottomBorder = chatScrolled,
+            title = displayGroupName,
             subtitle = buildString {
-                append("${members.size.takeIf { it > 0 } ?: group.memberCount} 人")
-                if (groupAgents.isNotEmpty()) append(" · ${groupAgents.size} 智能体")
-                if (!hasKey && !group.isOpenPublic) append(" · 缺少密钥")
+                if (group.isLocalOnly) {
+                    append("本地群聊")
+                    if (groupAgents.isNotEmpty()) append(" · ${groupAgents.size} 智能体")
+                } else {
+                    append("${members.size.takeIf { it > 0 } ?: group.memberCount} 人")
+                    if (groupAgents.isNotEmpty()) append(" · ${groupAgents.size} 智能体")
+                    if (!hasKey && !group.isOpenPublic) append(" · 缺少密钥")
+                }
+            },
+            onTitle = {
+                haptics.tick()
+                inspectorTab = if (requests.isNotEmpty()) AndroidInspectorTab.Members else AndroidInspectorTab.Agents
+                inspectorOpen = true
             },
             navigation = {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .clickable(onClick = onBack),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(end = 6.dp),
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_chevron_left),
-                        contentDescription = "返回",
-                        tint = colors.foreground,
-                        modifier = Modifier.size(18.dp),
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(colors.muted.copy(alpha = 0.62f))
+                            .bouncyClickable(pressedScale = 0.90f, onClick = onBack),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_chevron_left),
+                            contentDescription = "返回",
+                            tint = colors.foreground,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    GroupAvatar(
+                        members = headerAvatarMembers,
+                        fallbackName = displayGroupName,
+                        fallbackSeed = group.id,
+                        size = 30.dp,
                     )
                 }
             },
@@ -2162,138 +2377,228 @@ internal fun GroupChatOverlayScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable {
+                    WorkbenchBarIconButton(
+                        iconRes = R.drawable.ic_lucide_search,
+                        contentDescription = "搜索消息",
+                        active = searchOpen,
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = {
+                            haptics.tick()
+                            searchOpen = !searchOpen
+                            if (!searchOpen) searchQuery = ""
+                        },
+                    )
+                    if (!group.isLocalOnly) {
+                        WorkbenchBarIconButton(
+                            iconRes = R.drawable.ic_lucide_phone,
+                            contentDescription = "群语音通话",
+                            active = activeVoiceRoom != null || voiceSheetOpen,
+                            badgeDot = activeVoiceRoom != null || voiceSheetOpen,
+                            size = 34.dp,
+                            iconSize = 16.dp,
+                            onClick = {
                                 haptics.tick()
-                                inspectorTab = AndroidInspectorTab.Files
-                                inspectorOpen = true
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_folder),
-                            contentDescription = "群空间文件",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable {
-                                haptics.tick()
-                                scope.launch {
-                                    GroupChatApi.getInvite(group.id).fold(
-                                        onSuccess = { inviteDialog = it },
-                                        onFailure = {
-                                            Toast.makeText(context, it.message ?: "生成邀请失败", Toast.LENGTH_SHORT).show()
-                                        },
-                                    )
-                                }
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_scan),
-                            contentDescription = "邀请二维码",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable {
-                                haptics.tick()
-                                inspectorTab = if (requests.isNotEmpty()) AndroidInspectorTab.Members else AndroidInspectorTab.Agents
-                                inspectorOpen = true
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_users),
-                            contentDescription = "群成员与智能体",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        if (requests.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 6.dp, end = 5.dp)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.destructive),
-                            )
-                        }
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (activeVoiceRoom != null) colors.brand.copy(alpha = 0.16f)
-                                else Color.Transparent,
-                            )
-                            .clickable {
-                                haptics.tick()
-                                if (activeVoiceRoom != null) {
+                                if (voiceSheetOpen) {
+                                    voiceMinimized = false
+                                } else if (activeVoiceRoom != null) {
+                                    voiceMinimized = false
                                     voiceSheetOpen = true
-                                } else if (group.id.startsWith("local_")) {
-                                    scope.launch {
-                                        GroupVoiceApi.startCall(group.id, emptyList())
-                                        voiceSheetOpen = true
-                                    }
                                 } else {
                                     voicePickerOpen = true
                                 }
                             },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_phone),
-                            contentDescription = "群语音通话",
-                            tint = if (activeVoiceRoom != null) colors.brandBright else colors.foreground,
-                            modifier = Modifier.size(17.dp),
                         )
                     }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable {
-                                haptics.tick()
-                                inspectorTab = AndroidInspectorTab.Settings
-                                inspectorOpen = true
-                            },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_settings),
-                            contentDescription = "群设置",
-                            tint = colors.foreground,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
+                    WorkbenchBarIconButton(
+                        iconRes = R.drawable.ic_lucide_folder,
+                        contentDescription = "群空间文件",
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = {
+                            haptics.tick()
+                            inspectorTab = AndroidInspectorTab.Files
+                            inspectorOpen = true
+                        },
+                    )
+                    WorkbenchBarIconButton(
+                        iconRes = R.drawable.ic_lucide_users,
+                        contentDescription = "群成员与设置",
+                        badgeDot = requests.isNotEmpty(),
+                        badgeDotColor = colors.destructive,
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = {
+                            haptics.tick()
+                            inspectorTab = if (requests.isNotEmpty()) AndroidInspectorTab.Members else AndroidInspectorTab.Agents
+                            inspectorOpen = true
+                        },
+                    )
                 }
             },
         )
 
-        if (activeVoiceRoom != null) {
-            val room = activeVoiceRoom!!
+        // Subtle Group Announcement Banner
+        if (displayGroupDesc.isNotBlank() && !announcementDismissed) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.muted.copy(alpha = 0.45f))
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = "群公告",
+                    color = colors.brandBright,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.brand.copy(alpha = 0.14f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                Text(
+                    text = displayGroupDesc,
+                    color = colors.mutedForeground,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    painter = painterResource(R.drawable.ic_lucide_x),
+                    contentDescription = "收起群公告",
+                    tint = colors.mutedForeground,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .clickable { announcementDismissed = true }
+                        .padding(4.dp),
+                )
+            }
+        }
+
+        // Inline Local Message Search Bar
+        if (searchOpen) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.card)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.muted.copy(alpha = 0.7f))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_search),
+                        contentDescription = null,
+                        tint = colors.mutedForeground,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text("搜索已加载消息或发送人…", color = colors.mutedForeground, fontSize = 13.sp)
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = colors.foreground, fontSize = 13.sp),
+                            cursorBrush = SolidColor(colors.brandBright),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (searchQuery.isNotBlank()) {
+                        Text(
+                            text = "${searchHits.size} 条",
+                            color = colors.mutedForeground,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_x),
+                        contentDescription = "关闭搜索",
+                        tint = colors.mutedForeground,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable {
+                                searchOpen = false
+                                searchQuery = ""
+                            }
+                            .padding(2.dp),
+                    )
+                }
+                if (searchQuery.isNotBlank()) {
+                    if (searchHits.isEmpty()) {
+                        Text(
+                            text = "在当前已加载的 ${events.size} 条消息中未找到匹配内容",
+                            color = colors.mutedForeground,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+                        )
+                    } else {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            searchHits.take(20).forEach { hit ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(colors.muted.copy(alpha = 0.45f))
+                                        .clickable {
+                                            searchOpen = false
+                                            jumpToSeq(hit.seq)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = hit.senderDisplayName(),
+                                        color = colors.brandBright,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = singleLineGroupExcerpt(hit.body, 56),
+                                        color = colors.foreground,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeVoiceRoom != null || (voiceSheetOpen && voiceMinimized)) {
+            val room = activeVoiceRoom
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.brand.copy(alpha = 0.12f))
-                    .clickable {
+                    .bouncyClickable(pressedScale = 0.99f) {
                         haptics.tick()
+                        voiceMinimized = false
                         voiceSheetOpen = true
                     }
                     .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -2310,7 +2615,11 @@ internal fun GroupChatOverlayScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "${room.joinedCount.coerceAtLeast(1)} 人正在语音通话${if (room.e2eeEnabled) "（P2P 加密）" else "（P2P）"}",
+                        text = if (room != null) {
+                            "${room.joinedCount.coerceAtLeast(1)} 人正在语音通话${if (room.e2eeEnabled) "（P2P 加密）" else "（P2P）"}"
+                        } else {
+                            "群语音通话进行中"
+                        },
                         color = colors.brandBright,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -2319,7 +2628,7 @@ internal fun GroupChatOverlayScreen(
                     )
                 }
                 Text(
-                    text = if (room.selfJoined) "返回通话" else "点击加入",
+                    text = if (room?.selfJoined == true || voiceSheetOpen) "返回通话" else "点击加入",
                     color = colors.onBrand,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2357,12 +2666,7 @@ internal fun GroupChatOverlayScreen(
             ) {
                 if (loading && events.isEmpty()) {
                     item(key = "loading") {
-                        Text(
-                            text = "正在拉取并解密群消息…",
-                            color = colors.mutedForeground,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(vertical = 24.dp),
-                        )
+                        ShimmerSkeletonRows(count = 4, chatMode = true)
                     }
                 }
                 if (!loading && events.isEmpty()) {
@@ -2374,29 +2678,24 @@ internal fun GroupChatOverlayScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 32.dp),
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(colors.card)
-                                    .border(1.dp, colors.border, RoundedCornerShape(14.dp)),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_lucide_shield_check),
-                                    contentDescription = null,
-                                    tint = colors.statusOnline,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
+                            GroupAvatar(
+                                members = headerAvatarMembers,
+                                fallbackName = displayGroupName,
+                                fallbackSeed = group.id,
+                                size = 50.dp,
+                            )
                             Text(
-                                text = "「${group.name}」已准备就绪",
+                                text = "「$displayGroupName」已准备就绪",
                                 color = colors.foreground,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "所有消息端到端加密。点右上角可拉入本机智能体，随时 @ 协作问答。",
+                                text = if (group.isLocalOnly) {
+                                    "本机多智能体群聊已就绪。点右上角可拉入本机智能体，随时 @ 协作问答。"
+                                } else {
+                                    "所有消息端到端加密。点右上角可拉入本机智能体，随时 @ 协作问答。"
+                                },
                                 color = colors.mutedForeground,
                                 fontSize = 12.5.sp,
                                 lineHeight = 18.sp,
@@ -2408,32 +2707,76 @@ internal fun GroupChatOverlayScreen(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.foreground)
-                                        .clickable {
+                                        .background(colors.brand)
+                                        .bouncyClickable(pressedScale = 0.95f) {
+                                            haptics.tick()
                                             inspectorTab = AndroidInspectorTab.Agents
                                             inspectorOpen = true
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                        .padding(horizontal = 13.dp, vertical = 7.dp),
                                 ) {
-                                    Text("添加智能体", color = colors.background, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text("添加智能体", color = colors.onBrand, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.card)
-                                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            scope.launch {
-                                                GroupChatApi.getInvite(group.id).onSuccess { inviteDialog = it }
+                                if (!group.isLocalOnly && !group.isAccountMeshAll) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.card)
+                                            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                                            .bouncyClickable(pressedScale = 0.95f) {
+                                                haptics.tick()
+                                                scope.launch {
+                                                    GroupChatApi.getInvite(group.id).onSuccess { inviteDialog = it }
+                                                }
                                             }
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                ) {
-                                    Text("邀请二维码", color = colors.foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                                    ) {
+                                        Text("邀请二维码", color = colors.foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
                                 }
                             }
                         }
                     }
+                }
+
+                if (page?.hasMore == true && events.isNotEmpty()) {
+                    item(key = "load-older") {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.card)
+                                    .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+                                    .bouncyClickable(pressedScale = 0.96f, onClick = ::loadOlderEvents)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                if (loadingOlder) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = colors.brandBright,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (loadingOlder) "正在加载更早消息…" else "加载更早消息",
+                                    color = colors.mutedForeground,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val firstUnreadSeq = initialReadSeq?.takeIf { it > 0L }?.let { r ->
+                    events.firstOrNull { it.seq > r }?.seq
                 }
 
                 itemsIndexed(events, key = { _, item -> item.seq }) { index, ev ->
@@ -2441,8 +2784,41 @@ internal fun GroupChatOverlayScreen(
                     val curTs = parseIsoMillis(ev.createdAt)
                     val prevTs = prev?.let { parseIsoMillis(it.createdAt) } ?: 0L
                     val showTimeDivider = prev == null || (curTs > 0L && prevTs > 0L && curTs - prevTs > 5 * 60 * 1000L)
+                    val showUnreadDivider = firstUnreadSeq != null && ev.seq == firstUnreadSeq
 
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        if (showUnreadDivider) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(1.dp)
+                                        .background(colors.brand.copy(alpha = 0.35f)),
+                                )
+                                Text(
+                                    text = "以下为新消息",
+                                    color = colors.brandBright,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.brand.copy(alpha = 0.13f))
+                                        .padding(horizontal = 9.dp, vertical = 2.dp),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(1.dp)
+                                        .background(colors.brand.copy(alpha = 0.35f)),
+                                )
+                            }
+                        }
                         if (showTimeDivider) {
                             val label = formatGroupDividerTime(ev.createdAt)
                             if (label.isNotBlank()) {
@@ -2609,11 +2985,12 @@ internal fun GroupChatOverlayScreen(
                         .clip(RoundedCornerShape(999.dp))
                         .background(colors.popover)
                         .border(1.dp, colors.borderAccent, RoundedCornerShape(999.dp))
-                        .clickable {
+                        .bouncyClickable(pressedScale = 0.95f) {
                             haptics.tick()
                             unseenCount = 0
                             scope.launch {
-                                val target = (events.size + activeTypingAgents.size - 1).coerceAtLeast(0)
+                                val headerOffset = if (page?.hasMore == true) 1 else 0
+                                val target = (headerOffset + events.size + activeTypingAgents.size + backgroundTasks.size - 1).coerceAtLeast(0)
                                 runCatching { listState.animateScrollToItem(target) }
                             }
                         }
@@ -2783,12 +3160,68 @@ internal fun GroupChatOverlayScreen(
             }
         }
 
+        // Quick 1-click @Agent strip above composer
+        if (groupAgents.isNotEmpty() && !mentionMenuOpen) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.chat)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 2.dp),
+            ) {
+                Text(
+                    text = "快捷 @",
+                    color = colors.mutedForeground,
+                    fontSize = 11.sp,
+                )
+                allCandidates.filter { it.isAgent }.take(8).forEach { cand ->
+                    val isSelected = selectedMentions.any { it.key == cand.key }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (isSelected) colors.brand.copy(alpha = 0.14f) else colors.card,
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) colors.brand.copy(alpha = 0.45f) else colors.border,
+                                shape = RoundedCornerShape(999.dp),
+                            )
+                            .bouncyClickable(pressedScale = 0.95f) {
+                                haptics.tick()
+                                pickMention(cand, replaceInline = false)
+                            }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (cand.online) colors.statusOnline else colors.mutedForeground.copy(alpha = 0.4f)),
+                        )
+                        Text(
+                            text = cand.label,
+                            color = if (isSelected) colors.brandBright else colors.foreground,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 96.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         // Sleek Capsule Composer (matching Astmora Android 1v1)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.background)
-                .navigationBarsPadding()
+                .background(colors.chat)
+                .then(if (!imeVisible) Modifier.navigationBarsPadding() else Modifier)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             Column(
@@ -2919,9 +3352,11 @@ internal fun GroupChatOverlayScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
-                            .clickable(enabled = !sending) {
-                                haptics.tick()
-                                composeFilePicker.launch(arrayOf("*/*"))
+                            .bouncyClickable(pressedScale = 0.90f) {
+                                if (!sending) {
+                                    haptics.tick()
+                                    composeFilePicker.launch(arrayOf("*/*"))
+                                }
                             },
                     ) {
                         Icon(
@@ -2931,11 +3366,37 @@ internal fun GroupChatOverlayScreen(
                             modifier = Modifier.size(17.dp),
                         )
                     }
+                    if (allCandidates.isNotEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .bouncyClickable(pressedScale = 0.90f) {
+                                    if (!sending) {
+                                        haptics.tick()
+                                        draft = if (draft.isEmpty() || draft.endsWith(" ") || draft.endsWith("\n")) {
+                                            "$draft@"
+                                        } else {
+                                            "$draft @"
+                                        }
+                                    }
+                                },
+                        ) {
+                            Text(
+                                text = "@",
+                                color = colors.mutedForeground,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                     Box(
                         contentAlignment = Alignment.CenterStart,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 34.dp, max = 120.dp)
+                            .verticalScroll(rememberScrollState())
                             .padding(vertical = 6.dp),
                     ) {
                         if (draft.isEmpty()) {
@@ -2943,9 +3404,9 @@ internal fun GroupChatOverlayScreen(
                                 text = if (pendingAttachments.isNotEmpty()) {
                                     "输入 @智能体 即可直接传给智能体分析"
                                 } else if (groupAgents.isNotEmpty()) {
-                                    "给「${group.name}」发消息，输入 @ 提及智能体"
+                                    "给「$displayGroupName」发消息，输入 @ 提及智能体"
                                 } else {
-                                    "给「${group.name}」发消息"
+                                    "给「$displayGroupName」发消息"
                                 },
                                 color = colors.mutedForeground,
                                 fontSize = 14.5.sp,
@@ -2963,7 +3424,7 @@ internal fun GroupChatOverlayScreen(
                                 }
                             },
                             textStyle = TextStyle(color = colors.foreground, fontSize = 15.sp, lineHeight = 21.sp),
-                            cursorBrush = SolidColor(colors.foreground),
+                            cursorBrush = SolidColor(colors.brandBright),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -2974,8 +3435,9 @@ internal fun GroupChatOverlayScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
-                            .background(if (canSend) colors.foreground else colors.muted)
-                            .clickable(enabled = canSend) {
+                            .background(if (canSend) colors.brand else colors.muted)
+                            .bouncyClickable(pressedScale = 0.90f) {
+                                if (!canSend) return@bouncyClickable
                                 val text = draft.trim()
                                 val mentionList = selectedMentions
                                 val quoteSeq = replyTo?.seq
@@ -3033,12 +3495,20 @@ internal fun GroupChatOverlayScreen(
                                 }
                             },
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_arrow_up),
-                            contentDescription = "发送",
-                            tint = if (canSend) colors.background else colors.mutedForeground,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        if (sending) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.mutedForeground,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        } else {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_lucide_arrow_up),
+                                contentDescription = "发送",
+                                tint = if (canSend) colors.onBrand else colors.mutedForeground,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -3113,10 +3583,13 @@ internal fun GroupChatOverlayScreen(
     if (voiceSheetOpen) {
         GroupVoiceCallSheet(
             groupId = group.id,
-            groupName = group.name,
+            groupName = displayGroupName,
             selfNodeId = page?.selfNodeId.orEmpty(),
+            minimized = voiceMinimized,
+            onMinimize = { voiceMinimized = true },
             onDismiss = {
                 voiceSheetOpen = false
+                voiceMinimized = false
                 reloadSeq += 1
             },
         )
@@ -3126,6 +3599,7 @@ internal fun GroupChatOverlayScreen(
     inviteDialog?.let { inv ->
         val qrBitmap = remember(inv.inviteUri) { generateQrBitmap(inv.inviteUri, sizePx = 560) }
         AlertDialog(
+            containerColor = colors.popover,
             onDismissRequest = { inviteDialog = null },
             title = { Text("邀请加入「${inv.groupName.ifBlank { group.name }}」", fontSize = 16.sp) },
             text = {
@@ -3299,7 +3773,12 @@ internal fun GroupChatOverlayScreen(
                 }
             },
             onCopyGroupId = { copyGroupClipboard(context, "群 ID", group.id) },
-            onGroupUpdated = { reloadSeq += 1 },
+            onGroupUpdated = { newName, newDesc ->
+                if (!newName.isNullOrBlank()) displayGroupName = newName
+                if (newDesc != null) displayGroupDesc = newDesc
+                reloadSeq += 1
+                onGroupsChanged()
+            },
             onGroupRemoved = {
                 inspectorOpen = false
                 onBack()
@@ -3326,17 +3805,27 @@ private fun GroupMessageFilesAndroid(
             if (f.isImage && !f.locked) {
                 val cacheKey = "$groupId:${f.id}"
                 var bmp by remember(cacheKey) { mutableStateOf(GroupImageCache.get(cacheKey)) }
-                LaunchedEffect(cacheKey) {
+                var loadFailed by remember(cacheKey) { mutableStateOf(false) }
+                var retryTick by remember(cacheKey) { mutableIntStateOf(0) }
+                LaunchedEffect(cacheKey, retryTick) {
                     if (bmp == null) {
-                        GroupChatApi.downloadFileBytes(groupId, f.id).onSuccess { bytes ->
-                            val decoded = withContext(Dispatchers.Default) {
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            }
-                            if (decoded != null) {
-                                GroupImageCache.put(cacheKey, decoded)
-                                bmp = decoded
-                            }
-                        }
+                        loadFailed = false
+                        GroupChatApi.downloadFileBytes(groupId, f.id).fold(
+                            onSuccess = { bytes ->
+                                val decoded = withContext(Dispatchers.Default) {
+                                    decodeScaledGroupBitmap(bytes, maxDim = 1280)
+                                }
+                                if (decoded != null) {
+                                    GroupImageCache.put(cacheKey, decoded)
+                                    bmp = decoded
+                                } else {
+                                    loadFailed = true
+                                }
+                            },
+                            onFailure = {
+                                loadFailed = true
+                            },
+                        )
                     }
                 }
                 Column(
@@ -3344,7 +3833,9 @@ private fun GroupMessageFilesAndroid(
                         .clip(RoundedCornerShape(10.dp))
                         .background(colors.muted.copy(alpha = 0.45f))
                         .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                        .clickable { onPreviewImage(f) },
+                        .clickable {
+                            if (loadFailed) retryTick += 1 else onPreviewImage(f)
+                        },
                 ) {
                     if (bmp != null) {
                         Image(
@@ -3363,8 +3854,8 @@ private fun GroupMessageFilesAndroid(
                                 .height(100.dp),
                         ) {
                             Text(
-                                text = "解密加载图片…",
-                                color = colors.mutedForeground,
+                                text = if (loadFailed) "图片加载失败 · 点击重试" else "解密加载图片…",
+                                color = if (loadFailed) colors.destructive else colors.mutedForeground,
                                 fontSize = 11.sp,
                             )
                         }
@@ -3863,48 +4354,65 @@ private fun GroupMessageRowAndroid(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(top = 3.dp, end = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(top = 1.dp, end = 2.dp),
                 ) {
                     if (clockText.isNotBlank()) {
-                        Text(text = clockText, color = colors.mutedForeground.copy(alpha = 0.72f), fontSize = 10.5.sp)
+                        Text(
+                            text = clockText,
+                            color = colors.mutedForeground.copy(alpha = 0.72f),
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.padding(end = 4.dp),
+                        )
                     }
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_corner_up_left),
-                        contentDescription = "引用回复",
-                        tint = colors.mutedForeground.copy(alpha = 0.75f),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(13.dp)
-                            .clickable(onClick = onQuote),
-                    )
-                    AnimatedContent(
-                        targetState = copied,
-                        transitionSpec = {
-                            (scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140))) togetherWith
-                                (scaleOut(targetScale = 0.75f, animationSpec = tween(100)) + fadeOut(tween(100)))
-                        },
-                        label = "group-mine-copy",
-                    ) { isCopied ->
-                        if (isCopied) {
-                            Icon(
-                                imageVector = Icons.Filled.Check,
-                                contentDescription = "已复制",
-                                tint = colors.statusOnline,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        } else {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_copy),
-                                contentDescription = "复制",
-                                tint = colors.mutedForeground.copy(alpha = 0.75f),
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clickable {
-                                        haptics.tick()
-                                        onCopy()
-                                        copied = true
-                                    },
-                            )
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .bouncyClickable(pressedScale = 0.88f, onClick = onQuote),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_corner_up_left),
+                            contentDescription = "引用回复",
+                            tint = colors.mutedForeground.copy(alpha = 0.78f),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .bouncyClickable(pressedScale = 0.88f) {
+                                haptics.tick()
+                                onCopy()
+                                copied = true
+                            },
+                    ) {
+                        AnimatedContent(
+                            targetState = copied,
+                            transitionSpec = {
+                                (scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140))) togetherWith
+                                    (scaleOut(targetScale = 0.75f, animationSpec = tween(100)) + fadeOut(tween(100)))
+                            },
+                            label = "group-mine-copy",
+                        ) { isCopied ->
+                            if (isCopied) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = "已复制",
+                                    tint = colors.statusOnline,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lucide_copy),
+                                    contentDescription = "复制",
+                                    tint = colors.mutedForeground.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -4087,56 +4595,73 @@ private fun GroupMessageRowAndroid(
                 onDownloadFile = onDownloadFile,
             )
 
-            // Quiet 1v1 TurnFooter-style action row
+            // Quiet 1v1 TurnFooter-style action row (32dp accessible touch targets)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.padding(top = 2.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.clickable {
-                        haptics.tick()
-                        onCopy()
-                        copied = true
-                    },
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .bouncyClickable(pressedScale = 0.88f) {
+                            haptics.tick()
+                            onCopy()
+                            copied = true
+                        },
                 ) {
                     if (copied) {
                         Icon(
                             imageVector = Icons.Filled.Check,
                             contentDescription = "已复制",
                             tint = colors.statusOnline,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(14.dp),
                         )
                     } else {
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_copy),
                             contentDescription = "复制",
                             tint = colors.mutedForeground.copy(alpha = 0.8f),
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(14.dp),
                         )
                     }
                 }
-                Icon(
-                    painter = painterResource(R.drawable.ic_lucide_corner_up_left),
-                    contentDescription = "追问",
-                    tint = colors.mutedForeground.copy(alpha = 0.8f),
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(13.dp)
-                        .clickable(onClick = onQuote),
-                )
-                Text(
-                    text = "@",
-                    color = colors.mutedForeground.copy(alpha = 0.8f),
-                    fontSize = 12.5.sp,
-                    modifier = Modifier.clickable(onClick = onMention),
-                )
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .bouncyClickable(pressedScale = 0.88f, onClick = onQuote),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_lucide_corner_up_left),
+                        contentDescription = "追问",
+                        tint = colors.mutedForeground.copy(alpha = 0.8f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .bouncyClickable(pressedScale = 0.88f, onClick = onMention),
+                ) {
+                    Text(
+                        text = "@",
+                        color = colors.mutedForeground.copy(alpha = 0.85f),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 if (clockText.isNotBlank()) {
                     Text(
                         text = clockText,
                         color = colors.mutedForeground.copy(alpha = 0.72f),
                         fontSize = 11.sp,
+                        modifier = Modifier.padding(start = 4.dp),
                     )
                 }
             }
@@ -4393,19 +4918,14 @@ private fun GroupAgentTypingRowAndroid(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .padding(top = 4.dp)
-                .size(26.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.brand.copy(alpha = 0.14f)),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_lucide_sparkles),
-                contentDescription = null,
-                tint = colors.brandBright.copy(alpha = alpha),
-                modifier = Modifier.size(13.dp),
+        Box(modifier = Modifier.padding(top = 3.dp)) {
+            AstmoraVectorFace(
+                name = agentName,
+                seed = agentName,
+                size = 28.dp,
+                fontSize = 11.sp,
+                surfaceColor = colors.chat,
+                running = true,
             )
         }
         Column(
@@ -4427,12 +4947,12 @@ private fun GroupAgentTypingRowAndroid(
                         .clip(CircleShape)
                         .background(colors.brandBright.copy(alpha = alpha)),
                 )
-                Text(
+                LiveShimmerLabel(
                     text = "$agentName $statusText",
                     color = colors.foreground,
+                    shimmerColor = colors.brandBright,
                     fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
@@ -4450,7 +4970,7 @@ private fun GroupAgentTypingRowAndroid(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(colors.destructive.copy(alpha = 0.10f))
-                            .clickable(onClick = onStop)
+                            .bouncyClickable(pressedScale = 0.94f, onClick = onStop)
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
@@ -4536,82 +5056,60 @@ private fun GroupMessageActionDialog(
     onCopy: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
-    val haptics = rememberWorkbenchHaptics()
     val snippet = remember(ev.body) { singleLineGroupExcerpt(ev.body, 96) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .padding(horizontal = 24.dp)
-                .widthIn(max = 380.dp)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(colors.popover)
-                .border(1.dp, colors.borderAccent, RoundedCornerShape(18.dp))
-                .padding(16.dp),
-        ) {
-            Text(
-                text = ev.senderDisplayName(),
-                color = colors.foreground,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (snippet.isNotBlank()) {
+    WorkbenchBottomSheetDialog(
+        onDismiss = onDismiss,
+        title = ev.senderDisplayName(),
+        headerExtra = if (snippet.isNotBlank()) {
+            {
                 Text(
                     text = snippet,
                     color = colors.mutedForeground,
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .padding(start = 16.dp, top = 8.dp, end = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(colors.muted.copy(alpha = 0.6f))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                 )
             }
-            @Composable
-            fun ActionItem(title: String, subtitle: String, onClick: () -> Unit) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(colors.card)
-                        .border(1.dp, colors.border, RoundedCornerShape(11.dp))
-                        .clickable {
-                            haptics.tick()
-                            onClick()
-                        }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(title, color = colors.foreground, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                    Text(subtitle, color = colors.mutedForeground, fontSize = 11.sp)
-                }
-            }
+        } else {
+            null
+        },
+    ) {
+        WorkbenchGroupedSurface(containerColor = colors.card) {
             if (canRetry) {
-                ActionItem(
+                WorkbenchActionSheetRow(
+                    iconRes = R.drawable.ic_lucide_refresh_cw,
                     title = "重新触发智能体回复",
                     subtitle = "重新运行本机群智能体生成并回复",
                     onClick = onRetry,
                 )
+                WorkbenchInsetDivider(startIndent = 60.dp)
             }
-            ActionItem(
+            WorkbenchActionSheetRow(
+                iconRes = R.drawable.ic_lucide_corner_up_left,
                 title = if (ev.senderType == "agent") "追问 / 引用回复" else "引用回复",
                 subtitle = if (ev.senderType == "agent") "引用本条并自动 @ 该智能体" else "带着原消息上下文回复",
                 onClick = onQuote,
             )
             if (canMention) {
-                ActionItem(
+                WorkbenchInsetDivider(startIndent = 60.dp)
+                WorkbenchActionSheetRow(
+                    iconRes = R.drawable.ic_lucide_users,
                     title = "@ ${ev.senderDisplayName()}",
                     subtitle = "在输入框提及该对象",
                     onClick = onMention,
                 )
             }
-            ActionItem(
+            WorkbenchInsetDivider(startIndent = 60.dp)
+            WorkbenchActionSheetRow(
+                iconRes = R.drawable.ic_lucide_copy,
                 title = "复制全文",
                 subtitle = "复制原始 Markdown 文本到剪贴板",
                 onClick = onCopy,
@@ -4646,7 +5144,7 @@ private fun GroupInspectorBottomSheet(
     onReviewRequest: (String, Boolean) -> Unit,
     onOpenInvite: () -> Unit,
     onCopyGroupId: () -> Unit,
-    onGroupUpdated: () -> Unit,
+    onGroupUpdated: (newName: String?, newDesc: String?) -> Unit,
     onGroupRemoved: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
@@ -4663,46 +5161,17 @@ private fun GroupInspectorBottomSheet(
         )
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    WorkbenchBottomSheetDialog(
+        onDismiss = onDismiss,
+        title = group.name,
+        subtitle = if (group.isLocalOnly) "本地多智能体群聊" else "${members.size} 位成员 · ${groupAgents.size} 个智能体",
     ) {
-        Box(
-            contentAlignment = Alignment.BottomCenter,
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss,
-                ),
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .padding(horizontal = 16.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 560.dp)
-                    .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                    .background(colors.popover)
-                    .border(1.dp, colors.borderAccent, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    )
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                // Drag Handle
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 10.dp)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.mutedForeground.copy(alpha = 0.35f)),
-                )
-
                 // Segmented Tab Bar
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -4734,10 +5203,12 @@ private fun GroupInspectorBottomSheet(
                     }
                     TabPill(AndroidInspectorTab.Files, "文件 (${filesPage.files.size})")
                     TabPill(AndroidInspectorTab.Agents, "智能体 (${groupAgents.size})")
-                    TabPill(
-                        AndroidInspectorTab.Members,
-                        if (requests.isNotEmpty()) "成员 (${requests.size}待审)" else "成员 (${members.size})",
-                    )
+                    if (!group.isLocalOnly) {
+                        TabPill(
+                            AndroidInspectorTab.Members,
+                            if (requests.isNotEmpty()) "成员 (${requests.size}待审)" else "成员 (${members.size})",
+                        )
+                    }
                     TabPill(AndroidInspectorTab.Settings, "设置")
                 }
 
@@ -4778,21 +5249,23 @@ private fun GroupInspectorBottomSheet(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(colors.foreground)
-                                        .clickable(enabled = !uploadingFile, onClick = onUploadSpaceFile)
+                                        .background(colors.brand)
+                                        .bouncyClickable(pressedScale = 0.95f) {
+                                            if (!uploadingFile) onUploadSpaceFile()
+                                        }
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_lucide_plus),
                                         contentDescription = null,
-                                        tint = colors.background,
+                                        tint = colors.onBrand,
                                         modifier = Modifier.size(12.dp),
                                     )
                                     Text(
                                         text = if (uploadingFile) "上传中…" else "上传文件",
-                                        color = colors.background,
+                                        color = colors.onBrand,
                                         fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
                                 }
                             }
@@ -5039,11 +5512,11 @@ private fun GroupInspectorBottomSheet(
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(8.dp))
-                                                .background(colors.foreground)
-                                                .clickable { onAddLocalAgent(la) }
+                                                .background(colors.brand)
+                                                .bouncyClickable(pressedScale = 0.94f) { onAddLocalAgent(la) }
                                                 .padding(horizontal = 11.dp, vertical = 5.dp),
                                         ) {
-                                            Text("+ 添加", color = colors.background, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                            Text("+ 添加", color = colors.onBrand, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
                                 }
@@ -5074,11 +5547,11 @@ private fun GroupInspectorBottomSheet(
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(8.dp))
-                                                    .background(colors.foreground)
-                                                    .clickable { onReviewRequest(req.id, true) }
+                                                    .background(colors.brand)
+                                                    .bouncyClickable(pressedScale = 0.94f) { onReviewRequest(req.id, true) }
                                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                                             ) {
-                                                Text("批准", color = colors.background, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                                Text("批准", color = colors.onBrand, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                                             }
                                             Box(
                                                 modifier = Modifier
@@ -5189,6 +5662,7 @@ private fun GroupInspectorBottomSheet(
                                         onSuccess = {
                                             Toast.makeText(settingsContext, toastMsg, Toast.LENGTH_SHORT).show()
                                             settingsReload += 1
+                                            onGroupUpdated(null, null)
                                         },
                                         onFailure = {
                                             Toast.makeText(settingsContext, it.message ?: "保存失败", Toast.LENGTH_SHORT).show()
@@ -5213,19 +5687,11 @@ private fun GroupInspectorBottomSheet(
                                         Text(title, color = colors.foreground, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                                         Text(subtitle, color = colors.mutedForeground, fontSize = 11.sp)
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(if (checked) colors.statusOnline else colors.border)
-                                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = if (checked) "已开" else "已关",
-                                            color = if (checked) Color.White else colors.mutedForeground,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
+                                    WorkbenchSwitch(
+                                        checked = checked,
+                                        onCheckedChange = onToggle,
+                                        enabled = enabled,
+                                    )
                                 }
                             }
 
@@ -5288,8 +5754,9 @@ private fun GroupInspectorBottomSheet(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .background(colors.foreground)
-                                                .clickable(enabled = !savingProfile && nameDraft.isNotBlank()) {
+                                                .background(colors.brand)
+                                                .bouncyClickable(pressedScale = 0.98f) {
+                                                    if (savingProfile || nameDraft.isBlank()) return@bouncyClickable
                                                     savingProfile = true
                                                     settingsScope.launch {
                                                         GroupChatApi.updateGroup(
@@ -5301,7 +5768,7 @@ private fun GroupInspectorBottomSheet(
                                                             onSuccess = {
                                                                 Toast.makeText(settingsContext, "群信息已更新", Toast.LENGTH_SHORT).show()
                                                                 settingsReload += 1
-                                                                onGroupUpdated()
+                                                                onGroupUpdated(nameDraft.trim(), descDraft.trim())
                                                             },
                                                             onFailure = {
                                                                 Toast.makeText(settingsContext, it.message ?: "更新失败", Toast.LENGTH_SHORT).show()
@@ -5314,9 +5781,9 @@ private fun GroupInspectorBottomSheet(
                                         ) {
                                             Text(
                                                 text = if (savingProfile) "保存中…" else "保存群信息修改",
-                                                color = colors.background,
+                                                color = colors.onBrand,
                                                 fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Medium,
+                                                fontWeight = FontWeight.SemiBold,
                                             )
                                         }
                                     }
@@ -5429,11 +5896,11 @@ private fun GroupInspectorBottomSheet(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .background(colors.foreground)
-                                                .clickable(onClick = onOpenInvite)
+                                                .background(colors.brand)
+                                                .bouncyClickable(pressedScale = 0.96f, onClick = onOpenInvite)
                                                 .padding(vertical = 9.dp),
                                         ) {
-                                            Text("邀请二维码", color = colors.background, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                            Text("邀请二维码", color = colors.onBrand, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                         Box(
                                             contentAlignment = Alignment.Center,
@@ -5472,6 +5939,7 @@ private fun GroupInspectorBottomSheet(
                             if (confirmAction != null) {
                                 val dissolving = confirmAction == "dissolve"
                                 AlertDialog(
+                                    containerColor = colors.popover,
                                     onDismissRequest = { confirmAction = null },
                                     title = { Text(if (dissolving) "确认解散群聊？" else "确认退出群聊？") },
                                     text = {
@@ -5517,7 +5985,6 @@ private fun GroupInspectorBottomSheet(
             }
         }
     }
-}
 
 @Composable
 internal fun CreateGroupDialogAndroid(
@@ -5532,6 +5999,7 @@ internal fun CreateGroupDialogAndroid(
     var submitting by remember { mutableStateOf(false) }
 
     AlertDialog(
+        containerColor = colors.popover,
         onDismissRequest = onDismiss,
         title = { Text("新建端到端群聊", fontSize = 16.sp) },
         text = {
@@ -5645,6 +6113,7 @@ internal fun JoinGroupDialogAndroid(
     val launchAlbumScan = rememberAlbumQrPicker(onScanned = ::handleQrScanned)
 
     AlertDialog(
+        containerColor = colors.popover,
         onDismissRequest = onDismiss,
         title = { Text("加入端到端群聊", fontSize = 16.sp) },
         text = {
@@ -5659,15 +6128,17 @@ internal fun JoinGroupDialogAndroid(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(9.dp))
-                            .background(colors.foreground)
-                            .clickable(enabled = !submitting) { launchCameraScan() }
+                            .background(colors.brand)
+                            .bouncyClickable(pressedScale = 0.96f) {
+                                if (!submitting) launchCameraScan()
+                            }
                             .padding(vertical = 9.dp),
                     ) {
                         Text(
                             text = "相机扫码",
-                            color = colors.background,
+                            color = colors.onBrand,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Box(

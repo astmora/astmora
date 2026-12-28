@@ -9,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use astmora_core::llm::{ApiLlmClient, ModelConfig, Protocol, ProviderConfig};
 use astmora_mesh::{
     proto::{
-        verify_entitlement_token, BillingCheckoutRequest, BillingCheckoutResponse, BillingMode,
-        BillingPlanDto, BillingPublicInfo, EntitlementSnapshot, HubEdition, SignedEntitlementToken,
+        verify_entitlement_token, BillingCheckoutRequest, BillingCheckoutResponse,
+        BillingGatewayDto, BillingMode, BillingPlanDto, BillingPublicInfo, EntitlementSnapshot,
+        HubEdition, SignedEntitlementToken,
     },
     EndpointId,
 };
@@ -24,6 +26,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::{config::ConfigStore, mesh::MeshManager};
 
 const INTERNAL_ENTITLEMENT_CACHE_KEY: &str = "__astmora.entitlement_cache";
+pub const OFFICIAL_GATEWAY_PROVIDER_ID: &str = "astmora-official";
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const OFFLINE_GRACE_SECS: i64 = 24 * 3600;
 
@@ -153,6 +156,52 @@ pub(crate) fn build_cors_layer_from_str(raw: &str) -> CorsLayer {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BillingGatewaySummary {
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub credits_balance: i64,
+    #[serde(default)]
+    pub monthly_credits: i64,
+    #[serde(default)]
+    pub credits_used_30d: i64,
+    #[serde(default)]
+    pub depleted: bool,
+    #[serde(default)]
+    pub web_search_supported: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl From<&BillingGatewayDto> for BillingGatewaySummary {
+    fn from(gw: &BillingGatewayDto) -> Self {
+        Self {
+            enabled: gw.enabled,
+            provider_id: OFFICIAL_GATEWAY_PROVIDER_ID.to_owned(),
+            public_base_url: gw.public_base_url.clone(),
+            key_prefix: gw.key_prefix.clone(),
+            default_model: gw.default_model.clone(),
+            models: gw.models.clone(),
+            credits_balance: gw.credits_balance,
+            monthly_credits: gw.monthly_credits,
+            credits_used_30d: gw.credits_used_30d,
+            depleted: gw.depleted,
+            web_search_supported: gw.web_search_supported,
+            updated_at: gw.updated_at.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedEntitlementCache {
     #[serde(default)]
     hub_url: String,
@@ -164,6 +213,8 @@ struct PersistedEntitlementCache {
     plans: Vec<BillingPlanDto>,
     #[serde(default)]
     token: Option<SignedEntitlementToken>,
+    #[serde(default)]
+    gateway: Option<BillingGatewaySummary>,
     #[serde(default)]
     signature_verified: bool,
     #[serde(default)]
@@ -178,6 +229,8 @@ pub struct BillingStatusView {
     pub billing: BillingPublicInfo,
     pub plans: Vec<BillingPlanDto>,
     pub entitlement: Option<EntitlementSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<BillingGatewaySummary>,
     pub signature_verified: bool,
     pub offline_grace_active: bool,
     pub cached_at: Option<String>,
@@ -197,6 +250,7 @@ struct CachedRuntimeState {
 pub struct EntitlementManager {
     mesh: MeshManager,
     config: ConfigStore,
+    llm: Option<Arc<ApiLlmClient>>,
     cache: Arc<RwLock<CachedRuntimeState>>,
 }
 
@@ -211,6 +265,7 @@ impl EntitlementManager {
         Self {
             mesh,
             config,
+            llm: None,
             cache: Arc::new(RwLock::new(CachedRuntimeState {
                 fetched_at: None,
                 generation: gen,
@@ -219,6 +274,11 @@ impl EntitlementManager {
                 last_error: None,
             })),
         }
+    }
+
+    pub fn with_llm(mut self, llm: Arc<ApiLlmClient>) -> Self {
+        self.llm = Some(llm);
+        self
     }
 
     pub fn invalidate_cache(&self) {
@@ -376,6 +436,16 @@ impl EntitlementManager {
             }
         }
 
+        let mut gateway_summary: Option<BillingGatewaySummary> = None;
+        if let Some(ref client) = hub_client {
+            if let Ok(gw) = client.billing_gateway().await {
+                if let Some(ref llm) = self.llm {
+                    sync_official_gateway_to_llm(llm, &gw);
+                }
+                gateway_summary = Some(BillingGatewaySummary::from(&gw));
+            }
+        }
+
         let now_unix = Utc::now().timestamp();
         let next_persisted = PersistedEntitlementCache {
             hub_url,
@@ -383,6 +453,7 @@ impl EntitlementManager {
             billing: info.billing,
             plans,
             token: token_opt,
+            gateway: gateway_summary,
             signature_verified: verified,
             cached_at_unix: now_unix,
         };
@@ -436,10 +507,125 @@ impl EntitlementManager {
             billing: persisted.billing.clone(),
             plans: persisted.plans.clone(),
             entitlement,
+            gateway: persisted.gateway.clone(),
             signature_verified: verified,
             offline_grace_active,
             cached_at,
             error,
+        }
+    }
+}
+
+/// Synchronizes the Hub-provisioned official `astmora-router` gateway into local `LlmStore`
+/// under managed provider ID `astmora-official`.
+///
+/// Guarantees:
+/// - Never modifies, disables, or deletes any user BYOK provider or BYOK model route.
+/// - Only sets `default_model` when no working BYOK provider/default model is configured yet.
+/// - Disables `astmora-official` cleanly when the gateway is disabled or credits are depleted.
+pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGatewayDto) {
+    let Some(store) = llm.store() else {
+        return;
+    };
+    let existing_providers = store.list_providers().unwrap_or_default();
+    let prev_managed = existing_providers
+        .iter()
+        .find(|p| p.id == OFFICIAL_GATEWAY_PROVIDER_ID)
+        .cloned();
+    let has_user_byok = existing_providers
+        .iter()
+        .any(|p| p.id != OFFICIAL_GATEWAY_PROVIDER_ID && p.enabled && !p.api_key.trim().is_empty());
+
+    let api_key = gw
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let raw_base = gw.public_base_url.trim().trim_end_matches('/');
+
+    if !gw.enabled || api_key.is_empty() || raw_base.is_empty() {
+        if let Some(mut managed) = prev_managed {
+            if managed.enabled {
+                managed.enabled = false;
+                let _ = store.upsert_provider(&managed);
+            }
+        }
+        return;
+    }
+
+    let base_url = if raw_base.ends_with("/v1") {
+        raw_base.to_owned()
+    } else {
+        format!("{raw_base}/v1")
+    };
+    let should_enable = !gw.depleted;
+    let changed = prev_managed
+        .as_ref()
+        .map(|p| p.base_url != base_url || p.api_key != api_key || p.enabled != should_enable)
+        .unwrap_or(true);
+
+    let provider = ProviderConfig {
+        id: OFFICIAL_GATEWAY_PROVIDER_ID.to_owned(),
+        vendor: "astmora_router".to_owned(),
+        base_url,
+        api_key,
+        default_protocol: Protocol::OpenAiChat,
+        extra_headers: serde_json::json!({}),
+        enabled: should_enable,
+    };
+    if let Err(err) = store.upsert_provider(&provider) {
+        tracing::warn!(error = %err, "failed to upsert Hub official gateway provider");
+        return;
+    }
+
+    let existing_models = store.list_models().unwrap_or_default();
+    for model_id in gw.models.iter().take(64) {
+        let mid = model_id.trim();
+        if mid.is_empty() {
+            continue;
+        }
+        // Never overwrite a model ID owned by a user BYOK provider.
+        let claimed_by_user = existing_models
+            .iter()
+            .any(|m| m.id == mid && m.provider_id != OFFICIAL_GATEWAY_PROVIDER_ID);
+        if claimed_by_user {
+            continue;
+        }
+        let _ = store.upsert_model(&ModelConfig {
+            id: mid.to_owned(),
+            provider_id: OFFICIAL_GATEWAY_PROVIDER_ID.to_owned(),
+            upstream_model: mid.to_owned(),
+            protocol: Protocol::OpenAiChat,
+            endpoint_path: None,
+            context_tokens: 128_000,
+            enabled: should_enable,
+        });
+    }
+
+    // Only auto-select a default model when the user has not configured any BYOK provider yet.
+    let preferred_default = if !gw.default_model.trim().is_empty() {
+        gw.default_model.trim().to_owned()
+    } else {
+        gw.models.first().cloned().unwrap_or_default()
+    };
+    if should_enable && !preferred_default.is_empty() && !has_user_byok {
+        let current_default = llm.default_model();
+        let current_is_valid = !current_default.trim().is_empty()
+            && store
+                .resolve_route(&current_default)
+                .ok()
+                .flatten()
+                .is_some();
+        if !current_is_valid {
+            llm.set_default_model(preferred_default);
+        }
+    }
+
+    if changed {
+        llm.invalidate_upstream_scan();
+        if should_enable {
+            let _ = llm.spawn_background_upstream_scan();
         }
     }
 }
@@ -501,6 +687,7 @@ mod tests {
             billing: BillingPublicInfo::default(),
             plans: vec![],
             token: Some(tok),
+            gateway: None,
             signature_verified: true,
             cached_at_unix: now - 100,
         };
@@ -541,6 +728,7 @@ mod tests {
             },
             plans: vec![],
             entitlement: None,
+            gateway: None,
             signature_verified: false,
             offline_grace_active: false,
             cached_at: None,
@@ -583,5 +771,80 @@ mod tests {
             EntitlementManager::check_feature_against_view(&sub_view, FEATURE_IM_CHANNELS)
                 .expect_err("free plan without im_channels must be denied in subscription mode");
         assert!(err.contains(FEATURE_IM_CHANNELS));
+    }
+
+    #[tokio::test]
+    async fn official_gateway_sync_injects_without_clobbering_byok() {
+        use astmora_core::llm::{ApiLlmClient, LlmStore};
+
+        let store = LlmStore::open_in_memory().expect("in-memory llm store");
+        let llm = Arc::new(
+            ApiLlmClient::new(Some(store.clone()), "").expect("create api llm client"),
+        );
+
+        let gw = BillingGatewayDto {
+            enabled: true,
+            public_base_url: "https://router.astmora.example".into(),
+            api_key: Some("amk-official-secret-123".into()),
+            key_prefix: "amk-official".into(),
+            default_model: "deepseek-chat".into(),
+            models: vec!["deepseek-chat".into(), "claude-sonnet-4".into()],
+            credits_balance: 500_000,
+            monthly_credits: 500_000,
+            credits_used_30d: 0,
+            billing_enforced: true,
+            depleted: false,
+            web_search_supported: true,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        // 1. Fresh workspace -> auto-injects `astmora-official`, models, and default model.
+        sync_official_gateway_to_llm(&llm, &gw);
+        let providers = store.list_providers().unwrap();
+        let official = providers
+            .iter()
+            .find(|p| p.id == OFFICIAL_GATEWAY_PROVIDER_ID)
+            .expect("official provider injected");
+        assert_eq!(official.base_url, "https://router.astmora.example/v1");
+        assert_eq!(official.api_key, "amk-official-secret-123");
+        assert!(official.enabled);
+        assert_eq!(llm.default_model(), "deepseek-chat");
+
+        // 2. User configures BYOK provider + own default -> subsequent sync must NOT clobber BYOK.
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "my-byok".into(),
+                vendor: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-user-byok".into(),
+                default_protocol: Protocol::OpenAiResponses,
+                extra_headers: serde_json::json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "gpt-5".into(),
+                provider_id: "my-byok".into(),
+                upstream_model: "gpt-5".into(),
+                protocol: Protocol::OpenAiResponses,
+                endpoint_path: None,
+                context_tokens: 128_000,
+                enabled: true,
+            })
+            .unwrap();
+        llm.set_default_model("gpt-5");
+
+        let mut depleted_gw = gw.clone();
+        depleted_gw.depleted = true;
+        sync_official_gateway_to_llm(&llm, &depleted_gw);
+        assert_eq!(llm.default_model(), "gpt-5");
+        let after = store.list_providers().unwrap();
+        assert!(!after
+            .iter()
+            .find(|p| p.id == OFFICIAL_GATEWAY_PROVIDER_ID)
+            .unwrap()
+            .enabled);
+        assert!(after.iter().find(|p| p.id == "my-byok").unwrap().enabled);
     }
 }

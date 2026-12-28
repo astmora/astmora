@@ -2,6 +2,13 @@ import { deviceId, suggestedDeviceName } from './device'
 import { setAgentAvatarUrl, syncAgentAvatars } from './lib/agent-avatars'
 import type { GitDiffFile, GitDiffHunk, GitDiffLine } from './lib/git-diff'
 import { buildAroundSeqWindow } from './lib/group-chat-search'
+import {
+  parseRemoteAgentHistoryResponse,
+  parseRemoteAgentSessionsResponse,
+  parseSseLinesFromBuffer,
+  type RemoteAgentHistoryMessage,
+  type RemoteAgentSessionItem,
+} from './lib/mesh-remote-agent'
 import { randomUuid } from './lib/random-id'
 import {
   mapSseRunEvent,
@@ -19,7 +26,16 @@ import {
   websocketUrl,
 } from './server-base'
 
-export type { GitDiffFile, GitDiffHunk, GitDiffLine, LlmProtocol, RunEvent, TokenUsage }
+export type {
+  GitDiffFile,
+  GitDiffHunk,
+  GitDiffLine,
+  LlmProtocol,
+  RemoteAgentHistoryMessage,
+  RemoteAgentSessionItem,
+  RunEvent,
+  TokenUsage,
+}
 
 function clientType(): 'browser' | 'desktop' {
   return isTauriDesktop() ? 'desktop' : 'browser'
@@ -3881,6 +3897,13 @@ export function watchEvents(
               detail: groupSignal,
             }),
           )
+          if (groupSignal.event === 'agent_typing') {
+            window.dispatchEvent(
+              new CustomEvent<GroupSignalEvent>('astmora:group-typing', {
+                detail: groupSignal,
+              }),
+            )
+          }
         }
         options.onGroup?.(groupSignal)
         return
@@ -7031,20 +7054,6 @@ export type MeshAgentsDiscoveryResponse = {
   peers: MeshPeerAgentsGroup[]
 }
 
-export type RemoteAgentSessionItem = {
-  id: string
-  title?: string
-  status?: string
-  updated_at?: string
-}
-
-export type RemoteAgentHistoryMessage = {
-  seq?: number
-  role: 'user' | 'assistant' | 'system' | string
-  text: string
-  createdAt?: string
-}
-
 export async function listMeshAgents(refresh = false): Promise<MeshAgentsDiscoveryResponse> {
   const qs = refresh ? '?refresh=true' : ''
   const response = await fetch(apiUrl(`/api/mesh/agents${qs}`), {
@@ -7082,22 +7091,8 @@ export async function listRemoteAgentSessions(
     { headers: jsonHeaders, cache: 'no-store' },
   )
   if (!response.ok) throw new Error(await readError(response, '读取远端智能体会话列表失败'))
-  const body = (await response.json()) as { sessions?: unknown[] } | unknown[]
-  const rows = Array.isArray(body) ? body : Array.isArray(body?.sessions) ? body.sessions : []
-  const items: RemoteAgentSessionItem[] = []
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue
-    const r = row as Record<string, unknown>
-    const id = String(r.id ?? r.session_id ?? '').trim()
-    if (!id) continue
-    items.push({
-      id,
-      title: typeof r.title === 'string' ? r.title : undefined,
-      status: typeof r.status === 'string' ? r.status : undefined,
-      updated_at: typeof r.updated_at === 'string' ? r.updated_at : undefined,
-    })
-  }
-  return items
+  const body = (await response.json()) as unknown
+  return parseRemoteAgentSessionsResponse(body)
 }
 
 export async function createRemoteAgentSession(
@@ -7132,9 +7127,13 @@ export async function loadRemoteAgentHistory(
   nodeId: string,
   agentId: string,
   sessionId = 'main',
-  limit = 60,
+  limit = 80,
+  beforeSeq?: number,
 ): Promise<RemoteAgentHistoryMessage[]> {
   const params = new URLSearchParams({ session_id: sessionId, limit: String(limit) })
+  if (typeof beforeSeq === 'number' && Number.isInteger(beforeSeq) && beforeSeq > 0) {
+    params.set('before_seq', String(beforeSeq))
+  }
   const response = await fetch(
     apiUrl(
       `/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/history?${params.toString()}`,
@@ -7142,40 +7141,8 @@ export async function loadRemoteAgentHistory(
     { headers: jsonHeaders, cache: 'no-store' },
   )
   if (!response.ok) throw new Error(await readError(response, '读取远端对话记录失败'))
-  const body = (await response.json()) as Record<string, unknown>
-  const raw = Array.isArray(body.entries)
-    ? body.entries
-    : Array.isArray(body.messages)
-      ? body.messages
-      : Array.isArray(body.items)
-        ? body.items
-        : []
-  const out: RemoteAgentHistoryMessage[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue
-    const r = item as Record<string, unknown>
-    const role = String(r.role ?? r.kind ?? '').toLowerCase()
-    if (role !== 'user' && role !== 'assistant') continue
-    const text =
-      typeof r.content === 'string'
-        ? r.content
-        : typeof r.text === 'string'
-          ? r.text
-          : ''
-    if (!text.trim()) continue
-    out.push({
-      seq: typeof r.seq === 'number' ? r.seq : undefined,
-      role,
-      text,
-      createdAt:
-        typeof r.created_at === 'string'
-          ? r.created_at
-          : typeof r.timestamp === 'string'
-            ? r.timestamp
-            : undefined,
-    })
-  }
-  return out
+  const body = (await response.json()) as unknown
+  return parseRemoteAgentHistoryResponse(body)
 }
 
 export async function streamRemoteAgentChat(
@@ -7190,6 +7157,7 @@ export async function streamRemoteAgentChat(
     onEvent: (ev: Record<string, unknown>) => void
   },
 ): Promise<void> {
+  const originDevice = await resolveLocalOriginDevice().catch(() => null)
   const response = await fetch(
     apiUrl(`/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/chat`),
     {
@@ -7198,12 +7166,17 @@ export async function streamRemoteAgentChat(
         ...jsonHeaders,
         'content-type': 'application/json',
         accept: 'text/event-stream',
+        ...(originDevice?.deviceId ? { 'x-astmora-origin-device-id': originDevice.deviceId } : {}),
+        ...(originDevice?.platform ? { 'x-astmora-origin-platform': originDevice.platform } : {}),
       },
       body: JSON.stringify({
         message: opts.message,
         session_id: opts.sessionId || 'main',
         steer: Boolean(opts.steer),
         interrupt: Boolean(opts.interrupt),
+        ...(originDevice?.deviceId ? { origin_device_id: originDevice.deviceId } : {}),
+        ...(originDevice?.deviceName ? { origin_device_name: originDevice.deviceName } : {}),
+        ...(originDevice?.platform ? { origin_platform: originDevice.platform } : {}),
       }),
       signal: opts.signal,
     },
@@ -7215,26 +7188,95 @@ export async function streamRemoteAgentChat(
   let buffer = ''
   while (true) {
     const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let nlIdx = buffer.indexOf('\n')
-    while (nlIdx !== -1) {
-      const line = buffer.slice(0, nlIdx).trim()
-      buffer = buffer.slice(nlIdx + 1)
-      if (line.startsWith('data:')) {
-        const raw = line.slice(5).trim()
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw) as Record<string, unknown>
-            opts.onEvent(parsed)
-          } catch {
-            // ignore non-json SSE keepalive frames
-          }
-        }
-      }
-      nlIdx = buffer.indexOf('\n')
+    if (done) {
+      const tail = buffer + decoder.decode()
+      const { events } = parseSseLinesFromBuffer(tail, true)
+      for (const ev of events) opts.onEvent(ev)
+      break
     }
+    buffer += decoder.decode(value, { stream: true })
+    const { events, remaining } = parseSseLinesFromBuffer(buffer, false)
+    buffer = remaining
+    for (const ev of events) opts.onEvent(ev)
   }
+}
+
+export async function steerRemoteAgent(
+  nodeId: string,
+  agentId: string,
+  message: string,
+  sessionId = 'main',
+): Promise<{ ok: boolean; queued?: boolean; queue_len?: number }> {
+  const originDevice = await resolveLocalOriginDevice().catch(() => null)
+  const response = await fetch(
+    apiUrl(`/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/steer`),
+    {
+      method: 'POST',
+      headers: {
+        ...jsonHeaders,
+        'content-type': 'application/json',
+        ...(originDevice?.deviceId ? { 'x-astmora-origin-device-id': originDevice.deviceId } : {}),
+        ...(originDevice?.platform ? { 'x-astmora-origin-platform': originDevice.platform } : {}),
+      },
+      body: JSON.stringify({
+        message,
+        session_id: sessionId || 'main',
+        ...(originDevice?.deviceId ? { origin_device_id: originDevice.deviceId } : {}),
+        ...(originDevice?.deviceName ? { origin_device_name: originDevice.deviceName } : {}),
+        ...(originDevice?.platform ? { origin_platform: originDevice.platform } : {}),
+      }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '远端插话失败'))
+  return (await response.json()) as { ok: boolean; queued?: boolean; queue_len?: number }
+}
+
+export async function attachRemoteAgentSessionStream(
+  nodeId: string,
+  agentId: string,
+  sessionId = 'main',
+  opts: {
+    afterSeq?: number
+    signal?: AbortSignal
+    onEvent: (ev: Record<string, unknown>) => void
+  },
+): Promise<{ supported: boolean }> {
+  const qs = opts.afterSeq && opts.afterSeq > 0 ? `?after_seq=${opts.afterSeq}` : ''
+  const response = await fetch(
+    apiUrl(
+      `/api/mesh/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId || 'main')}/stream${qs}`,
+    ),
+    {
+      method: 'GET',
+      headers: {
+        accept: 'text/event-stream',
+      },
+      cache: 'no-store',
+      signal: opts.signal,
+    },
+  )
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    return { supported: false }
+  }
+  if (!response.ok) throw new Error(await readError(response, '订阅远端实时流失败'))
+  const reader = response.body?.getReader()
+  if (!reader) return { supported: true }
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) {
+      const tail = buffer + decoder.decode()
+      const { events } = parseSseLinesFromBuffer(tail, true)
+      for (const ev of events) opts.onEvent(ev)
+      break
+    }
+    buffer += decoder.decode(value, { stream: true })
+    const { events, remaining } = parseSseLinesFromBuffer(buffer, false)
+    buffer = remaining
+    for (const ev of events) opts.onEvent(ev)
+  }
+  return { supported: true }
 }
 
 export async function stopRemoteAgent(

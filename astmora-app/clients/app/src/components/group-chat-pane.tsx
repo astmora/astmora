@@ -8,6 +8,8 @@ import {
   AtSign,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   Copy,
   CornerUpLeft,
@@ -23,6 +25,7 @@ import {
   Loader2,
   Lock,
   LockOpen,
+  Megaphone,
   PanelLeft,
   Paperclip,
   Phone,
@@ -42,6 +45,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -909,7 +913,552 @@ type MentionTarget = {
   agentId?: string
   isAgent: boolean
   online: boolean
+  isAllAgents?: boolean
 }
+
+type ConfirmGroupAction =
+  | { kind: 'delete_file'; fileId: string; label: string }
+  | { kind: 'remove_agent'; agent: GroupAgentView; label: string }
+  | { kind: 'kick_member'; nodeId: string; label: string }
+
+function shouldCollapseLongGroupMessage(body: string): boolean {
+  if (!body) return false
+  if (body.length > 680) return true
+  const lineCount = body.split('\n').length
+  return lineCount > 12
+}
+
+interface GroupMessageRowProps {
+  groupId: string
+  ev: GroupEventView
+  index: number
+  showTimeDivider: boolean
+  showUnreadDivider: boolean
+  groupedWithPrev: boolean
+  mine: boolean
+  meta: ReturnType<typeof senderMetaOf>
+  replySeq: number | null
+  quotedEvent: GroupEventView | null
+  quotedMeta: ReturnType<typeof senderMetaOf> | null
+  isLocked: boolean
+  isHighlighted: boolean
+  isFailedAgent: boolean
+  isFailedResolved: boolean
+  hasLocalAgentMention: boolean
+  unmatchedFailedTurns: GroupFailedTurn[]
+  attachedFiles: GroupFileView[]
+  copiedSeq: number | null
+  retryPending: boolean
+  retryingKey: string | null
+  onNodeRef: (seq: number, node: HTMLDivElement | null) => void
+  onJumpToSeq: (seq: number) => void
+  onCopyBody: (seq: number, body: string) => void
+  onQuoteMessage: (ev: GroupEventView) => void
+  onMentionSender: (ev: GroupEventView) => void
+  onRetry: (seq: number, agentId?: string) => void
+  onPreviewFile: (file: GroupFileView) => void
+  onReuseFile: (file: GroupFileView) => void
+}
+
+const GroupMessageRow = memo(function GroupMessageRow({
+  groupId,
+  ev,
+  index,
+  showTimeDivider,
+  showUnreadDivider,
+  groupedWithPrev,
+  mine,
+  meta,
+  replySeq,
+  quotedEvent,
+  quotedMeta,
+  isLocked,
+  isHighlighted,
+  isFailedAgent,
+  isFailedResolved,
+  hasLocalAgentMention,
+  unmatchedFailedTurns,
+  attachedFiles,
+  copiedSeq,
+  retryPending,
+  retryingKey,
+  onNodeRef,
+  onJumpToSeq,
+  onCopyBody,
+  onQuoteMessage,
+  onMentionSender,
+  onRetry,
+  onPreviewFile,
+  onReuseFile,
+}: GroupMessageRowProps) {
+  const [expanded, setExpanded] = useState(false)
+  const isCollapsibleMine = mine && !isLocked && shouldCollapseLongGroupMessage(ev.body)
+
+  if (isSystemEvent(ev)) {
+    return (
+      <div
+        data-seq={ev.seq}
+        ref={(node) => onNodeRef(ev.seq, node)}
+        className="my-3 flex flex-col items-center gap-2"
+      >
+        {showUnreadDivider && (
+          <div className="my-2 flex w-full items-center gap-3">
+            <div className="h-px flex-1 bg-brand/35" />
+            <span className="shrink-0 rounded-full bg-brand/12 px-2.5 py-0.5 text-[10.5px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright">
+              以下为新消息
+            </span>
+            <div className="h-px flex-1 bg-brand/35" />
+          </div>
+        )}
+        {showTimeDivider && (
+          <span className="text-[11px] tabular-nums text-muted-foreground/75">
+            {formatDividerTime(ev.created_at)}
+          </span>
+        )}
+        <span className="rounded-full bg-muted/40 px-2.5 py-0.5 text-[11px] text-muted-foreground/85">
+          {systemEventText(ev)}
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      data-seq={ev.seq}
+      ref={(node) => onNodeRef(ev.seq, node)}
+      className={groupedWithPrev ? 'mt-1.5' : index === 0 ? '' : 'mt-5'}
+    >
+      {showUnreadDivider && (
+        <div className="mb-4 flex items-center gap-3">
+          <div className="h-px flex-1 bg-brand/35" />
+          <span className="shrink-0 rounded-full bg-brand/12 px-2.5 py-0.5 text-[10.5px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright">
+            以下为新消息
+          </span>
+          <div className="h-px flex-1 bg-brand/35" />
+        </div>
+      )}
+
+      {showTimeDivider && (
+        <div className="mb-4 flex items-center gap-3">
+          <div className="h-px flex-1 bg-gradient-to-r from-transparent via-border/60 to-border/60" />
+          <span className="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground/75">
+            {formatDividerTime(ev.created_at)}
+          </span>
+          <div className="h-px flex-1 bg-gradient-to-l from-transparent via-border/60 to-border/60" />
+        </div>
+      )}
+
+      {mine ? (
+        /* My Message: Aligned with Astmora 1v1 MineBubble + long collapse + unified clock */
+        <div className="flex w-full justify-end">
+          <div className="group/mine relative flex min-w-0 max-w-[min(84%,42rem)] flex-col items-end">
+            <div
+              className={`w-fit max-w-full rounded-[18px] rounded-tr-[5px] border px-3.5 py-2.5 text-[14.5px] leading-[1.58] transition-shadow ${
+                isHighlighted ? 'ring-2 ring-brand/60' : ''
+              } ${
+                isLocked
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  : 'border-user-bubble-border bg-user-bubble text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]'
+              }`}
+            >
+              {replySeq && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToSeq(replySeq)}
+                  className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-brand/55 bg-black/[0.04] px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-black/[0.07] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+                >
+                  <span className="shrink-0 font-medium text-foreground/80">
+                    {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                  </span>
+                  <span className="truncate">
+                    {quotedEvent ? singleLineExcerpt(quotedEvent.body, 52) : '查看原消息'}
+                  </span>
+                </button>
+              )}
+              {isLocked ? (
+                <p className="whitespace-pre-wrap break-words text-xs">{ev.body}</p>
+              ) : (
+                <div className="relative">
+                  <div
+                    className={
+                      isCollapsibleMine && !expanded ? 'max-h-[260px] overflow-hidden' : ''
+                    }
+                  >
+                    <ChatMarkdownBody
+                      text={ev.body}
+                      mine
+                      linkifyWorkspacePaths={false}
+                      highlightMentions
+                    />
+                  </div>
+                  {isCollapsibleMine && !expanded && (
+                    <div className="chat-user-fade pointer-events-none absolute inset-x-0 bottom-0 h-14" />
+                  )}
+                  {isCollapsibleMine && (
+                    <button
+                      type="button"
+                      onClick={() => setExpanded((prev) => !prev)}
+                      className="mt-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-brand transition-colors hover:bg-brand/10 dark:text-brand-bright"
+                    >
+                      {expanded ? (
+                        <>
+                          <ChevronUp size={12.5} />
+                          <span>收起长消息</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown size={12.5} />
+                          <span>展开全文</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              )}
+              <GroupMessageFiles
+                groupId={groupId}
+                files={attachedFiles}
+                mine
+                onPreviewFile={onPreviewFile}
+                onReuseFile={onReuseFile}
+              />
+            </div>
+
+            {/* Safe inline bottom-end footer: touch-visible, zero left-edge clipping */}
+            <div className="mt-1 flex items-center justify-end gap-1 text-muted-foreground">
+              <div className="flex items-center gap-0.5 opacity-75 transition-opacity md:opacity-0 md:group-hover/mine:opacity-100 md:focus-within:opacity-100">
+                {hasLocalAgentMention && (
+                  <button
+                    type="button"
+                    aria-label="重新触发智能体回复"
+                    title="重新触发智能体回复"
+                    disabled={retryPending}
+                    onClick={() => onRetry(ev.seq)}
+                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
+                  >
+                    <RotateCcw
+                      size={12.5}
+                      strokeWidth={1.6}
+                      className={retryingKey === `${ev.seq}:` ? 'animate-spin' : ''}
+                    />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="引用回复"
+                  title="引用回复"
+                  onClick={() => onQuoteMessage(ev)}
+                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                >
+                  <CornerUpLeft size={13} strokeWidth={1.5} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
+                  title="复制"
+                  onClick={() => onCopyBody(ev.seq, ev.body)}
+                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                >
+                  {copiedSeq === ev.seq ? (
+                    <Check size={13} strokeWidth={1.5} />
+                  ) : (
+                    <Copy size={13} strokeWidth={1.5} />
+                  )}
+                </button>
+              </div>
+              <span className="px-0.5 text-[11px] tabular-nums text-muted-foreground/70">
+                {formatClock(ev.created_at)}
+              </span>
+            </div>
+
+            <FailedTurnRetryChips
+              turns={unmatchedFailedTurns}
+              alignEnd
+              isPending={retryPending}
+              retryingKey={retryingKey}
+              onRetry={(seq, agentId) => onRetry(seq, agentId)}
+            />
+          </div>
+        </div>
+      ) : meta.isAgent ? (
+        /* Agent Reply: Editorial Borderless Astmora 1v1 Flow */
+        <div
+          className={`group/msg flex w-full items-start gap-3 rounded-xl transition-shadow ${
+            isHighlighted ? 'ring-2 ring-brand/60 ring-offset-4 ring-offset-background' : ''
+          }`}
+        >
+          {groupedWithPrev ? (
+            <div className="w-7 shrink-0" />
+          ) : (
+            <button
+              type="button"
+              onClick={() => onMentionSender(ev)}
+              title={`@ ${meta.label}`}
+              className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
+            >
+              <Face
+                name={meta.label}
+                seed={meta.agentId || meta.label}
+                className="size-7 text-[11px]"
+              />
+            </button>
+          )}
+
+          <div className="min-w-0 flex-1">
+            {!groupedWithPrev && (
+              <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onMentionSender(ev)}
+                  className="font-semibold text-foreground hover:underline"
+                >
+                  {meta.label}
+                </button>
+                <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                  {meta.hostLabel}
+                </span>
+                {ev.payload?.from_background_fork === true && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-brand/12 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright">
+                    <GitBranch size={10} />
+                    子窗口交付
+                  </span>
+                )}
+              </div>
+            )}
+
+            {replySeq && (
+              <button
+                type="button"
+                onClick={() => onJumpToSeq(replySeq)}
+                className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md border-s-2 border-brand/50 bg-muted/45 px-2.5 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/80"
+              >
+                <CornerUpLeft size={11} className="shrink-0 opacity-70" />
+                <span className="shrink-0 font-medium text-foreground/80">
+                  {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                </span>
+                <span className="truncate">
+                  {quotedEvent ? singleLineExcerpt(quotedEvent.body, 72) : '定位原问题'}
+                </span>
+              </button>
+            )}
+
+            <div className="w-full max-w-full py-0.5 text-[15px] leading-[1.65] text-foreground">
+              {isLocked ? (
+                <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  {ev.body}
+                </p>
+              ) : isFailedAgent ? (
+                <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle size={15} className="mt-0.5 shrink-0 text-destructive" />
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <p className="whitespace-pre-wrap break-words leading-relaxed text-destructive dark:text-red-300">
+                        {ev.body}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={retryPending}
+                          onClick={() => onRetry(replySeq ?? ev.seq, meta.agentId || undefined)}
+                          className="inline-flex items-center gap-1 rounded-md border border-destructive/35 bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
+                        >
+                          <RotateCcw
+                            size={12}
+                            className={
+                              retryingKey === `${replySeq ?? ev.seq}:${meta.agentId || ''}`
+                                ? 'animate-spin'
+                                : ''
+                            }
+                          />
+                          <span>重试</span>
+                        </button>
+                        {isFailedResolved && (
+                          <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                            已重试解决
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <ChatMarkdownBody
+                  text={ev.body}
+                  mine={false}
+                  linkifyWorkspacePaths={false}
+                  highlightMentions
+                />
+              )}
+              <GroupMessageFiles
+                groupId={groupId}
+                files={attachedFiles}
+                onPreviewFile={onPreviewFile}
+                onReuseFile={onReuseFile}
+              />
+            </div>
+
+            {/* Quiet 1v1 TurnFooter-style action bar */}
+            <div className="mt-1.5 flex items-center gap-0.5 text-muted-foreground">
+              <button
+                type="button"
+                aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
+                title="复制"
+                onClick={() => onCopyBody(ev.seq, ev.body)}
+                className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+              >
+                {copiedSeq === ev.seq ? (
+                  <Check size={14} strokeWidth={1.5} />
+                ) : (
+                  <Copy size={14} strokeWidth={1.5} />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="追问 / 引用回复"
+                title="追问（引用并自动 @ 该智能体）"
+                onClick={() => onQuoteMessage(ev)}
+                className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+              >
+                <CornerUpLeft size={14} strokeWidth={1.5} />
+              </button>
+              <button
+                type="button"
+                aria-label={`@ ${meta.label}`}
+                title={`@ ${meta.label}`}
+                onClick={() => onMentionSender(ev)}
+                className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+              >
+                <AtSign size={13.5} strokeWidth={1.5} />
+              </button>
+              <span className="px-1.5 text-[11px] tabular-nums text-muted-foreground/75">
+                {formatClock(ev.created_at)}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Other Human Peer Message */
+        <div className="group/msg flex items-start gap-3">
+          {groupedWithPrev ? (
+            <div className="w-7 shrink-0" />
+          ) : (
+            <button
+              type="button"
+              onClick={() => onMentionSender(ev)}
+              title={`@ ${meta.label}`}
+              className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
+            >
+              <Face name={meta.label} seed={ev.sender_node_id} className="size-7 text-[11px]" />
+            </button>
+          )}
+
+          <div className="min-w-0 max-w-[min(84%,42rem)]">
+            {!groupedWithPrev && (
+              <div className="mb-1 flex items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onMentionSender(ev)}
+                  className="font-medium text-foreground/90 hover:underline"
+                >
+                  {meta.label}
+                </button>
+              </div>
+            )}
+            <div
+              className={`w-fit max-w-full rounded-[16px] rounded-tl-[5px] border px-3.5 py-2.5 text-[14.5px] leading-[1.55] transition-shadow ${
+                isHighlighted ? 'ring-2 ring-brand/60' : ''
+              } ${
+                isLocked
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  : 'border-border bg-card/75 text-foreground'
+              }`}
+            >
+              {replySeq && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToSeq(replySeq)}
+                  className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-brand/50 bg-muted/60 px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted"
+                >
+                  <span className="shrink-0 font-medium text-foreground/80">
+                    {quotedMeta ? quotedMeta.label : `#${replySeq}`}
+                  </span>
+                  <span className="truncate">
+                    {quotedEvent ? singleLineExcerpt(quotedEvent.body, 52) : '查看原消息'}
+                  </span>
+                </button>
+              )}
+              {isLocked ? (
+                <p className="whitespace-pre-wrap break-words text-xs">{ev.body}</p>
+              ) : (
+                <ChatMarkdownBody
+                  text={ev.body}
+                  mine={false}
+                  compact
+                  linkifyWorkspacePaths={false}
+                  highlightMentions
+                />
+              )}
+              <GroupMessageFiles
+                groupId={groupId}
+                files={attachedFiles}
+                onPreviewFile={onPreviewFile}
+                onReuseFile={onReuseFile}
+              />
+            </div>
+            <div className="mt-1 flex items-center gap-1 text-muted-foreground">
+              <div className="flex items-center gap-0.5 opacity-75 transition-opacity md:opacity-0 md:group-hover/msg:opacity-100 md:focus-within:opacity-100">
+                {hasLocalAgentMention && (
+                  <button
+                    type="button"
+                    title="重新触发智能体回复"
+                    disabled={retryPending}
+                    onClick={() => onRetry(ev.seq)}
+                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
+                  >
+                    <RotateCcw
+                      size={12.5}
+                      strokeWidth={1.6}
+                      className={retryingKey === `${ev.seq}:` ? 'animate-spin' : ''}
+                    />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title="引用回复"
+                  onClick={() => onQuoteMessage(ev)}
+                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                >
+                  <CornerUpLeft size={13} strokeWidth={1.5} />
+                </button>
+                <button
+                  type="button"
+                  title={copiedSeq === ev.seq ? '已复制' : '复制'}
+                  onClick={() => onCopyBody(ev.seq, ev.body)}
+                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
+                >
+                  {copiedSeq === ev.seq ? (
+                    <Check size={13} strokeWidth={1.5} />
+                  ) : (
+                    <Copy size={13} strokeWidth={1.5} />
+                  )}
+                </button>
+              </div>
+              <span className="px-0.5 text-[11px] tabular-nums text-muted-foreground/75">
+                {formatClock(ev.created_at)}
+              </span>
+            </div>
+            <FailedTurnRetryChips
+              turns={unmatchedFailedTurns}
+              isPending={retryPending}
+              retryingKey={retryingKey}
+              onRetry={(seq, agentId) => onRetry(seq, agentId)}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+})
 
 type ReplyTarget = {
   seq: number
@@ -1071,8 +1620,13 @@ export function GroupChatPane({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchKeyword, setSearchKeyword] = useState('')
   const [searchSender, setSearchSender] = useState('')
+  const [searchHitIdx, setSearchHitIdx] = useState(0)
   const [jumpingSeq, setJumpingSeq] = useState<number | null>(null)
   const [jumpErr, setJumpErr] = useState('')
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false)
+  const [initialReadSeq, setInitialReadSeq] = useState<number | null>(null)
+  const [confirmAction, setConfirmAction] = useState<ConfirmGroupAction | null>(null)
+  const [actionErr, setActionErr] = useState('')
 
   const latestGroupIdRef = useRef(groupId)
   latestGroupIdRef.current = groupId
@@ -1090,10 +1644,31 @@ export function GroupChatPane({
   const lastMarkedSeqRef = useRef<number>(0)
   const prevLatestSeqRef = useRef<number>(0)
   const forceScrollNextRef = useRef<boolean>(true)
+  const dragDepthRef = useRef<number>(0)
+  const lastCompositionEndRef = useRef<number>(0)
+  const pendingAttachmentsRef = useRef<PendingGroupAttachment[]>([])
+  pendingAttachmentsRef.current = pendingAttachments
 
   const eventsQuery = useQuery({
     queryKey: ['group-events', groupId],
-    queryFn: () => getGroupEvents(groupId, 0, 80),
+    queryFn: async () => {
+      const fresh = await getGroupEvents(groupId, 0, 80)
+      // Preserve any previously loaded older history so 30s refetches / sends never wipe scroll history.
+      const prev = queryClient.getQueryData<GroupEventsPage>(['group-events', groupId])
+      if (prev && prev.events.length > 0 && fresh.events.length > 0) {
+        const prevOldest = prev.events[0].seq
+        const freshOldest = fresh.events[0].seq
+        if (prevOldest < freshOldest) {
+          const merged = mergeGroupEventsBySeq(prev.events, fresh.events)
+          return {
+            ...fresh,
+            events: merged,
+            hasMore: merged.length > 0 && merged[0].seq <= 1 ? false : prev.hasMore,
+          }
+        }
+      }
+      return fresh
+    },
     enabled: Boolean(groupId),
     staleTime: 10_000,
     refetchInterval: 30_000,
@@ -1457,8 +2032,15 @@ export function GroupChatPane({
     setSearchOpen(false)
     setSearchKeyword('')
     setSearchSender('')
+    setSearchHitIdx(0)
     setJumpingSeq(null)
     setJumpErr('')
+    setAnnouncementDismissed(false)
+    setInitialReadSeq(null)
+    setConfirmAction(null)
+    setActionErr('')
+    dragDepthRef.current = 0
+    setIsDraggingFiles(false)
     setHighlightedSeq(null)
     pendingJumpSeqRef.current = null
     if (highlightTimerRef.current !== null) {
@@ -1472,6 +2054,48 @@ export function GroupChatPane({
       return curr
     })
   }, [groupId, isLocalOnly])
+
+  // Revoke any remaining local preview blob URLs on unmount.
+  useEffect(() => {
+    return () => {
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.kind === 'local' && item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl)
+        }
+      }
+    }
+  }, [])
+
+  // Snapshot initial unread boundary once per group visit so we can show "以下为新消息".
+  useEffect(() => {
+    if (initialReadSeq !== null) return
+    const page = eventsQuery.data
+    if (!page || page.events.length === 0) return
+    const r = page.readSeq ?? 0
+    if (r > 0 && r < page.latestSeq) {
+      setInitialReadSeq(r)
+    } else {
+      setInitialReadSeq(0)
+    }
+  }, [eventsQuery.data, initialReadSeq])
+
+  // Cmd/Ctrl+F opens in-group message search.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        setSearchOpen(true)
+        setJumpErr('')
+        requestAnimationFrame(() => searchInputRef.current?.focus())
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => {
+    setSearchHitIdx(0)
+  }, [searchKeyword, searchSender, searchResult.hits.length])
 
   useEffect(() => {
     const onTyping = (event: Event) => {
@@ -1629,6 +2253,13 @@ export function GroupChatPane({
         void syncIncrementalEvents()
         return
       }
+      if (detail.event === 'join_request' || detail.event === 'updated') {
+        void queryClient.invalidateQueries({ queryKey: ['group-join-requests', groupId] })
+        void queryClient.invalidateQueries({ queryKey: ['group-members', groupId] })
+        void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+        void queryClient.invalidateQueries({ queryKey: ['group-agent-settings', groupId] })
+        void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
+      }
       if (
         detail.event === 'message' ||
         detail.event === 'updated' ||
@@ -1645,7 +2276,7 @@ export function GroupChatPane({
   const voiceRoomQuery = useQuery({
     queryKey: ['group-voice-room', groupId],
     queryFn: () => getGroupVoiceRoom(groupId),
-    enabled: Boolean(groupId),
+    enabled: Boolean(groupId) && !isLocalOnly,
     staleTime: 4_000,
     refetchInterval: 10_000,
     retry: false,
@@ -1685,6 +2316,10 @@ export function GroupChatPane({
           scroller.scrollTop = scroller.scrollHeight - prevHeight + prevTop
         }
       })
+    } catch (err) {
+      if (latestGroupIdRef.current === targetGroupId) {
+        setJumpErr(err instanceof Error ? err.message : '加载更早消息失败')
+      }
     } finally {
       if (latestGroupIdRef.current === targetGroupId) {
         setLoadingOlder(false)
@@ -1692,8 +2327,9 @@ export function GroupChatPane({
     }
   }, [groupId, loadingOlder, queryClient])
 
-  useEffect(() => {
-    if (!groupId || latestSeq <= 0) return
+  const syncMarkReadIfVisible = useCallback(() => {
+    if (!groupId || latestSeq <= 0 || !isNearBottom) return
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
     const currentRead = eventsQuery.data?.readSeq ?? 0
     if (latestSeq > currentRead && latestSeq > lastMarkedSeqRef.current) {
       lastMarkedSeqRef.current = latestSeq
@@ -1701,7 +2337,17 @@ export function GroupChatPane({
         void queryClient.invalidateQueries({ queryKey: ['groups'] })
       })
     }
-  }, [groupId, latestSeq, eventsQuery.data?.readSeq, queryClient])
+  }, [groupId, latestSeq, isNearBottom, eventsQuery.data?.readSeq, queryClient])
+
+  useEffect(() => {
+    syncMarkReadIfVisible()
+  }, [syncMarkReadIfVisible])
+
+  useEffect(() => {
+    const onVis = () => syncMarkReadIfVisible()
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [syncMarkReadIfVisible])
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     scrollEndRef.current?.scrollIntoView({ behavior, block: 'end' })
@@ -1853,18 +2499,34 @@ export function GroupChatPane({
   }, [])
 
   const addLocalFilesToComposer = useCallback((fileList: FileList | File[]) => {
-    const incoming = Array.from(fileList).filter((f) => f && f.size > 0)
-    if (incoming.length === 0) return
+    const raw = Array.from(fileList)
+    const emptyCount = raw.filter((f) => !f || f.size <= 0).length
+    const incoming = raw.filter((f) => f && f.size > 0)
+    if (incoming.length === 0) {
+      if (emptyCount > 0) setSendErr('已忽略空文件（0 字节），请选择非空文件')
+      return
+    }
+    let overflowed = false
     setPendingAttachments((curr) => {
       const next = [...curr]
       for (const file of incoming) {
-        if (next.length >= 6) break
+        if (next.length >= 6) {
+          overflowed = true
+          break
+        }
         const key = `local:${file.name}:${file.size}:${file.lastModified}:${Math.random().toString(36).slice(2, 6)}`
         const previewUrl = isImageMime(file.type) ? URL.createObjectURL(file) : undefined
         next.push({ kind: 'local', key, file, previewUrl })
       }
       return next
     })
+    if (overflowed) {
+      setSendErr('单条消息最多附带 6 个文件，超出部分未添加')
+    } else if (emptyCount > 0) {
+      setSendErr(`已忽略 ${emptyCount} 个空文件`)
+    } else {
+      setSendErr('')
+    }
     requestAnimationFrame(() => textareaRef.current?.focus())
   }, [])
 
@@ -1904,16 +2566,22 @@ export function GroupChatPane({
 
   const deleteFileMutation = useMutation({
     mutationFn: (fileId: string) => deleteGroupFile(groupId, fileId),
-    onSuccess: () => {
+    onSuccess: (_, fileId) => {
+      setActionErr('')
+      setPreviewFile((curr) => (curr?.id === fileId ? null : curr))
       void queryClient.invalidateQueries({ queryKey: ['group-files', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
+    },
+    onError: (e) => {
+      setActionErr(e instanceof Error ? e.message : '删除群文件失败')
     },
   })
 
   const sendMutation = useMutation({
     mutationFn: async () => {
-      const text = draft.trim()
-      if (!text && pendingAttachments.length === 0 && !draftRefAttachment) return
+      const submittedDraft = draft
+      const text = submittedDraft.trim()
+      if (!text && pendingAttachments.length === 0 && !draftRefAttachment) return ''
       const fileIds: string[] = []
       for (const item of pendingAttachments) {
         if (item.kind === 'local') {
@@ -1946,9 +2614,11 @@ export function GroupChatPane({
           : draftRefAttachment.headerLine
       }
       await postGroupMessage(groupId, finalBody, mentionPayload, extraPayload)
+      return submittedDraft
     },
-    onSuccess: () => {
-      setDraft('')
+    onSuccess: (submittedDraft) => {
+      // Preserve any new text typed while attachments were uploading.
+      setDraft((curr) => (curr === submittedDraft ? '' : curr))
       setMentions([])
       setReplyTo(null)
       setInlineMention(null)
@@ -2038,14 +2708,22 @@ export function GroupChatPane({
     mutationFn: (a: { id: string; name?: string; role?: string }) =>
       addGroupAgent(groupId, { agentId: a.id, agentName: a.name || a.id, role: a.role }),
     onSuccess: () => {
+      setActionErr('')
       void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+    },
+    onError: (e) => {
+      setActionErr(e instanceof Error ? e.message : '添加智能体失败')
     },
   })
 
   const removeAgentMutation = useMutation({
     mutationFn: (ga: GroupAgentView) => removeGroupAgent(groupId, ga.node_id, ga.agent_id),
     onSuccess: () => {
+      setActionErr('')
       void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
+    },
+    onError: (e) => {
+      setActionErr(e instanceof Error ? e.message : '移出智能体失败')
     },
   })
 
@@ -2053,19 +2731,27 @@ export function GroupChatPane({
     mutationFn: ({ reqId, approve }: { reqId: string; approve: boolean }) =>
       reviewGroupJoinRequest(groupId, reqId, approve, 'member'),
     onSuccess: () => {
+      setActionErr('')
       void queryClient.invalidateQueries({ queryKey: ['group-join-requests', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['group-members', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['group-events', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+    onError: (e) => {
+      setActionErr(e instanceof Error ? e.message : '审批入群申请失败')
     },
   })
 
   const kickMutation = useMutation({
     mutationFn: (nodeId: string) => removeGroupMember(groupId, nodeId),
     onSuccess: () => {
+      setActionErr('')
       void queryClient.invalidateQueries({ queryKey: ['group-members', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['group-agents', groupId] })
       void queryClient.invalidateQueries({ queryKey: ['groups'] })
+    },
+    onError: (e) => {
+      setActionErr(e instanceof Error ? e.message : '移除成员失败')
     },
   })
 
@@ -2105,6 +2791,20 @@ export function GroupChatPane({
       isAgent: true,
       online: a.online,
     }))
+    const allAgentsTarget: MentionTarget[] =
+      agentTargets.length >= 2
+        ? [
+            {
+              key: 'all-agents',
+              label: '全部智能体',
+              hostName: `同时召唤全部 ${agentTargets.length} 个群智能体`,
+              nodeId: '',
+              isAgent: true,
+              online: agentTargets.some((a) => a.online),
+              isAllAgents: true,
+            },
+          ]
+        : []
     const peerTargets: MentionTarget[] = sortedMembers
       .filter((m) => m.node_id !== effectiveSelfNodeId)
       .map((m) => ({
@@ -2115,7 +2815,7 @@ export function GroupChatPane({
         isAgent: false,
         online: m.online,
       }))
-    return [...agentTargets, ...peerTargets]
+    return [...allAgentsTarget, ...agentTargets, ...peerTargets]
   }, [groupAgents, sortedMembers, effectiveSelfNodeId])
 
   const mentionMenuOpen = inlineMention !== null
@@ -2126,6 +2826,7 @@ export function GroupChatPane({
       (c) =>
         c.label.toLowerCase().includes(q) ||
         c.hostName.toLowerCase().includes(q) ||
+        (c.isAllAgents && ('all'.includes(q) || 'all-agents'.includes(q) || '所有人'.includes(q))) ||
         (c.agentId && c.agentId.toLowerCase().includes(q)),
     )
   }, [mentionCandidates, inlineMention])
@@ -2136,9 +2837,20 @@ export function GroupChatPane({
 
   const insertMentionTarget = useCallback(
     (target: MentionTarget, mode: 'replace-inline' | 'append' = 'append') => {
-      setMentions((curr) =>
-        curr.some((m) => m.key === target.key) ? curr : [...curr, target],
-      )
+      if (target.isAllAgents) {
+        const allAgentTargets = mentionCandidates.filter((c) => c.isAgent && !c.isAllAgents)
+        setMentions((curr) => {
+          const next = [...curr]
+          for (const item of allAgentTargets) {
+            if (!next.some((m) => m.key === item.key)) next.push(item)
+          }
+          return next
+        })
+      } else {
+        setMentions((curr) =>
+          curr.some((m) => m.key === target.key) ? curr : [...curr, target],
+        )
+      }
       const token = `@${target.label} `
       if (mode === 'replace-inline' && inlineMention) {
         const before = draft.slice(0, inlineMention.start)
@@ -2152,15 +2864,66 @@ export function GroupChatPane({
         })
       } else {
         setDraft((curr) => {
-          if (curr.includes(`@${target.label}`)) return curr
+          const exactTokenRe = new RegExp(
+            `@${target.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[\\s,，。！？；：()（）【】])`,
+          )
+          if (exactTokenRe.test(curr)) return curr
           const sep = curr.length > 0 && !/\s$/.test(curr) ? ' ' : ''
           return `${curr}${sep}${token}`
         })
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
       setInlineMention(null)
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setInspectorOpen(false)
+      }
     },
-    [draft, inlineMention],
+    [draft, inlineMention, mentionCandidates],
+  )
+
+  const removeMentionChip = useCallback((target: MentionTarget) => {
+    setMentions((curr) => curr.filter((x) => x.key !== target.key))
+    setDraft((curr) => {
+      const escaped = target.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return curr
+        .replace(new RegExp(`@${escaped}\\s?`, 'g'), '')
+        .replace(/\s{2,}/g, ' ')
+    })
+  }, [])
+
+  const triggerQuickAtPicker = useCallback(() => {
+    const el = textareaRef.current
+    if (!el) return
+    const pos = el.selectionStart ?? draft.length
+    const before = draft.slice(0, pos)
+    const after = draft.slice(pos)
+    const prefix = before.length > 0 && !/[\s\n]$/.test(before) ? ' @' : '@'
+    const next = `${before}${prefix}${after}`
+    const nextCaret = before.length + prefix.length
+    setDraft(next)
+    setInlineMention({ start: nextCaret - 1, end: nextCaret, query: '' })
+    requestAnimationFrame(() => {
+      el.focus()
+      el.setSelectionRange(nextCaret, nextCaret)
+    })
+  }, [draft])
+
+  const handleCopyMessageBody = useCallback((seq: number, body: string) => {
+    void copyTextToClipboard(body)
+    setCopiedSeq(seq)
+    window.setTimeout(() => setCopiedSeq((curr) => (curr === seq ? null : curr)), 1200)
+  }, [])
+
+  const handleMessageNodeRef = useCallback((seq: number, node: HTMLDivElement | null) => {
+    if (node) msgNodeMapRef.current.set(seq, node)
+    else msgNodeMapRef.current.delete(seq)
+  }, [])
+
+  const handleRetryMessage = useCallback(
+    (seq: number, agentId?: string) => {
+      retryMutation.mutate({ seq, agentId })
+    },
+    [retryMutation],
   )
 
   const handleQuoteMessage = useCallback(
@@ -2228,18 +2991,28 @@ export function GroupChatPane({
   const handleDraftChange = (value: string, caret: number) => {
     setDraft(value)
     setInlineMention(detectInlineMention(value, caret))
-    // Keep structured mentions clean if user deletes @Label from text (except active replyTo agent)
+    const hasAllAgentsToken = /@全部智能体(?=$|[\s,，。！？；：()（）【】])/.test(value)
+    // Keep structured mentions clean if user deletes @Label from text (boundary-safe; preserves @全部智能体 & replyTo agent)
     setMentions((curr) =>
-      curr.filter(
-        (m) =>
-          value.includes(`@${m.label}`) ||
-          (replyTo?.isAgent && replyTo.nodeId === m.nodeId && replyTo.agentId === m.agentId),
-      ),
+      curr.filter((m) => {
+        if (hasAllAgentsToken && m.isAgent) return true
+        if (replyTo?.isAgent && replyTo.nodeId === m.nodeId && replyTo.agentId === m.agentId) {
+          return true
+        }
+        const escaped = m.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return new RegExp(`@${escaped}(?=$|[\\s,，。！？；：()（）【】])`).test(value)
+      }),
     )
   }
 
   const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (mentionMenuOpen && filteredMentions.length > 0 && !e.nativeEvent.isComposing) {
+    const recentlyComposed = Date.now() - lastCompositionEndRef.current < 120
+    if (
+      mentionMenuOpen &&
+      filteredMentions.length > 0 &&
+      !e.nativeEvent.isComposing &&
+      !recentlyComposed
+    ) {
       if (e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'n')) {
         e.preventDefault()
         setMentionActiveIdx((i) => (i + 1) % filteredMentions.length)
@@ -2262,9 +3035,22 @@ export function GroupChatPane({
         return
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const isTouchComposer =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(pointer: coarse)').matches
+    if (
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !isTouchComposer &&
+      !e.nativeEvent.isComposing &&
+      !recentlyComposed
+    ) {
       e.preventDefault()
-      if ((draft.trim() || pendingAttachments.length > 0) && !sendMutation.isPending) {
+      if (
+        (draft.trim() || pendingAttachments.length > 0 || draftRefAttachment) &&
+        !sendMutation.isPending
+      ) {
         sendMutation.mutate()
       }
     }
@@ -2278,6 +3064,14 @@ export function GroupChatPane({
     }
   }
 
+  const handlePaneDragEnter = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes('Files')) {
+      e.preventDefault()
+      dragDepthRef.current += 1
+      if (!isDraggingFiles) setIsDraggingFiles(true)
+    }
+  }
+
   const handlePaneDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
     if (Array.from(e.dataTransfer.types).includes('Files')) {
       e.preventDefault()
@@ -2286,13 +3080,17 @@ export function GroupChatPane({
   }
 
   const handlePaneDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (e.currentTarget === e.target) {
-      setIsDraggingFiles(false)
+    if (Array.from(e.dataTransfer.types).includes('Files')) {
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+      if (dragDepthRef.current === 0) {
+        setIsDraggingFiles(false)
+      }
     }
   }
 
   const handlePaneDrop = (e: ReactDragEvent<HTMLDivElement>) => {
     e.preventDefault()
+    dragDepthRef.current = 0
     setIsDraggingFiles(false)
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       addLocalFilesToComposer(e.dataTransfer.files)
@@ -2355,14 +3153,31 @@ export function GroupChatPane({
               >
                 <FolderOpen size={17} strokeWidth={1.5} />
               </button>
-              {!isLocalOnly && !group?.is_account_mesh_all && (
+              {!isLocalOnly && (
                 <button
                   type="button"
-                  aria-label="邀请入群"
-                  className="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
-                  onClick={() => setInviteOpen(true)}
+                  aria-label={activeVoiceRoom ? '加入群语音通话' : '发起群语音通话'}
+                  className={`relative inline-flex size-8 items-center justify-center rounded-md hover:bg-accent ${
+                    activeVoiceRoom ? 'text-brand dark:text-brand-bright' : ''
+                  }`}
+                  onClick={() => {
+                    const gname = group?.name || groupId
+                    if (activeVoiceRoom) {
+                      joinGroupVoiceCall({ groupId, groupName: gname })
+                    } else {
+                      openGroupVoicePicker({
+                        groupId,
+                        groupName: gname,
+                        selfNodeId: effectiveSelfNodeId,
+                        isLocalOnly,
+                      })
+                    }
+                  }}
                 >
-                  <QrCode size={17} strokeWidth={1.5} />
+                  <Phone size={16.5} strokeWidth={1.6} />
+                  {activeVoiceRoom && (
+                    <span className="absolute end-1.5 top-1.5 size-2 rounded-full bg-brand dark:bg-brand-bright" />
+                  )}
                 </button>
               )}
               <button
@@ -2383,6 +3198,16 @@ export function GroupChatPane({
                 {!isLocalOnly && pendingRequests.length > 0 && (
                   <span className="absolute end-1.5 top-1.5 size-2 rounded-full bg-destructive" />
                 )}
+              </button>
+              <button
+                type="button"
+                aria-label="群设置"
+                className={`inline-flex size-8 items-center justify-center rounded-md hover:bg-accent ${
+                  inspectorOpen && inspectorTab === 'settings' ? 'bg-accent text-foreground' : ''
+                }`}
+                onClick={() => openInspectorTab('settings')}
+              >
+                <Settings2 size={16.5} strokeWidth={1.5} />
               </button>
               {dockHeaderActions}
             </div>
@@ -2489,7 +3314,7 @@ export function GroupChatPane({
             <button
               type="button"
               onClick={toggleMessageSearch}
-              title="本地搜索已解密群消息"
+              title="本地搜索已解密群消息 (Cmd/Ctrl+F)"
               className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
                 searchOpen
                   ? 'bg-muted text-foreground'
@@ -2497,7 +3322,7 @@ export function GroupChatPane({
               }`}
             >
               <Search size={14} strokeWidth={1.5} />
-              {!embeddedInDock && <span>搜索</span>}
+              {!embeddedInDock && <span className="hidden xl:inline">搜索</span>}
             </button>
             <button
               type="button"
@@ -2510,7 +3335,7 @@ export function GroupChatPane({
               }`}
             >
               <FolderOpen size={14} strokeWidth={1.5} />
-              {!embeddedInDock && <span>文件</span>}
+              {!embeddedInDock && <span className="hidden xl:inline">文件</span>}
               {groupFiles.length > 0 && (
                 <span className="text-[11px] tabular-nums opacity-75">{groupFiles.length}</span>
               )}
@@ -2526,7 +3351,7 @@ export function GroupChatPane({
               }`}
             >
               <Bot size={14} strokeWidth={1.5} />
-              {!embeddedInDock && <span>智能体</span>}
+              {!embeddedInDock && <span className="hidden xl:inline">智能体</span>}
               {groupAgents.length > 0 && (
                 <span className="text-[11px] tabular-nums opacity-75">{groupAgents.length}</span>
               )}
@@ -2543,7 +3368,7 @@ export function GroupChatPane({
                 }`}
               >
                 <Users size={14} strokeWidth={1.5} />
-                {!embeddedInDock && <span>成员</span>}
+                {!embeddedInDock && <span className="hidden xl:inline">成员</span>}
                 {pendingRequests.length > 0 && (
                   <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium text-white">
                     {pendingRequests.length}
@@ -2551,36 +3376,40 @@ export function GroupChatPane({
                 )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                const gname = group?.name || groupId
-                if (activeVoiceRoom) {
-                  joinGroupVoiceCall({ groupId, groupName: gname })
-                } else {
-                  openGroupVoicePicker({
-                    groupId,
-                    groupName: gname,
-                    selfNodeId: effectiveSelfNodeId,
-                    isLocalOnly,
-                  })
-                }
-              }}
-              title={activeVoiceRoom ? '加入进行中的群语音通话' : '发起 P2P 群语音通话'}
-              className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
-                activeVoiceRoom
-                  ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
-                  : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-              }`}
-            >
-              <Phone size={14} strokeWidth={1.6} />
-              {!embeddedInDock && <span>{activeVoiceRoom ? '加入通话' : '语音'}</span>}
-              {activeVoiceRoom && (
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 text-[10px] font-semibold tabular-nums text-white">
-                  {Math.max(1, activeVoiceRoom.joined_count)}
-                </span>
-              )}
-            </button>
+            {!isLocalOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  const gname = group?.name || groupId
+                  if (activeVoiceRoom) {
+                    joinGroupVoiceCall({ groupId, groupName: gname })
+                  } else {
+                    openGroupVoicePicker({
+                      groupId,
+                      groupName: gname,
+                      selfNodeId: effectiveSelfNodeId,
+                      isLocalOnly,
+                    })
+                  }
+                }}
+                title={activeVoiceRoom ? '加入进行中的群语音通话' : '发起 P2P 群语音通话'}
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal transition-colors ${
+                  activeVoiceRoom
+                    ? 'bg-brand/14 text-brand hover:bg-brand/22 dark:bg-brand/18 dark:text-brand-bright'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                <Phone size={14} strokeWidth={1.6} />
+                {!embeddedInDock && (
+                  <span className="hidden lg:inline">{activeVoiceRoom ? '加入通话' : '语音'}</span>
+                )}
+                {activeVoiceRoom && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold tabular-nums text-on-brand">
+                    {Math.max(1, activeVoiceRoom.joined_count)}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => openInspectorTab('settings')}
@@ -2592,17 +3421,17 @@ export function GroupChatPane({
               }`}
             >
               <Settings2 size={14} strokeWidth={1.5} />
-              {!embeddedInDock && <span>设置</span>}
+              {!embeddedInDock && <span className="hidden xl:inline">设置</span>}
             </button>
             {!isLocalOnly && !embeddedInDock && !group?.is_account_mesh_all && (
               <button
                 type="button"
                 onClick={() => setInviteOpen(true)}
                 title="邀请二维码与链接"
-                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <QrCode size={14} strokeWidth={1.5} />
-                <span className="hidden lg:inline">邀请</span>
+                <span className="hidden 2xl:inline">邀请</span>
               </button>
             )}
             {!embeddedInDock && (
@@ -2626,6 +3455,26 @@ export function GroupChatPane({
             {dockHeaderActions}
           </div>
         </DesktopHeaderTag>
+
+        {/* Subtle Group Announcement Banner */}
+        {Boolean(group?.description?.trim()) && !announcementDismissed && (
+          <div className="flex shrink-0 items-center justify-between gap-2.5 border-b border-border/60 bg-muted/25 px-4 py-1.5 text-[12px]">
+            <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+              <Megaphone size={12.5} className="shrink-0 text-brand dark:text-brand-bright" />
+              <span className="shrink-0 font-medium text-foreground/80">群公告</span>
+              <span className="truncate">{group?.description?.trim()}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="收起群公告"
+              title="收起群公告"
+              onClick={() => setAnnouncementDismissed(true)}
+              className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/75 transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
 
         {/* WeChat-style Active Group Voice Call Banner */}
         {activeVoiceRoom && (
@@ -2731,6 +3580,7 @@ export function GroupChatPane({
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           {/* Main Thread Column */}
           <div
+            onDragEnter={handlePaneDragEnter}
             onDragOver={handlePaneDragOver}
             onDragLeave={handlePaneDragLeave}
             onDrop={handlePaneDrop}
@@ -2767,9 +3617,16 @@ export function GroupChatPane({
                               setSearchOpen(false)
                             } else if (e.key === 'Enter' && searchResult.hits.length > 0) {
                               e.preventDefault()
-                              const firstHit = searchResult.hits[0]
-                              setSearchOpen(false)
-                              void jumpToSeq(firstHit.seq)
+                              const step = e.shiftKey ? -1 : 1
+                              const nextIdx =
+                                (searchHitIdx + (e.shiftKey ? -1 : 0) + searchResult.hits.length) %
+                                searchResult.hits.length
+                              const targetHit = searchResult.hits[nextIdx]
+                              setSearchHitIdx(
+                                (nextIdx + step + searchResult.hits.length) %
+                                  searchResult.hits.length,
+                              )
+                              void jumpToSeq(targetHit.seq)
                             }
                           }}
                           placeholder="搜索本地已解密消息关键词…"
@@ -2803,6 +3660,42 @@ export function GroupChatPane({
                           </option>
                         ))}
                       </Select>
+                      {hasActiveSearchQuery && searchResult.hits.length > 0 && (
+                        <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-background px-1">
+                          <span className="px-1.5 text-[11px] tabular-nums text-muted-foreground">
+                            {Math.min(searchHitIdx + 1, searchResult.hits.length)}/
+                            {searchResult.hits.length}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="上一条命中"
+                            title="上一条命中"
+                            onClick={() => {
+                              const nextIdx =
+                                (searchHitIdx - 1 + searchResult.hits.length) %
+                                searchResult.hits.length
+                              setSearchHitIdx(nextIdx)
+                              void jumpToSeq(searchResult.hits[nextIdx].seq)
+                            }}
+                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <ChevronUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="下一条命中"
+                            title="下一条命中"
+                            onClick={() => {
+                              const nextIdx = (searchHitIdx + 1) % searchResult.hits.length
+                              setSearchHitIdx(nextIdx)
+                              void jumpToSeq(searchResult.hits[nextIdx].seq)
+                            }}
+                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <ChevronDown size={13} />
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         aria-label="关闭消息搜索"
@@ -2886,15 +3779,17 @@ export function GroupChatPane({
                           </div>
                         ) : (
                           <div className="divide-y divide-border/50">
-                            {searchResult.hits.map((hit) => (
+                            {searchResult.hits.map((hit, idx) => (
                               <button
                                 key={hit.seq}
                                 type="button"
                                 onClick={() => {
-                                  setSearchOpen(false)
+                                  setSearchHitIdx(idx)
                                   void jumpToSeq(hit.seq)
                                 }}
-                                className="flex w-full flex-col gap-1 px-3 py-2 text-left transition-colors hover:bg-muted/60"
+                                className={`flex w-full flex-col gap-1 px-3 py-2 text-left transition-colors ${
+                                  idx === searchHitIdx ? 'bg-brand/8' : 'hover:bg-muted/60'
+                                }`}
                               >
                                 <div className="flex items-center justify-between gap-2 text-[11px]">
                                   <div className="flex min-w-0 items-center gap-1.5">
@@ -2965,7 +3860,8 @@ export function GroupChatPane({
               <div
                 ref={scrollBoxRef}
                 onScroll={handleScroll}
-                className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8"
+                style={{ overflowAnchor: 'none' }}
+                className="app-chat-stream min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8"
               >
               {eventsQuery.isLoading ? (
                 <div className="mx-auto max-w-[1440px] space-y-5 py-6">
@@ -2994,18 +3890,24 @@ export function GroupChatPane({
                   />
                   <p className="text-[15px] font-medium text-foreground">{groupTitle}</p>
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                    端到端加密群聊已就绪。输入 <kbd className="rounded border border-border bg-muted px-1 font-mono text-[11px]">@</kbd> 即可召唤群内智能体协作。
+                    {isLocalOnly
+                      ? '本机多智能体群聊已就绪。输入 '
+                      : '端到端加密群聊已就绪。输入 '}
+                    <kbd className="rounded border border-border bg-muted px-1 font-mono text-[11px]">
+                      @
+                    </kbd>{' '}
+                    即可召唤群内智能体协作。
                   </p>
                   <div className="mt-5 flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => openInspectorTab('agents')}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand transition-opacity hover:opacity-90"
                     >
                       <Bot size={13.5} />
                       添加智能体
                     </button>
-                    {!group?.is_account_mesh_all && (
+                    {!isLocalOnly && !group?.is_account_mesh_all && (
                       <button
                         type="button"
                         onClick={() => setInviteOpen(true)}
@@ -3036,492 +3938,96 @@ export function GroupChatPane({
                       </button>
                     </div>
                   )}
-                  {events.map((ev, index) => {
+                  {(() => {
+                    const firstUnreadSeq =
+                      initialReadSeq && initialReadSeq > 0
+                        ? events.find((e) => e.seq > initialReadSeq)?.seq ?? null
+                        : null
+                    return events.map((ev, index) => {
                       const prev = index > 0 ? events[index - 1] : null
-                    const curTs = parseTs(ev.created_at)
-                    const prevTs = prev ? parseTs(prev.created_at) : 0
-                    const showTimeDivider =
-                      !prev || (curTs > 0 && prevTs > 0 && curTs - prevTs > 5 * 60 * 1000)
+                      const curTs = parseTs(ev.created_at)
+                      const prevTs = prev ? parseTs(prev.created_at) : 0
+                      const showTimeDivider =
+                        !prev || (curTs > 0 && prevTs > 0 && curTs - prevTs > 5 * 60 * 1000)
+                      const showUnreadDivider = firstUnreadSeq !== null && ev.seq === firstUnreadSeq
+                      const meta = senderMetaOf(ev, agentDisplayMap)
+                      const mine =
+                        !meta.isAgent &&
+                        Boolean(effectiveSelfNodeId && ev.sender_node_id === effectiveSelfNodeId)
+                      const replySeqRaw = ev.payload?.reply_to_seq
+                      const replySeq =
+                        typeof replySeqRaw === 'number' && replySeqRaw > 0 ? replySeqRaw : null
+                      const quotedEvent = replySeq ? eventsBySeq.get(replySeq) ?? null : null
+                      const quotedMeta = quotedEvent
+                        ? senderMetaOf(quotedEvent, agentDisplayMap)
+                        : null
+                      const prevMeta =
+                        prev && !isSystemEvent(prev) ? senderMetaOf(prev, agentDisplayMap) : null
+                      const groupedWithPrev =
+                        !showTimeDivider &&
+                        !showUnreadDivider &&
+                        !replySeq &&
+                        prevMeta !== null &&
+                        prevMeta.identityKey === meta.identityKey &&
+                        curTs - prevTs <= 3 * 60 * 1000
+                      const e2eeStatus =
+                        typeof ev.payload?.e2ee_status === 'string' ? ev.payload.e2ee_status : ''
+                      const isLocked = e2eeStatus === 'locked' || e2eeStatus === 'decrypt_failed'
+                      const isFailedAgent = meta.isAgent && isFailedAgentEvent(ev)
+                      const isFailedResolved =
+                        isFailedAgent &&
+                        Boolean(
+                          meta.agentId &&
+                            replySeq &&
+                            resolvedReplyKeys.has(`${meta.agentId}:${replySeq}`),
+                        )
+                      const hasLocalAgentMention =
+                        !meta.isAgent &&
+                        Boolean(effectiveSelfNodeId) &&
+                        ev.mentions.some(
+                          (m) => m.node_id === effectiveSelfNodeId && Boolean(m.agent_id),
+                        )
+                      const unmatchedFailedTurns = !meta.isAgent
+                        ? failedTurnsBySeq.get(ev.seq) ?? []
+                        : []
+                      const attachedFiles = extractEventFiles(ev)
 
-                    if (isSystemEvent(ev)) {
                       return (
-                        <div key={ev.seq} className="my-3 flex flex-col items-center gap-2">
-                          {showTimeDivider && (
-                            <span className="text-[11px] tabular-nums text-muted-foreground/75">
-                              {formatDividerTime(ev.created_at)}
-                            </span>
-                          )}
-                          <span className="text-[11.5px] text-muted-foreground/80">
-                            {systemEventText(ev)}
-                          </span>
-                        </div>
+                        <GroupMessageRow
+                          key={ev.seq}
+                          groupId={groupId}
+                          ev={ev}
+                          index={index}
+                          showTimeDivider={showTimeDivider}
+                          showUnreadDivider={showUnreadDivider}
+                          groupedWithPrev={groupedWithPrev}
+                          mine={mine}
+                          meta={meta}
+                          replySeq={replySeq}
+                          quotedEvent={quotedEvent}
+                          quotedMeta={quotedMeta}
+                          isLocked={isLocked}
+                          isHighlighted={highlightedSeq === ev.seq}
+                          isFailedAgent={isFailedAgent}
+                          isFailedResolved={isFailedResolved}
+                          hasLocalAgentMention={hasLocalAgentMention}
+                          unmatchedFailedTurns={unmatchedFailedTurns}
+                          attachedFiles={attachedFiles}
+                          copiedSeq={copiedSeq}
+                          retryPending={retryMutation.isPending}
+                          retryingKey={retryingKey}
+                          onNodeRef={handleMessageNodeRef}
+                          onJumpToSeq={jumpToSeq}
+                          onCopyBody={handleCopyMessageBody}
+                          onQuoteMessage={handleQuoteMessage}
+                          onMentionSender={handleMentionSender}
+                          onRetry={handleRetryMessage}
+                          onPreviewFile={setPreviewFile}
+                          onReuseFile={attachSpaceFileToComposer}
+                        />
                       )
-                    }
-
-                    const meta = senderMetaOf(ev, agentDisplayMap)
-                    const mine =
-                      !meta.isAgent &&
-                      Boolean(effectiveSelfNodeId && ev.sender_node_id === effectiveSelfNodeId)
-                    const replySeqRaw = ev.payload?.reply_to_seq
-                    const replySeq =
-                      typeof replySeqRaw === 'number' && replySeqRaw > 0 ? replySeqRaw : null
-                    const quotedEvent = replySeq ? eventsBySeq.get(replySeq) ?? null : null
-                    const quotedMeta = quotedEvent ? senderMetaOf(quotedEvent, agentDisplayMap) : null
-
-                    const prevMeta = prev && !isSystemEvent(prev) ? senderMetaOf(prev, agentDisplayMap) : null
-                    const groupedWithPrev =
-                      !showTimeDivider &&
-                      !replySeq &&
-                      prevMeta !== null &&
-                      prevMeta.identityKey === meta.identityKey &&
-                      curTs - prevTs <= 3 * 60 * 1000
-
-                    const e2eeStatus =
-                      typeof ev.payload?.e2ee_status === 'string' ? ev.payload.e2ee_status : ''
-                    const isLocked = e2eeStatus === 'locked' || e2eeStatus === 'decrypt_failed'
-                    const isHighlighted = highlightedSeq === ev.seq
-                    const isFailedAgent = meta.isAgent && isFailedAgentEvent(ev)
-                    const isFailedResolved =
-                      isFailedAgent &&
-                      Boolean(meta.agentId && replySeq && resolvedReplyKeys.has(`${meta.agentId}:${replySeq}`))
-                    const hasLocalAgentMention =
-                      !meta.isAgent &&
-                      Boolean(effectiveSelfNodeId) &&
-                      ev.mentions.some(
-                        (m) => m.node_id === effectiveSelfNodeId && Boolean(m.agent_id),
-                      )
-                    const unmatchedFailedTurns = !meta.isAgent
-                      ? failedTurnsBySeq.get(ev.seq) ?? []
-                      : []
-                    const attachedFiles = extractEventFiles(ev)
-
-                    return (
-                      <div
-                        key={ev.seq}
-                        data-seq={ev.seq}
-                        ref={(node) => {
-                          if (node) msgNodeMapRef.current.set(ev.seq, node)
-                          else msgNodeMapRef.current.delete(ev.seq)
-                        }}
-                        className={groupedWithPrev ? 'mt-1.5' : index === 0 ? '' : 'mt-6'}
-                      >
-                        {showTimeDivider && (
-                          <div className="mb-5 flex items-center gap-3">
-                            <div className="h-px flex-1 bg-gradient-to-r from-transparent via-border/70 to-border/70" />
-                            <span className="shrink-0 rounded-full border border-border/60 bg-muted/35 px-2.5 py-0.5 text-[10.5px] font-medium tabular-nums text-muted-foreground/85">
-                              {formatDividerTime(ev.created_at)}
-                            </span>
-                            <div className="h-px flex-1 bg-gradient-to-l from-transparent via-border/70 to-border/70" />
-                          </div>
-                        )}
-
-                        {mine ? (
-                          /* My Message: Exact Astmora 1v1 MineBubble */
-                          <div className="flex w-full justify-end">
-                            <div className="group/mine relative flex min-w-0 max-w-[min(84%,56rem)] flex-col items-end">
-                              <div
-                                className={`w-fit max-w-full rounded-[16px] rounded-tr-[5px] border px-3.5 py-2.5 text-[14.5px] leading-[1.58] transition-shadow ${
-                                  isHighlighted ? 'ring-2 ring-brand/60' : ''
-                                } ${
-                                  isLocked
-                                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                                    : 'border-user-bubble-border bg-user-bubble text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]'
-                                }`}
-                              >
-                                {replySeq && (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToSeq(replySeq)}
-                                    className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-foreground/35 bg-black/[0.04] px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-black/[0.07] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
-                                  >
-                                    <span className="shrink-0 font-medium text-foreground/80">
-                                      {quotedMeta ? quotedMeta.label : `#${replySeq}`}
-                                    </span>
-                                    <span className="truncate">
-                                      {quotedEvent
-                                        ? singleLineExcerpt(quotedEvent.body, 52)
-                                        : '查看原消息'}
-                                    </span>
-                                  </button>
-                                )}
-                                {isLocked ? (
-                                  <p className="whitespace-pre-wrap break-words text-xs">{ev.body}</p>
-                                ) : (
-                                  <ChatMarkdownBody
-                                    text={ev.body}
-                                    mine
-                                    linkifyWorkspacePaths={false}
-                                    highlightMentions
-                                  />
-                                )}
-                                <GroupMessageFiles
-                                  groupId={groupId}
-                                  files={attachedFiles}
-                                  mine
-                                  onPreviewFile={setPreviewFile}
-                                  onReuseFile={attachSpaceFileToComposer}
-                                />
-                              </div>
-                              {/* Subtle 1v1-style hover actions tucked to the left */}
-                              <div
-                                className={`mt-1 flex items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity group-hover/mine:opacity-100 focus-within:opacity-100 ${
-                                  hasLocalAgentMention ? 'md:-start-20' : 'md:-start-14'
-                                } md:absolute md:bottom-0.5 md:mt-0`}
-                              >
-                                {hasLocalAgentMention && (
-                                  <button
-                                    type="button"
-                                    aria-label="重新触发智能体回复"
-                                    title="重新触发智能体回复"
-                                    disabled={retryMutation.isPending}
-                                    onClick={() => retryMutation.mutate({ seq: ev.seq })}
-                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
-                                  >
-                                    <RotateCcw
-                                      size={12.5}
-                                      strokeWidth={1.6}
-                                      className={
-                                        retryingKey === `${ev.seq}:` ? 'animate-spin' : ''
-                                      }
-                                    />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  aria-label="引用回复"
-                                  title="引用回复"
-                                  onClick={() => handleQuoteMessage(ev)}
-                                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                >
-                                  <CornerUpLeft size={13} strokeWidth={1.5} />
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
-                                  title="复制"
-                                  onClick={() => {
-                                    void copyTextToClipboard(ev.body)
-                                    setCopiedSeq(ev.seq)
-                                    window.setTimeout(() => setCopiedSeq(null), 1200)
-                                  }}
-                                  className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                >
-                                  {copiedSeq === ev.seq ? (
-                                    <Check size={13} strokeWidth={1.5} />
-                                  ) : (
-                                    <Copy size={13} strokeWidth={1.5} />
-                                  )}
-                                </button>
-                              </div>
-                              <FailedTurnRetryChips
-                                turns={unmatchedFailedTurns}
-                                alignEnd
-                                isPending={retryMutation.isPending}
-                                retryingKey={retryingKey}
-                                onRetry={(seq, agentId) => retryMutation.mutate({ seq, agentId })}
-                              />
-                            </div>
-                          </div>
-                        ) : meta.isAgent ? (
-                          /* Agent Reply: Editorial Borderless Astmora 1v1 Flow — lets GFM tables & code shine */
-                          <div
-                            className={`group/msg flex w-full items-start gap-3 rounded-xl transition-shadow ${
-                              isHighlighted ? 'ring-2 ring-brand/60 ring-offset-4 ring-offset-background' : ''
-                            }`}
-                          >
-                            {groupedWithPrev ? (
-                              <div className="w-7 shrink-0" />
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleMentionSender(ev)}
-                                title={`@ ${meta.label}`}
-                                className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
-                              >
-                                <Face name={meta.label} seed={meta.agentId || meta.label} className="size-7 text-[11px]" />
-                              </button>
-                            )}
-
-                            <div className="min-w-0 flex-1">
-                              {!groupedWithPrev && (
-                                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleMentionSender(ev)}
-                                    className="font-semibold text-foreground hover:underline"
-                                  >
-                                    {meta.label}
-                                  </button>
-                                  <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                                    {meta.hostLabel}
-                                  </span>
-                                  {ev.payload?.from_background_fork === true && (
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                                      <GitBranch size={10} />
-                                      子窗口交付
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-
-                              {replySeq && (
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToSeq(replySeq)}
-                                  className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md border-s-2 border-border-accent bg-muted/45 px-2.5 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/80"
-                                >
-                                  <CornerUpLeft size={11} className="shrink-0 opacity-70" />
-                                  <span className="shrink-0 font-medium text-foreground/80">
-                                    {quotedMeta ? quotedMeta.label : `#${replySeq}`}
-                                  </span>
-                                  <span className="truncate">
-                                    {quotedEvent
-                                      ? singleLineExcerpt(quotedEvent.body, 72)
-                                      : '定位原问题'}
-                                  </span>
-                                </button>
-                              )}
-
-                              <div className="w-full max-w-full py-0.5 text-[15px] leading-[1.65] text-foreground">
-                                {isLocked ? (
-                                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                                    {ev.body}
-                                  </p>
-                                ) : isFailedAgent ? (
-                                  <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs">
-                                    <div className="flex items-start gap-2">
-                                      <AlertCircle
-                                        size={15}
-                                        className="mt-0.5 shrink-0 text-destructive"
-                                      />
-                                      <div className="min-w-0 flex-1 space-y-2">
-                                        <p className="whitespace-pre-wrap break-words leading-relaxed text-destructive dark:text-red-300">
-                                          {ev.body}
-                                        </p>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                          <button
-                                            type="button"
-                                            disabled={retryMutation.isPending}
-                                            onClick={() =>
-                                              retryMutation.mutate({
-                                                seq: replySeq ?? ev.seq,
-                                                agentId: meta.agentId || undefined,
-                                              })
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-md border border-destructive/35 bg-background px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
-                                          >
-                                            <RotateCcw
-                                              size={12}
-                                              className={
-                                                retryingKey ===
-                                                `${replySeq ?? ev.seq}:${meta.agentId || ''}`
-                                                  ? 'animate-spin'
-                                                  : ''
-                                              }
-                                            />
-                                            <span>重试</span>
-                                          </button>
-                                          {isFailedResolved && (
-                                            <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                                              已重试解决
-                                            </span>
-                                          )}
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <ChatMarkdownBody
-                                    text={ev.body}
-                                    mine={false}
-                                    linkifyWorkspacePaths={false}
-                                    highlightMentions
-                                  />
-                                )}
-                                <GroupMessageFiles
-                                  groupId={groupId}
-                                  files={attachedFiles}
-                                  onPreviewFile={setPreviewFile}
-                                  onReuseFile={attachSpaceFileToComposer}
-                                />
-                              </div>
-
-                              {/* Quiet 1v1 TurnFooter-style action bar */}
-                              <div className="mt-1.5 flex items-center gap-0.5 text-muted-foreground">
-                                <button
-                                  type="button"
-                                  aria-label={copiedSeq === ev.seq ? '已复制' : '复制消息'}
-                                  title="复制"
-                                  onClick={() => {
-                                    void copyTextToClipboard(ev.body)
-                                    setCopiedSeq(ev.seq)
-                                    window.setTimeout(() => setCopiedSeq(null), 1200)
-                                  }}
-                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                >
-                                  {copiedSeq === ev.seq ? (
-                                    <Check size={14} strokeWidth={1.5} />
-                                  ) : (
-                                    <Copy size={14} strokeWidth={1.5} />
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label="追问 / 引用回复"
-                                  title="追问（引用并自动 @ 该智能体）"
-                                  onClick={() => handleQuoteMessage(ev)}
-                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                >
-                                  <CornerUpLeft size={14} strokeWidth={1.5} />
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`@ ${meta.label}`}
-                                  title={`@ ${meta.label}`}
-                                  onClick={() => handleMentionSender(ev)}
-                                  className="inline-flex size-7 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                >
-                                  <AtSign size={13.5} strokeWidth={1.5} />
-                                </button>
-                                <span className="px-1.5 text-xs tabular-nums text-muted-foreground/80">
-                                  {formatClock(ev.created_at)}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-                        ) : (
-                          /* Other Human Peer Message: Clean peer message layout */
-                          <div className="group/msg flex items-start gap-3">
-                            {groupedWithPrev ? (
-                              <div className="w-7 shrink-0" />
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleMentionSender(ev)}
-                                title={`@ ${meta.label}`}
-                                className="mt-0.5 shrink-0 transition-opacity hover:opacity-80"
-                              >
-                                <Face name={meta.label} seed={ev.sender_node_id} className="size-7 text-[11px]" />
-                              </button>
-                            )}
-
-                            <div className="min-w-0 max-w-[min(84%,52rem)]">
-                              {!groupedWithPrev && (
-                                <div className="mb-1 flex items-center gap-2 text-xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleMentionSender(ev)}
-                                    className="font-medium text-foreground/90 hover:underline"
-                                  >
-                                    {meta.label}
-                                  </button>
-                                  <span className="text-[11px] tabular-nums text-muted-foreground/80">
-                                    {formatClock(ev.created_at)}
-                                  </span>
-                                </div>
-                              )}
-                              <div className="flex items-end gap-1.5">
-                                <div
-                                  className={`min-w-0 rounded-[14px] border px-3.5 py-2.5 text-[14.5px] leading-[1.55] transition-shadow ${
-                                    isHighlighted ? 'ring-2 ring-brand/60' : ''
-                                  } ${
-                                    isLocked
-                                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                                      : 'border-border bg-card/70 text-foreground'
-                                  }`}
-                                >
-                                  {replySeq && (
-                                    <button
-                                      type="button"
-                                      onClick={() => jumpToSeq(replySeq)}
-                                      className="mb-2 flex w-full items-center gap-1.5 rounded-md border-s-2 border-foreground/30 bg-muted/60 px-2 py-1 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-muted"
-                                    >
-                                      <span className="shrink-0 font-medium text-foreground/80">
-                                        {quotedMeta ? quotedMeta.label : `#${replySeq}`}
-                                      </span>
-                                      <span className="truncate">
-                                        {quotedEvent
-                                          ? singleLineExcerpt(quotedEvent.body, 52)
-                                          : '查看原消息'}
-                                      </span>
-                                    </button>
-                                  )}
-                                  {isLocked ? (
-                                    <p className="whitespace-pre-wrap break-words text-xs">
-                                      {ev.body}
-                                    </p>
-                                  ) : (
-                                    <ChatMarkdownBody
-                                      text={ev.body}
-                                      mine={false}
-                                      compact
-                                      linkifyWorkspacePaths={false}
-                                      highlightMentions
-                                    />
-                                  )}
-                                  <GroupMessageFiles
-                                    groupId={groupId}
-                                    files={attachedFiles}
-                                    onPreviewFile={setPreviewFile}
-                                    onReuseFile={attachSpaceFileToComposer}
-                                  />
-                                </div>
-                                <div className="flex shrink-0 items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
-                                  {hasLocalAgentMention && (
-                                    <button
-                                      type="button"
-                                      title="重新触发智能体回复"
-                                      disabled={retryMutation.isPending}
-                                      onClick={() => retryMutation.mutate({ seq: ev.seq })}
-                                      className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:opacity-40"
-                                    >
-                                      <RotateCcw
-                                        size={12.5}
-                                        strokeWidth={1.6}
-                                        className={
-                                          retryingKey === `${ev.seq}:` ? 'animate-spin' : ''
-                                        }
-                                      />
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    title="引用回复"
-                                    onClick={() => handleQuoteMessage(ev)}
-                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                  >
-                                    <CornerUpLeft size={13} strokeWidth={1.5} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    title={copiedSeq === ev.seq ? '已复制' : '复制'}
-                                    onClick={() => {
-                                      void copyTextToClipboard(ev.body)
-                                      setCopiedSeq(ev.seq)
-                                      window.setTimeout(() => setCopiedSeq(null), 1200)
-                                    }}
-                                    className="inline-flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
-                                  >
-                                    {copiedSeq === ev.seq ? (
-                                      <Check size={13} strokeWidth={1.5} />
-                                    ) : (
-                                      <Copy size={13} strokeWidth={1.5} />
-                                    )}
-                                  </button>
-                                </div>
-                              </div>
-                              <FailedTurnRetryChips
-                                turns={unmatchedFailedTurns}
-                                isPending={retryMutation.isPending}
-                                retryingKey={retryingKey}
-                                onRetry={(seq, agentId) => retryMutation.mutate({ seq, agentId })}
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                      )
-                    })}
+                    })
+                  })()}
 
                   {/* In-Stream Calm Thinking Row（跳过仅来自后台任务表的 agent，避免与其专属卡片重复） */}
                   {activeTypingEntries
@@ -3549,7 +4055,7 @@ export function GroupChatPane({
                             motion="running"
                             activity={item.activeTool ? 'working' : 'thinking'}
                             interactive
-                            className="mt-0.5 size-8 shrink-0"
+                            className="mt-0.5 size-7 shrink-0"
                           />
                           <div className="min-w-0 flex-1 pt-0.5">
                             <div className="text-xs font-medium text-foreground">{item.agentName}</div>
@@ -3587,7 +4093,7 @@ export function GroupChatPane({
                         motion="running"
                         activity="working"
                         interactive
-                        className="mt-0.5 size-8 shrink-0"
+                        className="mt-0.5 size-7 shrink-0"
                       />
                       <div className="min-w-0 flex-1 rounded-xl border border-border/80 bg-muted/35 px-3 py-2 text-xs">
                         <div className="flex items-center justify-between gap-2">
@@ -3644,6 +4150,63 @@ export function GroupChatPane({
             {/* Composer */}
             <div className="shrink-0 bg-background px-5 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-1.5 sm:px-8">
               <div className="mx-auto max-w-[1440px]">
+                {/* Quick 1-click @Agent strip above composer */}
+                {groupAgents.length > 0 && !embeddedInDock && (
+                  <div className="no-scrollbar mb-1.5 flex items-center gap-1.5 overflow-x-auto px-0.5 text-[11px]">
+                    <span className="shrink-0 text-[10.5px] text-muted-foreground/75">快捷 @：</span>
+                    {mentionCandidates
+                      .filter((c) => c.isAgent && !c.isAllAgents)
+                      .slice(0, 8)
+                      .map((cand) => {
+                        const busy = Boolean(
+                          cand.agentId &&
+                            activeTypingByKey[
+                              typingEntryKey(cand.nodeId, cand.agentId, effectiveSelfNodeId)
+                            ],
+                        )
+                        const selected = mentions.some((m) => m.key === cand.key)
+                        return (
+                          <button
+                            key={cand.key}
+                            type="button"
+                            onClick={() => insertMentionTarget(cand, 'append')}
+                            title={`点击在输入框插入 @${cand.label}`}
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 transition-colors ${
+                              selected
+                                ? 'border-brand/50 bg-brand/12 text-brand dark:border-brand-bright/50 dark:bg-brand/18 dark:text-brand-bright'
+                                : 'border-border/80 bg-card/70 text-foreground/85 hover:border-brand/40 hover:bg-muted/60 hover:text-foreground'
+                            }`}
+                          >
+                            {busy ? (
+                              <Loader2 size={10} className="animate-spin text-brand dark:text-brand-bright" />
+                            ) : (
+                              <span
+                                className={`size-1.5 rounded-full ${
+                                  cand.online ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                                }`}
+                              />
+                            )}
+                            <span className="max-w-[96px] truncate">{cand.label}</span>
+                          </button>
+                        )
+                      })}
+                    {groupAgents.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allTarget = mentionCandidates.find((c) => c.isAllAgents)
+                          if (allTarget) insertMentionTarget(allTarget, 'append')
+                        }}
+                        title="一次 @ 全部群智能体"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-border/80 px-2 py-0.5 text-muted-foreground transition-colors hover:border-brand/45 hover:text-foreground"
+                      >
+                        <Users size={10} />
+                        <span>全部</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="composer-shell relative rounded-2xl border border-border-accent/90 bg-card px-4 pt-3 pb-2.5 shadow-[var(--shadow-card)] transition-all duration-150 focus-within:border-brand/55 focus-within:ring-[3px] focus-within:ring-brand/14 dark:focus-within:border-brand-bright/45 dark:focus-within:ring-brand-bright/14">
                   {/* Inline @ Autocomplete Popup — exact match to 1v1 slashPopupOpen */}
                   {mentionMenuOpen && (
@@ -3709,11 +4272,15 @@ export function GroupChatPane({
                                     <span className="truncate text-xs font-medium">
                                       {target.label}
                                     </span>
-                                    {target.isAgent && (
+                                    {target.isAllAgents ? (
+                                      <span className="rounded bg-brand/12 px-1 text-[10px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright">
+                                        全员
+                                      </span>
+                                    ) : target.isAgent ? (
                                       <span className="rounded bg-muted-foreground/15 px-1 text-[10px] text-muted-foreground">
                                         智能体
                                       </span>
-                                    )}
+                                    ) : null}
                                   </span>
                                   {target.hostName && (
                                     <span className="block truncate text-[11px] text-muted-foreground">
@@ -3845,6 +4412,9 @@ export function GroupChatPane({
                         )
                       }}
                       onPaste={handleComposerPaste}
+                      onCompositionEnd={() => {
+                        lastCompositionEndRef.current = Date.now()
+                      }}
                       onKeyDown={handleComposerKeyDown}
                       placeholder={
                         groupAgents.length > 0
@@ -3876,24 +4446,34 @@ export function GroupChatPane({
                     >
                       <Paperclip size={15} strokeWidth={1.6} />
                     </button>
+                    {mentionCandidates.length > 0 && (
+                      <button
+                        type="button"
+                        title="提及群内智能体或成员"
+                        aria-label="提及群内智能体或成员"
+                        onClick={triggerQuickAtPicker}
+                        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <AtSign size={14.5} strokeWidth={1.7} />
+                      </button>
+                    )}
                     {mentions.length > 0 ? (
                       mentions.map((m) => (
                         <span
                           key={m.key}
-                          className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11.5px] text-foreground"
+                          className="inline-flex items-center gap-1 rounded-md bg-brand/12 px-2 py-0.5 text-[11.5px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright"
                         >
                           <span>@{m.label}</span>
                           {m.hostName && (
-                            <span className="text-[10.5px] text-muted-foreground">
+                            <span className="text-[10.5px] font-normal opacity-75">
                               · {m.hostName}
                             </span>
                           )}
                           <button
                             type="button"
-                            onClick={() =>
-                              setMentions((curr) => curr.filter((x) => x.key !== m.key))
-                            }
-                            className="text-muted-foreground hover:text-foreground"
+                            aria-label={`移除 @${m.label}`}
+                            onClick={() => removeMentionChip(m)}
+                            className="opacity-70 hover:opacity-100"
                           >
                             <X size={11} />
                           </button>
@@ -3905,7 +4485,9 @@ export function GroupChatPane({
                           ? '已附带文件 · 输入 @智能体 即可直接传给智能体分析'
                           : groupAgents.length > 0
                             ? '输入 @ 召唤群智能体 · 粘贴/拖入文件 · Enter 发送'
-                            : '端到端加密 · 拖入文件 · Enter 发送'}
+                            : isLocalOnly
+                              ? '本地群聊 · 拖入文件 · Enter 发送'
+                              : '端到端加密 · 拖入文件 · Enter 发送'}
                       </span>
                     )}
 
@@ -3914,14 +4496,18 @@ export function GroupChatPane({
                         type="button"
                         disabled={!canSend}
                         onClick={() => sendMutation.mutate()}
-                        aria-label="发送"
-                        className={`inline-flex size-7 items-center justify-center rounded-full transition-opacity ${
+                        aria-label={sendMutation.isPending ? '发送中' : '发送'}
+                        className={`inline-flex size-7 items-center justify-center rounded-full transition-all ${
                           canSend
-                            ? 'bg-foreground text-background hover:opacity-90'
-                            : 'bg-muted text-muted-foreground opacity-40'
+                            ? 'bg-brand text-on-brand shadow-xs hover:bg-brand/90'
+                            : 'bg-muted text-muted-foreground opacity-45'
                         }`}
                       >
-                        <ArrowUp size={15} strokeWidth={2} />
+                        {sendMutation.isPending ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <ArrowUp size={15} strokeWidth={2} />
+                        )}
                       </button>
                     </div>
                   </div>
@@ -3931,13 +4517,20 @@ export function GroupChatPane({
             </div>
           </div>
 
-          {/* Right Tabbed Inspector Drawer */}
+          {/* Right Tabbed Inspector Drawer — overlay with scrim on < lg, inline 332px on lg+ */}
+          {inspectorOpen && !embeddedInDock && (
+            <div
+              aria-hidden="true"
+              onClick={() => setInspectorOpen(false)}
+              className="absolute inset-0 z-30 bg-black/35 backdrop-blur-[1px] lg:hidden"
+            />
+          )}
           {inspectorOpen && (
             <aside
               className={
                 embeddedInDock
                   ? 'absolute inset-0 z-30 flex w-full flex-col bg-background'
-                  : 'flex w-[332px] shrink-0 flex-col border-l border-border bg-background/95'
+                  : 'absolute inset-y-0 end-0 z-40 flex w-[min(340px,92vw)] flex-col border-l border-border bg-background shadow-2xl lg:static lg:z-auto lg:w-[332px] lg:shrink-0 lg:bg-background/95 lg:shadow-none'
               }
             >
               <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
@@ -4291,7 +4884,13 @@ export function GroupChatPane({
                                       type="button"
                                       title="从群空间删除"
                                       disabled={deleteFileMutation.isPending}
-                                      onClick={() => deleteFileMutation.mutate(f.id)}
+                                      onClick={() =>
+                                        setConfirmAction({
+                                          kind: 'delete_file',
+                                          fileId: f.id,
+                                          label: f.file_name,
+                                        })
+                                      }
                                       className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
                                     >
                                       <Trash2 size={12} />
@@ -4410,7 +5009,13 @@ export function GroupChatPane({
                                       type="button"
                                       title="移出群聊"
                                       disabled={removeAgentMutation.isPending}
-                                      onClick={() => removeAgentMutation.mutate(ga)}
+                                      onClick={() =>
+                                        setConfirmAction({
+                                          kind: 'remove_agent',
+                                          agent: ga,
+                                          label: target.label,
+                                        })
+                                      }
                                       className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                                     >
                                       <X size={12} />
@@ -4603,7 +5208,13 @@ export function GroupChatPane({
                                     type="button"
                                     title="移除成员"
                                     disabled={kickMutation.isPending}
-                                    onClick={() => kickMutation.mutate(m.node_id)}
+                                    onClick={() =>
+                                      setConfirmAction({
+                                        kind: 'kick_member',
+                                        nodeId: m.node_id,
+                                        label,
+                                      })
+                                    }
                                     className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                                   >
                                     <UserMinus size={12} />
@@ -4618,10 +5229,25 @@ export function GroupChatPane({
                   </>
                 )}
 
+                {actionErr && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/8 px-2.5 py-1.5 text-[11.5px] text-destructive">
+                    <span className="min-w-0 flex-1">{actionErr}</span>
+                    <button
+                      type="button"
+                      aria-label="关闭错误提示"
+                      onClick={() => setActionErr('')}
+                      className="shrink-0 opacity-75 hover:opacity-100"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+
                 {inspectorTab === 'settings' && (
                   <GroupSettingsPanel
                     groupId={groupId}
                     group={group ?? null}
+                    avatarMembers={groupAvatarMembers}
                     hasKey={hasKey}
                     selfName={effectiveSelfName}
                     selfNodeId={effectiveSelfNodeId}
@@ -4652,10 +5278,13 @@ export function GroupChatPane({
             ) : inviteQuery.data ? (
               <div className="space-y-3 py-1">
                 {inviteQuery.data.qrSvg && (
-                  <div
-                    className="mx-auto flex size-52 items-center justify-center overflow-hidden rounded-2xl border border-border bg-white p-3 [&>svg]:size-full"
-                    dangerouslySetInnerHTML={{ __html: inviteQuery.data.qrSvg }}
-                  />
+                  <div className="mx-auto flex size-52 items-center justify-center overflow-hidden rounded-2xl border border-border bg-white p-3">
+                    <img
+                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(inviteQuery.data.qrSvg)}`}
+                      alt={`邀请加入 ${groupTitle} 二维码`}
+                      className="size-full object-contain"
+                    />
+                  </div>
                 )}
                 <div className="rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] break-all text-foreground">
                   {inviteQuery.data.inviteUri}
@@ -4747,6 +5376,62 @@ export function GroupChatPane({
           members={members}
           agents={groupAgents}
         />
+
+        {/* Destructive Action Confirmation Modal */}
+        <Dialog
+          open={Boolean(confirmAction)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setConfirmAction(null)
+          }}
+        >
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>
+                {confirmAction?.kind === 'delete_file'
+                  ? '删除群空间文件'
+                  : confirmAction?.kind === 'remove_agent'
+                    ? '移出群内智能体'
+                    : '移除群成员'}
+              </DialogTitle>
+              <DialogDescription>
+                {confirmAction?.kind === 'delete_file'
+                  ? `确定从群空间永久删除「${confirmAction.label}」吗？删除后群内消息中的该文件将无法预览或下载。`
+                  : confirmAction?.kind === 'remove_agent'
+                    ? `确定将智能体「${confirmAction.label}」移出当前群聊吗？之后需要重新添加才能在群内 @ 协作。`
+                    : confirmAction
+                      ? `确定将成员「${confirmAction.label}」移出当前群聊吗？`
+                      : ''}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmAction
+                  setConfirmAction(null)
+                  if (!action) return
+                  if (action.kind === 'delete_file') {
+                    deleteFileMutation.mutate(action.fileId)
+                  } else if (action.kind === 'remove_agent') {
+                    removeAgentMutation.mutate(action.agent)
+                  } else if (action.kind === 'kick_member') {
+                    kickMutation.mutate(action.nodeId)
+                  }
+                }}
+                className="rounded-md bg-destructive px-3.5 py-1.5 text-xs font-medium text-white hover:bg-destructive/90"
+              >
+                确认
+              </button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </section>
   )
 }

@@ -26,7 +26,7 @@ use crate::{
         market::{
             apply_source_error, compare_version_keys, copy_dir_filtered,
             is_writable_local_market_dir, read_bounded_file_to_string, read_bounded_http_bytes,
-            remove_dir_transactionally, run_git_sync, safe_rel_path, user_message_for,
+            remove_dir_transactionally, run_git_sync, safe_rel_path,
             validate_git_branch, validate_market_location, validate_publish_version,
             MarketErrorCode, MarketSyncError, ScopedDirGuard,
         },
@@ -38,8 +38,26 @@ use crate::{
 
 pub const CONFIG_KEY_APP_STORE_SOURCES_JSON: &str = "ASTMORA_APP_STORE_SOURCES_JSON";
 pub const APP_STORE_META_FILENAME: &str = ".app-store-meta.json";
+const DEFAULT_OFFICIAL_APP_STORE_URL: &str = "https://hub.astmora.ai/store/astmora-apps.git";
+const FALLBACK_OFFICIAL_APP_STORE_URL: &str = "https://github.com/astmora/astmora-apps";
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 const INTERNAL_KERNEL_IDS: &[&str] = &["session-compact", "wecom-aibot"];
+
+fn app_store_error_message(code: MarketErrorCode) -> &'static str {
+    match code {
+        MarketErrorCode::NotSynced => "应用商店尚未同步，请点击「同步」或「检查更新」拉取索引",
+        MarketErrorCode::StaleLock => {
+            "应用商店仓库正被占用或存在残留锁文件，已尝试自动清理，请稍后重试"
+        }
+        MarketErrorCode::Network => "无法连接应用商店仓库，请检查网络后重试",
+        MarketErrorCode::Auth => {
+            "应用商店仓库不可访问或尚未公开（公开商店无需登录），请检查商店源地址"
+        }
+        MarketErrorCode::Parse => "应用商店索引文件格式不正确，请联系商店源维护者",
+        MarketErrorCode::Config => "应用商店源地址或分支配置无效，请检查商店源设置",
+        MarketErrorCode::Unknown => "同步应用商店失败，请稍后重试",
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppStoreItem {
@@ -306,7 +324,7 @@ fn detect_default_official_app_store_location(cap_root: &Path, data_dir: &Path) 
             return candidate.to_string_lossy().to_string();
         }
     }
-    "https://github.com/astmora/astmora-apps".to_owned()
+    DEFAULT_OFFICIAL_APP_STORE_URL.to_owned()
 }
 
 /// Converts a legacy `PLUGIN.yaml` JSON object into a canonical `APP.yaml` (`schema_version: 1`)
@@ -579,7 +597,7 @@ impl AppStoreManager {
                         &mut src,
                         MarketSyncError::new(
                             MarketErrorCode::Parse,
-                            user_message_for(MarketErrorCode::Parse),
+                            app_store_error_message(MarketErrorCode::Parse),
                             e,
                         ),
                     );
@@ -622,7 +640,7 @@ impl AppStoreManager {
                                 &mut src,
                                 MarketSyncError::new(
                                     MarketErrorCode::Parse,
-                                    user_message_for(MarketErrorCode::Parse),
+                                    app_store_error_message(MarketErrorCode::Parse),
                                     e,
                                 ),
                             );
@@ -634,8 +652,37 @@ impl AppStoreManager {
 
         let cache_dir = self.cache_root().join(&src.id);
         if force_sync {
-            if let Err(err) = run_git_sync(&src.location, &src.branch, &cache_dir).await {
-                apply_source_error(&mut src, err);
+            let sync_res = match run_git_sync(&src.location, &src.branch, &cache_dir).await {
+                Ok(()) => Ok(()),
+                Err(primary_err) if src.id == "official" => {
+                    let alt_url = if src.location.contains("hub.astmora.ai") {
+                        Some(FALLBACK_OFFICIAL_APP_STORE_URL)
+                    } else if src.location.contains("github.com/astmora/astmora-apps") {
+                        Some(DEFAULT_OFFICIAL_APP_STORE_URL)
+                    } else {
+                        None
+                    };
+                    if let Some(alt) = alt_url {
+                        tracing::warn!(
+                            primary = %src.location,
+                            fallback = %alt,
+                            detail = %primary_err.detail,
+                            "primary official app store sync failed; retrying mirror"
+                        );
+                        run_git_sync(alt, &src.branch, &cache_dir).await
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = sync_res {
+                let mapped = MarketSyncError::new(
+                    err.code,
+                    app_store_error_message(err.code),
+                    err.detail,
+                );
+                apply_source_error(&mut src, mapped);
                 return LoadedAppStoreSource {
                     meta: src,
                     local_root: None,
@@ -666,14 +713,14 @@ impl AppStoreManager {
                         &mut src,
                         MarketSyncError::new(
                             MarketErrorCode::Parse,
-                            user_message_for(MarketErrorCode::Parse),
+                            app_store_error_message(MarketErrorCode::Parse),
                             format!("解析缓存应用索引失败: {e}"),
                         ),
                     );
                 }
             }
         } else if src.last_error.is_none() {
-            src.last_error = Some(user_message_for(MarketErrorCode::NotSynced).to_owned());
+            src.last_error = Some(app_store_error_message(MarketErrorCode::NotSynced).to_owned());
             src.last_error_code = Some(MarketErrorCode::NotSynced.as_str().to_owned());
         }
 
@@ -1631,15 +1678,47 @@ pub(crate) fn try_stage_from_git_tag(
     if rel_clean.is_empty() || rel_clean.contains("..") {
         return Err(format!("非法的包相对路径: `{rel_path}`"));
     }
-    // Check whether the tag resolves in this local git clone.
+    // Check whether the tag resolves in this local git clone; if missing in a shallow
+    // remote cache clone, lazily fetch that single tag non-interactively from `origin`.
+    let tag_ref = format!("refs/tags/{trimmed_tag}");
     let verify = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", &format!("refs/tags/{trimmed_tag}")])
+        .args(["rev-parse", "--verify", "--quiet", &tag_ref])
         .output()
         .map_err(|e| format!("检查 git tag 失败: {e}"))?;
     if !verify.status.success() {
-        return Ok(false);
+        let fetch_spec = format!("{tag_ref}:{tag_ref}");
+        let fetched = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "protocol.file.allow=never",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "core.askPass=",
+                "fetch",
+                "--depth",
+                "1",
+                "--no-tags",
+                "origin",
+                &fetch_spec,
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .output();
+        if !matches!(fetched, Ok(out) if out.status.success()) {
+            return Ok(false);
+        }
     }
 
     let tmp_tar = dest_dir.join(".astmora_git_tag_archive.tar");

@@ -1299,6 +1299,73 @@ pub async fn proxy_remote_agent_session_context(
     forward_json_proxy(&coord, reqwest::Method::GET, url, None, &headers).await
 }
 
+/// `GET /api/mesh/agents/{node_id}/{agent_id}/sessions/{session_id}/stream` — zero-buffering SSE
+/// proxy to attach to an already-running remote turn (`RunReplayHub` replay + live tail).
+pub async fn proxy_remote_agent_session_stream(
+    Extension(coord): Extension<MeshAgentCoordinator>,
+    Path((node_id, agent_id, session_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    if !is_local_or_same_account_mesh_or_trusted_web(req.extensions()) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "无权订阅远端智能体实时流"));
+    }
+    let clean_sid = validate_node_id_segment(&session_id)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let query = req.uri().query().map(ToOwned::to_owned);
+    let headers = req.headers().clone();
+    let suffix = format!("/sessions/{clean_sid}/stream");
+    let url = open_same_account_proxy_url(&coord, &node_id, &agent_id, &suffix, query.as_deref())
+        .await?;
+
+    let mut builder = coord
+        .stream_http
+        .get(&url)
+        .header(header::ACCEPT, "text/event-stream");
+    for hdr in [
+        "x-astmora-origin-device-id",
+        "x-astmora-origin-device-name",
+        "x-astmora-origin-platform",
+    ] {
+        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            builder = builder.header(hdr, val);
+        }
+    }
+    let upstream = builder
+        .send()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("连接对端智能体会话流失败：{e}")))?;
+
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+
+    if !status.is_success() {
+        let err_bytes = upstream.bytes().await.unwrap_or_default();
+        let mut resp = Response::new(Body::from(err_bytes));
+        *resp.status_mut() = status;
+        resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+        return Ok(resp);
+    }
+
+    let stream = upstream
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string())));
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
+}
+
 /// `GET /api/mesh/agents/{node_id}/{agent_id}/history`
 pub async fn proxy_remote_agent_history(
     Extension(coord): Extension<MeshAgentCoordinator>,

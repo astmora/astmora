@@ -11,10 +11,30 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::group_voice::{
-    is_screen_video_frame, pcm16_le_bytes_to_samples, GroupVoiceManager, LocalClientOutMsg,
-    GROUP_VOICE_FRAME_MS, GROUP_VOICE_SAMPLE_RATE, SCREEN_CODEC_H264,
+use crate::{
+    group_voice::{
+        is_screen_video_frame, pcm16_le_bytes_to_samples, GroupVoiceManager, LocalClientOutMsg,
+        GROUP_VOICE_FRAME_MS, GROUP_VOICE_SAMPLE_RATE, SCREEN_CODEC_H264,
+    },
+    mesh::MeshPeerContext,
 };
+
+fn require_group_voice_client(
+    mesh_peer: Option<&Extension<MeshPeerContext>>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if let Some(Extension(peer)) = mesh_peer {
+        if !peer.is_trusted_mesh() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "仅允许本机或同组网设备访问群语音接口",
+                })),
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct StartGroupVoiceBody {
@@ -42,34 +62,40 @@ pub struct GroupVoiceWsQuery {
 
 /// `GET /api/groups/voice/active` — List all currently active group voice rooms.
 pub async fn list_active_rooms(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Extension(group_voice): Extension<GroupVoiceManager>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     let rooms = group_voice.list_active_rooms().await;
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "rooms": rooms,
-    }))
+    })))
 }
 
 /// `GET /api/groups/{id}/voice/room` — Get the active voice room snapshot for a group.
 pub async fn get_group_voice_room(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(group_id): Path<String>,
     Extension(group_voice): Extension<GroupVoiceManager>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     let room = group_voice.get_room(&group_id).await;
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "active": room.is_some(),
         "room": room,
-    }))
+    })))
 }
 
 /// `POST /api/groups/{id}/voice/start` — Start (or join) a WeChat-style P2P group voice room.
 pub async fn start_group_voice(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(group_id): Path<String>,
     Extension(group_voice): Extension<GroupVoiceManager>,
     body: Option<Json<StartGroupVoiceBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     let (invited_accounts, invited_nodes) = body
         .map(|Json(b)| (b.invited_account_ids, b.invited_node_ids))
         .unwrap_or_default();
@@ -90,10 +116,12 @@ pub async fn start_group_voice(
 
 /// `POST /api/groups/{id}/voice/invite` — Invite additional members to an active voice room.
 pub async fn invite_group_voice(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(group_id): Path<String>,
     Extension(group_voice): Extension<GroupVoiceManager>,
     Json(body): Json<InviteGroupVoiceBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     let room = group_voice
         .invite_members(&group_id, body.invited_account_ids, body.invited_node_ids)
         .await
@@ -111,9 +139,11 @@ pub async fn invite_group_voice(
 
 /// `POST /api/groups/{id}/voice/decline` — Decline an incoming group voice invitation.
 pub async fn decline_group_voice(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(group_id): Path<String>,
     Extension(group_voice): Extension<GroupVoiceManager>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     group_voice.decline_call(&group_id).await.map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
@@ -125,21 +155,28 @@ pub async fn decline_group_voice(
 
 /// `POST /api/groups/{id}/voice/leave` — Leave the active group voice room on this server.
 pub async fn leave_group_voice(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     Path(group_id): Path<String>,
     Extension(group_voice): Extension<GroupVoiceManager>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_group_voice_client(mesh_peer.as_ref())?;
     group_voice.leave_all_local(&group_id).await;
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// `GET /api/groups/{id}/voice/ws` — Bidirectional 16kHz PCM16 audio + room state WebSocket.
 pub async fn group_voice_ws_handler(
+    mesh_peer: Option<Extension<MeshPeerContext>>,
     ws: WebSocketUpgrade,
     Path(group_id): Path<String>,
     Query(query): Query<GroupVoiceWsQuery>,
     Extension(group_voice): Extension<GroupVoiceManager>,
 ) -> impl IntoResponse {
+    if let Err(err) = require_group_voice_client(mesh_peer.as_ref()) {
+        return err.into_response();
+    }
     ws.on_upgrade(move |socket| handle_group_voice_socket(socket, group_id, query, group_voice))
+        .into_response()
 }
 
 async fn handle_group_voice_socket(

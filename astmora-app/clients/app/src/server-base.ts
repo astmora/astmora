@@ -1050,8 +1050,19 @@ export async function switchDesktopConnectionMode(input: {
   mesh_hub_url?: string
 }): Promise<DesktopConnectionState | null> {
   if (isTauriDesktop()) {
-    const state = await tauriInvoke<DesktopConnectionState>('switch_desktop_connection_mode', {
-      input,
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const state = await Promise.race([
+      tauriInvoke<DesktopConnectionState>('switch_desktop_connection_mode', {
+        input,
+      }),
+      new Promise<never>((_, reject) => {
+        timer = globalThis.setTimeout(
+          () => reject(new Error('切换桌面连接模式超时，请重试')),
+          10_000,
+        )
+      }),
+    ]).finally(() => {
+      if (timer != null) globalThis.clearTimeout(timer)
     })
     if (typeof state.local_server_ready === 'boolean') {
       cachedDesktopLocalServerReady = state.local_server_ready
@@ -1553,15 +1564,21 @@ export function sanitizeRemoteEndpoints(
 
 function sanitizeSavedHost(host: SavedHostProfile): SavedHostProfile {
   const rawEndpoints = Array.isArray(host.endpoints) ? host.endpoints : []
-  const endpoints = sanitizeRemoteEndpoints(rawEndpoints, host.activeUrl)
+  const transport =
+    host.transport ?? (host.nodeId ? 'mesh' : 'direct_url')
   const normalizedActive = normalizeBase(host.activeUrl)
+  // Ephemeral Mesh loopback ports change on every daemon restart; never accumulate stale
+  // dead `127.0.0.1:<port>` entries across reconnects.
+  const prunedRaw =
+    transport === 'mesh' && normalizedActive && isLoopbackUrl(normalizedActive)
+      ? rawEndpoints.filter((ep) => ep.kind !== 'loopback' && !isLoopbackUrl(ep.url))
+      : rawEndpoints
+  const endpoints = sanitizeRemoteEndpoints(prunedRaw, normalizedActive)
   const hasNonLoopback = endpoints.some((ep) => ep.kind !== 'loopback' && !isLoopbackUrl(ep.url))
   const activeUrl =
     normalizedActive && (!hasNonLoopback || !isLoopbackUrl(normalizedActive))
       ? normalizedActive
       : endpoints[0]?.url || normalizedActive
-  const transport =
-    host.transport ?? (host.nodeId ? 'mesh' : 'direct_url')
   return {
     ...host,
     activeUrl,
@@ -2739,12 +2756,16 @@ export function controlEventsSseUrl(): string {
   return localApiUrl('/api/control/events')
 }
 
-export async function listMeshNodes(): Promise<MeshNodeSummary[]> {
+export async function listMeshNodes(timeoutMs = 8_000): Promise<MeshNodeSummary[]> {
   assertDesktopControlContext('读取 Mesh 节点列表')
-  const response = await fetch(localApiUrl('/api/mesh/nodes'), {
-    headers: { accept: 'application/json' },
-    cache: 'no-store',
-  })
+  const response = await fetchLocalWithTimeout(
+    localApiUrl('/api/mesh/nodes'),
+    {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    },
+    timeoutMs,
+  )
   if (!response.ok) {
     throw await readDaemonError(response, '读取 Mesh 节点列表失败')
   }
@@ -2858,12 +2879,27 @@ export async function revokeMeshGrant(grantId: string): Promise<void> {
   }
 }
 
-export async function openMeshTunnel(nodeId: string): Promise<MeshTunnelView> {
-  const response = await fetch(localApiUrl('/api/mesh/tunnels/open'), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ node_id: nodeId }),
-  })
+export async function openMeshTunnel(
+  nodeId: string,
+  timeoutMs = 15_000,
+): Promise<MeshTunnelView> {
+  let response: Response
+  try {
+    response = await fetchLocalWithTimeout(
+      localApiUrl('/api/mesh/tunnels/open'),
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ node_id: nodeId }),
+      },
+      timeoutMs,
+    )
+  } catch (caught) {
+    if (caught instanceof DOMException && caught.name === 'AbortError') {
+      throw new Error('打开 Mesh 工作台隧道超时，请确认目标主机在线或稍后重试')
+    }
+    throw caught
+  }
   if (!response.ok) {
     throw await readDaemonError(response, '打开 Mesh 工作台隧道失败')
   }
@@ -2884,12 +2920,15 @@ export async function switchToMeshNode(node: {
   const existing = listSavedHosts().find(
     (h) => h.nodeId === node.nodeId || h.daemonId === (node.daemonId || node.nodeId),
   )
+  const nonLoopbackEndpoints = (existing?.endpoints ?? []).filter(
+    (ep) => ep.kind !== 'loopback' && !isLoopbackUrl(ep.url),
+  )
   saveHostProfile({
     id: existing?.id || node.daemonId || node.nodeId,
     daemonId: existing?.daemonId || node.daemonId || node.nodeId,
     name: node.name || existing?.name || node.nodeId,
     activeUrl: tunnelUrl,
-    endpoints: existing?.endpoints ?? [],
+    endpoints: nonLoopbackEndpoints,
     deviceId: existing?.deviceId,
     deviceToken: existing?.deviceToken,
     nodeId: node.nodeId,
@@ -3072,12 +3111,15 @@ export function healActiveMeshTunnelIfStale(opts?: {
     const existingHost = listSavedHosts().find(
       (h) => h.nodeId === target.nodeId || h.daemonId === target.daemonId,
     )
+    const nonLoopbackEndpoints = (existingHost?.endpoints ?? []).filter(
+      (ep) => ep.kind !== 'loopback' && !isLoopbackUrl(ep.url),
+    )
     saveHostProfile({
       id: existingHost?.id || target.daemonId,
       daemonId: existingHost?.daemonId || target.daemonId,
       name: existingHost?.name || target.name,
       activeUrl: tunnelUrl,
-      endpoints: existingHost?.endpoints ?? [],
+      endpoints: nonLoopbackEndpoints,
       deviceId: existingHost?.deviceId,
       deviceToken: existingHost?.deviceToken,
       nodeId: target.nodeId,

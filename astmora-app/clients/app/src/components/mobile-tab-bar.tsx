@@ -43,9 +43,9 @@ export function MobileTabBar() {
   return (
     <nav
       aria-label="主导航"
-      className='fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/92 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden'
+      className='fixed inset-x-0 bottom-0 z-30 border-t border-border/60 bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden'
     >
-      <div className='mx-auto grid h-14 max-w-lg grid-cols-5'>
+      <div className='mx-auto grid h-[62px] max-w-lg grid-cols-5 px-1.5'>
         {TABS.map((tab) => {
           const Icon = tab.icon
           const active = tab.path === '/' ? pathname === '/' : pathname.startsWith(tab.path)
@@ -56,7 +56,9 @@ export function MobileTabBar() {
               key={tab.path}
               type='button'
               aria-current={active ? 'page' : undefined}
-              className={`flex min-w-0 flex-col items-center justify-center gap-0.5 ${active ? 'text-foreground' : 'text-muted-foreground'}`}
+              className={`flex min-w-0 flex-col items-center justify-center gap-1 transition-transform active:scale-95 ${
+                active ? 'text-brand-bright' : 'text-muted-foreground/85'
+              }`}
               onClick={() => {
                 hapticLight()
                 if (tab.path === '/') {
@@ -72,18 +74,24 @@ export function MobileTabBar() {
                 }
               }}
             >
-              <span className='relative inline-flex'>
-                <Icon size={19} strokeWidth={active ? 1.75 : 1.5} />
+              <span
+                className={`relative inline-flex h-[30px] w-12 items-center justify-center rounded-full transition-colors ${
+                  active ? 'bg-brand/15' : 'bg-transparent'
+                }`}
+              >
+                <Icon size={20} strokeWidth={active ? 1.9 : 1.55} />
                 {showBadge && (
-                  <span className='absolute -end-2 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-destructive px-1 text-[9px] leading-none font-medium text-white tabular-nums'>
+                  <span className='absolute end-1 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[9.5px] leading-none font-bold text-white ring-2 ring-card tabular-nums'>
                     {totalMessagesUnread > 99 ? '99+' : totalMessagesUnread}
                   </span>
                 )}
                 {showMutedDot && (
-                  <span className='absolute -end-0.5 -top-0.5 size-2 rounded-full bg-muted-foreground/75 ring-2 ring-background' />
+                  <span className='absolute end-2 top-1 size-2 rounded-full bg-muted-foreground/75 ring-2 ring-card' />
                 )}
               </span>
-              <span className='text-[11px] leading-none font-normal'>{tab.label}</span>
+              <span className={`text-[11px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+                {tab.label}
+              </span>
             </button>
           )
         })}

@@ -270,10 +270,315 @@ fn resolve_custom_acp_config_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    let astmora_user_home = std::env::var_os("ASTMORA_USER_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let hint_storage: Vec<PathBuf> = [
+        "ASTMORA_HOME",
+        "ASTMORA_NEXT_WORKSPACE_ROOT",
+        "ASTMORA_WORKSPACE_ROOT",
+        "ASTMORA_NEXT_DATA_DIR",
+        "ASTMORA_DATA_DIR",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var_os(k))
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .collect();
+    let hints: Vec<&Path> = hint_storage.iter().map(PathBuf::as_path).collect();
+    resolve_home_dir_from(
+        cfg!(windows),
+        astmora_user_home.as_deref(),
+        home.as_deref(),
+        userprofile.as_deref(),
+        &hints,
+        |p| p.is_dir(),
+    )
+}
+
+pub fn is_windows_service_profile_dir(path: &Path) -> bool {
+    let lower = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    lower.contains("\\system32\\config\\systemprofile")
+        || lower.contains("\\syswow64\\config\\systemprofile")
+        || lower.contains("\\serviceprofiles\\")
+}
+
+/// Extract `C:\Users\<Account>` from a Windows user/workspace/data path (e.g.
+/// `C:\Users\Might\Documents\Astmora` or `C:\Users\Might\.astmora`).
+pub fn infer_windows_user_home_from_path(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    let normalized = raw.trim().replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 10 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
+    {
+        return None;
+    }
+    let drive = &normalized[..2];
+    let mut parts = normalized[3..].split('\\').filter(|s| !s.is_empty());
+    let users_seg = parts.next()?;
+    if !users_seg.eq_ignore_ascii_case("users") {
+        return None;
+    }
+    let account = parts.next()?.trim();
+    if account.is_empty()
+        || account == "."
+        || account == ".."
+        || matches!(
+            account.to_ascii_lowercase().as_str(),
+            "public" | "default" | "default user" | "all users" | "defaultapppool"
+        )
+    {
+        return None;
+    }
+    Some(PathBuf::from(format!("{drive}\\Users\\{account}")))
+}
+
+fn is_usable_non_empty(path: Option<&Path>) -> Option<&Path> {
+    path.filter(|p| !p.as_os_str().is_empty())
+}
+
+fn is_posix_style_path(path: &Path) -> bool {
+    path.to_string_lossy().starts_with('/')
+}
+
+fn resolve_home_dir_from(
+    is_windows: bool,
+    astmora_user_home: Option<&Path>,
+    home: Option<&Path>,
+    userprofile: Option<&Path>,
+    hint_paths: &[&Path],
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(explicit) = is_usable_non_empty(astmora_user_home) {
+        return Some(explicit.to_path_buf());
+    }
+    if is_windows {
+        if let Some(up) = is_usable_non_empty(userprofile) {
+            if !is_windows_service_profile_dir(up) {
+                return Some(up.to_path_buf());
+            }
+        }
+        if let Some(h) = is_usable_non_empty(home) {
+            if !is_windows_service_profile_dir(h) && (!is_posix_style_path(h) || dir_exists(h)) {
+                return Some(h.to_path_buf());
+            }
+        }
+        for hint in hint_paths {
+            if let Some(inferred) = infer_windows_user_home_from_path(hint) {
+                if dir_exists(&inferred) {
+                    return Some(inferred);
+                }
+            }
+        }
+        return is_usable_non_empty(userprofile)
+            .or_else(|| is_usable_non_empty(home))
+            .map(Path::to_path_buf);
+    }
+
+    is_usable_non_empty(home)
+        .or_else(|| is_usable_non_empty(userprofile))
+        .map(Path::to_path_buf)
+}
+
+pub(crate) fn codex_home_dir(spec_env: Option<&HashMap<String, String>>) -> Option<PathBuf> {
+    if let Some(raw) = spec_env
+        .and_then(|env| env.get("CODEX_HOME"))
+        .map(String::as_str)
+        .map(str::trim)
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    {
+        return Some(PathBuf::from(raw));
+    }
+    if let Some(raw) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    home_dir().map(|h| h.join(".codex"))
+}
+
+pub(crate) fn claude_config_dir(spec_env: Option<&HashMap<String, String>>) -> Option<PathBuf> {
+    if let Some(raw) = spec_env
+        .and_then(|env| env.get("CLAUDE_CONFIG_DIR"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(raw));
+    }
+    if let Some(raw) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    home_dir().map(|h| h.join(".claude"))
+}
+
+fn should_inject_cli_config_dir_for_spawn(
+    is_windows: bool,
+    resolved_home: &Path,
+    astmora_user_home: Option<&Path>,
+    home_env: Option<&Path>,
+    userprofile_env: Option<&Path>,
+) -> bool {
+    if is_usable_non_empty(astmora_user_home).is_some() {
+        return true;
+    }
+    if is_windows {
+        if let Some(up) = is_usable_non_empty(userprofile_env) {
+            if is_windows_service_profile_dir(up) && up != resolved_home {
+                return true;
+            }
+        }
+        if let Some(h) = is_usable_non_empty(home_env) {
+            if h != resolved_home {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn effective_cli_config_dir_for_spawn(
+    env_key: &str,
+    subdir: &str,
+    spec_env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if spec_env
+        .get(env_key)
+        .map(String::as_str)
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    if std::env::var_os(env_key).is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let resolved_home = home_dir()?;
+    let astmora_user_home = std::env::var_os("ASTMORA_USER_HOME").map(PathBuf::from);
+    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    let userprofile_env = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    if !should_inject_cli_config_dir_for_spawn(
+        cfg!(windows),
+        &resolved_home,
+        astmora_user_home.as_deref(),
+        home_env.as_deref(),
+        userprofile_env.as_deref(),
+    ) {
+        return None;
+    }
+    let candidate = resolved_home.join(subdir);
+    candidate.is_dir().then_some(candidate)
+}
+
+pub(crate) fn effective_agent_env(spec: &AcpAgentSpec) -> HashMap<String, String> {
+    let mut env = spec.env.clone();
+    if spec.id.eq_ignore_ascii_case("codex") {
+        if let Some(dir) = effective_cli_config_dir_for_spawn("CODEX_HOME", ".codex", &env) {
+            env.insert("CODEX_HOME".to_owned(), dir.to_string_lossy().into_owned());
+        }
+    } else if spec.id.eq_ignore_ascii_case("claude") {
+        if let Some(dir) = effective_cli_config_dir_for_spawn("CLAUDE_CONFIG_DIR", ".claude", &env)
+        {
+            env.insert(
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                dir.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    env
+}
+
+/// Unset user/CLI config directory env vars bridged when running under a Windows Session-0
+/// (`SYSTEM`) service profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsServiceEnvBridge {
+    pub user_home: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub claude_config_dir: Option<PathBuf>,
+}
+
+/// Compute which unset user/CLI directory env vars should be bridged when running under a Windows
+/// Session-0 service profile (`systemprofile` / `ServiceProfiles`). Never overrides explicit vars.
+pub fn plan_windows_service_user_env_bridge(
+    is_windows: bool,
+    userprofile: Option<&Path>,
+    existing_astmora_user_home: Option<&Path>,
+    existing_codex_home: Option<&Path>,
+    existing_claude_config_dir: Option<&Path>,
+    hint_paths: &[&Path],
+    dir_exists: impl Fn(&Path) -> bool,
+) -> WindowsServiceEnvBridge {
+    if !is_windows {
+        return WindowsServiceEnvBridge::default();
+    }
+    let Some(up) = is_usable_non_empty(userprofile) else {
+        return WindowsServiceEnvBridge::default();
+    };
+    if !is_windows_service_profile_dir(up) {
+        return WindowsServiceEnvBridge::default();
+    }
+    let inferred_home = is_usable_non_empty(existing_astmora_user_home)
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            hint_paths
+                .iter()
+                .find_map(|p| infer_windows_user_home_from_path(p).filter(|h| dir_exists(h)))
+        });
+    let Some(home) = inferred_home else {
+        return WindowsServiceEnvBridge::default();
+    };
+    let user_home = if is_usable_non_empty(existing_astmora_user_home).is_none() {
+        Some(home.clone())
+    } else {
+        None
+    };
+    let codex_home = if is_usable_non_empty(existing_codex_home).is_none() {
+        let candidate = home.join(".codex");
+        dir_exists(&candidate).then_some(candidate)
+    } else {
+        None
+    };
+    let claude_config_dir = if is_usable_non_empty(existing_claude_config_dir).is_none() {
+        let candidate = home.join(".claude");
+        dir_exists(&candidate).then_some(candidate)
+    } else {
+        None
+    };
+    WindowsServiceEnvBridge {
+        user_home,
+        codex_home,
+        claude_config_dir,
+    }
+}
+
+/// On Windows Session-0 (`AstmoraServer-System`), bridge unset `ASTMORA_USER_HOME`, `CODEX_HOME`,
+/// and `CLAUDE_CONFIG_DIR` from `hint_paths` (`workspace_root`, `home`, `data_dir`) so external
+/// ACP CLIs discover the desktop user's configuration.
+pub fn bridge_windows_service_user_env(hint_paths: &[&Path]) -> WindowsServiceEnvBridge {
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let existing_user_home = std::env::var_os("ASTMORA_USER_HOME").map(PathBuf::from);
+    let existing_codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    let existing_claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let plan = plan_windows_service_user_env_bridge(
+        cfg!(windows),
+        userprofile.as_deref(),
+        existing_user_home.as_deref(),
+        existing_codex.as_deref(),
+        existing_claude.as_deref(),
+        hint_paths,
+        |p| p.is_dir(),
+    );
+    if let Some(ref home) = plan.user_home {
+        std::env::set_var("ASTMORA_USER_HOME", home);
+    }
+    if let Some(ref codex) = plan.codex_home {
+        std::env::set_var("CODEX_HOME", codex);
+    }
+    if let Some(ref claude) = plan.claude_config_dir {
+        std::env::set_var("CLAUDE_CONFIG_DIR", claude);
+    }
+    plan
 }
 
 fn merge_custom_config(specs: &mut Vec<AcpAgentSpec>, path: &Path) {
@@ -348,10 +653,10 @@ fn codex_args_sets(args: &[String], key: &str) -> bool {
 }
 
 fn codex_config_sets(key: &str) -> bool {
-    let Some(home) = home_dir() else {
+    let Some(codex_dir) = codex_home_dir(None) else {
         return false;
     };
-    let Ok(raw) = std::fs::read_to_string(home.join(".codex/config.toml")) else {
+    let Ok(raw) = std::fs::read_to_string(codex_dir.join("config.toml")) else {
         return false;
     };
     raw.lines().any(|line| {
@@ -397,6 +702,17 @@ fn zed_registry_dirs(agent_name: &str) -> Vec<PathBuf> {
             home.join(".local/share/zed/external_agents/registry")
                 .join(agent_name),
         );
+        #[cfg(windows)]
+        {
+            dirs.push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("Zed")
+                    .join("external_agents")
+                    .join("registry")
+                    .join(agent_name),
+            );
+        }
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         dirs.push(
@@ -426,6 +742,25 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
             dirs.push(home.join(".bun").join("bin"));
             dirs.push(home.join(".claude").join("local"));
             dirs.push(home.join(".kimi-code").join("bin"));
+            // Under Windows Session-0 (`AstmoraServer-System`), `APPDATA` / `LOCALAPPDATA`
+            // point at `systemprofile\AppData\...`; also search the resolved desktop user's
+            // AppData locations so user-installed npm/pnpm/WinGet CLIs are discovered.
+            dirs.push(home.join("AppData").join("Roaming").join("npm"));
+            dirs.push(home.join("AppData").join("Local").join("pnpm"));
+            dirs.push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            );
+            dirs.push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("Programs")
+                    .join("Antigravity")
+                    .join("bin"),
+            );
         }
     }
     #[cfg(windows)]
@@ -671,5 +1006,167 @@ mod tests {
         let (prog, args) = unwrap_windows_npm_cmd_shim(&mcode_cmd, mcode_shim).unwrap();
         assert_eq!(prog, local_node);
         assert_eq!(args, vec![mcode_js.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn windows_home_dir_prefers_userprofile_and_recovers_from_systemprofile() {
+        let user_home = Path::new(r"C:\Users\Might");
+        let sys_profile = Path::new(r"C:\Windows\System32\config\systemprofile");
+        let git_bash_home = Path::new("/c/Users/Might");
+        let ws_hint = Path::new(r"C:\Users\Might\Documents\Astmora");
+
+        // Normal Windows session: USERPROFILE beats Git-Bash POSIX HOME.
+        assert_eq!(
+            resolve_home_dir_from(
+                true,
+                None,
+                Some(git_bash_home),
+                Some(user_home),
+                &[],
+                |_| false,
+            ),
+            Some(user_home.to_path_buf())
+        );
+
+        // Windows Session-0 SYSTEM service: USERPROFILE is systemprofile, infer from workspace/data hint.
+        assert_eq!(
+            resolve_home_dir_from(
+                true,
+                None,
+                None,
+                Some(sys_profile),
+                &[ws_hint],
+                |p| p == user_home,
+            ),
+            Some(user_home.to_path_buf())
+        );
+
+        // Explicit ASTMORA_USER_HOME wins on any platform.
+        assert_eq!(
+            resolve_home_dir_from(
+                true,
+                Some(user_home),
+                Some(git_bash_home),
+                Some(sys_profile),
+                &[],
+                |_| false,
+            ),
+            Some(user_home.to_path_buf())
+        );
+
+        // Unix keeps HOME > USERPROFILE priority.
+        assert_eq!(
+            resolve_home_dir_from(
+                false,
+                None,
+                Some(Path::new("/home/maxen")),
+                Some(Path::new("/other")),
+                &[],
+                |_| false,
+            ),
+            Some(PathBuf::from("/home/maxen"))
+        );
+    }
+
+    #[test]
+    fn infers_windows_user_home_only_for_real_user_accounts() {
+        assert_eq!(
+            infer_windows_user_home_from_path(Path::new(r"C:\Users\Might")),
+            Some(PathBuf::from(r"C:\Users\Might"))
+        );
+        assert_eq!(
+            infer_windows_user_home_from_path(Path::new(r"D:/Users/Alice/.astmora/data")),
+            Some(PathBuf::from(r"D:\Users\Alice"))
+        );
+        assert_eq!(
+            infer_windows_user_home_from_path(Path::new(r"C:\Users\Public\Documents")),
+            None
+        );
+        assert_eq!(
+            infer_windows_user_home_from_path(Path::new(r"C:\Windows\System32\config\systemprofile")),
+            None
+        );
+    }
+
+    #[test]
+    fn injects_cli_config_dir_when_windows_service_profile_or_home_mismatch() {
+        let user_home = Path::new(r"C:\Users\Might");
+        let sys_profile = Path::new(r"C:\Windows\System32\config\systemprofile");
+
+        assert!(should_inject_cli_config_dir_for_spawn(
+            true,
+            user_home,
+            None,
+            None,
+            Some(sys_profile),
+        ));
+        assert!(should_inject_cli_config_dir_for_spawn(
+            true,
+            user_home,
+            None,
+            Some(Path::new("/c/Users/Might")),
+            Some(user_home),
+        ));
+        assert!(!should_inject_cli_config_dir_for_spawn(
+            true,
+            user_home,
+            None,
+            None,
+            Some(user_home),
+        ));
+        assert!(should_inject_cli_config_dir_for_spawn(
+            false,
+            Path::new("/home/maxen"),
+            Some(Path::new("/home/maxen")),
+            Some(Path::new("/root")),
+            None,
+        ));
+    }
+
+    #[test]
+    fn windows_service_env_bridge_fills_missing_cli_dirs_without_overriding_explicit_env() {
+        let sys_profile = Path::new(r"C:\Windows\System32\config\systemprofile");
+        let ws = Path::new(r"C:\Users\Might");
+        let codex_dir = ws.join(".codex");
+        let claude_dir = ws.join(".claude");
+
+        let plan = plan_windows_service_user_env_bridge(
+            true,
+            Some(sys_profile),
+            None,
+            None,
+            None,
+            &[ws],
+            |p| p == ws || p == codex_dir || p == claude_dir,
+        );
+        assert_eq!(plan.user_home, Some(ws.to_path_buf()));
+        assert_eq!(plan.codex_home, Some(codex_dir.clone()));
+        assert_eq!(plan.claude_config_dir, Some(claude_dir.clone()));
+
+        // Existing CODEX_HOME is preserved (never overwritten).
+        let plan_keep = plan_windows_service_user_env_bridge(
+            true,
+            Some(sys_profile),
+            None,
+            Some(Path::new(r"D:\custom-codex")),
+            None,
+            &[ws],
+            |p| p == ws || p == codex_dir,
+        );
+        assert_eq!(plan_keep.user_home, Some(ws.to_path_buf()));
+        assert_eq!(plan_keep.codex_home, None);
+        assert_eq!(plan_keep.claude_config_dir, None);
+
+        // Normal user session is untouched.
+        let plan_normal = plan_windows_service_user_env_bridge(
+            true,
+            Some(ws),
+            None,
+            None,
+            None,
+            &[ws],
+            |_| true,
+        );
+        assert_eq!(plan_normal, WindowsServiceEnvBridge::default());
     }
 }

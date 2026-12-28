@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -402,7 +403,9 @@ class GroupVoiceCallClient(
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
+    private val audioLock = Any()
     private var audioTrack: AudioTrack? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerphoneOn: Boolean = false
 
@@ -542,11 +545,15 @@ class GroupVoiceCallClient(
         runCatching { ws?.send("""{"type":"leave"}""") }
         runCatching { ws?.close(1000, "hangup") }
         playbackQueue.clear()
+        // Signal capture/playback loops to exit and release native AudioRecord/AudioTrack safely
+        // on their own threads (avoiding concurrent UI-thread release races), with fallback wait.
+        captureExecutor.shutdownNow()
+        playbackExecutor.shutdownNow()
+        runCatching { captureExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
+        runCatching { playbackExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
         releaseAudioRecord()
         releaseAudioTrack()
         restoreAudioMode()
-        captureExecutor.shutdownNow()
-        playbackExecutor.shutdownNow()
         _state.value = _state.value.copy(connected = false, connecting = false, ended = true)
     }
 
@@ -862,6 +869,26 @@ class GroupVoiceCallClient(
         @Suppress("DEPRECATION")
         previousSpeakerphoneOn = am.isSpeakerphoneOn
         runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+                )
+            }
             am.mode = AudioManager.MODE_IN_COMMUNICATION
             applySpeakerRoute(speakerOn)
         }
@@ -872,12 +899,21 @@ class GroupVoiceCallClient(
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devices = am.availableCommunicationDevices
-                val targetType = if (speakerOn) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                val match = if (speakerOn) {
+                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    // Prefer connected Bluetooth / wired / USB headsets before falling back to earpiece.
+                    val preferredTypes = listOf(
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                    )
+                    preferredTypes.firstNotNullOfOrNull { target ->
+                        devices.firstOrNull { it.type == target }
+                    }
                 }
-                val match = devices.firstOrNull { it.type == targetType }
                 if (match != null) {
                     am.setCommunicationDevice(match)
                 } else if (!speakerOn) {
@@ -896,6 +932,10 @@ class GroupVoiceCallClient(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am.clearCommunicationDevice()
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            }
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = previousSpeakerphoneOn
             am.mode = previousAudioMode
@@ -903,25 +943,29 @@ class GroupVoiceCallClient(
     }
 
     private fun releaseAudioRecord() {
-        runCatching { aec?.release() }; aec = null
-        runCatching { ns?.release() }; ns = null
-        runCatching { agc?.release() }; agc = null
-        val rec = audioRecord
-        audioRecord = null
-        if (rec != null) {
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+        synchronized(audioLock) {
+            runCatching { aec?.release() }; aec = null
+            runCatching { ns?.release() }; ns = null
+            runCatching { agc?.release() }; agc = null
+            val rec = audioRecord
+            audioRecord = null
+            if (rec != null) {
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
         }
     }
 
     private fun releaseAudioTrack() {
-        val tr = audioTrack
-        audioTrack = null
-        if (tr != null) {
-            runCatching { tr.pause() }
-            runCatching { tr.flush() }
-            runCatching { tr.stop() }
-            runCatching { tr.release() }
+        synchronized(audioLock) {
+            val tr = audioTrack
+            audioTrack = null
+            if (tr != null) {
+                runCatching { tr.pause() }
+                runCatching { tr.flush() }
+                runCatching { tr.stop() }
+                runCatching { tr.release() }
+            }
         }
     }
 }

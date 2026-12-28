@@ -62,8 +62,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -112,12 +114,6 @@ internal fun FilesScreen(
     var clientMenuOpen by remember { mutableStateOf(false) }
     var filesTopMode by remember { mutableIntStateOf(0) } // 0 = 工作区文件, 1 = 资料库与记忆
     var libraryReaderOpen by remember { mutableStateOf(false) }
-    var spinCount by remember { mutableIntStateOf(0) }
-    val refreshAngle by animateFloatAsState(
-        targetValue = spinCount * 360f,
-        animationSpec = tween(durationMillis = 560),
-        label = "files-refresh-spin",
-    )
 
     suspend fun loadDir(targetPath: String, search: String, targetClient: String, isRefresh: Boolean = false) {
         if (isRefresh) refreshing = true else if (listing == null) loading = true
@@ -238,6 +234,7 @@ internal fun FilesScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             if (!(filesTopMode == 1 && libraryReaderOpen)) {
             PhoneBar(
+                largeTitle = true,
                 title = if (filesTopMode == 0) "文件" else "资料库",
                 subtitle = if (filesTopMode == 1) {
                     "知识文档 · 核心记忆 · 媒体库"
@@ -258,20 +255,20 @@ internal fun FilesScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier
-                                        .height(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(colors.muted)
-                                        .border(1.dp, colors.borderAccent, RoundedCornerShape(8.dp))
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.muted.copy(alpha = 0.78f))
                                         .bouncyClickable(pressedScale = 0.94f) {
                                             haptics.tick()
                                             clientMenuOpen = true
                                         }
-                                        .padding(horizontal = 9.dp),
+                                        .padding(horizontal = 11.dp),
                                 ) {
                                     Text(
                                         text = activeClientLabel,
                                         color = colors.foreground,
-                                        fontSize = 12.sp,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
                                         maxLines = 1,
                                     )
                                     Icon(
@@ -318,47 +315,26 @@ internal fun FilesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
                                 .background(colors.brand)
                                 .bouncyClickable(enabled = !uploading, pressedScale = 0.93f) {
                                     haptics.tick()
                                     fileUploadPicker.launch(arrayOf("*/*"))
                                 }
-                                .padding(horizontal = 9.dp),
+                                .padding(horizontal = 12.dp),
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_lucide_plus),
                                 contentDescription = "上传文件",
                                 tint = colors.onBrand,
-                                modifier = Modifier.size(13.dp),
+                                modifier = Modifier.size(14.dp),
                             )
                             Text(
                                 text = if (uploading) "上传中…" else "上传",
                                 color = colors.onBrand,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(colors.muted.copy(alpha = 0.72f))
-                                .bouncyClickable(enabled = !refreshing, pressedScale = 0.90f) {
-                                    haptics.tick()
-                                    spinCount += 1
-                                    scope.launch { loadDir(currentPath, query.trim(), currentClient, isRefresh = true) }
-                                },
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_refresh_cw),
-                                contentDescription = "刷新文件列表",
-                                tint = if (refreshing) colors.brandBright else colors.foreground,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .graphicsLayer { rotationZ = refreshAngle },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
@@ -370,9 +346,8 @@ internal fun FilesScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(colors.muted.copy(alpha = 0.72f))
-                    .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
@@ -382,8 +357,15 @@ internal fun FilesScreen(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .weight(1f)
-                            .height(31.dp)
-                            .clip(RoundedCornerShape(7.5.dp))
+                            .height(34.dp)
+                            .then(
+                                if (selected) {
+                                    Modifier.shadow(1.5.dp, RoundedCornerShape(9.5.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clip(RoundedCornerShape(9.5.dp))
                             .background(if (selected) colors.card else Color.Transparent)
                             .bouncyClickable(pressedScale = 0.96f) {
                                 if (filesTopMode != idx) {
@@ -395,7 +377,7 @@ internal fun FilesScreen(
                         Text(
                             text = label,
                             color = if (selected) colors.foreground else colors.mutedForeground,
-                            fontSize = 12.5.sp,
+                            fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
@@ -472,7 +454,6 @@ internal fun FilesScreen(
                 isRefreshing = refreshing,
                 onRefresh = {
                     haptics.tick()
-                    spinCount += 1
                     scope.launch { loadDir(currentPath, query.trim(), currentClient, isRefresh = true) }
                 },
                 modifier = Modifier
@@ -486,8 +467,8 @@ internal fun FilesScreen(
                 )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(start = 14.dp, top = 4.dp, end = 14.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.Top,
                 ) {
                     if (currentPath.isNotBlank()) {
                         item(key = "parent-dir") {
@@ -496,14 +477,15 @@ internal fun FilesScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .padding(bottom = 10.dp)
+                                    .clip(RoundedCornerShape(14.dp))
                                     .background(colors.card)
-                                    .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                    .border(0.75.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
                                     .bouncyClickable(pressedScale = 0.985f) {
                                         haptics.tick()
                                         currentPath = currentPath.substringBeforeLast('/', "")
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_chevron_left),
@@ -514,7 +496,7 @@ internal fun FilesScreen(
                                 Text(
                                     text = "返回上一级",
                                     color = colors.mutedForeground,
-                                    fontSize = 13.5.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
                             }
@@ -534,87 +516,102 @@ internal fun FilesScreen(
                             )
                         }
                         else -> {
-                            itemsIndexed(sortedItems, key = { _, item -> item.path }) { _, entry ->
+                            itemsIndexed(sortedItems, key = { _, item -> item.path }) { idx, entry ->
                                 val isDir = entry.kind == "directory"
                                 val ext = if (isDir) "" else entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                val isFirst = idx == 0
+                                val isLast = idx == sortedItems.lastIndex
+                                val rowShape = when {
+                                    isFirst && isLast -> RoundedCornerShape(16.dp)
+                                    isFirst -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                                    isLast -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                                    else -> RectangleShape
+                                }
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .animateItem()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(colors.card)
-                                        .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                                        .bouncyClickable(pressedScale = 0.985f) {
-                                            haptics.tick()
+                                        .clip(rowShape)
+                                        .background(colors.card),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .bouncyClickable(pressedScale = 0.99f) {
+                                                haptics.tick()
+                                                if (isDir) {
+                                                    query = ""
+                                                    currentPath = entry.path
+                                                } else {
+                                                    openedFile = entry
+                                                }
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (isDir) colors.brand.copy(alpha = 0.14f) else colors.muted.copy(alpha = 0.85f)),
+                                        ) {
                                             if (isDir) {
-                                                query = ""
-                                                currentPath = entry.path
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_lucide_folder),
+                                                    contentDescription = null,
+                                                    tint = colors.brandBright,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
                                             } else {
-                                                openedFile = entry
+                                                val tag = ext.take(4).uppercase(Locale.ROOT).ifBlank { "FILE" }
+                                                Text(
+                                                    text = tag,
+                                                    color = fileExtensionTint(ext, colors),
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                )
                                             }
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .background(if (isDir) colors.brand.copy(alpha = 0.14f) else colors.muted),
-                                    ) {
-                                        if (isDir) {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_lucide_folder),
-                                                contentDescription = null,
-                                                tint = colors.brandBright,
-                                                modifier = Modifier.size(17.dp),
-                                            )
-                                        } else {
-                                            val tag = ext.take(4).uppercase(Locale.ROOT).ifBlank { "FILE" }
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = tag,
-                                                color = fileExtensionTint(ext, colors),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                text = entry.name,
+                                                color = colors.foreground,
+                                                fontSize = 14.5.sp,
+                                                fontWeight = if (isDir) FontWeight.Medium else FontWeight.Normal,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
+                                            val meta = if (isDir) {
+                                                "文件夹"
+                                            } else {
+                                                listOf(
+                                                    formatWorkspaceBytes(entry.size),
+                                                    shortUpdatedAt(entry.modifiedAt),
+                                                ).filter { it.isNotBlank() }.joinToString(" · ")
+                                            }
+                                            if (meta.isNotBlank()) {
+                                                Text(
+                                                    text = meta,
+                                                    color = colors.mutedForeground,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.padding(top = 2.dp),
+                                                )
+                                            }
                                         }
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.name,
-                                            color = colors.foreground,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (isDir) FontWeight.Medium else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_lucide_chevron_right),
+                                            contentDescription = null,
+                                            tint = colors.extraMuted.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(15.dp),
                                         )
-                                        val meta = if (isDir) {
-                                            "文件夹"
-                                        } else {
-                                            listOf(
-                                                formatWorkspaceBytes(entry.size),
-                                                shortUpdatedAt(entry.modifiedAt),
-                                            ).filter { it.isNotBlank() }.joinToString(" · ")
-                                        }
-                                        if (meta.isNotBlank()) {
-                                            Text(
-                                                text = meta,
-                                                color = colors.mutedForeground,
-                                                fontSize = 11.5.sp,
-                                                modifier = Modifier.padding(top = 2.dp),
-                                            )
-                                        }
                                     }
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_lucide_chevron_right),
-                                        contentDescription = null,
-                                        tint = colors.extraMuted,
-                                        modifier = Modifier.size(15.dp),
-                                    )
+                                    if (!isLast) {
+                                        WorkbenchInsetDivider(startIndent = 62.dp)
+                                    }
                                 }
                             }
                         }

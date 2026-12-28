@@ -66,33 +66,86 @@ const NETWORK_PATTERNS: RegExp[] = [
   /stream stalled/i,
 ]
 
+const KEY_OR_AUTH_DETAIL_PATTERNS: RegExp[] = [
+  /invalid configuration/i,
+  /missing api key/i,
+  /invalid[_ -]?api[_ -]?key/i,
+  /incorrect api key/i,
+  /api key/i,
+  /unauthorized/i,
+  /chatgpt\.tokens\.use\.direct/i,
+  /openai 登录已过期/i,
+]
+
+function parseLeadingJsonObject(body: string): Record<string, unknown> | null {
+  if (!body.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(body)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    // Some relays append SSE chunks (e.g. `event: response.failed\ndata: ...`) right after a JSON error body.
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(body.slice(0, i + 1))
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : null
+          } catch {
+            return null
+          }
+        }
+      }
+    }
+    return null
+  }
+}
+
 function extractUpstreamHttp4xx(text: string): { status: number; detail: string } | null {
-  const match = text.match(/upstream http (4\d\d)\s*:\s*([\s\S]*)/i)
+  const match = text.match(/(?:upstream\s+)?http\s+(4\d\d)\s*:\s*([\s\S]*)/i)
   if (!match) return null
   const status = Number(match[1])
   const body = (match[2] ?? '').trim()
   let detail = ''
-  if (body.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(body) as {
-        detail?: unknown
-        message?: unknown
-        error?: { message?: unknown; detail?: unknown } | string
-      }
-      const candidate =
-        (typeof parsed.detail === 'string' && parsed.detail) ||
-        (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.message === 'string'
-          ? parsed.error.message
-          : '') ||
-        (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.detail === 'string'
-          ? parsed.error.detail
-          : '') ||
-        (typeof parsed.error === 'string' ? parsed.error : '') ||
-        (typeof parsed.message === 'string' ? parsed.message : '')
-      detail = candidate.trim()
-    } catch {
-      // fall back to trimmed raw text
-    }
+  const parsed = parseLeadingJsonObject(body) as {
+    detail?: unknown
+    message?: unknown
+    error?: { message?: unknown; detail?: unknown } | string
+  } | null
+  if (parsed) {
+    const candidate =
+      (typeof parsed.detail === 'string' && parsed.detail) ||
+      (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.message === 'string'
+        ? parsed.error.message
+        : '') ||
+      (typeof parsed.error === 'object' && parsed.error && typeof parsed.error.detail === 'string'
+        ? parsed.error.detail
+        : '') ||
+      (typeof parsed.error === 'string' ? parsed.error : '') ||
+      (typeof parsed.message === 'string' ? parsed.message : '')
+    detail = candidate.trim()
   }
   if (!detail) detail = body
   return { status, detail: trimErrorTail(detail) }
@@ -124,6 +177,20 @@ export function classifyChatError(raw: string): ClassifiedChatError {
       action: 'settings',
     }
   }
+  const http4xx = extractUpstreamHttp4xx(text)
+  if (
+    http4xx &&
+    http4xx.status === 403 &&
+    http4xx.detail &&
+    http4xx.detail.toLowerCase() !== 'forbidden' &&
+    !KEY_OR_AUTH_DETAIL_PATTERNS.some((re) => re.test(http4xx.detail))
+  ) {
+    return {
+      kind: 'config',
+      message: `模型渠道拒绝访问（HTTP 403）：${http4xx.detail}`,
+      action: 'settings',
+    }
+  }
   if (CONFIG_PATTERNS.some((re) => re.test(text))) {
     return {
       kind: 'config',
@@ -131,7 +198,6 @@ export function classifyChatError(raw: string): ClassifiedChatError {
       action: 'settings',
     }
   }
-  const http4xx = extractUpstreamHttp4xx(text)
   if (http4xx) {
     if (http4xx.status === 429) {
       return {

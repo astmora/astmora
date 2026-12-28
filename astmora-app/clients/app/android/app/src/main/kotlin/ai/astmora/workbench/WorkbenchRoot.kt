@@ -194,7 +194,7 @@ import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
 
-internal enum class WorkbenchSection { Messages, Contacts, Files, Settings }
+internal enum class WorkbenchSection { Messages, Contacts, Apps, Files, Settings }
 
 private data class MenuOption(val value: String, val label: String)
 
@@ -267,6 +267,7 @@ fun WorkbenchRoot(
     var unreadNoticeCount by remember { mutableIntStateOf(0) }
     var unreadGroupCount by remember { mutableIntStateOf(0) }
     var openCapabilityCenterOnContacts by remember { mutableStateOf(false) }
+    var pendingSettingsSubPage by remember { mutableStateOf<SettingsSubPage?>(null) }
     // 工单 #28：浮层打开请求与「来源核心页」统一由 ViewModel 持有（openOverlay），
     // Back 分层回退使用 returnToOverlaySource()，不再固定掉回消息根。
     val overlayRequest by viewModel.overlayRequest.collectAsStateWithLifecycle()
@@ -514,11 +515,15 @@ fun WorkbenchRoot(
         }
     }
 
+    var activeMiniApp by remember { mutableStateOf<MiniAppSession?>(null) }
+    var retainedMiniApp by remember { mutableStateOf<MiniAppSession?>(null) }
+
     val chatOverlayOpen = uiState.section == WorkbenchSection.Messages &&
         uiState.chatOpen &&
         (selectedAgent != null || retainedChatAgent != null)
     val groupOverlayOpen = uiState.section == WorkbenchSection.Messages && activeGroup != null
-    val anyOverlayOpen = chatOverlayOpen || groupOverlayOpen
+    val miniAppOverlayOpen = activeMiniApp != null
+    val anyOverlayOpen = chatOverlayOpen || groupOverlayOpen || miniAppOverlayOpen
 
     var swipingBack by remember { mutableStateOf(false) }
     var swipeBackProgress by remember { mutableFloatStateOf(0f) }
@@ -655,6 +660,25 @@ fun WorkbenchRoot(
                             onRefresh = viewModel::reloadAgents,
                             onOpenAgent = ::openAgent,
                         )
+                        WorkbenchSection.Apps -> AppsScreen(
+                            agents = uiState.agents,
+                            serverConfigRevision = uiState.serverConfigRevision,
+                            onAskAgent = { agentId, message ->
+                                pendingPrefill = PendingComposerPrefill(agentId, message)
+                                openAgent(agentId, "")
+                            },
+                            onOpenRemoteDesktopSettings = {
+                                pendingSettingsSubPage = SettingsSubPage.Server
+                                viewModel.selectSection(WorkbenchSection.Settings)
+                            },
+                            onOpenAgent = ::openAgent,
+                            onOpenMiniApp = { session ->
+                                haptics.tick()
+                                focusManager.clearFocus()
+                                activeMiniApp = session
+                                retainedMiniApp = session
+                            },
+                        )
                         WorkbenchSection.Files -> FilesScreen(
                             agents = uiState.agents,
                             initialPath = pendingFileOpen,
@@ -670,6 +694,8 @@ fun WorkbenchRoot(
                             onThemeModeChange = onThemeModeChange,
                             serverConfigRevision = uiState.serverConfigRevision,
                             onServerConfigChanged = { viewModel.notifyServerConfigChanged(context) },
+                            requestedSubPage = pendingSettingsSubPage,
+                            onConsumeRequestedSubPage = { pendingSettingsSubPage = null },
                         )
                     }
                 }
@@ -782,6 +808,50 @@ fun WorkbenchRoot(
                         },
                         onGroupsChanged = {
                             groupRefreshTrigger += 1
+                        },
+                    )
+                }
+            }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = miniAppOverlayOpen,
+            enter = slideInHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            ) { it },
+            exit = slideOutHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            ) { it },
+            modifier = Modifier
+                .fillMaxSize()
+                .shadow(16.dp),
+        ) {
+            val showingMiniApp = activeMiniApp ?: retainedMiniApp
+            if (showingMiniApp != null) {
+                key(showingMiniApp.id) {
+                    WorkbenchAppRunnerOverlay(
+                        session = showingMiniApp,
+                        onClose = {
+                            haptics.tick()
+                            focusManager.clearFocus()
+                            activeMiniApp = null
+                        },
+                        onAskAgent = { prompt ->
+                            activeMiniApp = null
+                            val defaultAgent = uiState.agents.firstOrNull { it.id == INTELLIGENCE_HUB_AGENT_ID }?.id
+                                ?: uiState.agents.firstOrNull()?.id
+                                ?: INTELLIGENCE_HUB_AGENT_ID
+                            pendingPrefill = PendingComposerPrefill(defaultAgent, prompt)
+                            openAgent(defaultAgent, "")
+                        },
+                        onRestartManagedApp = { appId ->
+                            WorkbenchAppsApi.restartWorkbenchApp(appId)
                         },
                     )
                 }
@@ -1518,6 +1588,7 @@ private fun MessagesScreen(
             .background(colors.background),
     ) {
         PhoneBar(
+            largeTitle = true,
             title = "消息",
             subtitle = when {
                 runningCount > 0 -> "$runningCount 位正在工作 · 共 ${agents.size} 位成员"
@@ -1553,38 +1624,41 @@ private fun MessagesScreen(
                         Box {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(colors.brand.copy(alpha = 0.12f))
-                                    .border(1.dp, colors.brand.copy(alpha = 0.24f), RoundedCornerShape(9.dp))
-                                    .bouncyClickable(pressedScale = 0.93f) {
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.brand.copy(alpha = 0.11f))
+                                    .border(0.75.dp, colors.brand.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                                    .bouncyClickable(pressedScale = 0.94f) {
                                         haptics.tick()
                                         spaceMenuOpen = true
                                     }
-                                    .padding(horizontal = 9.dp),
+                                    .padding(start = 10.dp, end = 8.dp),
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_lucide_server),
-                                    contentDescription = "切换或扫码添加主机",
-                                    tint = colors.brandBright,
-                                    modifier = Modifier.size(14.dp),
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (activeQuickOption?.online != false) colors.statusOnline
+                                            else colors.mutedForeground,
+                                        ),
                                 )
                                 Text(
                                     text = activeHostLabel,
                                     color = colors.foreground,
-                                    fontSize = 12.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 88.dp),
+                                    modifier = Modifier.widthIn(max = 104.dp),
                                 )
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                                    contentDescription = null,
+                                    contentDescription = "切换或扫码添加主机",
                                     tint = colors.mutedForeground,
-                                    modifier = Modifier.size(12.dp),
+                                    modifier = Modifier.size(13.dp),
                                 )
                             }
                             WorkbenchPopoverMenu(
@@ -1635,7 +1709,7 @@ private fun MessagesScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp)
-                                        .height(1.dp)
+                                        .height(0.6.dp)
                                         .background(colors.border.copy(alpha = 0.6f)),
                                 )
                                 ThemedMenuItem(
@@ -1650,33 +1724,17 @@ private fun MessagesScreen(
                         }
                     }
                     Box {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(colors.muted.copy(alpha = 0.72f))
-                                .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
-                                .bouncyClickable(pressedScale = 0.92f) {
-                                    haptics.tick()
-                                    quickMenuOpen = true
-                                }
-                                .padding(horizontal = 9.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_layout_grid),
-                                contentDescription = "快捷工具与看板",
-                                tint = if (refreshing) colors.brandBright else colors.foreground,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "快捷",
-                                color = colors.foreground,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
+                        WorkbenchBarIconButton(
+                            iconRes = R.drawable.ic_lucide_layout_grid,
+                            contentDescription = "快捷工具与看板",
+                            active = refreshing,
+                            size = 36.dp,
+                            iconSize = 17.dp,
+                            onClick = {
+                                haptics.tick()
+                                quickMenuOpen = true
+                            },
+                        )
                         WorkbenchPopoverMenu(
                             expanded = quickMenuOpen,
                             onDismiss = { quickMenuOpen = false },
@@ -1698,6 +1756,15 @@ private fun MessagesScreen(
                                 quickMenuOpen = false
                                 haptics.tick()
                                 globalBoardOpen = true
+                            }
+                            ThemedMenuItem(
+                                label = "新建端到端群聊",
+                                selected = false,
+                                brand = false,
+                            ) {
+                                quickMenuOpen = false
+                                haptics.tick()
+                                createGroupOpen = true
                             }
                             ThemedMenuItem(
                                 label = "扫码加群 / 绑定主机",
@@ -1799,62 +1866,79 @@ private fun MessagesScreen(
                 .fillMaxWidth()
                 .weight(1f),
         ) {
+            val showTopExtras = query.isBlank() && filter == MessageFilter.All
+            val filteredGroupsMeta = remember(groupsMeta, query) {
+                val q = query.trim().lowercase()
+                if (q.isEmpty()) {
+                    groupsMeta
+                } else {
+                    groupsMeta.copy(
+                        groups = groupsMeta.groups.filter { g ->
+                            g.name.lowercase().contains(q) ||
+                                g.description.lowercase().contains(q) ||
+                                g.id.lowercase().contains(q)
+                        },
+                    )
+                }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(start = 14.dp, top = 4.dp, end = 14.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
-                if (pinnedHub != null) {
-                    item(key = "pinned-hub-${pinnedHub.id}") {
-                        Box(
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(durationMillis = 180),
-                                fadeOutSpec = tween(durationMillis = 140),
-                                placementSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessMediumLow,
-                                ),
-                            ),
+                if (pinnedHub != null || showTopExtras) {
+                    item(key = "pinned-top-group") {
+                        WorkbenchGroupedSurface(
+                            modifier = Modifier.padding(bottom = 14.dp),
                         ) {
-                            val preview = resolvedPreview(pinnedHub)
-                            val draftEntry = WorkbenchDraftStore.previewDraftForAgent(pinnedHub, mainSession(pinnedHub))
-                            AgentListRow(
-                                agent = pinnedHub,
-                                preview = preview?.text.orEmpty(),
-                                draftPreview = draftEntry?.second.orEmpty(),
-                                at = preview?.at.orEmpty(),
-                                selected = pinnedHub.id == selectedAgentId,
-                                pinned = true,
-                                onClick = { onOpenAgent(pinnedHub.id, "") },
-                            )
+                            if (pinnedHub != null) {
+                                val preview = resolvedPreview(pinnedHub)
+                                val draftEntry = WorkbenchDraftStore.previewDraftForAgent(pinnedHub, mainSession(pinnedHub))
+                                AgentListRow(
+                                    agent = pinnedHub,
+                                    preview = preview?.text.orEmpty(),
+                                    draftPreview = draftEntry?.second.orEmpty(),
+                                    at = preview?.at.orEmpty(),
+                                    selected = pinnedHub.id == selectedAgentId,
+                                    pinned = true,
+                                    embedded = true,
+                                    onClick = { onOpenAgent(pinnedHub.id, "") },
+                                )
+                            }
+                            if (pinnedHub != null && showTopExtras) {
+                                WorkbenchInsetDivider(startIndent = 72.dp)
+                            }
+                            if (showTopExtras) {
+                                ServiceNoticesPinnedRow(
+                                    notices = notices,
+                                    embedded = true,
+                                    onClick = {
+                                        haptics.tick()
+                                        noticesOpen = true
+                                        reloadNotices()
+                                    },
+                                )
+                            }
                         }
                     }
                 }
-                if (query.isBlank() && filter == MessageFilter.All) {
-                    item(key = "service-notices-pinned") {
-                        ServiceNoticesPinnedRow(
-                            notices = notices,
-                            onClick = {
-                                haptics.tick()
-                                noticesOpen = true
-                                reloadNotices()
-                            },
-                        )
-                    }
+                if (showTopExtras || (query.isNotBlank() && filteredGroupsMeta.groups.isNotEmpty())) {
                     item(key = "e2ee-group-chats") {
-                        GroupChatRosterSection(
-                            meta = groupsMeta,
-                            onOpenGroup = { grp ->
-                                haptics.tick()
-                                onOpenGroup(grp)
-                            },
-                            onScanClick = {
-                                haptics.tick()
-                                quickScanGroupQr()
-                            },
-                            onCreateClick = { createGroupOpen = true },
-                            onJoinClick = { joinGroupOpen = true },
-                        )
+                        Box(modifier = Modifier.padding(bottom = 14.dp)) {
+                            GroupChatRosterSection(
+                                meta = filteredGroupsMeta,
+                                onOpenGroup = { grp ->
+                                    haptics.tick()
+                                    onOpenGroup(grp)
+                                },
+                                onScanClick = {
+                                    haptics.tick()
+                                    quickScanGroupQr()
+                                },
+                                onCreateClick = { createGroupOpen = true },
+                                onJoinClick = { joinGroupOpen = true },
+                            )
+                        }
                     }
                 }
                 if (loading && agents.isEmpty()) {
@@ -1887,37 +1971,66 @@ private fun MessagesScreen(
                         )
                     }
                 }
-                itemsIndexed(remainingVisible, key = { _, item -> item.id }) { _, agent ->
-                    Box(
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = tween(durationMillis = 180),
-                            fadeOutSpec = tween(durationMillis = 140),
-                            placementSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
-                        ),
-                    ) {
-                        val preview = resolvedPreview(agent)
-                        val draftEntry = WorkbenchDraftStore.previewDraftForAgent(agent, mainSession(agent))
-                        AgentListRow(
-                            agent = agent,
-                            preview = preview?.text.orEmpty(),
-                            draftPreview = draftEntry?.second.orEmpty(),
-                            at = preview?.at.orEmpty(),
-                            selected = agent.id == selectedAgentId,
-                            onClick = { onOpenAgent(agent.id, "") },
-                        )
+                if (remainingVisible.isNotEmpty()) {
+                    if (showTopExtras || filter != MessageFilter.All) {
+                        item(key = "agents-section-header") {
+                            WorkbenchSectionHeader(
+                                title = when (filter) {
+                                    MessageFilter.Running -> "运行中的智能体"
+                                    MessageFilter.Active -> "活跃会话"
+                                    MessageFilter.All -> "智能体会话"
+                                },
+                                count = remainingVisible.size,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        }
+                    }
+                    itemsIndexed(remainingVisible, key = { _, item -> item.id }) { idx, agent ->
+                        val isFirst = idx == 0
+                        val isLast = idx == remainingVisible.lastIndex
+                        val rowShape = when {
+                            isFirst && isLast -> RoundedCornerShape(16.dp)
+                            isFirst -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                            isLast -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                            else -> RectangleShape
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(durationMillis = 180),
+                                    fadeOutSpec = tween(durationMillis = 140),
+                                    placementSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow,
+                                    ),
+                                )
+                                .clip(rowShape)
+                                .background(colors.card),
+                        ) {
+                            val preview = resolvedPreview(agent)
+                            val draftEntry = WorkbenchDraftStore.previewDraftForAgent(agent, mainSession(agent))
+                            AgentListRow(
+                                agent = agent,
+                                preview = preview?.text.orEmpty(),
+                                draftPreview = draftEntry?.second.orEmpty(),
+                                at = preview?.at.orEmpty(),
+                                selected = agent.id == selectedAgentId,
+                                embedded = true,
+                                onClick = { onOpenAgent(agent.id, "") },
+                            )
+                            if (!isLast) {
+                                WorkbenchInsetDivider(startIndent = 72.dp)
+                            }
+                        }
                     }
                 }
                 if (transcriptHits.isNotEmpty()) {
                     item(key = "transcript-hits-header") {
-                        Text(
-                            text = "聊天记录命中 (${transcriptHits.size})",
-                            color = colors.mutedForeground,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 2.dp),
+                        WorkbenchSectionHeader(
+                            title = "聊天记录命中",
+                            count = transcriptHits.size,
+                            modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
                         )
                     }
                     items(transcriptHits, key = { hit -> "hit-${hit.agentId}-${hit.sessionId}" }) { hit ->
@@ -1928,14 +2041,16 @@ private fun MessagesScreen(
                         }.orEmpty().ifBlank {
                             if (hit.sessionId == "main" || hit.sessionId.startsWith("user:")) "主会话" else hit.sessionId
                         }
-                        TranscriptHitRow(
-                            agentName = agentLabel,
-                            agentSeed = hit.agentId,
-                            sessionTitle = sessionTitle,
-                            snippet = hit.snippet,
-                            at = hit.at,
-                            onClick = { onOpenAgent(hit.agentId, hit.sessionId) },
-                        )
+                        Box(modifier = Modifier.padding(bottom = 6.dp)) {
+                            TranscriptHitRow(
+                                agentName = agentLabel,
+                                agentSeed = hit.agentId,
+                                sessionTitle = sessionTitle,
+                                snippet = hit.snippet,
+                                at = hit.at,
+                                onClick = { onOpenAgent(hit.agentId, hit.sessionId) },
+                            )
+                        }
                     }
                 }
             }
@@ -2205,44 +2320,53 @@ private fun AgentListRow(
     at: String,
     selected: Boolean,
     pinned: Boolean = false,
+    embedded: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
+    val typo = LocalWorkbenchTypography.current
     val title = displayName(agent)
     val running = agent.status == "running"
     val rowBackground by animateColorAsState(
         targetValue = when {
             selected -> colors.sidebarSelected
-            pinned -> colors.brand.copy(alpha = 0.06f)
-            else -> colors.card.copy(alpha = 0.72f)
+            running -> colors.statusRunning.copy(alpha = 0.05f)
+            pinned && !embedded -> colors.brand.copy(alpha = 0.06f)
+            embedded -> Color.Transparent
+            else -> colors.card
         },
         animationSpec = tween(durationMillis = 160),
         label = "agent-row-bg",
     )
-    val rowBorder = when {
-        selected -> colors.borderAccent
-        running -> colors.statusRunning.copy(alpha = 0.42f)
-        pinned -> colors.brandBright.copy(alpha = 0.30f)
-        else -> colors.border.copy(alpha = 0.65f)
-    }
     val cleanedPreview = cleanPreview(preview)
     val hasPreview = preview.isNotBlank() && cleanedPreview != "暂无消息"
+    val activeWinCount = visibleActiveSessionCount(agent)
+    val isHubOrCoordinator = agent.id == INTELLIGENCE_HUB_AGENT_ID || agent.coordinatorEnabled
+    val containerModifier = if (embedded) {
+        Modifier
+            .fillMaxWidth()
+            .background(rowBackground)
+            .bouncyClickable(pressedScale = 0.99f, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(rowBackground)
+            .border(0.75.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+            .bouncyClickable(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp)
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(rowBackground)
-            .border(1.dp, rowBorder, RoundedCornerShape(14.dp))
-            .bouncyClickable(pressedScale = 0.98f, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+        modifier = containerModifier,
     ) {
         Box {
             Face(name = title, seed = agent.id, size = 46.dp, fontSize = 16.sp)
             PulsingStatusDot(
                 status = agent.status,
                 borderSurface = colors.card,
-                size = 12.dp,
+                size = 11.5.dp,
                 modifier = Modifier.align(Alignment.BottomEnd),
             )
         }
@@ -2264,67 +2388,49 @@ private fun AgentListRow(
                     Text(
                         text = title,
                         color = colors.foreground,
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Medium,
+                        style = typo.itemTitle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (pinned) {
-                        Text(
-                            text = "置顶",
-                            color = colors.statusWarning,
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.statusWarning.copy(alpha = 0.14f))
-                                .padding(horizontal = 5.dp, vertical = 2.dp),
-                        )
-                    }
-                    if (agent.id == INTELLIGENCE_HUB_AGENT_ID || agent.coordinatorEnabled) {
+                    if (isHubOrCoordinator) {
                         Text(
                             text = "主控",
                             color = colors.brandBright,
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            style = typo.badge,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(colors.brand.copy(alpha = 0.14f))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                    val activeWinCount = visibleActiveSessionCount(agent)
-                    if (activeWinCount > 1) {
-                        Text(
-                            text = "$activeWinCount 会话",
-                            color = colors.mutedForeground,
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.muted)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .background(colors.brand.copy(alpha = 0.13f))
+                                .padding(horizontal = 6.dp, vertical = 1.5.dp),
                         )
                     }
                 }
-                if (running) {
-                    Text(
-                        text = "运行中",
-                        color = colors.statusRunning,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                } else if (at.isNotBlank()) {
-                    Text(
-                        text = shortUpdatedAt(at),
-                        color = colors.extraMuted,
-                        fontSize = 11.5.sp,
-                        lineHeight = 15.sp,
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (activeWinCount > 1 && !running) {
+                        Text(
+                            text = "${activeWinCount}会话",
+                            color = colors.extraMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (running) {
+                        Text(
+                            text = "执行中",
+                            color = colors.statusRunning,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else if (at.isNotBlank()) {
+                        Text(
+                            text = shortUpdatedAt(at),
+                            color = colors.extraMuted,
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
                 }
             }
             if (running) {
@@ -2341,11 +2447,11 @@ private fun AgentListRow(
                         append(runningSummary)
                     },
                     color = colors.mutedForeground,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier.padding(top = 3.dp),
                 )
             } else if (draftPreview.isNotBlank()) {
                 val cleanDraft = draftPreview.replace(Regex("\\s+"), " ").trim()
@@ -2357,25 +2463,25 @@ private fun AgentListRow(
                         append(cleanDraft)
                     },
                     color = colors.mutedForeground,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier.padding(top = 3.dp),
                 )
             } else {
                 Text(
                     text = if (hasPreview) {
                         cleanedPreview
                     } else {
-                        "${agentSubtitle(agent).ifBlank { "智能体" }} · 点击发起新对话"
+                        agentSubtitle(agent).ifBlank { "点击发起新对话" }
                     },
                     color = if (hasPreview) colors.mutedForeground else colors.extraMuted,
-                    fontSize = if (hasPreview) 13.sp else 12.5.sp,
-                    lineHeight = 18.sp,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier.padding(top = 3.dp),
                 )
             }
         }
@@ -3686,15 +3792,15 @@ private fun ChatScreen(
             navigation = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(end = 6.dp),
                 ) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .background(colors.muted.copy(alpha = 0.65f))
+                            .background(colors.muted.copy(alpha = 0.62f))
                             .bouncyClickable(pressedScale = 0.90f, onClick = onBack),
                     ) {
                         Icon(
@@ -3733,122 +3839,52 @@ private fun ChatScreen(
             actions = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     val boardActiveCount = boardSnapshot?.counts?.let {
                         it.activeDags + it.suspendedTotal + it.busyWindows
                     } ?: 0
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                if (boardActiveCount > 0) colors.brand.copy(alpha = 0.16f)
-                                else colors.muted.copy(alpha = 0.65f),
-                            )
-                            .bouncyClickable(pressedScale = 0.92f) {
-                                haptics.tick()
-                                boardDialogOpen = true
-                                scope.launch {
-                                    reloadBoard()
-                                    reloadContextTelemetry()
-                                }
+                    WorkbenchBarIconButton(
+                        iconRes = R.drawable.ic_lucide_list_tree,
+                        contentDescription = if (boardActiveCount > 0) "任务看板 ($boardActiveCount)" else "任务看板",
+                        active = boardActiveCount > 0,
+                        badgeCount = boardActiveCount,
+                        size = 34.dp,
+                        iconSize = 16.dp,
+                        onClick = {
+                            haptics.tick()
+                            boardDialogOpen = true
+                            scope.launch {
+                                reloadBoard()
+                                reloadContextTelemetry()
                             }
-                            .padding(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            text = if (boardActiveCount > 0) "看板 $boardActiveCount" else "看板",
-                            color = if (boardActiveCount > 0) colors.brandBright else colors.foreground,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.muted.copy(alpha = 0.65f)),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .bouncyClickable(pressedScale = 0.92f) {
-                                    haptics.tick()
-                                    openSessionSheet()
-                                }
-                                .padding(start = 8.dp, end = 6.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_message_square),
-                                contentDescription = "打开会话列表",
-                                tint = colors.mutedForeground,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = "$visibleSessionCount",
-                                color = colors.foreground,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(16.dp)
-                                .background(colors.border),
-                        )
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .bouncyClickable(enabled = !creating, pressedScale = 0.88f) {
-                                    haptics.tick()
-                                    openCreateDialog()
-                                }
-                                .padding(start = 6.dp, end = 8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Add,
-                                contentDescription = "新建会话",
-                                tint = colors.brandBright.copy(alpha = if (creating) 0.4f else 1f),
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                    }
+                        },
+                    )
+                    WorkbenchBarIconButton(
+                        iconRes = R.drawable.ic_lucide_message_square,
+                        contentDescription = "打开会话列表",
+                        badgeCount = if (visibleSessionCount > 1) visibleSessionCount else 0,
+                        size = 34.dp,
+                        iconSize = 15.5.dp,
+                        onClick = {
+                            haptics.tick()
+                            openSessionSheet()
+                        },
+                    )
                     if (!permanentProcessSidebar) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (effectiveSending || processDrawerOpen || browserBanner != null) {
-                                        colors.brand.copy(alpha = 0.16f)
-                                    } else {
-                                        colors.muted.copy(alpha = 0.65f)
-                                    },
-                                )
-                                .bouncyClickable(pressedScale = 0.90f) {
-                                    haptics.tick()
-                                    openProcessDrawer()
-                                },
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_panel_right),
-                                contentDescription = "打开执行过程",
-                                tint = if (effectiveSending || processDrawerOpen || browserBanner != null) {
-                                    colors.brandBright
-                                } else {
-                                    colors.foreground
-                                },
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
+                        WorkbenchBarIconButton(
+                            iconRes = R.drawable.ic_lucide_panel_right,
+                            contentDescription = "打开执行过程",
+                            active = effectiveSending || processDrawerOpen || browserBanner != null,
+                            badgeDot = effectiveSending || browserBanner != null,
+                            badgeDotColor = colors.statusRunning,
+                            size = 34.dp,
+                            iconSize = 16.dp,
+                            onClick = {
+                                haptics.tick()
+                                openProcessDrawer()
+                            },
+                        )
                     }
                 }
             },
@@ -5024,8 +5060,13 @@ private fun SessionSheet(
             .fillMaxWidth()
             .offset { IntOffset(0, animatedOffsetY.roundToInt().coerceAtLeast(0)) }
             .heightIn(max = maxHeight)
-            .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
-            .background(colors.background)
+            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+            .background(colors.popover)
+            .border(
+                0.75.dp,
+                colors.borderAccent.copy(alpha = 0.6f),
+                RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            )
             .navigationBarsPadding()
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
@@ -5813,7 +5854,6 @@ private fun MessageBubble(
 ) {
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
-    val copyText = rememberCopyTextAction()
     val canOpenMenu = onLongPress != null && !streaming && line.id != "pending" && line.text.isNotBlank()
     val longPressModifier = if (canOpenMenu) {
         Modifier.combinedClickable(
@@ -5838,20 +5878,13 @@ private fun MessageBubble(
             )
             return
         }
-        var copied by remember(line.id, line.text) { mutableStateOf(false) }
-        LaunchedEffect(copied) {
-            if (copied) {
-                delay(1200)
-                copied = false
-            }
-        }
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val rowMaxWidth = minOf(maxWidth * 0.86f, 672.dp)
+            val rowMaxWidth = minOf(maxWidth * 0.85f, 672.dp)
             val bubbleShape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = 18.dp,
-                bottomEnd = 5.dp,
+                topStart = 20.dp,
+                topEnd = 20.dp,
+                bottomStart = 20.dp,
+                bottomEnd = 6.dp,
             )
             Column(
                 horizontalAlignment = Alignment.End,
@@ -5864,85 +5897,14 @@ private fun MessageBubble(
                         .widthIn(max = rowMaxWidth)
                         .clip(bubbleShape)
                         .background(colors.userBubble)
-                        .border(1.dp, colors.userBubbleBorder.copy(alpha = 0.8f), bubbleShape)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .border(0.75.dp, colors.userBubbleBorder.copy(alpha = 0.72f), bubbleShape)
+                        .padding(horizontal = 15.dp, vertical = 10.5.dp),
                 ) {
                     SelectionContainer {
                         MarkdownText(
                             text = line.text,
                             color = colors.foreground,
                         )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(top = 2.dp),
-                ) {
-                    if (onQuote != null && line.text.isNotBlank() && line.id != "pending") {
-                        IconButton(
-                            tint = colors.mutedForeground,
-                            size = 24.dp,
-                            onClick = { onQuote(line.text) },
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_corner_up_left),
-                                contentDescription = "引用回复",
-                                tint = colors.mutedForeground.copy(alpha = 0.78f),
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
-                    }
-                    IconButton(
-                        tint = colors.mutedForeground,
-                        size = 24.dp,
-                        onClick = {
-                            haptics.tick()
-                            copyText(line.text)
-                            copied = true
-                        },
-                    ) {
-                        AnimatedContent(
-                            targetState = copied,
-                            transitionSpec = {
-                                (scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140))) togetherWith
-                                    (scaleOut(targetScale = 0.75f, animationSpec = tween(100)) + fadeOut(tween(100)))
-                            },
-                            label = "user-copy-morph",
-                        ) { isCopied ->
-                            if (isCopied) {
-                                Icon(
-                                    imageVector = Icons.Filled.Check,
-                                    contentDescription = "已复制",
-                                    tint = colors.statusOnline,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            } else {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_lucide_copy),
-                                    contentDescription = "复制消息",
-                                    tint = colors.mutedForeground.copy(alpha = 0.78f),
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            }
-                        }
-                    }
-                    if (canOpenMenu) {
-                        IconButton(
-                            tint = colors.mutedForeground,
-                            size = 24.dp,
-                            onClick = {
-                                haptics.tick()
-                                onLongPress?.invoke(line)
-                            },
-                        ) {
-                            Text(
-                                text = "···",
-                                color = colors.mutedForeground.copy(alpha = 0.78f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
                     }
                 }
             }
@@ -6041,11 +6003,12 @@ private fun TurnFooter(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier.padding(top = 3.dp),
+        modifier = Modifier.padding(top = 4.dp),
     ) {
+        val iconTint = colors.mutedForeground.copy(alpha = 0.78f)
         IconButton(
-            tint = colors.mutedForeground,
-            size = 28.dp,
+            tint = iconTint,
+            size = 36.dp,
             onClick = {
                 haptics.tick()
                 copyText(text)
@@ -6071,37 +6034,37 @@ private fun TurnFooter(
                     Icon(
                         painter = painterResource(R.drawable.ic_lucide_copy),
                         contentDescription = "复制消息",
-                        tint = colors.mutedForeground,
-                        modifier = Modifier.size(14.dp),
+                        tint = iconTint,
+                        modifier = Modifier.size(15.dp),
                     )
                 }
             }
         }
         if (onQuote != null && text.isNotBlank()) {
             IconButton(
-                tint = colors.mutedForeground,
-                size = 28.dp,
+                tint = iconTint,
+                size = 36.dp,
                 onClick = { onQuote(text) },
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_lucide_corner_up_left),
                     contentDescription = "引用回复",
-                    tint = colors.mutedForeground,
-                    modifier = Modifier.size(14.dp),
+                    tint = iconTint,
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
         if (onFork != null) {
             Box {
                 IconButton(
-                    tint = colors.mutedForeground,
-                    size = 28.dp,
+                    tint = iconTint,
+                    size = 36.dp,
                     onClick = { forkOpen = !forkOpen },
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_lucide_split),
                         contentDescription = "分叉消息",
-                        tint = colors.mutedForeground,
+                        tint = iconTint,
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -6121,8 +6084,8 @@ private fun TurnFooter(
         }
         if (onMore != null) {
             IconButton(
-                tint = colors.mutedForeground,
-                size = 28.dp,
+                tint = iconTint,
+                size = 36.dp,
                 onClick = {
                     haptics.tick()
                     onMore()
@@ -6130,8 +6093,8 @@ private fun TurnFooter(
             ) {
                 Text(
                     text = "···",
-                    color = colors.mutedForeground,
-                    fontSize = 12.sp,
+                    color = iconTint,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -6139,10 +6102,9 @@ private fun TurnFooter(
         if (label.isNotBlank()) {
             Text(
                 text = label,
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .padding(start = 3.dp),
+                color = colors.extraMuted,
+                fontSize = 11.5.sp,
+                modifier = Modifier.padding(start = 4.dp),
             )
         }
     }
@@ -6159,112 +6121,65 @@ private fun MessageActionSheetDialog(
     onFork: (() -> Unit)?,
 ) {
     val colors = LocalWorkbenchColors.current
-    val haptics = rememberWorkbenchHaptics()
     val snippet = remember(line.text) {
         plainText(line.text).ifBlank { line.text.trim() }.replace(Regex("\\s+"), " ").take(120)
     }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .padding(horizontal = 24.dp)
-                .widthIn(max = 380.dp)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(colors.popover)
-                .border(1.dp, colors.borderAccent, RoundedCornerShape(18.dp))
-                .padding(16.dp),
-        ) {
-            Text(
-                text = "消息操作",
-                color = colors.foreground,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (snippet.isNotBlank()) {
+    WorkbenchBottomSheetDialog(
+        onDismiss = onDismiss,
+        title = "消息操作",
+        headerExtra = if (snippet.isNotBlank()) {
+            {
                 Text(
                     text = snippet,
                     color = colors.mutedForeground,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .padding(start = 16.dp, top = 8.dp, end = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(colors.muted.copy(alpha = 0.6f))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                 )
             }
-            @Composable
-            fun ActionRow(iconRes: Int, title: String, subtitle: String, rotate45: Boolean = false, onClick: () -> Unit) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.card)
-                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                        .bouncyClickable(pressedScale = 0.98f) {
-                            haptics.tick()
-                            onClick()
-                        }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Icon(
-                        painter = painterResource(iconRes),
-                        contentDescription = null,
-                        tint = colors.brandBright,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .then(if (rotate45) Modifier.graphicsLayer { rotationZ = 45f } else Modifier),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            color = colors.foreground,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = subtitle,
-                            color = colors.mutedForeground,
-                            fontSize = 11.sp,
-                        )
-                    }
-                }
-            }
-            ActionRow(
+        } else {
+            null
+        },
+    ) {
+        WorkbenchGroupedSurface(containerColor = colors.card) {
+            WorkbenchActionSheetRow(
                 iconRes = R.drawable.ic_lucide_copy,
                 title = "复制全文",
                 subtitle = "保留原始 Markdown 格式",
                 onClick = onCopyRaw,
             )
-            ActionRow(
+            WorkbenchInsetDivider(startIndent = 60.dp)
+            WorkbenchActionSheetRow(
                 iconRes = R.drawable.ic_lucide_file_text,
                 title = "复制纯文本",
                 subtitle = "去除 Markdown 标记后的干净正文",
                 onClick = onCopyPlain,
             )
-            ActionRow(
+            WorkbenchInsetDivider(startIndent = 60.dp)
+            WorkbenchActionSheetRow(
                 iconRes = R.drawable.ic_lucide_corner_up_left,
                 title = "引用回复",
                 subtitle = "摘录并附带在下一条提问中",
                 onClick = onQuote,
             )
-            ActionRow(
+            WorkbenchInsetDivider(startIndent = 60.dp)
+            WorkbenchActionSheetRow(
                 iconRes = R.drawable.ic_lucide_arrow_up,
                 title = "系统分享",
                 subtitle = "发送到其他应用或剪贴板",
-                rotate45 = true,
+                rotateIconDegrees = 45f,
                 onClick = onShare,
             )
             if (onFork != null) {
-                ActionRow(
+                WorkbenchInsetDivider(startIndent = 60.dp)
+                WorkbenchActionSheetRow(
                     iconRes = R.drawable.ic_lucide_split,
                     title = "分叉到新会话",
                     subtitle = "从此回复节点派生独立窗口继续探索",
@@ -6746,20 +6661,15 @@ private fun ChatComposer(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
-                    .height(28.dp)
+                    .height(30.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(
-                        if (isAcpTop) colors.brand.copy(alpha = 0.14f) else colors.card,
+                        if (isAcpTop) colors.brand.copy(alpha = 0.15f) else colors.muted.copy(alpha = 0.75f),
                     )
-                    .border(
-                        1.dp,
-                        if (isAcpTop) colors.brandBright.copy(alpha = 0.35f) else colors.border,
-                        RoundedCornerShape(999.dp),
-                    )
-                    .clickable(enabled = !busy) { engineDialogOpen = true }
-                    .padding(horizontal = 9.dp),
+                    .bouncyClickable(enabled = !busy, pressedScale = 0.95f) { engineDialogOpen = true }
+                    .padding(horizontal = 10.dp),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_lucide_zap),
@@ -6771,7 +6681,7 @@ private fun ChatComposer(
                     } else {
                         colors.mutedForeground
                     },
-                    modifier = Modifier.size(12.5.dp),
+                    modifier = Modifier.size(13.dp),
                 )
                 Text(
                     text = summaryLabelTop,
@@ -6782,11 +6692,11 @@ private fun ChatComposer(
                     } else {
                         colors.foreground
                     },
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = if (isAcpTop) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 136.dp),
+                    modifier = Modifier.widthIn(max = 148.dp),
                 )
                 Icon(
                     painter = painterResource(R.drawable.ic_lucide_chevron_down),
@@ -6875,17 +6785,17 @@ private fun ChatComposer(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .shadow(3.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.08f), spotColor = Color.Black.copy(alpha = 0.08f))
-                .clip(RoundedCornerShape(22.dp))
+                .shadow(4.dp, RoundedCornerShape(24.dp), ambientColor = Color.Black.copy(alpha = 0.07f), spotColor = Color.Black.copy(alpha = 0.07f))
+                .clip(RoundedCornerShape(24.dp))
                 .background(colors.card)
-                .border(1.dp, composerBorder, RoundedCornerShape(22.dp))
+                .border(if (focused) 1.2.dp else 0.75.dp, composerBorder, RoundedCornerShape(24.dp))
                 .animateContentSize(
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow,
                     ),
                 )
-                .padding(start = 15.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
+                .padding(start = 16.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
         ) {
             AnimatedVisibility(
                 visible = voice.listening || voice.transcribing,
@@ -7032,14 +6942,14 @@ private fun ChatComposer(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .padding(top = 8.dp),
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
-                        .background(if (plusOpen) colors.accent else colors.muted)
+                        .background(if (plusOpen) colors.accent else colors.muted.copy(alpha = 0.8f))
                         .bouncyClickable(enabled = ready && !uploading, pressedScale = 0.88f) {
                             haptics.tick()
                             plusOpen = !plusOpen
@@ -7050,7 +6960,7 @@ private fun ChatComposer(
                         contentDescription = "展开更多工具",
                         tint = if (ready && !uploading) colors.foreground else colors.mutedForeground.copy(alpha = 0.4f),
                         modifier = Modifier
-                            .size(16.dp)
+                            .size(17.dp)
                             .graphicsLayer { rotationZ = plusRotation },
                     )
                 }
@@ -7078,13 +6988,13 @@ private fun ChatComposer(
                         onDismiss = { engineDialogOpen = false },
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
-                        .background(colors.muted)
+                        .background(colors.muted.copy(alpha = 0.8f))
                         .bouncyClickable(enabled = ready && !uploading, pressedScale = 0.88f) {
                             openVoiceCall()
                         },
@@ -7097,17 +7007,17 @@ private fun ChatComposer(
                         } else {
                             colors.brandBright
                         },
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(
-                            if (voice.listening || voice.transcribing) colors.brand.copy(alpha = 0.16f) else colors.muted,
+                            if (voice.listening || voice.transcribing) colors.brand.copy(alpha = 0.16f) else colors.muted.copy(alpha = 0.8f),
                         )
                         .bouncyClickable(enabled = ready && !uploading && !voice.transcribing, pressedScale = 0.88f) {
                             toggleVoiceInput()
@@ -7121,10 +7031,10 @@ private fun ChatComposer(
                             voice.listening || voice.transcribing -> colors.brandBright
                             else -> colors.mutedForeground
                         },
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 AnimatedContent(
                     targetState = sending && !hasDraft,
                     transitionSpec = {
@@ -7138,7 +7048,7 @@ private fun ChatComposer(
                             tint = colors.foreground,
                             onClick = onStop,
                             circle = true,
-                            size = 32.dp,
+                            size = 36.dp,
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_lucide_circle_stop),
@@ -7151,7 +7061,7 @@ private fun ChatComposer(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(36.dp)
                                 .clip(CircleShape)
                                 .background(sendBackground)
                                 .bouncyClickable(enabled = canSend && !uploading, pressedScale = 0.88f, onClick = ::submit),
@@ -7171,7 +7081,7 @@ private fun ChatComposer(
                                     } else {
                                         colors.mutedForeground.copy(alpha = 0.45f)
                                     },
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
                         }
@@ -8715,13 +8625,13 @@ private fun MenuSelect(
     Box {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (pill) 3.dp else 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (pill) 4.dp else 4.dp),
             modifier = Modifier
                 .height(if (pill) 30.dp else 28.dp)
                 .clip(if (pill) RoundedCornerShape(999.dp) else RoundedCornerShape(6.dp))
                 .background(bgColor)
-                .clickable(enabled = enabled) { expanded = true }
-                .padding(horizontal = if (pill) 7.dp else 6.dp),
+                .bouncyClickable(enabled = enabled, pressedScale = 0.95f) { expanded = true }
+                .padding(horizontal = if (pill) 10.dp else 6.dp),
         ) {
             Icon(
                 painter = icon,
@@ -8732,11 +8642,11 @@ private fun MenuSelect(
             Text(
                 text = displayText ?: selected?.label ?: value.ifBlank { label },
                 color = fgTint,
-                fontSize = if (pill) 11.5.sp else 12.sp,
+                fontSize = 12.sp,
                 fontWeight = if (highlightBrand) FontWeight.Medium else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = if (pill) 76.dp else 88.dp),
+                modifier = Modifier.widthIn(max = if (pill) 84.dp else 88.dp),
             )
             if (showCaret) {
                 Icon(
@@ -8930,24 +8840,26 @@ private fun ComposerTrayTile(
     val colors = LocalWorkbenchColors.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (active) colors.brand.copy(alpha = 0.12f) else colors.background)
-            .border(
-                1.dp,
-                if (active) colors.brandBright.copy(alpha = 0.5f) else colors.border,
-                RoundedCornerShape(12.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (active) colors.brand.copy(alpha = 0.13f) else colors.muted.copy(alpha = 0.55f))
+            .then(
+                if (active) {
+                    Modifier.border(0.75.dp, colors.brandBright.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                } else {
+                    Modifier
+                },
             )
             .bouncyClickable(enabled = enabled, pressedScale = 0.96f, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 11.dp, vertical = 12.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(28.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.muted),
+                .size(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (active) colors.brand.copy(alpha = 0.18f) else colors.card),
         ) {
             Icon(
                 painter = painterResource(icon),
@@ -8957,14 +8869,14 @@ private fun ComposerTrayTile(
                     active -> colors.brandBright
                     else -> colors.foreground
                 },
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(16.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 color = if (enabled) colors.foreground else colors.mutedForeground.copy(alpha = 0.5f),
-                fontSize = 12.5.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -8972,7 +8884,7 @@ private fun ComposerTrayTile(
             Text(
                 text = subtitle,
                 color = if (active) colors.brandBright else colors.mutedForeground,
-                fontSize = 10.5.sp,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -8984,6 +8896,7 @@ private fun ComposerTrayTile(
 internal fun PhoneBar(
     surface: Color? = null,
     bottomBorder: Boolean = false,
+    largeTitle: Boolean = false,
     navigation: (@Composable () -> Unit)? = null,
     title: String,
     subtitle: String = "",
@@ -8991,8 +8904,9 @@ internal fun PhoneBar(
     actions: @Composable () -> Unit = {},
 ) {
     val colors = LocalWorkbenchColors.current
+    val typo = LocalWorkbenchTypography.current
     val borderAlpha by animateFloatAsState(
-        targetValue = if (bottomBorder) 1f else 0f,
+        targetValue = if (bottomBorder) 0.75f else 0f,
         animationSpec = tween(durationMillis = 180),
         label = "phonebar-border-alpha",
     )
@@ -9006,25 +8920,28 @@ internal fun PhoneBar(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
-                .padding(start = if (navigation == null) 16.dp else 8.dp, end = 12.dp),
+                .height(if (largeTitle) 60.dp else 56.dp)
+                .padding(
+                    start = if (navigation == null) 16.dp else 10.dp,
+                    end = 14.dp,
+                ),
         ) {
-            Box(
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                navigation?.invoke()
+            if (navigation != null) {
+                Box(contentAlignment = Alignment.CenterStart) {
+                    navigation.invoke()
+                }
             }
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .then(
                         if (onTitle == null) {
                             Modifier
                         } else {
                             Modifier
                                 .clickable(onClick = onTitle)
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .padding(horizontal = 4.dp, vertical = 3.dp)
                         },
                     ),
             ) {
@@ -9035,9 +8952,7 @@ internal fun PhoneBar(
                     Text(
                         text = title,
                         color = colors.foreground,
-                        fontSize = 16.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Medium,
+                        style = if (largeTitle) typo.pageTitle else typo.barTitle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -9046,8 +8961,8 @@ internal fun PhoneBar(
                         Icon(
                             painter = painterResource(R.drawable.ic_lucide_chevron_down),
                             contentDescription = null,
-                            tint = colors.mutedForeground.copy(alpha = 0.78f),
-                            modifier = Modifier.size(13.dp),
+                            tint = colors.mutedForeground.copy(alpha = 0.72f),
+                            modifier = Modifier.size(14.dp),
                         )
                     }
                 }
@@ -9055,10 +8970,11 @@ internal fun PhoneBar(
                     Text(
                         text = subtitle,
                         color = colors.mutedForeground,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
+                        fontSize = 12.5.sp,
+                        lineHeight = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = if (largeTitle) 1.dp else 0.dp),
                     )
                 }
             }
@@ -9070,7 +8986,7 @@ internal fun PhoneBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(1.dp)
+                .height(0.6.dp)
                 .background(colors.border.copy(alpha = borderAlpha)),
         )
     }
@@ -9088,21 +9004,22 @@ private fun WorkbenchTabBar(
     val haptics = rememberWorkbenchHaptics()
     Column(
         modifier = modifier
-            .background(colors.card.copy(alpha = 0.96f))
+            .background(colors.card.copy(alpha = 0.98f))
             .navigationBarsPadding(),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(0.75.dp)
-                .background(colors.border.copy(alpha = 0.85f)),
+                .height(0.6.dp)
+                .background(colors.border.copy(alpha = 0.62f)),
         )
         Row(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp),
+                .height(62.dp)
+                .padding(horizontal = 6.dp),
         ) {
             TabButton(
                 label = "消息",
@@ -9123,6 +9040,15 @@ private fun WorkbenchTabBar(
             ) {
                 haptics.tick()
                 onSelect(WorkbenchSection.Contacts)
+            }
+            TabButton(
+                label = "应用",
+                icon = painterResource(R.drawable.ic_lucide_layout_grid),
+                selected = selected == WorkbenchSection.Apps,
+                modifier = Modifier.weight(1f),
+            ) {
+                haptics.tick()
+                onSelect(WorkbenchSection.Apps)
             }
             TabButton(
                 label = "文件",
@@ -9160,7 +9086,7 @@ private fun TabButton(
     val light = colors.background.luminance() > 0.5f
     val activeTint = if (light) colors.brand else colors.brandBright
     val tabTint by animateColorAsState(
-        targetValue = if (selected) activeTint else colors.mutedForeground,
+        targetValue = if (selected) activeTint else colors.mutedForeground.copy(alpha = 0.85f),
         animationSpec = tween(durationMillis = 160),
         label = "tab-tint",
     )
@@ -9169,13 +9095,8 @@ private fun TabButton(
         animationSpec = tween(durationMillis = 180),
         label = "tab-pill",
     )
-    val pillBorder by animateColorAsState(
-        targetValue = if (selected) activeTint.copy(alpha = if (light) 0.22f else 0.28f) else Color.Transparent,
-        animationSpec = tween(durationMillis = 180),
-        label = "tab-pill-border",
-    )
     val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.07f else 1f,
+        targetValue = if (selected) 1.06f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium,
@@ -9186,24 +9107,23 @@ private fun TabButton(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(60.dp)
+            .height(62.dp)
             .bouncyClickable(pressedScale = 0.93f, onClick = onClick)
             .padding(vertical = 4.dp),
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .width(56.dp)
-                .height(28.dp),
+                .width(50.dp)
+                .height(30.dp),
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .width(52.dp)
-                    .height(28.dp)
+                    .width(44.dp)
+                    .height(29.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(pillBg)
-                    .border(1.dp, pillBorder, RoundedCornerShape(999.dp)),
+                    .background(pillBg),
             ) {
                 Icon(
                     painter = icon,
@@ -9222,7 +9142,7 @@ private fun TabButton(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 6.dp, y = (-3).dp)
+                        .offset(x = 4.dp, y = (-2).dp)
                         .clip(CircleShape)
                         .background(colors.destructive)
                         .border(1.5.dp, colors.card, CircleShape)
@@ -9240,11 +9160,11 @@ private fun TabButton(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 4.dp, top = 1.dp)
+                        .padding(end = 5.dp, top = 2.dp)
                         .size(7.dp)
                         .clip(CircleShape)
                         .background(colors.statusRunning)
-                        .border(1.dp, colors.background, CircleShape),
+                        .border(1.2.dp, colors.card, CircleShape),
                 )
             }
         }
@@ -9253,8 +9173,8 @@ private fun TabButton(
             color = tabTint,
             fontSize = 11.sp,
             lineHeight = 14.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            modifier = Modifier.padding(top = 2.dp),
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            modifier = Modifier.padding(top = 3.dp),
         )
     }
 }
@@ -9273,26 +9193,37 @@ internal fun SearchField(
     val focusAccent = if (light) colors.brand else colors.brandBright
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(14.dp)
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            focused -> colors.card
+            bordered -> colors.muted.copy(alpha = 0.62f)
+            else -> colors.muted.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "search-bg",
+    )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) focusAccent.copy(alpha = 0.60f) else colors.border,
+        targetValue = when {
+            focused -> focusAccent.copy(alpha = 0.65f)
+            bordered -> colors.border.copy(alpha = 0.45f)
+            else -> Color.Transparent
+        },
         animationSpec = tween(durationMillis = 160),
         label = "search-border",
     )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-            .height(40.dp)
+            .height(42.dp)
             .clip(shape)
-            .background(if (bordered) colors.card else colors.muted.copy(alpha = 0.9f))
-            .then(
-                if (bordered || focused) Modifier.border(1.dp, borderColor, shape) else Modifier,
-            )
-            .padding(horizontal = 13.dp),
+            .background(bgColor)
+            .border(if (focused) 1.2.dp else 0.75.dp, borderColor, shape)
+            .padding(start = 13.dp, end = 8.dp),
     ) {
         Icon(
             painter = painterResource(R.drawable.ic_lucide_search),
             contentDescription = null,
-            tint = if (focused) focusAccent else colors.mutedForeground,
+            tint = if (focused) focusAccent else colors.mutedForeground.copy(alpha = 0.85f),
             modifier = Modifier.size(16.dp),
         )
         Spacer(modifier = Modifier.width(8.dp))
@@ -9301,7 +9232,7 @@ internal fun SearchField(
             onValueChange = onValueChange,
             enabled = enabled,
             singleLine = true,
-            textStyle = TextStyle(color = colors.foreground, fontSize = 14.sp),
+            textStyle = TextStyle(color = colors.foreground, fontSize = 14.5.sp),
             cursorBrush = SolidColor(colors.brandBright),
             modifier = Modifier
                 .weight(1f)
@@ -9312,8 +9243,10 @@ internal fun SearchField(
                     if (value.isBlank()) {
                         Text(
                             text = placeholder,
-                            color = colors.mutedForeground,
+                            color = colors.mutedForeground.copy(alpha = 0.85f),
                             fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     inner()
@@ -9325,15 +9258,20 @@ internal fun SearchField(
             enter = scaleIn(initialScale = 0.7f, animationSpec = tween(140)) + fadeIn(tween(140)),
             exit = scaleOut(targetScale = 0.7f, animationSpec = tween(110)) + fadeOut(tween(110)),
         ) {
-            Icon(
-                imageVector = Icons.Filled.Clear,
-                contentDescription = "清除搜索",
-                tint = colors.mutedForeground,
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(16.dp)
+                    .size(30.dp)
                     .clip(CircleShape)
                     .clickable { onValueChange("") },
-            )
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Clear,
+                    contentDescription = "清除搜索",
+                    tint = colors.mutedForeground,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
@@ -9382,13 +9320,14 @@ internal fun IconButton(
 @Composable
 internal fun CardShell(content: @Composable () -> Unit) {
     val colors = LocalWorkbenchColors.current
-    val shape = RoundedCornerShape(8.dp)
+    val radius = LocalWorkbenchRadius.current
+    val shape = RoundedCornerShape(radius.lgDp)
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.card)
-            .border(1.dp, colors.border, shape),
+            .border(0.75.dp, colors.border.copy(alpha = 0.65f), shape),
     ) { content() }
 }
 
@@ -9405,8 +9344,8 @@ internal fun TonalPillButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(
                 if (!enabled) {
                     colors.muted
@@ -9414,8 +9353,8 @@ internal fun TonalPillButton(
                     container ?: colors.brand.copy(alpha = 0.14f)
                 },
             )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .bouncyClickable(enabled = enabled, pressedScale = 0.95f, onClick = onClick)
+            .padding(horizontal = 13.dp),
     ) {
         Text(
             text = label,
@@ -9424,7 +9363,7 @@ internal fun TonalPillButton(
             } else {
                 colors.mutedForeground
             },
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
         )
     }
@@ -9440,16 +9379,16 @@ internal fun SmallButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(if (enabled) colors.brand else colors.muted)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .bouncyClickable(enabled = enabled, pressedScale = 0.95f, onClick = onClick)
+            .padding(horizontal = 13.dp),
     ) {
         Text(
             text = label,
             color = if (enabled) colors.onBrand else colors.mutedForeground,
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
         )
     }
@@ -9467,22 +9406,22 @@ internal fun TextButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(Color.Transparent)
             .border(
-                1.dp,
-                if (destructive) colors.destructive.copy(alpha = 0.35f) else colors.borderAccent,
-                RoundedCornerShape(6.dp),
+                0.75.dp,
+                if (destructive) colors.destructive.copy(alpha = 0.35f) else colors.borderAccent.copy(alpha = 0.8f),
+                RoundedCornerShape(10.dp),
             )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .bouncyClickable(enabled = enabled, pressedScale = 0.95f, onClick = onClick)
+            .padding(horizontal = 12.dp),
     ) {
         Text(
             text = label,
             color = if (enabled) color ?: colors.foreground else colors.mutedForeground.copy(alpha = 0.5f),
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Normal,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
         )
     }
 }

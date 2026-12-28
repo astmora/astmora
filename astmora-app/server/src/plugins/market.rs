@@ -144,9 +144,14 @@ fn classify_git_stderr(stderr: &str) -> MarketErrorCode {
         || s.contains("terminal prompts disabled")
         || s.contains("permission denied (publickey)")
         || s.contains("invalid username or password")
+        || s.contains("repository not found")
+        || s.contains("remote repository is not found")
+        || s.contains("could not read from remote repository")
         || s.contains("认证失败")
         || s.contains("鉴权失败")
         || s.contains("没有权限")
+        || s.contains("找不到仓库")
+        || s.contains("仓库不存在")
     {
         return MarketErrorCode::Auth;
     }
@@ -377,6 +382,12 @@ const GIT_SAFE_ARGS: &[&str] = &[
     "core.symlinks=false",
     "-c",
     "submodule.recurse=false",
+    // Disable interactive credential helpers (e.g. Windows Git Credential Manager)
+    // so syncing public/missing store URLs never pops up a GitHub login dialog.
+    "-c",
+    "credential.helper=",
+    "-c",
+    "core.askPass=",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -892,6 +903,9 @@ pub(crate) fn remove_dir_transactionally(dest_dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
+const DEFAULT_OFFICIAL_PLUGINS_URL: &str = "https://hub.astmora.ai/store/astmora-plugins.git";
+const FALLBACK_OFFICIAL_PLUGINS_URL: &str = "https://github.com/astmora/astmora-plugins";
+
 fn detect_default_official_location(cap_root: &Path) -> String {
     if let Ok(env_url) = std::env::var("ASTMORA_PLUGINS_REPO_URL") {
         let trimmed = env_url.trim();
@@ -914,17 +928,21 @@ fn detect_default_official_location(cap_root: &Path) -> String {
             return candidate.to_string_lossy().to_string();
         }
     }
-    "https://github.com/astmora/astmora-plugins".to_owned()
+    DEFAULT_OFFICIAL_PLUGINS_URL.to_owned()
 }
 
 async fn run_git_command(args: &[String]) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(45), cmd.output())
+    tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
-        .map_err(|_| "git 命令执行超时（45s）".to_owned())?
+        .map_err(|_| "git 命令执行超时（120s）".to_owned())?
         .map_err(|e| format!("执行 git 失败: {e}"))
 }
 
@@ -1346,7 +1364,31 @@ impl PluginMarketManager {
         // Remote git repository cached locally
         let cache_dir = self.cache_root().join(&src.id);
         if force_sync {
-            if let Err(err) = run_git_sync(&src.location, &src.branch, &cache_dir).await {
+            let sync_res = match run_git_sync(&src.location, &src.branch, &cache_dir).await {
+                Ok(()) => Ok(()),
+                Err(primary_err) if src.id == "official" => {
+                    let alt_url = if src.location.contains("hub.astmora.ai") {
+                        Some(FALLBACK_OFFICIAL_PLUGINS_URL)
+                    } else if src.location.contains("github.com/astmora/astmora-plugins") {
+                        Some(DEFAULT_OFFICIAL_PLUGINS_URL)
+                    } else {
+                        None
+                    };
+                    if let Some(alt) = alt_url {
+                        tracing::warn!(
+                            primary = %src.location,
+                            fallback = %alt,
+                            detail = %primary_err.detail,
+                            "primary official plugin market sync failed; retrying mirror"
+                        );
+                        run_git_sync(alt, &src.branch, &cache_dir).await
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = sync_res {
                 apply_source_error(&mut src, err);
                 return LoadedMarketSource {
                     meta: src,
@@ -2382,6 +2424,12 @@ mod tests {
             classify_git_stderr("fatal: could not read Username for 'https://github.com'"),
             MarketErrorCode::Auth
         );
+        assert_eq!(
+            classify_git_stderr("remote: Repository not found.\nfatal: repository 'https://github.com/astmora/astmora-apps/' not found"),
+            MarketErrorCode::Auth
+        );
+        assert!(GIT_SAFE_ARGS.contains(&"credential.helper="));
+        assert!(GIT_SAFE_ARGS.contains(&"core.askPass="));
         assert_eq!(
             classify_git_stderr("致命错误：无法解析主机 github.com"),
             MarketErrorCode::Network

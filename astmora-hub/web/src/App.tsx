@@ -30,6 +30,7 @@ import {
   type AdminControlSession,
   type AdminDevice,
   type AdminDomainRoute,
+  type AdminGatewayStatus,
   type AdminMeshGroup,
   type AdminOverview,
   type AdminRelay,
@@ -117,6 +118,7 @@ export function App() {
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null)
   const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([])
   const [enterpriseLicense, setEnterpriseLicense] = useState<EnterpriseLicenseStatus | null>(null)
+  const [gatewayStatus, setGatewayStatus] = useState<AdminGatewayStatus | null>(null)
   const [adminProfile, setAdminProfile] = useState<AdminAuthProfile | null>(null)
   const [credModalOpen, setCredModalOpen] = useState(false)
   const [credCurrentPass, setCredCurrentPass] = useState('')
@@ -163,7 +165,7 @@ export function App() {
       if (!keyToUse) return
       if (!silent) setRefreshing(true)
       try {
-        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el, me] = await Promise.all([
+        const [ov, rl, dv, gr, ac, cs, au, dr, bl, el, gw, me] = await Promise.all([
           adminApi<AdminOverview>(keyToUse, '/api/v1/admin/overview'),
           adminApi<{ relays: AdminRelay[] }>(keyToUse, '/api/v1/admin/relays'),
           adminApi<{ devices: AdminDevice[] }>(keyToUse, '/api/v1/admin/devices'),
@@ -189,6 +191,7 @@ export function App() {
             keyToUse,
             '/api/v1/admin/enterprise/license',
           ).catch(() => null),
+          adminApi<AdminGatewayStatus>(keyToUse, '/api/v1/admin/gateway').catch(() => null),
           adminApi<AdminAuthProfile>(keyToUse, '/api/v1/admin/auth/me').catch(() => null),
         ])
         setOverview(ov)
@@ -203,6 +206,7 @@ export function App() {
         if (bl.billing) setBillingConfig(bl.billing)
         if (bl.plans) setBillingPlans(bl.plans)
         setEnterpriseLicense(el)
+        setGatewayStatus(gw)
         if (me) setAdminProfile(me)
         setLastSync(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       } catch (caught) {
@@ -848,7 +852,17 @@ export function App() {
               billing={billingConfig}
               plans={billingPlans}
               enterpriseLicense={enterpriseLicense}
+              gatewayStatus={gatewayStatus}
               busy={modalBusy}
+              onSaveGateway={async (patch) => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/gateway', {
+                    method: 'PUT',
+                    body: JSON.stringify(patch),
+                  })
+                  showToast('已保存官方 AI 网关桥接配置并通知在线设备刷新')
+                })
+              }}
               onSaveConfig={async (patch) => {
                 await runAction(async () => {
                   await adminApi(adminKey, '/api/v1/admin/billing/config', {

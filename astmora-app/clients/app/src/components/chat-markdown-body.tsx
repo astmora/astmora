@@ -173,7 +173,7 @@ function decorateMentionText(text: string): ReactNode {
     parts.push(
       <span
         key={`${mentionStart}-${mention}`}
-        className="mx-0.5 inline-flex items-center rounded-md bg-blue-500/12 px-1.5 py-[0.5px] font-medium text-blue-600 dark:bg-blue-400/15 dark:text-blue-300"
+        className="mx-0.5 inline-flex items-center rounded-md bg-brand/12 px-1.5 py-[0.5px] font-medium text-brand dark:bg-brand/18 dark:text-brand-bright"
       >
         {mention}
       </span>,

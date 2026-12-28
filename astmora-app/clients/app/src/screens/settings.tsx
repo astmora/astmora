@@ -173,7 +173,7 @@ export function Settings() {
       {/* Mobile horizontal category switcher */}
       <nav
         aria-label="设置分类"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border bg-background px-3 py-2 md:hidden"
+        className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-border/55 bg-background px-3.5 py-2.5 md:hidden"
       >
         {SETTINGS_TABS.map((item) => {
           const Icon = item.icon
@@ -183,13 +183,13 @@ export function Settings() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors ${
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] whitespace-nowrap transition-all active:scale-95 ${
                 selected
-                  ? 'bg-muted font-medium text-foreground'
-                  : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+                  ? 'bg-brand font-semibold text-on-brand'
+                  : 'bg-muted/70 font-medium text-muted-foreground hover:bg-muted hover:text-foreground'
               }`}
             >
-              <Icon size={13} strokeWidth={1.6} />
+              <Icon size={13.5} strokeWidth={1.7} />
               <span>{item.label}</span>
               {item.id === 'about' && availableUpdate ? (
                 <span

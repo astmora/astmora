@@ -95,10 +95,33 @@ def current_git_commit(repo_root: Path) -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def load_existing_versions(repo_root: Path, section: str) -> dict[str, dict[str, dict]]:
+    reg_path = repo_root / "registry.json"
+    if not reg_path.is_file():
+        return {}
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    items = data.get(section)
+    if not isinstance(items, dict):
+        return {}
+    out: dict[str, dict[str, dict]] = {}
+    for item_id, entry in items.items():
+        if isinstance(entry, dict) and isinstance(entry.get("versions"), dict):
+            out[str(item_id)] = {
+                str(ver): dict(meta)
+                for ver, meta in entry["versions"].items()
+                if isinstance(meta, dict)
+            }
+    return out
+
+
 def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
     apps_root = repo_root / "apps"
     all_issues: list[str] = []
     apps_entry: dict[str, dict] = {}
+    prev_app_versions = load_existing_versions(repo_root, "apps")
 
     if apps_root.is_dir():
         for app_dir in sorted(p for p in apps_root.iterdir() if p.is_dir()):
@@ -143,6 +166,16 @@ def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
             config_schema = list(manifest.get("config_schema") or [])
             runtime_kind = str(runtime_block.get("kind") or "").strip()
 
+            versions_map = dict(prev_app_versions.get(app_id) or {})
+            versions_map[version] = {
+                "git_tag": f"apps/{app_id}/v{version}",
+                "path": f"apps/{app_id}",
+                "tree_sha256": tree_sha,
+                "min_core_version": str(
+                    (manifest.get("compatibility") or {}).get("min_core_version") or "0.1.0"
+                ),
+            }
+
             entry: dict = {
                 "name": str(manifest.get("name") or app_id),
                 "latest": version,
@@ -154,16 +187,7 @@ def build_registry(repo_root: Path, store_name: str, repo_url: str) -> dict:
                 "has_agent_bridge": has_agent_bridge,
                 "has_config_schema": bool(config_schema),
                 "runtime_kind": runtime_kind,
-                "versions": {
-                    version: {
-                        "git_tag": f"apps/{app_id}/v{version}",
-                        "path": f"apps/{app_id}",
-                        "tree_sha256": tree_sha,
-                        "min_core_version": str(
-                            (manifest.get("compatibility") or {}).get("min_core_version") or "0.1.0"
-                        ),
-                    }
-                },
+                "versions": versions_map,
             }
             if icon:
                 entry["icon"] = icon

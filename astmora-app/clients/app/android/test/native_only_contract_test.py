@@ -14,6 +14,13 @@ FORBIDDEN_TOKENS = (
     "addjavascriptinterface",
     "clients/app/dist",
 )
+# Only the isolated in-app mini-program plugin runner is allowed to host third-party
+# Workbench Plugin HTML/ESM UIs via the system WebView engine; the entire main
+# Astmora shell (Messages, Contacts, Apps Hub, Workspace, Settings) stays 100% pure Compose.
+PLUGIN_RUNNER_ALLOWLIST = {
+    "app/src/main/kotlin/ai/astmora/workbench/WorkbenchAppRunner.kt",
+}
+PLUGIN_RUNNER_PERMITTED_TOKENS = {"webview", "android.webkit"}
 SOURCE_FILES = [
     *APP_ROOT.rglob("*.java"),
     *APP_ROOT.rglob("*.kt"),
@@ -27,11 +34,16 @@ SOURCE_FILES = [
 
 def test_new_android_app_has_no_embedded_web_shell() -> None:
     for path in SOURCE_FILES:
+        rel = path.relative_to(ROOT).as_posix()
+        is_plugin_runner = rel in PLUGIN_RUNNER_ALLOWLIST
         source = path.read_text(encoding="utf-8")
         normalized = source.lower()
         for token in FORBIDDEN_TOKENS:
-            assert token not in normalized, f"{path.relative_to(ROOT)} contains {token}"
-        assert ".loadUrl(" not in source, f"{path.relative_to(ROOT)} loads a WebView URL"
+            if is_plugin_runner and token in PLUGIN_RUNNER_PERMITTED_TOKENS:
+                continue
+            assert token not in normalized, f"{rel} contains {token}"
+        if not is_plugin_runner:
+            assert ".loadUrl(" not in source, f"{rel} loads a WebView URL"
 
 
 def test_launcher_directly_enters_the_compose_workbench() -> None:

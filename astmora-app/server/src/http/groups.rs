@@ -107,6 +107,8 @@ pub struct ListEventsQuery {
     #[serde(default)]
     pub before_seq: Option<i64>,
     #[serde(default)]
+    pub around_seq: Option<i64>,
+    #[serde(default)]
     pub limit: Option<u32>,
 }
 
@@ -287,13 +289,20 @@ pub async fn list_events(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     require_group_client(&req)?;
-    let page = groups
-        .list_events_page_readonly(
-            &id,
-            query.after_seq.unwrap_or(0),
-            query.before_seq,
-            query.limit.unwrap_or(200),
+    let limit = query.limit.unwrap_or(200).clamp(1, 200);
+    let (after_seq, before_seq) = if let Some(anchor) = query.around_seq.filter(|&s| s > 0) {
+        let half = (limit as i64 / 2).max(1);
+        let computed_after = (anchor - half - 1).max(0);
+        let computed_before = anchor + half + 1;
+        (
+            query.after_seq.unwrap_or(computed_after),
+            Some(query.before_seq.unwrap_or(computed_before)),
         )
+    } else {
+        (query.after_seq.unwrap_or(0), query.before_seq)
+    };
+    let page = groups
+        .list_events_page_readonly(&id, after_seq, before_seq, limit)
         .await
         .map_err(|e| map_group_op_error(&id, e))?;
     Ok(Json(

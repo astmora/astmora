@@ -279,6 +279,31 @@ export type AdminDomainRoute = {
   updated_at: string
 }
 
+export type AdminGatewayConfig = {
+  enabled: boolean
+  router_url: string
+  router_public_url: string
+  router_admin_token_masked: string
+  router_admin_token_configured: boolean
+  internal_token_masked: string
+  internal_token_configured: boolean
+  default_model: string
+  models: string[]
+}
+
+export type AdminGatewayStatus = {
+  config: AdminGatewayConfig
+  active: boolean
+  provisioned_accounts: number
+  router_reachable: boolean
+  router_status?: {
+    upstreams?: Array<{ name: string; healthy?: boolean; hold?: boolean }>
+    alerts?: Array<{ upstream?: string; level?: string; message?: string }>
+    recommended_tier?: string
+  } | null
+  router_error?: string | null
+}
+
 export class HubApiError extends Error {
   status: number
   constructor(status: number, message: string) {

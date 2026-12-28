@@ -42,7 +42,9 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMsg
 use uuid::Uuid;
 
 use crate::{
-    agent_mention_relay::{build_relay_mentions, DEFAULT_MAX_AGENT_CHAIN_DEPTH},
+    agent_mention_relay::{
+        build_relay_mentions, resolve_human_mentions, DEFAULT_MAX_AGENT_CHAIN_DEPTH,
+    },
     bus::{
         AttentionBus, AttentionLevel, ChoiceDelivery, ChoiceMode, ChoiceOption, ChoiceStatus,
         NewChoiceCard, NewNotice, ServiceNoticeLevel,
@@ -674,7 +676,15 @@ fn sanitize_group_filename(raw: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+            if c == '/'
+                || c == '\\'
+                || c == '\0'
+                || c == '<'
+                || c == '>'
+                || c == '【'
+                || c == '】'
+                || c.is_control()
+            {
                 '_'
             } else {
                 c
@@ -1313,13 +1323,16 @@ struct GroupInner {
     last_reports: HashMap<String, GroupSyncReport>,
     stop_tx: Option<watch::Sender<bool>>,
     in_flight_agent_turns: HashMap<String, i64>,
+    in_flight_turn_chains: HashMap<String, (u32, Vec<String>)>,
     shutting_down: bool,
     active_turn_count: usize,
     runtime_bridge_started: bool,
     session_to_group: HashMap<String, String>,
     active_bg_tasks: HashMap<String, GroupBackgroundTask>,
     fork_origin_seq: HashMap<String, i64>,
+    fork_origin_chain: HashMap<String, (u32, Vec<String>)>,
     pending_callback_reply: HashMap<(String, String), Option<i64>>,
+    pending_callback_chain: HashMap<(String, String), (u32, Vec<String>)>,
     direct_turn_active: HashSet<(String, String)>,
     active_turn_must_reply: HashMap<(String, String), bool>,
     skipped_turn_reasons: HashMap<(String, String), String>,
@@ -1396,6 +1409,7 @@ impl Drop for InFlightTurnGuard {
         {
             let mut guard = self.mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_flight_agent_turns.remove(&self.seen_key);
+            guard.in_flight_turn_chains.remove(&self.seen_key);
             guard.active_turn_count = guard.active_turn_count.saturating_sub(1);
         }
         self.mgr.turn_done_notify.notify_waiters();
@@ -1446,13 +1460,16 @@ impl GroupManager {
                 last_reports: HashMap::new(),
                 stop_tx: None,
                 in_flight_agent_turns: HashMap::new(),
+                in_flight_turn_chains: HashMap::new(),
                 shutting_down: false,
                 active_turn_count: 0,
                 runtime_bridge_started: false,
                 session_to_group: HashMap::new(),
                 active_bg_tasks: HashMap::new(),
                 fork_origin_seq: HashMap::new(),
+                fork_origin_chain: HashMap::new(),
                 pending_callback_reply: HashMap::new(),
+                pending_callback_chain: HashMap::new(),
                 direct_turn_active: HashSet::new(),
                 active_turn_must_reply: HashMap::new(),
                 skipped_turn_reasons: HashMap::new(),
@@ -1769,6 +1786,11 @@ impl GroupManager {
                                     if let Some(s) = seq {
                                         guard.fork_origin_seq.insert(session_id.clone(), s);
                                     }
+                                    if let Some(chain) =
+                                        guard.in_flight_turn_chains.get(&seen_key).cloned()
+                                    {
+                                        guard.fork_origin_chain.insert(session_id.clone(), chain);
+                                    }
                                     guard.active_bg_tasks.insert(
                                         session_id.clone(),
                                         GroupBackgroundTask {
@@ -1826,6 +1848,7 @@ impl GroupManager {
                                     let mut guard =
                                         mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                                     let mut found = None;
+                                    let mut found_chain: Option<(u32, Vec<String>)> = None;
                                     for fid in &fork_session_ids {
                                         guard.active_bg_tasks.remove(fid);
                                         if let Some(s) = guard.fork_origin_seq.remove(fid) {
@@ -1833,11 +1856,22 @@ impl GroupManager {
                                                 found = Some(s);
                                             }
                                         }
+                                        if let Some(chain) = guard.fork_origin_chain.remove(fid) {
+                                            if found_chain.is_none() {
+                                                found_chain = Some(chain);
+                                            }
+                                        }
                                     }
                                     guard.pending_callback_reply.insert(
                                         (agent_id.clone(), parent_session_id.clone()),
                                         found,
                                     );
+                                    if let Some(chain) = found_chain {
+                                        guard.pending_callback_chain.insert(
+                                            (agent_id.clone(), parent_session_id.clone()),
+                                            chain,
+                                        );
+                                    }
                                     found
                                 };
                                 let base_name = mgr.resolve_agent_display_name(&runtime, &agent_id);
@@ -1871,6 +1905,8 @@ impl GroupManager {
                                     } else if let Some(reply_to_seq) =
                                         guard.pending_callback_reply.remove(&key)
                                     {
+                                        let inherited_chain =
+                                            guard.pending_callback_chain.remove(&key);
                                         let already_posted = assistant_seq.is_some_and(|s| {
                                             guard.posted_assistant_seqs.contains(&(
                                                 done_agent_id.clone(),
@@ -1891,13 +1927,13 @@ impl GroupManager {
                                                     s,
                                                 ));
                                             }
-                                            Some(reply_to_seq)
+                                            Some((reply_to_seq, inherited_chain))
                                         }
                                     } else {
                                         None
                                     }
                                 };
-                                let Some(reply_to_seq) = should_deliver else {
+                                let Some((reply_to_seq, inherited_chain)) = should_deliver else {
                                     continue;
                                 };
                                 let base_name =
@@ -1932,24 +1968,31 @@ impl GroupManager {
                                         )
                                         .await;
                                     // 受控一跳 @ 接力（工单 #81）：从回复正文解析显式 @<群内其他智能体>，
-                                    // 复用 chain_depth / chain_actors 防环状态机，代码块内文本不触发。
+                                    // 沿用发起回合的 chain_depth / chain_actors 防环状态机与智能体配置深度，代码块内文本不触发。
+                                    let actor = crate::group_logic::actor_key(
+                                        &self_node_id,
+                                        &done_agent_id,
+                                    );
+                                    let (cb_chain_depth, mut cb_chain_actors) = inherited_chain
+                                        .unwrap_or_else(|| (1, vec![actor.clone()]));
+                                    if !cb_chain_actors.iter().any(|a| a == &actor) {
+                                        cb_chain_actors.push(actor.clone());
+                                    }
+                                    let max_relay_depth = mgr_post
+                                        .enhanced_store()
+                                        .get_agent_settings(&group_id, &done_agent_id)
+                                        .map(|s| s.max_chain_depth.clamp(1, 10))
+                                        .unwrap_or(DEFAULT_MAX_AGENT_CHAIN_DEPTH);
                                     let group_agents =
                                         mgr_post.list_agents(&group_id).await.unwrap_or_default();
                                     let relay_mentions = build_relay_mentions(
                                         &reply,
                                         &self_node_id,
                                         &done_agent_id,
-                                        1,
-                                        &[crate::group_logic::actor_key(
-                                            &self_node_id,
-                                            &done_agent_id,
-                                        )],
+                                        cb_chain_depth,
+                                        &cb_chain_actors,
                                         &group_agents,
-                                        DEFAULT_MAX_AGENT_CHAIN_DEPTH,
-                                    );
-                                    let actor = crate::group_logic::actor_key(
-                                        &self_node_id,
-                                        &done_agent_id,
+                                        max_relay_depth,
                                     );
                                     let mut payload = json!({
                                         "sender_type": "agent",
@@ -1957,8 +2000,8 @@ impl GroupManager {
                                         "sender_agent_name": agent_name,
                                         "sender_agent_nickname": agent_name,
                                         "from_background_fork": true,
-                                        "trigger_chain_depth": 1,
-                                        "trigger_chain_actors": [actor],
+                                        "trigger_chain_depth": cb_chain_depth,
+                                        "trigger_chain_actors": cb_chain_actors,
                                     });
                                     if let Value::Object(ref mut m) = payload {
                                         if let Some(rseq) = reply_to_seq {
@@ -2007,6 +2050,7 @@ impl GroupManager {
                                 let cleared = {
                                     let mut guard =
                                         mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.pending_callback_chain.remove(&key);
                                     guard.pending_callback_reply.remove(&key)
                                 };
                                 if let Some(reply_to_seq) = cleared {
@@ -2054,6 +2098,7 @@ impl GroupManager {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_bg_tasks.remove(target_sid);
                 guard.fork_origin_seq.remove(target_sid);
+                guard.fork_origin_chain.remove(target_sid);
             }
             self.emit_signal("updated", group_id, None);
             return Ok(json!({
@@ -2094,6 +2139,9 @@ impl GroupManager {
                 .retain(|p| !(p.group_id == group_id && p.agent_id == clean_agent));
             guard
                 .pending_callback_reply
+                .remove(&(clean_agent.to_owned(), main_sid.clone()));
+            guard
+                .pending_callback_chain
                 .remove(&(clean_agent.to_owned(), main_sid.clone()));
             let _ = self.config.save_internal_json(
                 INTERNAL_GROUP_STATE_KEY,
@@ -3537,7 +3585,8 @@ impl GroupManager {
         let mut last_err = String::new();
         let mut stop_rx = self.turn_stop_tx.subscribe();
         for attempt in 1..=max_attempts {
-            match self.post_event(group_id, req).await {
+            // Agent replies and failure notices must NOT mark the group as read for the human user.
+            match self.post_event_internal(group_id, req, false, true).await {
                 Ok(ev) => return Ok(ev),
                 Err(err) => {
                     last_err = err;
@@ -3885,6 +3934,14 @@ impl GroupManager {
                     chain_actors.push(a.clone());
                 }
             }
+        }
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seen_key = format!("{group_id}:{agent_id}");
+            guard
+                .in_flight_turn_chains
+                .insert(seen_key, (chain_depth, chain_actors.clone()));
         }
 
         let Some(runtime) = self.attached_runtime() else {
@@ -4249,6 +4306,11 @@ impl GroupManager {
                             .collect_and_upload_reply_exports(&group_id, &agent_id, &reply)
                             .await;
                         // 受控一跳 @ 接力（工单 #81）：直接群回合与后台 fork 回调共用同一防环规则。
+                        let max_relay_depth = self
+                            .enhanced_store()
+                            .get_agent_settings(&group_id, &agent_id)
+                            .map(|s| s.max_chain_depth.clamp(1, 10))
+                            .unwrap_or(DEFAULT_MAX_AGENT_CHAIN_DEPTH);
                         let relay_agents = self.list_agents(&group_id).await.unwrap_or_default();
                         let relay_mentions = build_relay_mentions(
                             &reply,
@@ -4257,7 +4319,7 @@ impl GroupManager {
                             chain_depth,
                             &chain_actors,
                             &relay_agents,
-                            DEFAULT_MAX_AGENT_CHAIN_DEPTH,
+                            max_relay_depth,
                         );
                         let mut payload = json!({
                             "sender_type": "agent",
@@ -6352,6 +6414,12 @@ impl GroupManager {
             .update_group(group_id, req)
             .await
             .map_err(|e| format!("更新群设置失败：{e}"))?;
+        if !updated.name.trim().is_empty() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .group_names
+                .insert(group_id.to_owned(), updated.name.trim().to_owned());
+        }
         self.emit_signal("updated", group_id, Some(updated.latest_seq));
         Ok(updated)
     }
@@ -6364,7 +6432,30 @@ impl GroupManager {
             guard.persisted.policies.remove(group_id);
             guard.persisted.read_seqs.remove(group_id);
             guard.persisted.watermarks.remove(group_id);
+            guard
+                .persisted
+                .pending_agent_turns
+                .retain(|p| p.group_id != group_id);
+            guard
+                .persisted
+                .failed_agent_turns
+                .retain(|f| f.group_id != group_id);
+            guard
+                .persisted
+                .agent_seen_seqs
+                .retain(|k, _| !k.starts_with(&format!("{group_id}:")));
             guard.last_reports.remove(group_id);
+            guard.group_names.remove(group_id);
+            guard.sync_locks.remove(group_id);
+            guard.key_distributed_targets.remove(group_id);
+            guard.key_history_scanned.remove(group_id);
+            guard.account_mesh_all_group_ids.remove(group_id);
+            guard.local_typing_active.retain(|(gid, _), _| gid != group_id);
+            guard
+                .remote_typing_agents
+                .retain(|(gid, _, _), _| gid != group_id);
+            guard.active_bg_tasks.retain(|_, t| t.group_id != group_id);
+            guard.session_to_group.retain(|_, gid| gid != group_id);
             self.save_persisted(&guard.persisted);
         }
         let _ = self.enhanced_store().delete_group_data(group_id);
@@ -7312,6 +7403,26 @@ impl GroupManager {
         suppress_toast: bool,
         leave_unread: bool,
     ) -> Result<GroupEventView, String> {
+        let is_agent_msg = req.payload.get("sender_type").and_then(Value::as_str) == Some("agent");
+        // Fallback server-side @mention resolution for human messages when structured mentions were omitted
+        // (supports CLI/launcher/free-typed `@agent` and `@全部智能体`/`@all`).
+        let mut resolved_req_storage: Option<PostGroupEventRequest> = None;
+        if !is_agent_msg
+            && req.kind == EVENT_MESSAGE
+            && req.mentions.is_empty()
+            && req.body.contains('@')
+        {
+            if let Ok(group_agents) = self.list_agents(group_id).await {
+                let parsed = resolve_human_mentions(&req.body, &group_agents);
+                if !parsed.is_empty() {
+                    let mut cloned = req.clone();
+                    cloned.mentions = parsed;
+                    resolved_req_storage = Some(cloned);
+                }
+            }
+        }
+        let req = resolved_req_storage.as_ref().unwrap_or(req);
+
         if is_local_group_id(group_id) {
             let grp = self.local_store().get_group(group_id)?;
             let dev_name = self.local_device_label().await;
@@ -7329,8 +7440,6 @@ impl GroupManager {
                 self.emit_message_signal_from_event(group_id, &ev, LOCAL_NODE_ID, false)
                     .await;
             }
-            let is_agent_msg =
-                req.payload.get("sender_type").and_then(Value::as_str) == Some("agent");
             if ev.kind == EVENT_MESSAGE && !event_is_failed_turn(&ev) {
                 match grp.group_kind {
                     GroupKind::LocalChat => {
@@ -7649,6 +7758,7 @@ impl GroupManager {
             fallback.tick().await;
             let mut recovered_local = false;
             let mut recovered_remote = false;
+            let mut reconnect_backoff_secs: u64 = 2;
 
             loop {
                 if *stop_rx.borrow() {
@@ -7709,15 +7819,29 @@ impl GroupManager {
                 }
 
                 let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(req).await else {
+                    let wait = reconnect_backoff_secs;
+                    reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(30);
                     tokio::select! {
                         changed = stop_rx.changed() => if changed.is_err() || *stop_rx.borrow() { break; },
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                     }
                     continue;
                 };
 
+                reconnect_backoff_secs = 2;
                 let (_, mut ws_rx) = ws_stream.split();
                 mgr.spawn_account_mesh_all_reconcile(true);
+                // Catch up regular Mesh groups immediately on WS (re)connect instead of waiting 300s.
+                let mgr_catchup = mgr.clone();
+                tokio::spawn(async move {
+                    if let Ok(groups) = mgr_catchup.list_groups(None).await {
+                        for g in groups {
+                            if !is_local_group_id(&g.id) {
+                                let _ = mgr_catchup.sync_group_incremental(&g.id).await;
+                            }
+                        }
+                    }
+                });
                 loop {
                     tokio::select! {
                         changed = stop_rx.changed() => {
@@ -8609,7 +8733,7 @@ impl ToolProvider for GroupToolProvider {
                     mentions,
                     artifact: None,
                 };
-                match self.groups.post_event(group_id, &req).await {
+                match self.groups.post_event_internal(group_id, &req, false, true).await {
                     Ok(ev) => Some(ToolExecutionOutput::ok_json(
                         serde_json::to_value(ev).unwrap_or(json!({})),
                     )),

@@ -249,6 +249,56 @@ pub fn build_relay_mentions(
     out
 }
 
+/// Resolves human `@`-mentions from message text when structured `mentions` were omitted
+/// (e.g., CLI, launcher, or free-typed `@name`). Also supports broadcast mentions
+/// (`@全部智能体`, `@all-agents`, `@所有人`, `@all`) outside code blocks.
+pub fn resolve_human_mentions(text: &str, agents: &[GroupAgentView]) -> Vec<GroupMention> {
+    if agents.is_empty() || text.trim().is_empty() {
+        return Vec::new();
+    }
+    let visible = crate::group_logic::strip_invisible_controls(text);
+    let cleaned = strip_code_blocks(&visible);
+    let lower = cleaned.to_lowercase();
+    let broadcast_all = mention_positions(&lower).into_iter().any(|pos| {
+        let tail = &lower[pos + 1..];
+        let ascii_match = |kw: &str| {
+            tail.starts_with(kw)
+                && !tail[kw.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_ascii_ident_char)
+        };
+        tail.starts_with("全部智能体")
+            || tail.starts_with("所有智能体")
+            || tail.starts_with("所有人")
+            || ascii_match("all-agents")
+            || ascii_match("all_agents")
+            || ascii_match("all")
+    });
+    if broadcast_all {
+        let mut out = Vec::with_capacity(agents.len());
+        for a in agents {
+            if !out
+                .iter()
+                .any(|m: &GroupMention| m.node_id == a.node_id && m.agent_id.as_deref() == Some(a.agent_id.as_str()))
+            {
+                out.push(GroupMention {
+                    node_id: a.node_id.clone(),
+                    agent_id: Some(a.agent_id.clone()),
+                });
+            }
+        }
+        return out;
+    }
+    resolve_mentions(text, agents)
+        .into_iter()
+        .map(|(node_id, agent_id)| GroupMention {
+            node_id,
+            agent_id: Some(agent_id),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +640,25 @@ mod tests {
         assert!(resolved
             .iter()
             .any(|(_, id)| id == "product-experience-officer"));
+    }
+
+    #[test]
+    fn resolve_human_mentions_supports_broadcast_and_ignores_code() {
+        let r = roster();
+        let all = resolve_human_mentions("@全部智能体 请同步进度", &r);
+        assert_eq!(all.len(), r.len());
+
+        let all_en = resolve_human_mentions("hi @all-agents check this", &r);
+        assert_eq!(all_en.len(), r.len());
+
+        let ignored_code = resolve_human_mentions("示例：`@全部智能体` 和 `@proj-astmora`", &r);
+        assert!(ignored_code.is_empty());
+
+        let direct = resolve_human_mentions("@产品体验官 看下这个页面", &r);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(
+            direct[0].agent_id.as_deref(),
+            Some("product-experience-officer")
+        );
     }
 }

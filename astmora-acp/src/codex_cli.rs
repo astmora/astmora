@@ -66,6 +66,27 @@ use super::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexSandboxChoice {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+fn classify_codex_mode(mode: Option<&str>) -> CodexSandboxChoice {
+    match mode.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("read-only" | "read_only" | "readonly" | "plan") => CodexSandboxChoice::ReadOnly,
+        Some(
+            "full-access"
+            | "full_access"
+            | "danger-full-access"
+            | "danger_full_access"
+            | "yolo",
+        ) => CodexSandboxChoice::FullAccess,
+        _ => CodexSandboxChoice::WorkspaceWrite,
+    }
+}
+
 /// Native OpenAI Codex CLI transport (`codex exec --json` / `codex exec resume --json`).
 /// Feeds prompt text over stdin so arbitrarily long prompts never hit OS argv length limits.
 pub(crate) async fn run_codex_exec_json_turn(
@@ -85,14 +106,30 @@ pub(crate) async fn run_codex_exec_json_turn(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
+    let forced_read_only =
+        request.remote_hands_only || request.read_only || request.workspace_read_only;
+    let raw_mode = request
+        .acp_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    // Align default (`acp_mode = None`) with `AcpStdio` (`pick_max_permission_mode` -> `full-access`)
+    // and `ClaudeStreamJson` (`bypassPermissions`). Headless `codex exec` has no interactive approval
+    // channel, so defaulting to `workspace-write` causes out-of-workspace writes (especially on
+    // Windows where `codex-acp` is typically absent) to fail with `approval request failed`.
     let effective_mode = if request.read_only {
         Some("read-only")
+    } else if forced_read_only {
+        raw_mode
     } else {
-        request
-            .acp_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
+        raw_mode.or(Some("full-access"))
+    };
+
+    let effective_env = super::catalog::effective_agent_env(spec);
+    let extra_writable_dirs = if forced_read_only {
+        Vec::new()
+    } else {
+        resolve_extra_writable_roots(&request.cwd, &request.extra_writable_roots)
     };
 
     if reused_session.is_some() {
@@ -101,39 +138,50 @@ pub(crate) async fn run_codex_exec_json_turn(
 
     cmd.arg("--json").arg("--skip-git-repo-check");
 
+    let sandbox_choice = if forced_read_only {
+        CodexSandboxChoice::ReadOnly
+    } else {
+        classify_codex_mode(effective_mode)
+    };
+
     if reused_session.is_none() {
         cmd.arg("-C").arg(&request.cwd);
-        if request.remote_hands_only || request.read_only || request.workspace_read_only {
-            cmd.arg("-s").arg("read-only");
-        } else {
-            match effective_mode {
-                Some("read-only" | "plan") => {
-                    cmd.arg("-s").arg("read-only");
-                }
-                Some("full-access" | "full_access" | "danger-full-access" | "yolo") => {
-                    cmd.arg("--dangerously-bypass-approvals-and-sandbox");
-                }
-                _ => {
-                    cmd.arg("-s").arg("workspace-write");
+        match sandbox_choice {
+            CodexSandboxChoice::ReadOnly => {
+                cmd.arg("-s").arg("read-only");
+            }
+            CodexSandboxChoice::FullAccess => {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            CodexSandboxChoice::WorkspaceWrite => {
+                cmd.arg("-s").arg("workspace-write");
+                for dir in &extra_writable_dirs {
+                    cmd.arg("--add-dir").arg(dir);
                 }
             }
         }
-    } else if request.remote_hands_only || request.read_only || request.workspace_read_only {
-        cmd.arg("-c").arg("sandbox_mode=\"read-only\"");
     } else {
-        match effective_mode {
-            Some("read-only" | "plan") => {
+        match sandbox_choice {
+            CodexSandboxChoice::ReadOnly => {
                 cmd.arg("-c").arg("sandbox_mode=\"read-only\"");
             }
-            Some("full-access" | "full_access" | "danger-full-access" | "yolo") => {
+            CodexSandboxChoice::FullAccess => {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
             }
-            _ => {}
+            CodexSandboxChoice::WorkspaceWrite => {
+                cmd.arg("-c").arg("sandbox_mode=\"workspace-write\"");
+                if !extra_writable_dirs.is_empty() {
+                    cmd.args(codex_writable_roots_override_args(
+                        &effective_env,
+                        &extra_writable_dirs,
+                    ));
+                }
+            }
         }
     }
 
     if request.remote_hands_only {
-        cmd.args(remote_hands_lockdown_args(&spec.env, &request.mcp_servers));
+        cmd.args(remote_hands_lockdown_args(&effective_env, &request.mcp_servers));
     }
 
     for (idx, server) in request.mcp_servers.iter().enumerate() {
@@ -226,7 +274,7 @@ pub(crate) async fn run_codex_exec_json_turn(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    for (k, v) in &spec.env {
+    for (k, v) in &effective_env {
         cmd.env(k, v);
     }
     if let Some((url, token)) = request
@@ -658,22 +706,236 @@ pub(crate) fn discover_codex_cli_capabilities() -> CachedAgentCapabilities {
 }
 
 fn resolve_codex_home() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(raw));
-    }
-    super::catalog::home_dir().map(|h| h.join(".codex"))
+    super::catalog::codex_home_dir(None)
 }
 
 fn resolve_codex_home_with_env(spec_env: &HashMap<String, String>) -> Option<PathBuf> {
-    if let Some(raw) = spec_env
-        .get("CODEX_HOME")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        return Some(PathBuf::from(raw));
+    super::catalog::codex_home_dir(Some(spec_env))
+}
+
+pub(crate) fn resolve_extra_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    for raw in roots {
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            cwd.join(raw)
+        };
+        if !resolved.is_dir() {
+            continue;
+        }
+        // Keep the clean non-verbatim path (avoid Windows `\\?\` UNC prefixes in CLI args) while
+        // deduplicating via canonicalized path when possible.
+        let dedup_key = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+        if seen_canon.insert(dedup_key) {
+            out.push(resolved);
+        }
     }
-    resolve_codex_home()
+    out
+}
+
+pub(crate) fn codex_writable_roots_override_args(
+    spec_env: &HashMap<String, String>,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
+    let codex_home = resolve_codex_home_with_env(spec_env);
+    codex_writable_roots_override_args_from(codex_home.as_deref(), extra_dirs)
+}
+
+pub(crate) fn codex_writable_roots_override_args_from(
+    codex_home: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
+    if extra_dirs.is_empty() {
+        return Vec::new();
+    }
+    let mut merged: Vec<String> = Vec::new();
+    if let Some(dir) = codex_home {
+        for filename in ["config.toml", "managed_config.toml"] {
+            let Ok(raw) = std::fs::read_to_string(dir.join(filename)) else {
+                continue;
+            };
+            for existing in parse_codex_writable_roots(&raw) {
+                if !existing.is_empty() && !merged.iter().any(|p| p == &existing) {
+                    merged.push(existing);
+                }
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let text = dir.to_string_lossy().trim().to_owned();
+        if !text.is_empty() && !merged.iter().any(|p| p == &text) {
+            merged.push(text);
+        }
+    }
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    let Ok(encoded) = serde_json::to_string(&merged) else {
+        return Vec::new();
+    };
+    vec![
+        "-c".to_owned(),
+        format!("sandbox_workspace_write.writable_roots={encoded}"),
+    ]
+}
+
+fn parse_codex_writable_roots(toml_text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_sandbox_section = false;
+    let mut in_multiline: Option<&'static str> = None;
+    let mut pending_array: Option<String> = None;
+
+    for raw_line in toml_text.lines() {
+        if let Some(mut buf) = pending_array.take() {
+            buf.push('\n');
+            buf.push_str(raw_line);
+            if let Some((items, closed)) = parse_toml_string_array(&buf) {
+                if closed {
+                    for item in items {
+                        if !item.is_empty() && !out.iter().any(|p| p == &item) {
+                            out.push(item);
+                        }
+                    }
+                } else {
+                    pending_array = Some(buf);
+                }
+            }
+            continue;
+        }
+
+        if let Some(delim) = in_multiline {
+            if let Some(end_idx) = raw_line.find(delim) {
+                let rest = &raw_line[end_idx + delim.len()..];
+                in_multiline = detect_unclosed_multiline(rest);
+            }
+            continue;
+        }
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            in_sandbox_section = false;
+            if trimmed.starts_with("[[") {
+                continue;
+            }
+            if let Some(header) = extract_toml_table_header(trimmed) {
+                let segs = split_toml_dotted_path(header);
+                if segs.len() == 1 && segs[0] == "sandbox_workspace_write" {
+                    in_sandbox_section = true;
+                }
+            }
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = split_toml_assignment(trimmed) {
+            let segs = split_toml_dotted_path(lhs);
+            let is_target = (in_sandbox_section
+                && segs.len() == 1
+                && segs[0] == "writable_roots")
+                || (segs.len() == 2
+                    && segs[0] == "sandbox_workspace_write"
+                    && segs[1] == "writable_roots");
+            if is_target {
+                if let Some((items, closed)) = parse_toml_string_array(rhs) {
+                    if closed {
+                        for item in items {
+                            if !item.is_empty() && !out.iter().any(|p| p == &item) {
+                                out.push(item);
+                            }
+                        }
+                    } else {
+                        pending_array = Some(rhs.to_owned());
+                    }
+                }
+            } else {
+                in_multiline = detect_unclosed_multiline(rhs);
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<(Vec<String>, bool)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'[' {
+        return None;
+    }
+    i += 1;
+    let mut items = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => {
+                i += 1;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b']' => {
+                return Some((items, true));
+            }
+            b'"' => {
+                i += 1;
+                let mut val = String::new();
+                let mut escape = false;
+                let mut closed_str = false;
+                while i < bytes.len() {
+                    let ch = raw[i..].chars().next()?;
+                    i += ch.len_utf8();
+                    if escape {
+                        match ch {
+                            '\\' => val.push('\\'),
+                            '"' => val.push('"'),
+                            'n' => val.push('\n'),
+                            'r' => val.push('\r'),
+                            't' => val.push('\t'),
+                            other => val.push(other),
+                        }
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        closed_str = true;
+                        break;
+                    } else {
+                        val.push(ch);
+                    }
+                }
+                if !closed_str {
+                    return None;
+                }
+                items.push(val);
+            }
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                items.push(raw[start..i].to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((items, false))
 }
 
 pub(crate) fn remote_hands_lockdown_args(
@@ -1070,7 +1332,7 @@ pub(crate) fn discover_codex_cli_capabilities_from(
             },
         ],
         models,
-        current_mode: Some("auto".into()),
+        current_mode: Some("full-access".into()),
         current_model,
         ..CachedAgentCapabilities::default()
     }
@@ -1274,6 +1536,7 @@ mod tests {
             acp_mode: None,
             acp_model: None,
             mcp_servers: vec![],
+            extra_writable_roots: vec![],
         };
 
         let started = std::time::Instant::now();
@@ -1334,6 +1597,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_toke
             acp_mode: None,
             acp_model: Some("glm-5.3".into()),
             mcp_servers: vec![],
+            extra_writable_roots: vec![],
         };
 
         let out = run_codex_exec_json_turn(&script, &spec, &req, None, None)
@@ -1515,6 +1779,7 @@ command = "node"
             acp_mode: None,
             acp_model: None,
             mcp_servers: mcp.clone(),
+            extra_writable_roots: vec![],
         };
         run_codex_exec_json_turn(&script, &spec, &req_fresh, None, None)
             .await
@@ -1601,6 +1866,7 @@ command = "node"
             acp_mode: Some("full-access".into()),
             acp_model: None,
             mcp_servers: mcp,
+            extra_writable_roots: vec![],
         };
         run_codex_exec_json_turn(&script, &spec, &req_fresh, None, None)
             .await
@@ -1638,6 +1904,276 @@ command = "node"
             .iter()
             .any(|l| l == "sandbox_mode=\"read-only\""));
         assert!(!resume_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+    }
+
+    #[test]
+    fn parse_codex_writable_roots_handles_inline_multiline_and_windows_paths() {
+        let toml = r#"
+[other]
+writable_roots = ["/ignored/path"]
+
+[sandbox_workspace_write]
+# inline comment
+writable_roots = [
+    'D:\work\projects', # literal windows path
+    "E:\\data\\shared",
+    "/tmp/existing",
+]
+"#;
+        let roots = parse_codex_writable_roots(toml);
+        assert_eq!(
+            roots,
+            vec![
+                r"D:\work\projects".to_owned(),
+                r"E:\data\shared".to_owned(),
+                "/tmp/existing".to_owned(),
+            ]
+        );
+
+        let dotted = r#"sandbox_workspace_write.writable_roots = ['C:\extra', "/var/tmp"]"#;
+        assert_eq!(
+            parse_codex_writable_roots(dotted),
+            vec![r"C:\extra".to_owned(), "/var/tmp".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_exec_defaults_to_full_access_on_fresh_and_resume_matching_acp_stdio() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let caps = discover_codex_cli_capabilities_from(None);
+        assert_eq!(caps.current_mode.as_deref(), Some("full-access"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-codex-default.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"thr-def-1\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"OK\"}}}}'\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let spec = AcpAgentSpec {
+            id: "codex".into(),
+            name: "Codex".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env: HashMap::new(),
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::CodexExecJson,
+        };
+
+        let req_fresh = AcpTurnRequest {
+            agent_id: "coder".into(),
+            window_id: "main".into(),
+            acp_agent: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "copy files".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            workspace_read_only: false,
+            remote_hands_only: false,
+            acp_mode: None,
+            acp_model: None,
+            mcp_servers: vec![],
+            extra_writable_roots: vec![],
+        };
+        let fresh_out = run_codex_exec_json_turn(&script, &spec, &req_fresh, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fresh_out.current_mode.as_deref(), Some("full-access"));
+        let fresh_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(fresh_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(!fresh_lines
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "workspace-write"));
+
+        let mut req_resume = req_fresh;
+        req_resume.existing_session_id = Some("thr-def-1".into());
+        let resume_out = run_codex_exec_json_turn(&script, &spec, &req_resume, None, None)
+            .await
+            .unwrap();
+        assert_eq!(resume_out.current_mode.as_deref(), Some("full-access"));
+        let resume_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(resume_lines.iter().any(|l| l == "resume"));
+        assert!(resume_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_exec_explicit_auto_forwards_extra_writable_roots_and_read_only_strips_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let extra_abs = dir.path().join("extra-abs");
+        let extra_rel = dir.path().join("extra-rel");
+        let missing = dir.path().join("does-not-exist");
+        let codex_home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&extra_abs).unwrap();
+        std::fs::create_dir_all(&extra_rel).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[sandbox_workspace_write]\nwritable_roots = ['D:\\work\\existing']\n",
+        )
+        .unwrap();
+
+        let argv_log = dir.path().join("argv.txt");
+        let script = dir.path().join("mock-codex-auto.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"thr-auto-1\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"OK\"}}}}'\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        let spec = AcpAgentSpec {
+            id: "codex".into(),
+            name: "Codex".into(),
+            program: Some(script.clone()),
+            args: vec![],
+            env,
+            handshake_timeout: std::time::Duration::from_secs(5),
+            default_modes: vec![],
+            transport: crate::types::AcpTransport::CodexExecJson,
+        };
+
+        let req_auto_fresh = AcpTurnRequest {
+            agent_id: "coder".into(),
+            window_id: "main".into(),
+            acp_agent: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            prompt: "copy".into(),
+            bootstrap_prompt: None,
+            images: vec![],
+            existing_session_id: None,
+            read_only: false,
+            workspace_read_only: false,
+            remote_hands_only: false,
+            acp_mode: Some("auto".into()),
+            acp_model: None,
+            mcp_servers: vec![],
+            extra_writable_roots: vec![
+                extra_abs.clone(),
+                PathBuf::from("extra-rel"),
+                extra_abs.clone(),
+                missing.clone(),
+            ],
+        };
+        let out_fresh = run_codex_exec_json_turn(&script, &spec, &req_auto_fresh, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_fresh.current_mode.as_deref(), Some("auto"));
+        let fresh_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(fresh_lines
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "workspace-write"));
+        assert!(!fresh_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+        let add_dirs: Vec<&str> = fresh_lines
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(add_dirs.len(), 2, "expected deduped existing dirs: {add_dirs:?}");
+        assert!(add_dirs.contains(&extra_abs.to_string_lossy().as_ref()));
+        assert!(add_dirs.contains(&extra_rel.to_string_lossy().as_ref()));
+
+        // Resume in explicit `auto` mode passes `-c sandbox_mode="workspace-write"` and merges
+        // `config.toml` writable_roots with `extra_writable_roots` without using `--add-dir`.
+        let mut req_auto_resume = req_auto_fresh.clone();
+        req_auto_resume.existing_session_id = Some("thr-auto-1".into());
+        run_codex_exec_json_turn(&script, &spec, &req_auto_resume, None, None)
+            .await
+            .unwrap();
+        let resume_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(resume_lines.iter().any(|l| l == "resume"));
+        assert!(resume_lines
+            .iter()
+            .any(|l| l == "sandbox_mode=\"workspace-write\""));
+        assert!(!resume_lines.iter().any(|l| l == "--add-dir"));
+        assert!(!resume_lines
+            .iter()
+            .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
+        let roots_cfg = resume_lines
+            .iter()
+            .find(|l| l.starts_with("sandbox_workspace_write.writable_roots="))
+            .expect("expected merged writable_roots override on resume");
+        assert!(
+            roots_cfg.contains(r#""D:\\work\\existing""#),
+            "existing config.toml root must be preserved: {roots_cfg}"
+        );
+        assert!(
+            roots_cfg.contains(extra_abs.to_string_lossy().as_ref()),
+            "extra_abs must be forwarded: {roots_cfg}"
+        );
+        assert!(
+            roots_cfg.contains(extra_rel.to_string_lossy().as_ref()),
+            "extra_rel must be forwarded: {roots_cfg}"
+        );
+
+        // Read-only mode must NEVER forward extra_writable_roots or bypass flags.
+        let mut req_ro = req_auto_fresh;
+        req_ro.acp_mode = Some("read-only".into());
+        run_codex_exec_json_turn(&script, &spec, &req_ro, None, None)
+            .await
+            .unwrap();
+        let ro_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(ro_lines
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(!ro_lines.iter().any(|l| l == "--add-dir"));
+        assert!(!ro_lines
+            .iter()
+            .any(|l| l.contains("writable_roots")));
+        assert!(!ro_lines
             .iter()
             .any(|l| l == "--dangerously-bypass-approvals-and-sandbox"));
     }

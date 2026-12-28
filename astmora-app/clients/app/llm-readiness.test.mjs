@@ -125,3 +125,24 @@ test('classifyChatError：上游 HTTP 400 透出具体拒绝原因而非误报�
   assert.equal(unreachable.kind, 'network')
   assert.ok(unreachable.message.includes('127.0.0.1:15721'))
 })
+
+test('classifyChatError：上游 HTTP 403 携带具体拒绝原因时透出原文（兼容拼接 SSE 尾部的响应）', () => {
+  const clientRestricted = classifyChatError(
+    'upstream http 403: {"error":{"message":"This account only allows Codex official clients","type":"forbidden_error"}}event: response.failed\ndata: {"type":"response.failed"}\n\n',
+  )
+  assert.equal(clientRestricted.kind, 'config')
+  assert.equal(clientRestricted.action, 'settings')
+  assert.ok(clientRestricted.message.includes('HTTP 403'))
+  assert.ok(clientRestricted.message.includes('This account only allows Codex official clients'))
+  assert.ok(!clientRestricted.message.includes('event: response.failed'))
+
+  const bareForbidden = classifyChatError('upstream http 403: Forbidden')
+  assert.equal(bareForbidden.kind, 'config')
+  assert.equal(bareForbidden.action, 'settings')
+  assert.ok(bareForbidden.message.includes('检查 API 渠道与密钥'))
+
+  const invalidKey403 = classifyChatError('upstream http 403: {"error":{"message":"Invalid API key"}}')
+  assert.equal(invalidKey403.kind, 'config')
+  assert.equal(invalidKey403.action, 'settings')
+  assert.ok(invalidKey403.message.includes('检查 API 渠道与密钥'))
+})

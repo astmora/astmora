@@ -1121,7 +1121,11 @@ fn apply_runtime_services_inner(
                     }
                     let primary_is_loopback = is_loopback_endpoint("", &primary_url);
                     for ep in &saved.endpoints {
-                        if !primary_is_loopback && is_loopback_endpoint(&ep.kind, &ep.url) {
+                        if is_loopback_endpoint(&ep.kind, &ep.url) {
+                            // Never recycle other stale ephemeral loopback ports from `hosts.json`.
+                            continue;
+                        }
+                        if primary_is_loopback && is_mesh_loopback {
                             continue;
                         }
                         let clean = ep.url.trim_end_matches('/').to_owned();

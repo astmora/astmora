@@ -1,6 +1,6 @@
 schema_version: 1
 skill_id: ops-studio
-version: 1.1.1
+version: 1.1.2
 origin: native
 base_sha256: sha256:e0fddaea2423b6143c9cb4d07d5da00243ab43cf0b5b1725bc447dbf4a351985
 audit:

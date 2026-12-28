@@ -467,7 +467,13 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state
         .runtime
         .register_tool_provider(mesh_agents.tool_provider());
-    let entitlement = crate::entitlement::EntitlementManager::new(mesh.clone(), state.config.clone());
+    let entitlement = crate::entitlement::EntitlementManager::new(mesh.clone(), state.config.clone())
+        .with_llm(state.llm.api().clone());
+    // Warm entitlement & official AI gateway auto-injection asynchronously on startup.
+    let entitlement_boot = entitlement.clone();
+    tokio::spawn(async move {
+        let _ = entitlement_boot.status(true).await;
+    });
     Router::new()
         .merge(system_and_browser_routes())
         .merge(mesh_and_compute_routes())
@@ -783,6 +789,10 @@ fn mesh_and_compute_routes() -> Router<AppState> {
         .route(
             "/api/mesh/agents/{node_id}/{agent_id}/sessions/{session_id}/context",
             get(crate::mesh_agents::proxy_remote_agent_session_context),
+        )
+        .route(
+            "/api/mesh/agents/{node_id}/{agent_id}/sessions/{session_id}/stream",
+            get(crate::mesh_agents::proxy_remote_agent_session_stream),
         )
         .route(
             "/api/mesh/agents/{node_id}/{agent_id}/history",

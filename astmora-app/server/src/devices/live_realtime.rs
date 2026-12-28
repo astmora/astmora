@@ -519,6 +519,37 @@ pub fn f32_le_b64_to_pcm16_le_b64(f32_b64: &str) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(pcm16_bytes))
 }
 
+/// Returns the configured local `llama.cpp-omni` WebSocket URL (`ASTMORA_MINICPM_OMNI_URL` or `ASTMORA_LOCAL_OMNI_URL`).
+pub fn resolve_local_minicpm_omni_ws_url() -> Option<String> {
+    std::env::var("ASTMORA_MINICPM_OMNI_URL")
+        .or_else(|_| std::env::var("ASTMORA_LOCAL_OMNI_URL"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Derives `(http_health_url, host_port)` from a `ws://...` or `wss://...` MiniCPM-o URL.
+pub fn minicpm_omni_health_and_host(ws_url: &str) -> (String, String) {
+    let trimmed = ws_url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        ("http", trimmed)
+    };
+    let host_port = rest
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("127.0.0.1:11441")
+        .to_owned();
+    (format!("{scheme}://{host_port}/health"), host_port)
+}
+
 /// Builds the `session.init` frame for `llama.cpp-omni` (`/backend`) in full-duplex mode.
 /// Preserves MiniCPM-o 4.5's `<|audio_end|>...<|im_end|>\n` duplex prompt slot when a custom prompt is provided.
 pub fn build_minicpm_omni_session_init(system_prompt: &str) -> Value {
@@ -526,6 +557,10 @@ pub fn build_minicpm_omni_session_init(system_prompt: &str) -> Value {
     let mut payload = json!({
         "mode": "full_duplex",
         "use_tts": true,
+        "config": {
+            "force_listen_count": 0,
+            "temperature": 0.7
+        }
     });
     if !trimmed.is_empty() {
         let formatted = if trimmed.starts_with("<|audio_end|>") {
@@ -1570,7 +1605,12 @@ mod tests {
         assert_eq!(init["type"], "session.init");
         assert_eq!(init["payload"]["mode"], "full_duplex");
         assert_eq!(init["payload"]["use_tts"], true);
+        assert_eq!(init["payload"]["config"]["force_listen_count"], 0);
         assert!(init["payload"].get("system_prompt").is_none());
+
+        let (health_url, host) = minicpm_omni_health_and_host("ws://127.0.0.1:11441/backend");
+        assert_eq!(health_url, "http://127.0.0.1:11441/health");
+        assert_eq!(host, "127.0.0.1:11441");
 
         let init_custom = build_minicpm_omni_session_init("简短回复");
         assert_eq!(

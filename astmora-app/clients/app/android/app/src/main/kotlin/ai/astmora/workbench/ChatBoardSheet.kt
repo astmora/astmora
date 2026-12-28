@@ -129,50 +129,61 @@ internal fun ChatBoardPillStrip(
 
     val colors = LocalWorkbenchColors.current
     val haptics = rememberWorkbenchHaptics()
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.card)
-            .bouncyClickable(pressedScale = 0.99f) {
-                haptics.tick()
-                onOpen()
-            }
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .background(colors.chat),
     ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .bouncyClickable(pressedScale = 0.99f) {
+                    haptics.tick()
+                    onOpen()
+                }
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (focus != null) colors.statusRunning else colors.mutedForeground),
+            )
+            Text(
+                text = if (focus != null) "正在做：${focus.title}" else "当前空闲",
+                color = colors.foreground,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (stackLen > 0) {
+                BoardCountPill("暂挂 $stackLen", colors.destructive)
+            }
+            if (activeDags > 0) {
+                BoardCountPill("DAG $activeDags", colors.brandBright)
+            }
+            if (schedules > 0) {
+                BoardCountPill("定时 $schedules", colors.statusOnline)
+            }
+            if (showTelemetryBadge) {
+                val ctxColor = when {
+                    telemetry!!.hardExceeded || pct >= 85 -> colors.destructive
+                    telemetry.softExceeded || pct >= 65 -> colors.statusWarning
+                    else -> colors.brandBright
+                }
+                BoardCountPill("上下文 $pct%", ctxColor)
+            }
+        }
         Box(
             modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(if (focus != null) colors.statusRunning else colors.mutedForeground),
+                .fillMaxWidth()
+                .height(0.6.dp)
+                .background(colors.border.copy(alpha = 0.5f)),
         )
-        Text(
-            text = if (focus != null) "正在做：${focus.title}" else "当前空闲",
-            color = colors.foreground,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (stackLen > 0) {
-            BoardCountPill("暂挂 $stackLen", colors.destructive)
-        }
-        if (activeDags > 0) {
-            BoardCountPill("DAG $activeDags", colors.brandBright)
-        }
-        if (schedules > 0) {
-            BoardCountPill("定时 $schedules", colors.statusOnline)
-        }
-        if (showTelemetryBadge) {
-            val ctxColor = when {
-                telemetry!!.hardExceeded || pct >= 85 -> colors.destructive
-                telemetry.softExceeded || pct >= 65 -> colors.statusWarning
-                else -> colors.brandBright
-            }
-            BoardCountPill("上下文 $pct%", ctxColor)
-        }
     }
 }
 

@@ -205,6 +205,11 @@ pub struct AcpTurnRequest {
     pub acp_model: Option<String>,
     #[serde(default)]
     pub mcp_servers: Vec<AcpMcpServer>,
+    /// Additional writable directories beyond `cwd` (populated from host
+    /// `SecurityPolicy.extra_writable_roots` for sandboxed ACP modes such as Codex
+    /// `workspace-write`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_writable_roots: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

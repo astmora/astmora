@@ -102,6 +102,35 @@ pub fn upsert_host_at(home: &Path, mut host: SharedHost) -> Result<SharedHostSto
     if host.daemon_id.trim().is_empty() {
         host.daemon_id = host.id.clone();
     }
+    // Prune stale ephemeral Mesh loopback endpoints so `hosts.json` keeps only the current tunnel URL.
+    if host.transport.as_deref() == Some("mesh") {
+        let current_loopback = host
+            .last_working_url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/'))
+            .filter(|u| {
+                u.starts_with("http://127.0.0.1:")
+                    || u.starts_with("http://localhost:")
+                    || u.starts_with("http://[::1]:")
+            })
+            .map(str::to_owned);
+        if let Some(live_url) = current_loopback {
+            host.endpoints.retain(|ep| {
+                let is_lb = ep.kind.eq_ignore_ascii_case("loopback")
+                    || ep.url.starts_with("http://127.0.0.1:")
+                    || ep.url.starts_with("http://localhost:")
+                    || ep.url.starts_with("http://[::1]:");
+                !is_lb
+            });
+            if host.endpoints.is_empty() {
+                host.endpoints.push(SharedEndpoint {
+                    url: live_url.clone(),
+                    kind: "loopback".to_owned(),
+                    label: live_url,
+                });
+            }
+        }
+    }
     let mut store = load_store_at(home);
     if let Some(existing) = store.hosts.iter_mut().find(|h| {
         (!host.daemon_id.is_empty() && h.daemon_id.eq_ignore_ascii_case(&host.daemon_id))
@@ -311,5 +340,36 @@ mod tests {
         let after_rm = remove_host_at(home, "dm_win").unwrap();
         assert_eq!(after_rm.hosts.len(), 1);
         assert_eq!(after_rm.active_host, None);
+    }
+
+    #[test]
+    fn upsert_prunes_stale_mesh_loopback_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut host = sample_host("mesh_home", "home-server", None);
+        host.node_id = Some("node_home_1".into());
+        host.transport = Some("mesh".into());
+        host.last_working_url = Some("http://127.0.0.1:56447".into());
+        host.endpoints = vec![
+            SharedEndpoint {
+                url: "http://127.0.0.1:49888".into(),
+                kind: "loopback".into(),
+                label: "http://127.0.0.1:49888".into(),
+            },
+            SharedEndpoint {
+                url: "http://127.0.0.1:52503".into(),
+                kind: "loopback".into(),
+                label: "http://127.0.0.1:52503".into(),
+            },
+            SharedEndpoint {
+                url: "http://127.0.0.1:56447".into(),
+                kind: "loopback".into(),
+                label: "http://127.0.0.1:56447".into(),
+            },
+        ];
+        let store = upsert_host_at(home, host).unwrap();
+        let stored = &store.hosts[0];
+        assert_eq!(stored.endpoints.len(), 1);
+        assert_eq!(stored.endpoints[0].url, "http://127.0.0.1:56447");
     }
 }

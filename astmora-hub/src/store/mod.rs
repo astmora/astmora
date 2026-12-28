@@ -166,6 +166,44 @@ pub struct NodeWithStatus {
     pub relay_url: Option<String>,
 }
 
+/// Persisted Hub <-> `astmora-router` gateway bridge settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GatewayBridgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub router_url: String,
+    #[serde(default)]
+    pub router_public_url: String,
+    #[serde(default)]
+    pub router_admin_token: String,
+    #[serde(default)]
+    pub internal_token: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+impl GatewayBridgeConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && !self.router_url.trim().is_empty()
+            && !self.router_admin_token.trim().is_empty()
+    }
+}
+
+/// Cached Hub-provisioned `astmora-router` API key bound to a single Hub account.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountGatewayKeyRecord {
+    pub account_id: String,
+    pub router_key_id: i64,
+    pub api_key: String,
+    pub key_prefix: String,
+    pub depleted: bool,
+    pub updated_at: String,
+}
+
 #[async_trait]
 pub trait HubStore: Send + Sync {
     async fn create_account(
@@ -1015,4 +1053,46 @@ pub trait HubStore: Send + Sync {
         &self,
         creds: &AdminCredentialsRecord,
     ) -> Result<(), StoreError>;
+
+    /// Loads persisted Hub <-> `astmora-router` bridge config (falling back to env defaults).
+    async fn get_gateway_bridge_config(
+        &self,
+        fallback: &GatewayBridgeConfig,
+    ) -> Result<GatewayBridgeConfig, StoreError>;
+
+    /// Persists Hub <-> `astmora-router` bridge config.
+    async fn save_gateway_bridge_config(
+        &self,
+        cfg: &GatewayBridgeConfig,
+        now: DateTime<Utc>,
+    ) -> Result<GatewayBridgeConfig, StoreError>;
+
+    /// Fetches the cached `astmora-router` API key provisioned for an account.
+    async fn get_account_gateway_key(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountGatewayKeyRecord>, StoreError>;
+
+    /// Upserts an account's provisioned `astmora-router` API key record.
+    async fn upsert_account_gateway_key(
+        &self,
+        rec: &AccountGatewayKeyRecord,
+    ) -> Result<(), StoreError>;
+
+    /// Counts accounts with provisioned `astmora-router` keys.
+    async fn count_account_gateway_keys(&self) -> Result<usize, StoreError>;
+
+    /// Lists all account IDs with provisioned `astmora-router` keys.
+    async fn list_provisioned_gateway_account_ids(&self) -> Result<Vec<String>, StoreError>;
+
+    /// Idempotently consumes Credits for `account_id` keyed by `ref_id`.
+    /// Returns `(ledger_entry, newly_inserted)`.
+    async fn consume_account_credits(
+        &self,
+        account_id: &str,
+        credits: i64,
+        reason: &str,
+        ref_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(CreditLedgerEntryDto, bool), StoreError>;
 }

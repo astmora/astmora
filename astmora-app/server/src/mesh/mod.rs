@@ -1101,11 +1101,14 @@ impl MeshManager {
             .active_node()
             .await
             .ok_or_else(|| "Mesh 尚未连接，请先登录 Astmora Hub".to_owned())?;
-        let _ = node.sync_authorizations().await;
-        let tunnel = node
-            .open_workbench_tunnel(peer_id)
-            .await
-            .map_err(|e| format!("建立 Mesh 工作台隧道失败：{e}"))?;
+        let _ = tokio::time::timeout(Duration::from_secs(4), node.sync_authorizations()).await;
+        let tunnel = tokio::time::timeout(
+            Duration::from_secs(15),
+            node.open_workbench_tunnel(peer_id),
+        )
+        .await
+        .map_err(|_| "建立 Mesh 工作台隧道超时（目标主机可能离线或网络受阻）".to_owned())?
+        .map_err(|e| format!("建立 Mesh 工作台隧道失败：{e}"))?;
 
         let local_url = tunnel.base_url();
         let ws_url = tunnel.ws_url("/ws");

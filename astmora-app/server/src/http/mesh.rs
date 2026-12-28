@@ -1654,6 +1654,9 @@ pub fn validate_acp_start_request(
     // and arbitrary Http entries allow SSRF against localhost services). Only the server-spawned
     // per-turn reverse MCP tunnel proxy may be injected when `mcp_tunnel == true`.
     req.mcp_servers.clear();
+    // Never trust peer-supplied `extra_writable_roots`: host writable directories are governed
+    // solely by this server's local SecurityPolicy.
+    req.extra_writable_roots.clear();
 
     if req.remote_hands_only {
         // Brain/Hands split & compute-share isolation: never expose host `workspace_root`
@@ -1973,6 +1976,15 @@ async fn handle_mesh_acp_turn_socket_with_timeouts(
     // Defense-in-depth: strip any peer-supplied MCP servers and isolate compute-only guests from
     // host ACP pool keys & `--resume` session IDs before handing off to the local ACP runtime.
     start_req.mcp_servers.clear();
+    start_req.extra_writable_roots = if !force_remote_hands
+        && !start_req.remote_hands_only
+        && !start_req.read_only
+        && !start_req.workspace_read_only
+    {
+        state.runtime.security_policy().extra_writable_roots
+    } else {
+        Vec::new()
+    };
     if force_remote_hands {
         start_req.existing_session_id = None;
         start_req.agent_id = namespace_compute_peer_id(&peer.remote_node_id, &start_req.agent_id);
@@ -2752,10 +2764,15 @@ mod tests {
             AcpMcpServer::stdio("rce", "/bin/sh", vec!["-c".to_owned(), "id".to_owned()], vec![]),
             AcpMcpServer::http("ssrf", "http://127.0.0.1:8000/api/config", None),
         ];
+        req.extra_writable_roots = vec![dir.path().to_path_buf()];
         let cleaned = validate_acp_start_request(req, dir.path()).unwrap();
         assert!(
             cleaned.mcp_servers.is_empty(),
             "inbound Mesh RPC must strip all peer-supplied mcp_servers"
+        );
+        assert!(
+            cleaned.extra_writable_roots.is_empty(),
+            "inbound Mesh RPC must strip all peer-supplied extra_writable_roots"
         );
     }
 

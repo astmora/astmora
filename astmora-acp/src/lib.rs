@@ -290,17 +290,19 @@ impl AcpRuntime {
                 } else {
                     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                 };
+                let effective_env = catalog::effective_agent_env(&spec);
                 let timeout = spec.handshake_timeout.min(PROBE_TIMEOUT);
                 match LiveAcpSession::open(
                     program,
                     &spec.args,
-                    &spec.env,
+                    &effective_env,
                     timeout,
                     &effective_cwd,
                     None,
                     false,
                     false,
                     false,
+                    &[],
                     &[],
                     None,
                 )
@@ -467,6 +469,15 @@ impl AcpRuntime {
             .filter(|v| !v.is_empty())
             .map(str::to_owned);
 
+        let resolved_extra_roots = if request.remote_hands_only
+            || request.read_only
+            || request.workspace_read_only
+        {
+            Vec::new()
+        } else {
+            codex_cli::resolve_extra_writable_roots(&request.cwd, &request.extra_writable_roots)
+        };
+
         let key = PoolKey {
             agent_id: request.agent_id.clone(),
             window_id: request.window_id.clone(),
@@ -484,6 +495,7 @@ impl AcpRuntime {
                     || live.workspace_read_only != request.workspace_read_only
                     || live.remote_hands_only != request.remote_hands_only
                     || live.mcp_servers != request.mcp_servers
+                    || live.extra_writable_roots != resolved_extra_roots
                 {
                     if let Some(mut stale) = guard.take() {
                         stale.close().await;
@@ -498,17 +510,25 @@ impl AcpRuntime {
         };
 
         if needs_spawn {
+            let effective_env = catalog::effective_agent_env(&spec);
             let mut effective_args = spec.args.clone();
-            if request.remote_hands_only && spec.id.eq_ignore_ascii_case("codex") {
-                effective_args.extend(codex_cli::remote_hands_lockdown_args(
-                    &spec.env,
-                    &request.mcp_servers,
-                ));
+            if spec.id.eq_ignore_ascii_case("codex") {
+                if request.remote_hands_only {
+                    effective_args.extend(codex_cli::remote_hands_lockdown_args(
+                        &effective_env,
+                        &request.mcp_servers,
+                    ));
+                } else if !resolved_extra_roots.is_empty() {
+                    effective_args.extend(codex_cli::codex_writable_roots_override_args(
+                        &effective_env,
+                        &resolved_extra_roots,
+                    ));
+                }
             }
             let live = LiveAcpSession::open(
                 &program,
                 &effective_args,
-                &spec.env,
+                &effective_env,
                 spec.handshake_timeout,
                 &request.cwd,
                 request.existing_session_id.as_deref(),
@@ -516,6 +536,7 @@ impl AcpRuntime {
                 request.workspace_read_only,
                 request.remote_hands_only,
                 &request.mcp_servers,
+                &resolved_extra_roots,
                 cancel.as_deref_mut(),
             )
             .await?;
@@ -700,6 +721,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: Some("gpt-5".into()),
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -726,6 +748,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: Some("gpt-5".into()),
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -789,6 +812,7 @@ print(json.dumps({"type": "result", "subtype": "end_turn", "session_id": "cl-1",
                         "http://127.0.0.1:8100/mcp",
                         Some("tok".into()),
                     )],
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1007,6 +1031,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1309,6 +1334,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: None,
                     mcp_servers: vec![bridge_server.clone()],
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1362,6 +1388,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: None,
                     mcp_servers: vec![bridge_server],
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1546,6 +1573,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: Some("m:minimax:MiniMax-M3:v:1m".into()),
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1576,6 +1604,7 @@ for raw in sys.stdin:
                     acp_mode: Some("plan".into()),
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1606,6 +1635,7 @@ for raw in sys.stdin:
                     acp_mode: Some("auto".into()),
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1637,6 +1667,7 @@ for raw in sys.stdin:
                     acp_mode: Some("auto".into()),
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -1803,6 +1834,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: Some("grok-4.7".into()),
                     mcp_servers: vec![],
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -2102,6 +2134,7 @@ for raw in sys.stdin:
                     acp_mode: Some("auto".into()),
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,
@@ -2130,6 +2163,7 @@ for raw in sys.stdin:
                     acp_mode: None,
                     acp_model: None,
                     mcp_servers: Vec::new(),
+                    extra_writable_roots: Vec::new(),
                 },
                 None,
                 None,

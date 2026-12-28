@@ -142,6 +142,8 @@ pub struct AppState {
     pub oauth: Arc<OAuthService>,
     pub require_email_register: bool,
     pub default_billing: astmora_mesh::proto::BillingPublicInfo,
+    pub default_gateway: crate::store::GatewayBridgeConfig,
+    pub gateway_http: reqwest::Client,
     pub relay_url: String,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_der_b64: Option<String>,
@@ -404,6 +406,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/relays/authorize/{node_id}",
             get(mesh_groups_http::authorize_relay_peer),
         )
+        // Read-only official App Store & Plugin Market Git Smart-HTTP mirror proxy
+        .route(
+            "/store/{*path}",
+            get(proxy_store_mirror)
+                .post(proxy_store_mirror)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         // Wildcard Public Domain Ingress Routes (`<slug>.<public_domain_base>`)
         .route(
             "/api/v1/domain-routes",
@@ -520,6 +529,19 @@ pub fn build_router(state: AppState) -> Router {
             post(billing_http::billing_checkout),
         )
         .route(
+            "/api/v1/billing/gateway",
+            get(crate::gateway_http::get_account_gateway),
+        )
+        .route(
+            "/api/v1/internal/billing/consume",
+            post(crate::gateway_http::internal_consume_credits),
+        )
+        .route(
+            "/api/v1/admin/gateway",
+            get(crate::gateway_http::admin_get_gateway)
+                .put(crate::gateway_http::admin_update_gateway),
+        )
+        .route(
             "/api/v1/admin/billing/config",
             get(billing_http::admin_get_billing_config)
                 .put(billing_http::admin_update_billing_config),
@@ -572,6 +594,94 @@ async fn request_id_middleware(
         );
     }
     resp
+}
+
+async fn proxy_store_mirror(
+    Path(path): Path<String>,
+    req: Request,
+) -> Response {
+    let query = req.uri().query().unwrap_or("");
+    if path.split('/').any(|seg| seg == "..")
+        || path.contains("git-receive-pack")
+        || query.contains("git-receive-pack")
+    {
+        return (StatusCode::FORBIDDEN, "Read-only mirror").into_response();
+    }
+    let upstream_base = std::env::var("ASTMORA_STORE_MIRROR_UPSTREAM")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:16896".to_owned());
+    let target_url = if query.is_empty() {
+        format!("{upstream_base}/{path}")
+    } else {
+        format!("{upstream_base}/{path}?{query}")
+    };
+
+    static STORE_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = STORE_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("build store mirror proxy client")
+    });
+
+    let method = req.method().clone();
+    let req_headers = req.headers().clone();
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response(),
+    };
+
+    let mut out_req = client.request(method, &target_url);
+    for name in [
+        "content-type",
+        "accept",
+        "accept-encoding",
+        "git-protocol",
+        "user-agent",
+        "content-encoding",
+    ] {
+        if let Some(val) = req_headers.get(name) {
+            out_req = out_req.header(name, val);
+        }
+    }
+    if !body_bytes.is_empty() {
+        out_req = out_req.body(body_bytes);
+    }
+
+    let upstream_resp = match out_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, target = %target_url, "store mirror upstream error");
+            return (StatusCode::BAD_GATEWAY, "Store mirror unavailable").into_response();
+        }
+    };
+
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "store mirror body read failed");
+            return (StatusCode::BAD_GATEWAY, "Store mirror read error").into_response();
+        }
+    };
+
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp_headers.iter() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-type" | "cache-control" | "pragma" | "expires" | "etag"
+        ) {
+            builder = builder.header(k, v);
+        }
+    }
+    builder
+        .body(axum::body::Body::from(resp_bytes))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Response build error").into_response())
 }
 
 async fn health() -> Json<Value> {

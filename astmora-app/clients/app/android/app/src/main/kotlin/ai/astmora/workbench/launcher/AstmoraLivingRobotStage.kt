@@ -86,6 +86,7 @@ internal fun AstmoraLivingRobotStage(
     speakingRms: Float,
     progressPercent: Int,
     compactMode: Boolean,
+    dutyExpandedShift: Boolean = false,
     animate: Boolean = true,
     alivePosture: RobotAlivePosture = RobotAlivePosture.StandbyLocal,
     batteryPercent: Int = -1,
@@ -248,16 +249,21 @@ internal fun AstmoraLivingRobotStage(
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 340f),
         label = "compactShift",
     )
+    val dutyShiftState = animateFloatAsState(
+        targetValue = if (dutyExpandedShift && !compactMode) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.84f, stiffness = 320f),
+        label = "dutyExpandedShift",
+    )
 
     val calmFactor = if (alivePosture == RobotAlivePosture.LateNight && voicePhase == RobotVoicePhase.Idle) 0.65f else 1f
     val scratch = remember(density) { VisorPaintScratch(density) }
     val edgeScrimBrush = remember {
         Brush.verticalGradient(
-            0.0f to Color(0xC0060912),
-            0.16f to Color(0x00060912),
-            0.60f to Color(0x00060912),
-            0.78f to Color(0xBA060912),
-            1.0f to Color(0xFA060912),
+            0.0f to Color(0xA8060912),
+            0.14f to Color(0x00060912),
+            0.70f to Color(0x00060912),
+            0.84f to Color(0xB8060912),
+            1.0f to Color(0xF6060912),
         )
     }
 
@@ -312,6 +318,7 @@ internal fun AstmoraLivingRobotStage(
             val smoothGazeX = smoothGazeXState.value
             val smoothGazeY = smoothGazeYState.value
             val stageShiftFrac = stageShiftState.value
+            val dutyShiftFrac = dutyShiftState.value
             val auraArgb = auraColorState.value.toArgb()
             val haloAlphaBase = if (alivePosture == RobotAlivePosture.LateNight && voicePhase == RobotVoicePhase.Idle) {
                 0.15f
@@ -319,7 +326,7 @@ internal fun AstmoraLivingRobotStage(
                 0.24f
             }
             val cx = w * (0.5f + smoothGazeX * 0.03f)
-            val cy = h * (0.40f - stageShiftFrac * 0.16f + smoothGazeY * 0.02f)
+            val cy = h * (0.35f - stageShiftFrac * 0.14f + dutyShiftFrac * 0.08f + smoothGazeY * 0.02f)
             val radius = (w * (0.68f + breathSin * 0.03f + smoothRms * 0.16f)).coerceAtLeast(1f)
             val peakAlpha = (haloAlphaBase + smoothRms * 0.22f).coerceIn(0f, 0.48f)
             drawIntoCanvas { canvas ->
@@ -347,15 +354,16 @@ internal fun AstmoraLivingRobotStage(
                     val swaySin = sin(glancePhaseState.value.toDouble()).toFloat()
                     val smoothRms = smoothRmsState.value
                     val stageShiftFrac = stageShiftState.value
+                    val dutyShiftFrac = dutyShiftState.value
                     val smoothGazeX = smoothGazeXState.value
                     val smoothGazeY = smoothGazeYState.value
                     val floatY = breathSin * 4.8f * calmFactor * density
                     val breathScale = 1f + breathSin * 0.009f * calmFactor + smoothRms * 0.014f
                     val headSwayDeg = swaySin * 0.65f * calmFactor
-                    val s = breathScale * touchScale.value * (1f - stageShiftFrac * 0.22f)
+                    val s = breathScale * touchScale.value * (1f - stageShiftFrac * 0.22f - dutyShiftFrac * 0.06f)
                     scaleX = s
                     scaleY = s
-                    translationY = floatY - stageShiftFrac * size.height * 0.16f
+                    translationY = floatY - stageShiftFrac * size.height * 0.15f + dutyShiftFrac * size.height * 0.095f
                     rotationZ = headSwayDeg * (1f - stageShiftFrac * 0.6f)
                     cameraDistance = 18f * density
                     val tiltDamp = 1f - stageShiftFrac * 0.65f
@@ -390,7 +398,7 @@ internal fun AstmoraLivingRobotStage(
                         }
                     }
                     val offX = (boxW - drawW) * 0.5f
-                    val offY = (boxH - drawH) * (if (isSquareContainer) 0.50f else 0.44f)
+                    val offY = (boxH - drawH) * (if (isSquareContainer) 0.50f else 0.38f)
                     val drawWDp = with(androidx.compose.ui.platform.LocalDensity.current) { drawW.toDp() }
                     val drawHDp = with(androidx.compose.ui.platform.LocalDensity.current) { drawH.toDp() }
                     val offXDp = with(androidx.compose.ui.platform.LocalDensity.current) { offX.toDp() }

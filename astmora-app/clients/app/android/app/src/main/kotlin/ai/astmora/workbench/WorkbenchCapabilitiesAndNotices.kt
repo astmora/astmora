@@ -66,78 +66,87 @@ import java.util.Locale
 @Composable
 internal fun ServiceNoticesPinnedRow(
     notices: ServiceNoticeListData,
+    embedded: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalWorkbenchColors.current
     val latest = notices.items.firstOrNull()
     val hasUnread = notices.unreadCount > 0
     val subtitle = when {
-        latest != null -> "${latest.attentionLevel} · ${latest.title}"
-        else -> "运行正常 · 暂无异常通知"
+        latest != null -> latest.title
+        else -> "运行正常 · 暂无未读通知"
+    }
+    val rowModifier = if (embedded) {
+        Modifier
+            .fillMaxWidth()
+            .bouncyClickable(pressedScale = 0.99f, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = if (hasUnread) 12.dp else 10.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.card)
+            .border(0.75.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+            .bouncyClickable(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.card)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+        modifier = rowModifier,
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(if (hasUnread) colors.brand.copy(alpha = 0.14f) else colors.muted),
+                .size(if (hasUnread) 42.dp else 36.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (hasUnread) colors.brand.copy(alpha = 0.14f) else colors.muted.copy(alpha = 0.78f)),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_lucide_bell),
                 contentDescription = "服务通知",
                 tint = if (hasUnread) colors.brandBright else colors.mutedForeground,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(if (hasUnread) 19.dp else 17.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Text(
                     text = "服务通知",
                     color = colors.foreground,
-                    fontSize = 14.5.sp,
+                    fontSize = if (hasUnread) 15.sp else 14.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
                 if (hasUnread) {
                     Text(
                         text = if (notices.unreadCount > 99) "99+" else "${notices.unreadCount}",
-                        color = colors.brandBright,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(colors.brand.copy(alpha = 0.16f))
-                            .padding(horizontal = 6.5.dp, vertical = 1.dp),
+                            .background(colors.destructive)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }
             Text(
                 text = subtitle,
-                color = colors.mutedForeground,
+                color = if (hasUnread) colors.mutedForeground else colors.extraMuted,
                 fontSize = 12.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
+                modifier = Modifier.padding(top = 1.5.dp),
             )
         }
         Icon(
             painter = painterResource(R.drawable.ic_lucide_chevron_right),
             contentDescription = null,
-            tint = colors.extraMuted,
+            tint = colors.extraMuted.copy(alpha = 0.75f),
             modifier = Modifier.size(16.dp),
         )
     }

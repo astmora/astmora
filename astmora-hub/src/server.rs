@@ -216,6 +216,12 @@ impl HubServer {
             }
         };
 
+        let default_gateway = crate::gateway_http::default_gateway_config_from_env();
+        let gateway_http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let app_state = AppState {
             store: store.clone(),
             blobs,
@@ -228,6 +234,8 @@ impl HubServer {
             oauth,
             require_email_register,
             default_billing,
+            default_gateway,
+            gateway_http,
             relay_url: relay.public_url().to_string(),
             relay_quic_port: relay.quic_addr().map(|a| a.port()),
             relay_quic_cert_der_b64: relay.quic_cert_der_b64().map(str::to_owned),

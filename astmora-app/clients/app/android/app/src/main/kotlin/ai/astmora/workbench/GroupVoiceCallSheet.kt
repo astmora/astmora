@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -67,6 +68,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +80,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -396,6 +399,16 @@ fun GroupVoiceMemberPickerDialog(
     )
 }
 
+private data class MovableScreenStageArgs(
+    val localSharing: Boolean,
+    val remoteShare: GroupScreenShareState?,
+    val viewerCount: Int,
+    val isFullscreen: Boolean,
+    val isLandscape: Boolean,
+    val controlsVisible: Boolean,
+    val stageModifier: Modifier,
+)
+
 /**
  * Full-screen WeChat-style P2P group voice call overlay for Android.
  */
@@ -404,10 +417,14 @@ fun GroupVoiceCallSheet(
     groupId: String,
     groupName: String,
     selfNodeId: String = "",
+    minimized: Boolean = false,
+    onMinimize: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val colors = LocalWorkbenchColors.current
+    val haptics = rememberWorkbenchHaptics()
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -546,22 +563,96 @@ fun GroupVoiceCallSheet(
         label = "gv-pulse-alpha",
     )
 
+    // Keep one live GroupScreenShareStage instance across inline <-> fullscreen transitions
+    // so H264SurfaceDecoder + TextureView are never torn down and recreated mid-stream.
+    val movableScreenStage = remember(client) {
+        movableContentOf<MovableScreenStageArgs> { args ->
+            if (client != null) {
+                GroupScreenShareStage(
+                    client = client,
+                    localSharing = args.localSharing,
+                    remoteShare = args.remoteShare,
+                    viewerCount = args.viewerCount,
+                    isFullscreen = args.isFullscreen,
+                    isLandscape = args.isLandscape,
+                    controlsVisible = args.controlsVisible,
+                    onTapStage = {
+                        if (args.isFullscreen) {
+                            fullscreenControlsVisible = !fullscreenControlsVisible
+                            if (fullscreenControlsVisible) {
+                                fullscreenInteractionTick += 1
+                            }
+                        } else if (!args.localSharing) {
+                            fullscreenControlsVisible = true
+                            fullscreenInteractionTick += 1
+                            screenFullscreen = true
+                        }
+                    },
+                    onToggleFullscreen = {
+                        if (args.isFullscreen) {
+                            screenFullscreen = false
+                            screenLandscape = false
+                        } else {
+                            fullscreenControlsVisible = true
+                            fullscreenInteractionTick += 1
+                            screenFullscreen = true
+                        }
+                    },
+                    onToggleRotate = {
+                        val nextLandscape = !screenLandscape
+                        screenLandscape = nextLandscape
+                        fullscreenInteractionTick += 1
+                        if (!args.isFullscreen && nextLandscape) {
+                            fullscreenControlsVisible = true
+                            fullscreenInteractionTick += 1
+                            screenFullscreen = true
+                        }
+                    },
+                    onStopLocalShare = { client.stopScreenShare(notifyServer = true) },
+                    modifier = args.stageModifier,
+                )
+            }
+        }
+    }
+
+    if (!minimized) {
     Dialog(
-        onDismissRequest = { /* explicit hangup button */ },
+        onDismissRequest = {
+            if (screenFullscreen) {
+                screenFullscreen = false
+                screenLandscape = false
+            } else {
+                onMinimize?.invoke()
+            }
+        },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
-            dismissOnBackPress = false,
+            dismissOnBackPress = screenFullscreen || onMinimize != null,
             dismissOnClickOutside = false,
         ),
     ) {
         val bgBrush = Brush.verticalGradient(
-            colors = listOf(Color(0xFF071311), Color(0xFF0B1816), Color(0xFF05080A)),
+            colors = listOf(
+                colors.brand.copy(alpha = 0.22f).compositeOver(Color(0xFF060B0A)),
+                Color(0xFF0B1413),
+                Color(0xFF05080A),
+            ),
         )
         val participants = uiState.room?.participants.orEmpty()
         val joinedCount = participants.count { it.status == "joined" }.coerceAtLeast(1)
         val activeShare = uiState.room?.screenShare
         val inFullscreenWatch = screenFullscreen && activeShare != null && !uiState.localScreenSharing && client != null
+
+        BackHandler(enabled = inFullscreenWatch || onMinimize != null) {
+            if (inFullscreenWatch) {
+                screenFullscreen = false
+                screenLandscape = false
+            } else {
+                haptics.tick()
+                onMinimize?.invoke()
+            }
+        }
 
         if (inFullscreenWatch) {
             Box(
@@ -569,30 +660,16 @@ fun GroupVoiceCallSheet(
                     .fillMaxSize()
                     .background(Color.Black),
             ) {
-                GroupScreenShareStage(
-                    client = client,
-                    localSharing = false,
-                    remoteShare = activeShare,
-                    viewerCount = (joinedCount - 1).coerceAtLeast(0),
-                    isFullscreen = true,
-                    isLandscape = screenLandscape,
-                    controlsVisible = fullscreenControlsVisible,
-                    onTapStage = {
-                        fullscreenControlsVisible = !fullscreenControlsVisible
-                        if (fullscreenControlsVisible) {
-                            fullscreenInteractionTick += 1
-                        }
-                    },
-                    onToggleFullscreen = {
-                        screenFullscreen = false
-                        screenLandscape = false
-                    },
-                    onToggleRotate = {
-                        screenLandscape = !screenLandscape
-                        fullscreenInteractionTick += 1
-                    },
-                    onStopLocalShare = { client.stopScreenShare(notifyServer = true) },
-                    modifier = Modifier.fillMaxSize(),
+                movableScreenStage(
+                    MovableScreenStageArgs(
+                        localSharing = false,
+                        remoteShare = activeShare,
+                        viewerCount = (joinedCount - 1).coerceAtLeast(0),
+                        isFullscreen = true,
+                        isLandscape = screenLandscape,
+                        controlsVisible = fullscreenControlsVisible,
+                        stageModifier = Modifier.fillMaxSize(),
+                    ),
                 )
 
                 // First-entry subtle gesture hint pill
@@ -758,23 +835,55 @@ fun GroupVoiceCallSheet(
                         }
                     }
                 }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable { invitePickerOpen = true }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_lucide_users),
-                            contentDescription = "邀请成员",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("拉人", color = Color.White, fontSize = 12.sp)
+                    if (onMinimize != null) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .bouncyClickable(pressedScale = 0.94f) {
+                                    haptics.tick()
+                                    onMinimize()
+                                }
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                                    contentDescription = "最小化返回群聊",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("收起", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .bouncyClickable(pressedScale = 0.94f) {
+                                haptics.tick()
+                                invitePickerOpen = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_lucide_users),
+                                contentDescription = "邀请成员",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("拉人", color = Color.White, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -828,39 +937,18 @@ fun GroupVoiceCallSheet(
             Spacer(modifier = Modifier.height(if (screenStageActive) 12.dp else 22.dp))
 
             if (screenStageActive && client != null) {
-                GroupScreenShareStage(
-                    client = client,
-                    localSharing = uiState.localScreenSharing,
-                    remoteShare = activeShare,
-                    viewerCount = (joinedCount - 1).coerceAtLeast(0),
-                    isFullscreen = false,
-                    isLandscape = screenLandscape,
-                    controlsVisible = true,
-                    onTapStage = {
-                        if (!uiState.localScreenSharing) {
-                            fullscreenControlsVisible = true
-                            fullscreenInteractionTick += 1
-                            screenFullscreen = true
-                        }
-                    },
-                    onToggleFullscreen = {
-                        fullscreenControlsVisible = true
-                        fullscreenInteractionTick += 1
-                        screenFullscreen = true
-                    },
-                    onToggleRotate = {
-                        val nextLandscape = !screenLandscape
-                        screenLandscape = nextLandscape
-                        if (nextLandscape) {
-                            fullscreenControlsVisible = true
-                            fullscreenInteractionTick += 1
-                            screenFullscreen = true
-                        }
-                    },
-                    onStopLocalShare = { client.stopScreenShare(notifyServer = true) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
+                movableScreenStage(
+                    MovableScreenStageArgs(
+                        localSharing = uiState.localScreenSharing,
+                        remoteShare = activeShare,
+                        viewerCount = (joinedCount - 1).coerceAtLeast(0),
+                        isFullscreen = false,
+                        isLandscape = screenLandscape,
+                        controlsVisible = true,
+                        stageModifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    ),
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 // Compact horizontal participant strip while screen sharing is active
@@ -1193,6 +1281,7 @@ fun GroupVoiceCallSheet(
             }
         }
         }
+    }
     }
 
     if (invitePickerOpen) {

@@ -423,12 +423,6 @@ private fun ContactListView(
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ContactFilter.All) }
     var refreshing by remember { mutableStateOf(false) }
-    var spinCount by remember { mutableIntStateOf(0) }
-    val refreshAngle by animateFloatAsState(
-        targetValue = spinCount * 360f,
-        animationSpec = tween(durationMillis = 560),
-        label = "contacts-refresh-spin",
-    )
 
     val sorted = sortAgents(agents)
     val coreTotal = sorted.count(::isCoreAssistantAgent)
@@ -467,11 +461,12 @@ private fun ContactListView(
             .background(colors.background),
     ) {
         PhoneBar(
+            largeTitle = true,
             title = "通讯录",
             subtitle = if (runningTotal > 0) {
                 "$runningTotal 位工作中 · 共 ${agents.size} 位成员"
             } else {
-                "工作台智能体与能力档案"
+                "共 ${agents.size} 位工作台智能体"
             },
             actions = {
                 Row(
@@ -480,23 +475,24 @@ private fun ContactListView(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.brand)
-                            .bouncyClickable(pressedScale = 0.94f, onClick = onOpenCreate)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.brand.copy(alpha = 0.12f))
+                            .bouncyClickable(pressedScale = 0.94f, onClick = onOpenCapabilities)
+                            .padding(horizontal = 11.dp),
                     ) {
                         Icon(
-                            painter = painterResource(R.drawable.ic_lucide_plus),
-                            contentDescription = "新建智能体",
-                            tint = colors.onBrand,
-                            modifier = Modifier.size(13.dp),
+                            painter = painterResource(R.drawable.ic_lucide_sparkles),
+                            contentDescription = "能力中心",
+                            tint = colors.brandBright,
+                            modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = "新建",
-                            color = colors.onBrand,
-                            fontSize = 12.sp,
+                            text = "能力",
+                            color = colors.brandBright,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
                         )
                     }
@@ -504,54 +500,24 @@ private fun ContactListView(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.brand.copy(alpha = 0.12f))
-                            .border(1.dp, colors.brandBright.copy(alpha = 0.32f), RoundedCornerShape(9.dp))
-                            .bouncyClickable(pressedScale = 0.94f, onClick = onOpenCapabilities)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.brand)
+                            .bouncyClickable(pressedScale = 0.94f, onClick = onOpenCreate)
+                            .padding(horizontal = 12.dp),
                     ) {
                         Icon(
-                            painter = painterResource(R.drawable.ic_lucide_sparkles),
-                            contentDescription = "能力中心",
-                            tint = colors.brandBright,
-                            modifier = Modifier.size(13.5.dp),
+                            painter = painterResource(R.drawable.ic_lucide_plus),
+                            contentDescription = "新建智能体",
+                            tint = colors.onBrand,
+                            modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = "能力",
-                            color = colors.brandBright,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            text = "新建",
+                            color = colors.onBrand,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                    }
-                    if (onRefresh != null) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(colors.muted.copy(alpha = 0.72f))
-                                .bouncyClickable(enabled = !refreshing, pressedScale = 0.90f) {
-                                    haptics.tick()
-                                    spinCount += 1
-                                    refreshing = true
-                                    scope.launch {
-                                        try {
-                                            onRefresh()
-                                        } finally {
-                                            refreshing = false
-                                        }
-                                    }
-                                },
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_lucide_refresh_cw),
-                                contentDescription = "刷新通讯录",
-                                tint = if (refreshing) colors.brandBright else colors.foreground,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .graphicsLayer { rotationZ = refreshAngle },
-                            )
-                        }
                     }
                 }
             },
@@ -606,7 +572,6 @@ private fun ContactListView(
             onRefresh = {
                 if (onRefresh != null && !refreshing) {
                     haptics.tick()
-                    spinCount += 1
                     refreshing = true
                     scope.launch {
                         try {
@@ -683,24 +648,14 @@ private fun ContactDirectoryCard(
     onSelectProfile: (String) -> Unit,
     onMessage: (String) -> Unit,
 ) {
-    val colors = LocalWorkbenchColors.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (heading.isNotBlank()) {
-            Text(
-                text = heading,
-                color = colors.mutedForeground,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(horizontal = 4.dp),
+            WorkbenchSectionHeader(
+                title = heading,
+                count = agents.size,
             )
         }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(colors.card)
-                .border(1.dp, colors.border, RoundedCornerShape(14.dp)),
-        ) {
+        WorkbenchGroupedSurface {
             agents.forEachIndexed { index, agent ->
                 ContactRow(
                     agent = agent,
@@ -708,13 +663,7 @@ private fun ContactDirectoryCard(
                     onMessage = { onMessage(agent.id) },
                 )
                 if (index < agents.lastIndex) {
-                    Box(
-                        modifier = Modifier
-                            .padding(start = 70.dp, end = 14.dp)
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(colors.border.copy(alpha = 0.58f)),
-                    )
+                    WorkbenchInsetDivider(startIndent = 72.dp)
                 }
             }
         }
@@ -852,40 +801,24 @@ private fun ContactRow(
                 modifier = Modifier.padding(top = 3.dp),
             )
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .height(30.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.muted)
-                .border(1.dp, colors.borderAccent, RoundedCornerShape(8.dp))
-                .bouncyClickable(pressedScale = 0.93f) {
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(colors.brand.copy(alpha = 0.12f))
+                .bouncyClickable(pressedScale = 0.90f) {
                     haptics.tick()
                     onMessage()
-                }
-                .padding(horizontal = 10.dp),
+                },
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_lucide_message_square),
-                contentDescription = null,
-                tint = colors.foreground,
-                modifier = Modifier.size(12.dp),
-            )
-            Text(
-                text = "发消息",
-                color = colors.foreground,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                contentDescription = "发消息",
+                tint = colors.brandBright,
+                modifier = Modifier.size(17.dp),
             )
         }
-        Spacer(modifier = Modifier.width(6.dp))
-        Icon(
-            painter = painterResource(R.drawable.ic_lucide_chevron_right),
-            contentDescription = null,
-            tint = colors.mutedForeground.copy(alpha = 0.6f),
-            modifier = Modifier.size(15.dp),
-        )
     }
 }
 

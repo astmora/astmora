@@ -25,7 +25,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import { listAgents, SERVICE_NOTICES_ID } from '@/api'
+import { effectiveGroupKind, listAgents, listGroups, SERVICE_NOTICES_ID } from '@/api'
 import { APPS_QUERY_KEY, fetchAppsState, openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
 import { fetchPlugins } from '@/components/plugins/api'
@@ -41,7 +41,7 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command'
-import { Face } from '@/face'
+import { Face, GroupAvatar } from '@/face'
 import { searchWorkspaceFilesApi, type FileSearchHit } from '@/lib/file-ops'
 import { toggleStatusBarVisible, useStatusBarVisible } from '@/lib/status-bar'
 import { displayName, sortAgents, subtitle } from '@/people'
@@ -92,6 +92,16 @@ export function CommandMenu() {
     },
   })
   const agents = useQuery({ queryKey: ['agents'], queryFn: listAgents, enabled: open })
+  const groupsQuery = useQuery({
+    queryKey: ['groups'],
+    queryFn: () => listGroups('mine'),
+    enabled: open,
+    staleTime: 10_000,
+    retry: false,
+  })
+  const visibleGroups = (groupsQuery.data?.groups ?? []).filter(
+    (g) => effectiveGroupKind(g) !== 'state_machine',
+  )
   const appsState = useQuery({
     queryKey: APPS_QUERY_KEY,
     queryFn: fetchAppsState,
@@ -301,6 +311,46 @@ export function CommandMenu() {
             )
           })}
         </CommandGroup>
+        {visibleGroups.length > 0 && (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="协作群聊">
+              {visibleGroups.map((g) => {
+                const kind = effectiveGroupKind(g)
+                const tag = g.is_account_mesh_all
+                  ? '组网全员'
+                  : kind === 'local_chat'
+                    ? '本地群'
+                    : g.is_default
+                      ? '官方群'
+                      : '加密群'
+                return (
+                  <CommandItem
+                    key={`group:${g.id}`}
+                    value={`群聊 group ${tag} ${g.name || ''} ${g.description || ''} ${g.id}`}
+                    onSelect={() => {
+                      setOpen(false)
+                      void navigate({ to: '/home', search: { group: g.id } })
+                    }}
+                  >
+                    <GroupAvatar
+                      members={groupsQuery.data?.groupAvatars?.[g.id] ?? []}
+                      fallbackName={g.name || '群聊'}
+                      fallbackSeed={g.id}
+                      size={20}
+                    />
+                    <span className="truncate font-normal">
+                      {g.name || `群聊 ${g.id.slice(0, 6)}`}
+                    </span>
+                    <span className="ms-auto shrink-0 text-xs text-muted-foreground">
+                      {tag} · {g.member_count ?? 0} 成员
+                    </span>
+                  </CommandItem>
+                )
+              })}
+            </CommandGroup>
+          </>
+        )}
         <CommandSeparator />
         <CommandGroup heading="模式与主机切换">
           <CommandItem

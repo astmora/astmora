@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   AppWindow,
+  ArrowUpCircle,
   Blocks,
   Bookmark,
   Bot,
@@ -22,6 +23,7 @@ import {
   PinOff,
   Plus,
   Power,
+  RefreshCw,
   Rows3,
   Search,
   Settings2,
@@ -108,7 +110,10 @@ import {
   WORKBENCH_APPS_QUERY_KEY,
   fetchAppStore,
   fetchWorkbenchApps,
+  installAppStoreItem,
+  syncAppStore,
   updateWorkbenchAppConfig,
+  type AppStoreItem,
 } from '@/components/apps/workbench-api'
 import type { PluginRecord } from '@/components/plugins/api'
 import { NavPluginModal } from '@/components/plugins/nav-plugin-modal'
@@ -127,6 +132,7 @@ import { Input } from '@/components/ui/input'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { categoryLabel } from '@/lib/categories'
 import { appProvidesAgentCapabilities } from '@/lib/plugin-kind'
+import { buildWorkbenchAppUpdateMap } from '@/lib/plugin-versions'
 import { isLegacyDevicesRoutePath } from '@/lib/settings-tabs'
 import { inferPluginIconSpec, makeSidebarEntryKey } from '@/lib/sidebar-nav'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
@@ -201,6 +207,13 @@ export function AppsScreen() {
     () => appStoreQuery.data?.apps?.length ?? 0,
     [appStoreQuery.data?.apps],
   )
+  const appUpdateMap = useMemo(
+    () => buildWorkbenchAppUpdateMap(workbenchApps, appStoreQuery.data?.apps),
+    [appStoreQuery.data?.apps, workbenchApps],
+  )
+  const updatableAppCount = appUpdateMap.size
+  const [checkingAppUpdates, setCheckingAppUpdates] = useState(false)
+  const [upgradingAppId, setUpgradingAppId] = useState('')
 
   const [now, setNow] = useState(() => new Date())
   const [search, setSearch] = useState('')
@@ -633,6 +646,57 @@ export function AppsScreen() {
     [queryClient, showToast],
   )
 
+  const handleCheckAppUpdates = useCallback(async () => {
+    if (checkingAppUpdates) return
+    setCheckingAppUpdates(true)
+    try {
+      const res = await syncAppStore()
+      queryClient.setQueryData(APP_STORE_QUERY_KEY, res)
+      await queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY })
+      const updates = buildWorkbenchAppUpdateMap(workbenchApps, res.apps)
+      if (updates.size > 0) {
+        showToast(`发现 ${updates.size} 个工作台应用有新版本可升级`)
+      } else {
+        const errSrc = res.sources.find((s) => Boolean(s.last_error))
+        if (errSrc && res.apps.length === 0) {
+          showToast(`检查更新失败：${errSrc.name} — ${errSrc.last_error}`, true)
+        } else {
+          showToast('全部工作台应用均为最新版本')
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? `检查更新失败：${err.message}` : '检查更新失败', true)
+    } finally {
+      setCheckingAppUpdates(false)
+    }
+  }, [checkingAppUpdates, queryClient, showToast, workbenchApps])
+
+  const handleUpgradeWorkbenchApp = useCallback(
+    async (rec: PluginRecord, storeItem: AppStoreItem) => {
+      if (upgradingAppId) return
+      setUpgradingAppId(rec.manifest.id)
+      try {
+        const res = await installAppStoreItem({
+          source_id: storeItem.source_id,
+          id: rec.manifest.id,
+          version: storeItem.version,
+        })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: WORKBENCH_APPS_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: APP_STORE_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+          queryClient.invalidateQueries({ queryKey: ['capability-catalog'] }),
+        ])
+        showToast(`已将「${rec.manifest.name}」升级至 v${res.version}`)
+      } catch (err) {
+        showToast(err instanceof Error ? `升级失败：${err.message}` : '升级应用失败', true)
+      } finally {
+        setUpgradingAppId('')
+      }
+    },
+    [queryClient, showToast, upgradingAppId],
+  )
+
   // Auto-launch when navigated via /apps?launch=<id> (e.g. from Ctrl+K Command Menu or /home)
   useEffect(() => {
     const launchId = routeSearch?.launch?.trim()
@@ -973,11 +1037,16 @@ export function AppsScreen() {
           >
             <Store size={13.5} strokeWidth={1.75} />
             <span>应用商店</span>
-            {storeAppCount > 0 && (
+            {updatableAppCount > 0 ? (
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+                <ArrowUpCircle size={10} />
+                <span>{updatableAppCount} 可更新</span>
+              </span>
+            ) : storeAppCount > 0 ? (
               <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
                 {storeAppCount}
               </span>
-            )}
+            ) : null}
           </button>
 
           {openTabs.length > 0 && <div className="mx-1 h-4 w-px shrink-0 bg-border" />}
@@ -1453,6 +1522,18 @@ export function AppsScreen() {
                   <span className="text-[11px] opacity-75 tabular-nums">
                     {sectionCounts.workbench}
                   </span>
+                  {updatableAppCount > 0 && (
+                    <span
+                      title={`有 ${updatableAppCount} 个工作台应用可升级`}
+                      className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums ${
+                        activeSection === 'workbench'
+                          ? 'bg-white/20 text-on-brand'
+                          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      }`}
+                    >
+                      ↑{updatableAppCount}
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -1523,8 +1604,28 @@ export function AppsScreen() {
                     <span className="hidden rounded-md bg-brand/10 px-1.5 py-0.5 text-[10.5px] text-brand sm:inline dark:text-brand-bright">
                       原生界面 · 人机共用
                     </span>
+                    {updatableAppCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveView('store')}
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+                      >
+                        <ArrowUpCircle size={11} />
+                        <span>有 {updatableAppCount} 个应用可升级</span>
+                      </button>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={checkingAppUpdates}
+                      onClick={() => void handleCheckAppUpdates()}
+                      title="同步应用商店并检查已安装工作台应用是否有新版本"
+                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-border/80 bg-card/75 px-2 text-[11.5px] text-muted-foreground transition-colors hover:border-border-accent hover:bg-accent hover:text-foreground disabled:opacity-50"
+                    >
+                      <RefreshCw size={11.5} className={checkingAppUpdates ? 'animate-spin' : ''} />
+                      <span>{checkingAppUpdates ? '检查中…' : '检查更新'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setActiveView('store')}
@@ -1570,6 +1671,7 @@ export function AppsScreen() {
                       const iconSpec = inferPluginIconSpec(
                         rec.manifest.icon_url || nav?.icon || rec.manifest.icon,
                       )
+                      const updateItem = appUpdateMap.get(rec.manifest.id)
                       return (
                         <div
                           key={rec.manifest.id}
@@ -1584,6 +1686,20 @@ export function AppsScreen() {
                             rec.status.enabled ? '' : 'opacity-65'
                           }`}
                         >
+                          {updateItem && (
+                            <button
+                              type="button"
+                              title={`发现新版本 v${updateItem.version}（当前 v${rec.manifest.version}），点击进入版本管理`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setInspectingAppId(rec.manifest.id)
+                              }}
+                              className="absolute top-1.5 left-1.5 inline-flex items-center gap-0.5 rounded-full bg-emerald-500/18 px-1.5 py-0.5 text-[9.5px] leading-none font-medium text-emerald-700 ring-1 ring-emerald-500/35 hover:bg-emerald-500/28 dark:text-emerald-300"
+                            >
+                              <ArrowUpCircle size={9.5} />
+                              <span>新版</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             aria-label="应用配置"
@@ -1629,6 +1745,8 @@ export function AppsScreen() {
                         rec.manifest.icon_url || nav?.icon || rec.manifest.icon,
                       )
                       const providesAgentCaps = appProvidesAgentCapabilities(rec)
+                      const updateItem = appUpdateMap.get(rec.manifest.id)
+                      const isUpgradingThis = upgradingAppId === rec.manifest.id
                       return (
                         <div
                           key={rec.manifest.id}
@@ -1639,9 +1757,9 @@ export function AppsScreen() {
                             setWorkbenchContextMenu({ record: rec, x: e.clientX, y: e.clientY })
                           }}
                           style={cardSurfaceStyle}
-                          className={`group relative flex cursor-pointer items-center gap-3 rounded-xl border border-border/80 bg-card/90 px-3.5 py-3 transition-all hover:-translate-y-0.5 hover:border-border-accent hover:bg-card hover:shadow-sm ${
-                            rec.status.enabled ? '' : 'opacity-65'
-                          }`}
+                          className={`group relative flex cursor-pointer items-center gap-3 rounded-xl border bg-card/90 px-3.5 py-3 transition-all hover:-translate-y-0.5 hover:border-border-accent hover:bg-card hover:shadow-sm ${
+                            updateItem ? 'border-emerald-500/40' : 'border-border/80'
+                          } ${rec.status.enabled ? '' : 'opacity-65'}`}
                         >
                           {iconSpec.iconKind !== 'auto' ? (
                             <AppTileIcon
@@ -1671,7 +1789,21 @@ export function AppsScreen() {
                               <span className="truncate text-[13.5px] font-medium text-foreground">
                                 {nav?.title || rec.manifest.name}
                               </span>
-                              {!rec.status.enabled ? (
+                              {updateItem ? (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(upgradingAppId)}
+                                  title={`发现新版本 v${updateItem.version}（当前 v${rec.manifest.version}），点击立即升级`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void handleUpgradeWorkbenchApp(rec, updateItem)
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] leading-none font-medium text-emerald-700 ring-1 ring-emerald-500/30 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-300"
+                                >
+                                  <ArrowUpCircle size={9.5} />
+                                  <span>{isUpgradingThis ? '升级中…' : `可升级 v${updateItem.version}`}</span>
+                                </button>
+                              ) : !rec.status.enabled ? (
                                 <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted-foreground">
                                   已停用
                                 </span>
@@ -1688,6 +1820,20 @@ export function AppsScreen() {
                           </div>
 
                           <div className="pointer-events-none absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-0.5 rounded-lg bg-card/95 pl-1 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                            {updateItem && (
+                              <button
+                                type="button"
+                                disabled={Boolean(upgradingAppId)}
+                                title={`升级到 v${updateItem.version}`}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void handleUpgradeWorkbenchApp(rec, updateItem)
+                                }}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:opacity-50 dark:text-emerald-300"
+                              >
+                                <ArrowUpCircle size={13.5} />
+                              </button>
+                            )}
                             {nav && rec.status.enabled && (
                               <button
                                 type="button"
@@ -2169,6 +2315,26 @@ export function AppsScreen() {
               </span>
             </button>
           )}
+          {(() => {
+            const updateItem = appUpdateMap.get(workbenchContextMenu.record.manifest.id)
+            if (!updateItem) return null
+            return (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={Boolean(upgradingAppId)}
+                onClick={() => {
+                  const target = workbenchContextMenu.record
+                  setWorkbenchContextMenu(null)
+                  void handleUpgradeWorkbenchApp(target, updateItem)
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left font-medium text-emerald-700 hover:bg-emerald-500/12 disabled:opacity-50 dark:text-emerald-300"
+              >
+                <ArrowUpCircle size={13} />
+                <span>升级到 v{updateItem.version}</span>
+              </button>
+            )
+          })()}
           <button
             type="button"
             role="menuitem"
@@ -2180,7 +2346,7 @@ export function AppsScreen() {
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-accent"
           >
             <Settings2 size={13} className="text-muted-foreground" />
-            <span>应用配置与详情</span>
+            <span>应用配置与版本管理</span>
           </button>
           <div className="my-1 h-px bg-border" />
           <button

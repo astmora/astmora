@@ -47,7 +47,8 @@ pub(crate) async fn run_claude_stream_json_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for (k, v) in &spec.env {
+    let effective_env = crate::catalog::effective_agent_env(spec);
+    for (k, v) in &effective_env {
         cmd.env(k, v);
     }
     if let Some((url, token)) = request
@@ -520,8 +521,8 @@ fn extract_tool_result_text(val: Option<&Value>) -> String {
 pub(crate) fn discover_claude_cli_capabilities() -> CachedAgentCapabilities {
     let mut caps = CachedAgentCapabilities::default();
     let mut configured_model: Option<String> = None;
-    if let Some(home) = crate::catalog::home_dir() {
-        if let Ok(raw) = std::fs::read_to_string(home.join(".claude/settings.json")) {
+    if let Some(claude_dir) = crate::catalog::claude_config_dir(None) {
+        if let Ok(raw) = std::fs::read_to_string(claude_dir.join("settings.json")) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 if let Some(m) = parsed
                     .get("model")
@@ -605,6 +606,7 @@ mod tests {
             acp_mode: None,
             acp_model: None,
             mcp_servers: vec![],
+            extra_writable_roots: vec![],
         };
 
         let out = run_claude_stream_json_turn(&script, &spec, &req, None, None)
@@ -671,6 +673,7 @@ mod tests {
             acp_mode: None,
             acp_model: None,
             mcp_servers: vec![],
+            extra_writable_roots: vec![],
         };
 
         let out = run_claude_stream_json_turn(&script, &spec, &req, None, None)

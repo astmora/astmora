@@ -2859,6 +2859,12 @@ impl Runtime {
             hands_device.as_deref(),
             read_only,
         );
+        let extra_writable_roots =
+            if target_device.is_none() && !is_split_hands && !read_only && !hub_fork_read_only {
+                self.security_policy().extra_writable_roots
+            } else {
+                Vec::new()
+            };
         let acp_request = AcpTurnRequest {
             agent_id: agent.id.clone(),
             window_id: session_id.to_owned(),
@@ -2874,6 +2880,7 @@ impl Runtime {
             acp_mode: acp_mode.map(ToOwned::to_owned),
             acp_model: model_override.map(ToOwned::to_owned),
             mcp_servers,
+            extra_writable_roots,
         };
 
         let outcome = match target_device.as_deref() {
@@ -4644,6 +4651,15 @@ impl Runtime {
         let engine_label = format!("acp:{acp_agent}");
         let (acp_tx, fwd) =
             self.spawn_acp_event_bridge(&agent.id, &session.id, events.clone(), acp_stats.clone());
+        let extra_writable_roots = if target_device.is_none()
+            && !is_split_hands
+            && !session_read_only
+            && !workspace_read_only
+        {
+            self.security_policy().extra_writable_roots
+        } else {
+            Vec::new()
+        };
         let acp_request = AcpTurnRequest {
             agent_id: agent.id.clone(),
             window_id: session.id.clone(),
@@ -4659,6 +4675,7 @@ impl Runtime {
             acp_mode: effective_mode,
             acp_model: effective_model,
             mcp_servers,
+            extra_writable_roots,
         };
         let outcome = match target_device.as_deref() {
             Some(device_id) => match self.extensions.remote_acp_executor() {

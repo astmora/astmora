@@ -4275,6 +4275,7 @@ export function Messages({
                                     <Face
                                       name={label}
                                       seed={`${peer.node_id}:${ra.id}`}
+                                      avatarUrl={ra.avatar_url ? apiUrl(ra.avatar_url) : undefined}
                                       className="size-7 text-[11px]"
                                     />
                                     {ra.busy && (

@@ -286,6 +286,8 @@ impl NodeHost {
 
                 let host = self.clone();
                 tokio::spawn(async move {
+                    // Never trust remote-origin host paths as local writable roots on this machine.
+                    request.extra_writable_roots.clear();
                     if request.remote_hands_only {
                         let scratch = std::env::temp_dir().join("astmora-acp-scratch");
                         let _ = std::fs::create_dir_all(&scratch);

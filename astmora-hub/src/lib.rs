@@ -6,6 +6,7 @@ pub mod billing_http;
 pub mod blob_store;
 pub mod domain_routes_http;
 pub mod events;
+pub mod gateway_http;
 pub mod groups_http;
 pub mod http;
 pub mod mailer;

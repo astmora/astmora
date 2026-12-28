@@ -32,22 +32,8 @@ import { isNotSyncedSource } from '@/components/plugins/api'
 import { DomainIconBadge } from '@/components/plugins/plugin-visuals'
 import { Select } from '@/components/ui/select'
 import { CANONICAL_CATEGORIES, categoryLabel, normalizeCategorySlug } from '@/lib/categories'
+import { compareVersions } from '@/lib/plugin-versions'
 import { inferPluginIconSpec } from '@/lib/sidebar-nav'
-
-function compareVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .split('.')
-      .map((seg) => Number.parseInt(seg.replace(/\D.*$/, ''), 10) || 0)
-  const sa = parse(a)
-  const sb = parse(b)
-  for (let i = 0; i < Math.max(sa.length, sb.length); i += 1) {
-    const na = sa[i] ?? 0
-    const nb = sb[i] ?? 0
-    if (na !== nb) return na - nb
-  }
-  return a.localeCompare(b)
-}
 
 function runtimeKindLabel(kind: string): string {
   const norm = kind.trim().toLowerCase()

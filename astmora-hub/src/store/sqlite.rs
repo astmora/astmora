@@ -4065,6 +4065,55 @@ impl HubStore for SqliteHubStore {
     ) -> Result<(), StoreError> {
         self.save_admin_credentials_impl(creds).await
     }
+
+    async fn get_gateway_bridge_config(
+        &self,
+        fallback: &super::GatewayBridgeConfig,
+    ) -> Result<super::GatewayBridgeConfig, StoreError> {
+        self.get_gateway_bridge_config_impl(fallback).await
+    }
+
+    async fn save_gateway_bridge_config(
+        &self,
+        cfg: &super::GatewayBridgeConfig,
+        now: DateTime<Utc>,
+    ) -> Result<super::GatewayBridgeConfig, StoreError> {
+        self.save_gateway_bridge_config_impl(cfg, now).await
+    }
+
+    async fn get_account_gateway_key(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<super::AccountGatewayKeyRecord>, StoreError> {
+        self.get_account_gateway_key_impl(account_id).await
+    }
+
+    async fn upsert_account_gateway_key(
+        &self,
+        rec: &super::AccountGatewayKeyRecord,
+    ) -> Result<(), StoreError> {
+        self.upsert_account_gateway_key_impl(rec).await
+    }
+
+    async fn count_account_gateway_keys(&self) -> Result<usize, StoreError> {
+        self.count_account_gateway_keys_impl().await
+    }
+
+    async fn list_provisioned_gateway_account_ids(&self) -> Result<Vec<String>, StoreError> {
+        self.list_provisioned_gateway_account_ids_impl().await
+    }
+
+    async fn consume_account_credits(
+        &self,
+        account_id: &str,
+        credits: i64,
+        reason: &str,
+        ref_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(astmora_mesh::proto::CreditLedgerEntryDto, bool), StoreError> {
+        self.consume_account_credits_impl(account_id, credits, reason, ref_id, now)
+            .await
+    }
 }
 
 #[cfg(test)]

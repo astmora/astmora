@@ -10,8 +10,11 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -61,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -172,21 +176,35 @@ internal fun AstmoraHubPage(
         }
     }
 
-    val statusCode = when {
-        phoneAgentState.running -> "EXEC ${phoneAgentState.progressPercent}%"
-        robotState.continuousActive && robotState.phase == RobotVoicePhase.Listening -> "LIVE · 倾听"
-        robotState.continuousActive && robotState.phase == RobotVoicePhase.Speaking -> "LIVE · 回复"
-        robotState.continuousActive && robotState.phase == RobotVoicePhase.Thinking -> "LIVE · 思考"
-        robotState.continuousActive -> "LIVE"
-        robotState.phase == RobotVoicePhase.Listening -> "LISTEN"
-        robotState.phase == RobotVoicePhase.Speaking -> "SPEAK"
-        robotState.phase == RobotVoicePhase.Thinking -> "THINK"
-        else -> aliveStatus.posture.visorTag
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
+    val isGirl = robotProfile.isGirl
+    val hubAccent = if (isGirl) Color(0xFFFB7185) else Color(0xFF38BDF8)
+    val hubAccentBright = if (isGirl) Color(0xFFFDA4AF) else Color(0xFF7DD3FC)
+    val hubAccentSoft = if (isGirl) Color(0xFFFFE4E6) else Color(0xFFE0F2FE)
+
+    val statusDotColor = when {
+        robotState.continuousActive -> Color(0xFF34D399)
+        phoneAgentState.running -> Color(0xFF818CF8)
+        aliveStatus.posture == RobotAlivePosture.ApprovalPending -> Color(0xFFF59E0B)
+        aliveStatus.posture == RobotAlivePosture.Charging -> Color(0xFF34D399)
+        isGirl && (aliveStatus.posture == RobotAlivePosture.GuardingOnline || aliveStatus.posture == RobotAlivePosture.StandbyLocal) -> hubAccent
+        else -> Color(aliveStatus.posture.accentArgb)
     }
-    val statusDotColor = if (robotState.continuousActive) {
-        Color(0xFF34D399)
-    } else {
-        Color(aliveStatus.posture.accentArgb)
+
+    val centerPillText = when {
+        phoneAgentState.running -> "执行中 · ${phoneAgentState.progressPercent}%"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Listening -> "对话中 · 倾听"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Speaking -> "对话中 · 回应"
+        robotState.continuousActive && robotState.phase == RobotVoicePhase.Thinking -> "对话中 · 思考"
+        robotState.continuousActive -> "连续对话中"
+        robotState.phase == RobotVoicePhase.Listening -> "正在聆听"
+        robotState.phase == RobotVoicePhase.Speaking -> "正在回应"
+        robotState.phase == RobotVoicePhase.Thinking -> "正在思考"
+        duty.pendingApprovalCount > 0 -> "${duty.pendingApprovalCount} 项待确认"
+        isCharging && batteryPercent >= 0 -> "充能 $batteryPercent%"
+        duty.serverReachable && duty.onlineMeshCount > 0 -> "在线 · ${duty.onlineMeshCount} 设备"
+        duty.serverReachable -> "中枢在线"
+        else -> aliveStatus.posture.badgeLabel
     }
 
     val lastUserTurn = remember(robotState.turns) { robotState.turns.lastOrNull { it.isUser } }
@@ -198,6 +216,8 @@ internal fun AstmoraHubPage(
         textDraft = ""
         onSendRobotMessage(clean)
     }
+
+    val showDutyCard = dutyExpanded && !chatExpanded && !capabilitiesDrawerOpen
 
     Box(
         modifier = Modifier
@@ -212,6 +232,7 @@ internal fun AstmoraHubPage(
             speakingRms = robotState.speakingRms,
             progressPercent = if (phoneAgentState.running) phoneAgentState.progressPercent else 0,
             compactMode = chatExpanded,
+            dutyExpandedShift = showDutyCard,
             animate = isActivePage,
             alivePosture = aliveStatus.posture,
             batteryPercent = batteryPercent,
@@ -221,15 +242,18 @@ internal fun AstmoraHubPage(
             suppressPhaseSfx = robotState.continuousActive,
             modifier = Modifier.fillMaxSize(),
             onTapRobot = {
-                if (chatExpanded) {
-                    chatExpanded = false
-                } else {
-                    onTapRobot()
+                when {
+                    chatExpanded -> chatExpanded = false
+                    dutyExpanded -> {
+                        dutyExpanded = false
+                        AstmoraDutyPrefs.setDutyCardExpanded(context, false)
+                    }
+                    else -> onTapRobot()
                 }
             },
         )
 
-        // 2. Ultra-Clean Floating Top Corner Bar + Collapsible Living Duty Capsule
+        // 2. Mathematically Symmetrical 3-Zone Top Bar (80dp Left | Dead-Center Single Pill | 80dp Right)
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -237,21 +261,23 @@ internal fun AstmoraHubPage(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .padding(horizontal = 18.dp, vertical = 12.dp),
         ) {
-            val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp),
             ) {
+                // Left Cluster (36 + 8 + 36 = 80dp exact)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.align(Alignment.CenterStart),
                 ) {
                     HubGlassCircleButton(
                         iconRes = R.drawable.ic_lucide_layout_grid,
                         contentDescription = "打开工作台",
+                        size = 36.dp,
                     ) {
                         runCatching {
                             context.startActivity(
@@ -260,73 +286,122 @@ internal fun AstmoraHubPage(
                         }
                     }
 
-                    // One-tap Boy / Girl Persona Switcher (syncs Phone + Desktop + Web + TTS voice!)
-                    val personaAccent = Color(robotProfile.persona.accentArgb)
+                    // Compact Sculpted Persona Switcher Circle (墨 / 柠) — 1-tap Boy/Girl sync
+                    SpringPressableBox(
+                        pressedScale = 0.90f,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            AstmoraRobotProfileStore.togglePersona(context, muted = robotState.ttsMuted)
+                        },
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            hubAccent.copy(alpha = 0.22f),
+                                            Color(0x66101829),
+                                        ),
+                                    ),
+                                )
+                                .border(0.75.dp, hubAccent.copy(alpha = 0.56f), CircleShape),
+                        ) {
+                            Text(
+                                text = if (isGirl) "柠" else "墨",
+                                color = hubAccentSoft,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 5.dp, bottom = 5.dp)
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(hubAccent),
+                            )
+                        }
+                    }
+                }
+
+                // Dead-Centered Single Unified Living Status Pill (tap: duty briefing, long-press: StandBy)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 88.dp),
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
+                            .height(34.dp)
                             .clip(CircleShape)
-                            .background(Color(0x5A0A101E))
-                            .border(0.65.dp, personaAccent.copy(alpha = 0.50f), CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                AstmoraRobotProfileStore.togglePersona(context, muted = robotState.ttsMuted)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .background(Color(0x660B1222))
+                            .border(
+                                0.65.dp,
+                                Brush.verticalGradient(
+                                    listOf(
+                                        statusDotColor.copy(alpha = 0.44f),
+                                        Color(0x20FFFFFF),
+                                    ),
+                                ),
+                                CircleShape,
+                            )
+                            .combinedClickable(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val next = !dutyExpanded
+                                    dutyExpanded = next
+                                    AstmoraDutyPrefs.setDutyCardExpanded(context, next)
+                                },
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onOpenStandBy()
+                                },
+                            )
+                            .padding(horizontal = 13.dp),
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(6.dp)
                                 .clip(CircleShape)
-                                .background(personaAccent),
+                                .background(statusDotColor),
                         )
                         Text(
-                            text = if (robotProfile.isGirl) "女·小柠" else "男·小墨",
-                            color = Color(0xF5F8FAFC),
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            text = centerPillText,
+                            color = Color(0xF2F8FAFC),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Icon(
+                            painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                            contentDescription = if (dutyExpanded) "收起值守面板" else "展开值守面板",
+                            tint = Color(0x99CBD5E1),
+                            modifier = Modifier
+                                .size(13.dp)
+                                .graphicsLayer { rotationZ = if (dutyExpanded) 180f else 0f },
                         )
                     }
                 }
 
-                // Minimal Architectural Core / Active Agent Pill (tap -> StandBy Workstation)
-                val topTitle = robotState.activeAgentName.takeIf { it.isNotBlank() }?.let {
-                    "${it.take(8)} · $statusCode"
-                } ?: "ASTMORA · $statusCode"
+                // Right Cluster (36 + 8 + 36 = 80dp exact — mirrors Left 1:1!)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color(0x5A0A101E))
-                        .border(0.55.dp, Color(0x2EFFFFFF), CircleShape)
-                        .clickable { onOpenStandBy() }
-                        .padding(horizontal = 13.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.align(Alignment.CenterEnd),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor),
-                    )
-                    Text(
-                        text = topTitle,
-                        color = Color(0xF0F8FAFC),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HubGlassCircleButton(
                         iconRes = if (robotState.ttsMuted) R.drawable.ic_lucide_volume_x else R.drawable.ic_lucide_volume_2,
                         contentDescription = if (robotState.ttsMuted) "取消静音" else "语音静音",
-                        tint = if (robotState.ttsMuted) Color(0x99CBD5E1) else Color(0xF5FFFFFF),
+                        tint = if (robotState.ttsMuted) Color(0x88CBD5E1) else Color(0xF5FFFFFF),
+                        size = 36.dp,
                     ) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleMute()
@@ -334,26 +409,36 @@ internal fun AstmoraHubPage(
                     HubGlassCircleButton(
                         iconRes = R.drawable.ic_lucide_settings,
                         contentDescription = "模型与引擎配置",
+                        size = 36.dp,
                     ) { onOpenEngineSettings() }
                 }
             }
 
-            // Collapsible Living Workstation Duty Capsule (Real telemetry + situational monologue)
+            // Expandable Obsidian Glass Workstation Briefing Card (glides robot gently below — zero overlap!)
             AnimatedVisibility(
-                visible = !chatExpanded && !capabilitiesDrawerOpen,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                visible = showDutyCard,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180)),
             ) {
-                HubLivingDutyCapsule(
+                HubLivingDutyBriefingCard(
                     context = context,
                     agentName = robotState.activeAgentName.ifBlank { "Astmora 智能中枢" },
+                    isGirl = isGirl,
+                    hubAccent = hubAccent,
                     duty = duty,
                     aliveStatus = aliveStatus,
-                    expanded = dutyExpanded,
-                    onToggleExpanded = {
-                        val next = !dutyExpanded
-                        dutyExpanded = next
-                        AstmoraDutyPrefs.setDutyCardExpanded(context, next)
+                    onTogglePersona = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        AstmoraRobotProfileStore.togglePersona(context, muted = robotState.ttsMuted)
+                    },
+                    onOpenStandBy = {
+                        dutyExpanded = false
+                        AstmoraDutyPrefs.setDutyCardExpanded(context, false)
+                        onOpenStandBy()
+                    },
+                    onCollapse = {
+                        dutyExpanded = false
+                        AstmoraDutyPrefs.setDutyCardExpanded(context, false)
                     },
                     onRefresh = onRefreshDuty,
                 )
@@ -406,6 +491,8 @@ internal fun AstmoraHubPage(
                         turns = robotState.turns,
                         streamingReply = robotState.streamingReply,
                         phase = robotState.phase,
+                        accent = hubAccent,
+                        accentBright = hubAccentBright,
                         onCollapse = { chatExpanded = false },
                         onClear = onClearChatHistory,
                     )
@@ -421,6 +508,7 @@ internal fun AstmoraHubPage(
                     val hasLiveSubtitle = userLine.isNotBlank() ||
                         subtitleReply.isNotBlank() ||
                         robotState.phase == RobotVoicePhase.Thinking
+                    val subtitleShape = RoundedCornerShape(22.dp)
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -429,12 +517,21 @@ internal fun AstmoraHubPage(
                             .then(
                                 if (hasLiveSubtitle) {
                                     Modifier
-                                        .clip(RoundedCornerShape(18.dp))
-                                        .background(Color(0xAD060912))
-                                        .border(0.6.dp, Color(0x24FFFFFF), RoundedCornerShape(18.dp))
-                                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                                        .clip(subtitleShape)
+                                        .background(Color(0xB8070B16))
+                                        .border(
+                                            0.65.dp,
+                                            Brush.verticalGradient(
+                                                listOf(
+                                                    hubAccent.copy(alpha = 0.30f),
+                                                    Color(0x16FFFFFF),
+                                                ),
+                                            ),
+                                            subtitleShape,
+                                        )
+                                        .padding(horizontal = 16.dp, vertical = 11.dp)
                                 } else {
-                                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 },
                             )
                             .pointerInput(robotState.turns.size) {
@@ -492,8 +589,8 @@ internal fun AstmoraHubPage(
                                 )
                             } else if (robotState.turns.size >= 2 || subtitleReply.length > 48) {
                                 Text(
-                                    text = "轻点展开完整对话 ↑",
-                                    color = Color(0xCC7DD3FC),
+                                    text = "轻点展开对话 ↑",
+                                    color = hubAccentBright.copy(alpha = 0.88f),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -501,13 +598,13 @@ internal fun AstmoraHubPage(
                         } else if (robotState.phase == RobotVoicePhase.Thinking) {
                             Text(
                                 text = "正在思考…",
-                                color = Color(0xE093C5FD),
+                                color = hubAccentBright,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         } else if (robotState.continuousActive) {
                             Text(
-                                text = robotState.continuousStatusNote.ifBlank { "连续对话中 · 直接说话，随时可打断" },
+                                text = robotState.continuousStatusNote.ifBlank { "正在倾听，随时可打断" },
                                 color = Color(0xE66EE7B7),
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
@@ -515,9 +612,10 @@ internal fun AstmoraHubPage(
                             )
                         } else if (robotState.phase == RobotVoicePhase.Idle) {
                             Text(
-                                text = robotState.continuousStatusNote.ifBlank { "轻点问候，或按下方麦克风开启连续对话" },
-                                color = Color(0x80CBD5E1),
-                                fontSize = 12.5.sp,
+                                text = robotState.continuousStatusNote.ifBlank { "轻点互动，或按下方开始语音" },
+                                color = Color(0x7ACBD5E1),
+                                fontSize = 12.sp,
+                                letterSpacing = 0.2.sp,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -574,7 +672,7 @@ internal fun AstmoraHubPage(
                                 onValueChange = { textDraft = it },
                                 singleLine = true,
                                 textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                                cursorBrush = SolidColor(Color(0xFF7DD3FC)),
+                                cursorBrush = SolidColor(hubAccentBright),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = { submitDraft() }),
                                 modifier = Modifier.fillMaxWidth(),
@@ -587,12 +685,12 @@ internal fun AstmoraHubPage(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .clip(CircleShape)
-                                    .background(if (canSend) Color(0xFFF8FAFC) else Color(0x18FFFFFF)),
+                                    .background(if (canSend) hubAccent else Color(0x18FFFFFF)),
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_arrow_up),
                                     contentDescription = "发送",
-                                    tint = if (canSend) Color(0xFF0A0F1C) else Color(0x66FFFFFF),
+                                    tint = if (canSend) Color.White else Color(0x66FFFFFF),
                                     modifier = Modifier.size(17.dp),
                                 )
                             }
@@ -606,16 +704,35 @@ internal fun AstmoraHubPage(
                         RobotVoicePhase.Listening -> Brush.linearGradient(
                             listOf(Color(0xFFEF4444), Color(0xFFF97316)),
                         )
-                        RobotVoicePhase.Speaking -> Brush.linearGradient(
-                            listOf(Color(0xFF14B8A6), Color(0xFF38BDF8)),
-                        )
+                        RobotVoicePhase.Speaking -> if (isGirl) {
+                            Brush.linearGradient(listOf(Color(0xFFFB7185), Color(0xFFF472B6)))
+                        } else {
+                            Brush.linearGradient(listOf(Color(0xFF14B8A6), Color(0xFF38BDF8)))
+                        }
                         RobotVoicePhase.Thinking -> Brush.linearGradient(
                             listOf(Color(0xFF6366F1), Color(0xFF8B5CF6)),
                         )
-                        RobotVoicePhase.Idle -> Brush.linearGradient(
-                            listOf(Color(0xFFF8FAFC), Color(0xFFE0F2FE)),
+                        RobotVoicePhase.Idle -> if (isGirl) {
+                            Brush.verticalGradient(listOf(Color(0xFF281A2B), Color(0xFF130E1A)))
+                        } else {
+                            Brush.verticalGradient(listOf(Color(0xFF1A2538), Color(0xFF0E1525)))
+                        }
+                    }
+                    val orbRimBrush = when {
+                        isActiveVoice -> Brush.linearGradient(
+                            listOf(statusDotColor, Color.White.copy(alpha = 0.72f), statusDotColor),
+                        )
+                        else -> Brush.linearGradient(
+                            listOf(
+                                hubAccentBright.copy(alpha = 0.85f),
+                                Color.White.copy(alpha = 0.45f),
+                                hubAccent.copy(alpha = 0.65f),
+                            ),
                         )
                     }
+                    val sideRimBrush = Brush.verticalGradient(
+                        listOf(Color(0x36FFFFFF), Color(0x10FFFFFF)),
+                    )
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -633,8 +750,8 @@ internal fun AstmoraHubPage(
                                 modifier = Modifier
                                     .size(46.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0x52121A2C))
-                                    .border(0.6.dp, Color(0x30FFFFFF), CircleShape),
+                                    .background(Color(0x660E1627))
+                                    .border(0.65.dp, sideRimBrush, CircleShape),
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_message_square),
@@ -645,6 +762,7 @@ internal fun AstmoraHubPage(
                             }
                         }
 
+                        // Sculpted Pearl-Obsidian Jewel Voice Orb with Persona Aurora Ring
                         SpringPressableBox(
                             pressedScale = 0.91f,
                             onClick = {
@@ -655,14 +773,22 @@ internal fun AstmoraHubPage(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(66.dp)
+                                    .size(68.dp)
+                                    .shadow(
+                                        elevation = if (isActiveVoice) 16.dp else 10.dp,
+                                        shape = CircleShape,
+                                        ambientColor = (if (isActiveVoice) statusDotColor else hubAccent).copy(alpha = 0.42f),
+                                        spotColor = (if (isActiveVoice) statusDotColor else hubAccent).copy(alpha = 0.50f),
+                                    )
                                     .clip(CircleShape)
                                     .background(
-                                        if (isActiveVoice) Color(0x28FFFFFF) else Color(0x16FFFFFF),
+                                        if (isActiveVoice) statusDotColor.copy(alpha = 0.22f)
+                                        else hubAccent.copy(alpha = 0.14f),
                                     )
                                     .border(
-                                        0.8.dp,
-                                        if (isActiveVoice) statusDotColor.copy(alpha = 0.7f) else Color(0x36FFFFFF),
+                                        0.75.dp,
+                                        if (isActiveVoice) statusDotColor.copy(alpha = 0.65f)
+                                        else hubAccent.copy(alpha = 0.36f),
                                         CircleShape,
                                     ),
                             ) {
@@ -671,14 +797,15 @@ internal fun AstmoraHubPage(
                                     modifier = Modifier
                                         .size(54.dp)
                                         .clip(CircleShape)
-                                        .background(orbBrush),
+                                        .background(orbBrush)
+                                        .border(1.1.dp, orbRimBrush, CircleShape),
                                 ) {
                                     Icon(
                                         painter = painterResource(
                                             if (isActiveVoice) R.drawable.ic_lucide_circle_stop else R.drawable.ic_lucide_mic,
                                         ),
                                         contentDescription = if (isActiveVoice) "结束连续对话" else "开启连续对话",
-                                        tint = if (!isActiveVoice && robotState.phase == RobotVoicePhase.Idle) Color(0xFF0A0F1C) else Color.White,
+                                        tint = Color(0xFFF8FAFC),
                                         modifier = Modifier.size(22.dp),
                                     )
                                 }
@@ -691,8 +818,8 @@ internal fun AstmoraHubPage(
                                 modifier = Modifier
                                     .size(46.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0x52121A2C))
-                                    .border(0.6.dp, Color(0x30FFFFFF), CircleShape),
+                                    .background(Color(0x660E1627))
+                                    .border(0.65.dp, sideRimBrush, CircleShape),
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_lucide_zap),
@@ -706,7 +833,7 @@ internal fun AstmoraHubPage(
                 }
             }
 
-            // Ultra-Subtle 3-Page Orientation Dots
+            // Unified 3-Page Orientation Dots (matches Home Screen seamlessly — zero color jump!)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -722,19 +849,19 @@ internal fun AstmoraHubPage(
                         .width(16.dp)
                         .height(4.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFF7DD3FC)),
+                        .background(Color(0xEBFFFFFF)),
                 )
                 Box(
                     modifier = Modifier
                         .size(4.dp)
                         .clip(CircleShape)
-                        .background(Color(0x4DFFFFFF)),
+                        .background(Color(0x45FFFFFF)),
                 )
                 Box(
                     modifier = Modifier
                         .size(4.dp)
                         .clip(CircleShape)
-                        .background(Color(0x36FFFFFF)),
+                        .background(Color(0x30FFFFFF)),
                 )
             }
         }
@@ -752,6 +879,9 @@ internal fun AstmoraHubPage(
             HubRealCapabilitiesDrawer(
                 context = context,
                 activeAgentId = robotState.activeAgentId,
+                accent = hubAccent,
+                accentBright = hubAccentBright,
+                accentSoft = hubAccentSoft,
                 customSkills = skills,
                 onDismiss = { capabilitiesDrawerOpen = false },
                 onSelectAgent = { id, name ->
@@ -812,198 +942,165 @@ internal fun AstmoraHubPage(
 }
 
 @Composable
-private fun HubLivingDutyCapsule(
+private fun HubLivingDutyBriefingCard(
     context: Context,
     agentName: String,
+    isGirl: Boolean,
+    hubAccent: Color,
     duty: HubDutySnapshot,
     aliveStatus: RobotAliveStatus,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
+    onTogglePersona: () -> Unit,
+    onOpenStandBy: () -> Unit,
+    onCollapse: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    val accent = Color(aliveStatus.posture.accentArgb)
-    AnimatedContent(
-        targetState = expanded,
-        transitionSpec = { fadeIn() togetherWith fadeOut() },
-        label = "livingDutyCapsule",
-    ) { isExpanded ->
-        if (!isExpanded) {
-            // Ultra-clean collapsed 1-line floating duty pill above the ceramic robot
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+    val accent = when {
+        aliveStatus.posture == RobotAlivePosture.ApprovalPending -> Color(0xFFF59E0B)
+        aliveStatus.posture == RobotAlivePosture.Charging -> Color(0xFF34D399)
+        isGirl && (aliveStatus.posture == RobotAlivePosture.GuardingOnline || aliveStatus.posture == RobotAlivePosture.StandbyLocal) -> hubAccent
+        else -> Color(aliveStatus.posture.accentArgb)
+    }
+    val cardShape = RoundedCornerShape(22.dp)
+    val secondVal = if (duty.onlineMeshCount > 0 || !duty.serverReachable) {
+        duty.onlineMeshCount.toString()
+    } else {
+        duty.enabledPluginCount.toString()
+    }
+    val secondLabel = if (duty.onlineMeshCount > 0 || !duty.serverReachable) {
+        "在线设备"
+    } else {
+        "已启插件"
+    }
+    val alertColor = when {
+        duty.pendingApprovalCount > 0 -> Color(0xFFF59E0B)
+        aliveStatus.attentionCount > 0 -> hubAccent
+        else -> Color(0xFFF8FAFC)
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(Color(0xD80A1120))
+            .border(
+                0.7.dp,
+                Brush.verticalGradient(listOf(accent.copy(alpha = 0.44f), Color(0x18FFFFFF))),
+                cardShape,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+            Text(
+                text = agentName,
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = if (isGirl) "女·小柠" else "男·小墨",
+                color = hubAccent,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(Color(0x520B1222))
-                    .border(0.55.dp, accent.copy(alpha = 0.34f), CircleShape)
-                    .clickable(onClick = onToggleExpanded)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(accent),
-                )
-                Text(
-                    text = aliveStatus.posture.badgeLabel,
-                    color = accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(10.dp)
-                        .background(Color(0x28FFFFFF)),
-                )
-                Text(
-                    text = aliveStatus.headline,
-                    color = Color(0xE0F1F5F9),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Icon(
-                    painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                    contentDescription = "展开值守工位",
-                    tint = Color(0x88CBD5E1),
-                    modifier = Modifier.size(13.dp),
-                )
-            }
-        } else {
-            // Expanded Obsidian Liquid Glass Workstation Briefing Card (100% real data)
-            val cardShape = RoundedCornerShape(22.dp)
-            val secondVal = if (duty.onlineMeshCount > 0 || !duty.serverReachable) {
-                duty.onlineMeshCount.toString()
-            } else {
-                duty.enabledPluginCount.toString()
-            }
-            val secondLabel = if (duty.onlineMeshCount > 0 || !duty.serverReachable) {
-                "在线设备"
-            } else {
-                "已启插件"
-            }
-            val alertColor = when {
-                duty.pendingApprovalCount > 0 -> Color(0xFFF59E0B)
-                aliveStatus.attentionCount > 0 -> Color(0xFF38BDF8)
-                else -> Color(0xFFF8FAFC)
-            }
-
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .background(hubAccent.copy(alpha = 0.14f))
+                    .border(0.5.dp, hubAccent.copy(alpha = 0.35f), CircleShape)
+                    .clickable(onClick = onTogglePersona)
+                    .padding(horizontal = 8.dp, vertical = 2.5.dp),
+            )
+            Text(
+                text = "桌搭 ↗",
+                color = Color(0xE8F8FAFC),
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(Color(0xC80B1222))
-                    .border(
-                        0.7.dp,
-                        Brush.verticalGradient(listOf(accent.copy(alpha = 0.45f), Color(0x18FFFFFF))),
-                        cardShape,
-                    )
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(accent),
-                    )
-                    Text(
-                        text = "$agentName · 智能工位",
-                        color = Color.White,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = aliveStatus.posture.badgeLabel,
-                        color = accent,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(accent.copy(alpha = 0.14f))
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_refresh_cw),
-                        contentDescription = "刷新状态",
-                        tint = if (duty.loading) accent else Color(0x99CBD5E1),
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clickable(onClick = onRefresh),
-                    )
-                    Icon(
-                        painter = painterResource(R.drawable.ic_lucide_chevron_down),
-                        contentDescription = "收起工位",
-                        tint = Color(0x99CBD5E1),
-                        modifier = Modifier
-                            .size(15.dp)
-                            .graphicsLayer { rotationZ = 180f }
-                            .clickable(onClick = onToggleExpanded),
-                    )
-                }
+                    .clip(CircleShape)
+                    .background(Color(0x1CFFFFFF))
+                    .clickable(onClick = onOpenStandBy)
+                    .padding(horizontal = 8.dp, vertical = 2.5.dp),
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_lucide_refresh_cw),
+                contentDescription = "刷新状态",
+                tint = if (duty.loading) accent else Color(0x99CBD5E1),
+                modifier = Modifier
+                    .size(14.dp)
+                    .clickable(onClick = onRefresh),
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_lucide_chevron_down),
+                contentDescription = "收起工位",
+                tint = Color(0x99CBD5E1),
+                modifier = Modifier
+                    .size(15.dp)
+                    .graphicsLayer { rotationZ = 180f }
+                    .clickable(onClick = onCollapse),
+            )
+        }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    HubDutyMetricBox(
-                        value = duty.todayDialogueCount.toString(),
-                        label = "今日对话",
-                        accent = Color(0xFFF8FAFC),
-                        modifier = Modifier.weight(1f),
-                    )
-                    HubDutyMetricBox(
-                        value = secondVal,
-                        label = secondLabel,
-                        accent = if (duty.serverReachable) Color(0xFF34D399) else Color(0x99CBD5E1),
-                        modifier = Modifier.weight(1f),
-                    )
-                    HubDutyMetricBox(
-                        value = aliveStatus.attentionCount.toString(),
-                        label = if (duty.pendingApprovalCount > 0) "待确认/未读" else "待办与未读",
-                        accent = alertColor,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            HubDutyMetricBox(
+                value = duty.todayDialogueCount.toString(),
+                label = "今日对话",
+                accent = Color(0xFFF8FAFC),
+                modifier = Modifier.weight(1f),
+            )
+            HubDutyMetricBox(
+                value = secondVal,
+                label = secondLabel,
+                accent = if (duty.serverReachable) Color(0xFF34D399) else Color(0x99CBD5E1),
+                modifier = Modifier.weight(1f),
+            )
+            HubDutyMetricBox(
+                value = aliveStatus.attentionCount.toString(),
+                label = if (duty.pendingApprovalCount > 0) "待确认/未读" else "待办与未读",
+                accent = alertColor,
+                modifier = Modifier.weight(1f),
+            )
+        }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0x16FFFFFF))
-                        .border(0.5.dp, Color(0x20FFFFFF), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = aliveStatus.monologue,
-                        color = Color(0xE0E2E8F0),
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.5.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (duty.pendingApprovalCount > 0 || duty.unreadNoticeCount > 0) {
-                        GlassActionPill(label = "去处理", accent = accent) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            }
-                        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x14FFFFFF))
+                .border(0.5.dp, Color(0x1EFFFFFF), RoundedCornerShape(14.dp))
+                .padding(horizontal = 11.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = aliveStatus.monologue,
+                color = Color(0xE0E2E8F0),
+                fontSize = 11.5.sp,
+                lineHeight = 16.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (duty.pendingApprovalCount > 0 || duty.unreadNoticeCount > 0) {
+                GlassActionPill(label = "去处理", accent = accent) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
                     }
                 }
             }
@@ -1232,22 +1329,27 @@ private fun HubGlassCircleButton(
     @DrawableRes iconRes: Int,
     contentDescription: String,
     tint: Color = Color(0xF0F8FAFC),
+    size: androidx.compose.ui.unit.Dp = 38.dp,
     onClick: () -> Unit,
 ) {
     SpringPressableBox(pressedScale = 0.90f, onClick = onClick) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(38.dp)
+                .size(size)
                 .clip(CircleShape)
-                .background(Color(0x52101829))
-                .border(0.6.dp, Color(0x32FFFFFF), CircleShape),
+                .background(Color(0x5E0E1627))
+                .border(
+                    0.65.dp,
+                    Brush.verticalGradient(listOf(Color(0x36FFFFFF), Color(0x12FFFFFF))),
+                    CircleShape,
+                ),
         ) {
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(16.5.dp),
             )
         }
     }
@@ -1259,6 +1361,8 @@ private fun ExpandedRobotChatStream(
     turns: List<RobotChatTurn>,
     streamingReply: String,
     phase: RobotVoicePhase,
+    accent: Color,
+    accentBright: Color,
     onCollapse: () -> Unit,
     onClear: () -> Unit,
 ) {
@@ -1324,7 +1428,7 @@ private fun ExpandedRobotChatStream(
                 }
                 Text(
                     text = "收起",
-                    color = Color(0xFF7DD3FC),
+                    color = accentBright,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.clickable { onCollapse() },
@@ -1354,6 +1458,7 @@ private fun ExpandedRobotChatStream(
                         text = turn.text,
                         isUser = turn.isUser,
                         ok = turn.ok,
+                        accent = accent,
                         onCopy = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("Astmora", turn.text))
@@ -1363,11 +1468,11 @@ private fun ExpandedRobotChatStream(
                 }
                 if (showLiveTail) {
                     item(key = "live_stream_tail") {
-                        RobotChatBubbleRow(text = streamingReply, isUser = false, ok = true, onCopy = {})
+                        RobotChatBubbleRow(text = streamingReply, isUser = false, ok = true, accent = accent, onCopy = {})
                     }
                 } else if (phase == RobotVoicePhase.Thinking) {
                     item(key = "thinking_tail") {
-                        Text("正在思考…", color = Color(0x9993C5FD), fontSize = 12.5.sp)
+                        Text("正在思考…", color = accentBright.copy(alpha = 0.8f), fontSize = 12.5.sp)
                     }
                 }
             }
@@ -1380,6 +1485,7 @@ private fun RobotChatBubbleRow(
     text: String,
     isUser: Boolean,
     ok: Boolean,
+    accent: Color,
     onCopy: () -> Unit,
 ) {
     Row(
@@ -1397,7 +1503,7 @@ private fun RobotChatBubbleRow(
                 .clip(bubbleShape)
                 .background(
                     when {
-                        isUser -> Color(0x3638BDF8)
+                        isUser -> accent.copy(alpha = 0.22f)
                         !ok -> Color(0x2AEF4444)
                         else -> Color(0x18FFFFFF)
                     },
@@ -1405,7 +1511,7 @@ private fun RobotChatBubbleRow(
                 .border(
                     0.55.dp,
                     when {
-                        isUser -> Color(0x5538BDF8)
+                        isUser -> accent.copy(alpha = 0.42f)
                         !ok -> Color(0x55F87171)
                         else -> Color(0x26FFFFFF)
                     },
@@ -1435,6 +1541,9 @@ private fun RobotChatBubbleRow(
 private fun HubRealCapabilitiesDrawer(
     context: Context,
     activeAgentId: String,
+    accent: Color,
+    accentBright: Color,
+    accentSoft: Color,
     customSkills: List<LauncherSkill>,
     onDismiss: () -> Unit,
     onSelectAgent: (agentId: String, agentName: String) -> Unit,
@@ -1559,7 +1668,7 @@ private fun HubRealCapabilitiesDrawer(
                         fontSize = 11.5.sp,
                     )
                 }
-                GlassActionPill(label = "桌搭 ↗", accent = Color(0xFF38BDF8)) { onOpenStandBy() }
+                GlassActionPill(label = "桌搭 ↗", accent = accent) { onOpenStandBy() }
                 Spacer(modifier = Modifier.width(6.dp))
                 GlassActionPill(label = "定制") { onOpenCustomize() }
             }
@@ -1640,10 +1749,10 @@ private fun HubRealCapabilitiesDrawer(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(cardShape)
-                                        .background(if (selected) Color(0x2838BDF8) else Color(0x16FFFFFF))
+                                        .background(if (selected) accent.copy(alpha = 0.16f) else Color(0x16FFFFFF))
                                         .border(
                                             0.7.dp,
-                                            if (selected) Color(0x8838BDF8) else Color(0x26FFFFFF),
+                                            if (selected) accent.copy(alpha = 0.54f) else Color(0x26FFFFFF),
                                             cardShape,
                                         )
                                         .clickable { onSelectAgent(agent.id, displayName) }
@@ -1653,7 +1762,7 @@ private fun HubRealCapabilitiesDrawer(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
-                                            .background(if (isRunning) Color(0xFF34D399) else Color(0xFF38BDF8)),
+                                            .background(if (isRunning) Color(0xFF34D399) else accent),
                                     )
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
@@ -1678,7 +1787,7 @@ private fun HubRealCapabilitiesDrawer(
                                     }
                                     Text(
                                         text = if (selected) "✓ 当前" else "切换",
-                                        color = if (selected) Color(0xFF7DD3FC) else Color(0x99FFFFFF),
+                                        color = if (selected) accentBright else Color(0x99FFFFFF),
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -1704,7 +1813,7 @@ private fun HubRealCapabilitiesDrawer(
                                         .background(if (plugin.enabled) Color(0x1EFFFFFF) else Color(0x10FFFFFF))
                                         .border(
                                             0.65.dp,
-                                            if (plugin.enabled) Color(0x4538BDF8) else Color(0x22FFFFFF),
+                                            if (plugin.enabled) accent.copy(alpha = 0.30f) else Color(0x22FFFFFF),
                                             cardShape,
                                         )
                                         .padding(horizontal = 13.dp, vertical = 10.dp),
@@ -1725,7 +1834,7 @@ private fun HubRealCapabilitiesDrawer(
                                             if (plugin.tools.isNotEmpty()) {
                                                 Text(
                                                     text = "${plugin.tools.size} 工具",
-                                                    color = Color(0xFF7DD3FC),
+                                                    color = accentBright,
                                                     fontSize = 10.sp,
                                                 )
                                             }
@@ -1741,10 +1850,10 @@ private fun HubRealCapabilitiesDrawer(
                                     Box(
                                         modifier = Modifier
                                             .clip(CircleShape)
-                                            .background(if (plugin.enabled) Color(0x3838BDF8) else Color(0x1EFFFFFF))
+                                            .background(if (plugin.enabled) accent.copy(alpha = 0.22f) else Color(0x1EFFFFFF))
                                             .border(
                                                 0.6.dp,
-                                                if (plugin.enabled) Color(0x8838BDF8) else Color(0x30FFFFFF),
+                                                if (plugin.enabled) accent.copy(alpha = 0.56f) else Color(0x30FFFFFF),
                                                 CircleShape,
                                             )
                                             .clickable(enabled = !busy) {
@@ -1768,7 +1877,7 @@ private fun HubRealCapabilitiesDrawer(
                                     ) {
                                         Text(
                                             text = if (busy) "…" else if (plugin.enabled) "已启用" else "已停用",
-                                            color = if (plugin.enabled) Color(0xFFE0F2FE) else Color(0x99CBD5E1),
+                                            color = if (plugin.enabled) accentSoft else Color(0x99CBD5E1),
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
@@ -1808,7 +1917,7 @@ private fun HubRealCapabilitiesDrawer(
                                         Text(skill.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                         Text(skill.command, color = Color(0x99CBD5E1), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    Text("运行 →", color = Color(0xFF7DD3FC), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("运行 →", color = accentBright, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -1845,6 +1954,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "手电筒",
                                 active = hwSnapshot.torchOn,
                                 busy = hwBusyKey == "torch",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.torchOn
@@ -1859,6 +1971,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "勿扰",
                                 active = hwSnapshot.dndOn,
                                 busy = hwBusyKey == "dnd",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.dndOn
@@ -1874,6 +1989,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "Wi-Fi",
                                 active = hwSnapshot.wifiOn,
                                 busy = hwBusyKey == "wifi",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.wifiOn
@@ -1889,6 +2007,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "蓝牙",
                                 active = hwSnapshot.bluetoothOn,
                                 busy = hwBusyKey == "bt",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.bluetoothOn
@@ -1907,6 +2028,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = if (hwSnapshot.darkModeOn) "深色" else "浅色",
                                 active = hwSnapshot.darkModeOn,
                                 busy = hwBusyKey == "dark",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.darkModeOn
@@ -1922,6 +2046,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = if (hwSnapshot.muted) "已静音" else "响铃",
                                 active = hwSnapshot.muted,
                                 busy = hwBusyKey == "mute",
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 val next = !hwSnapshot.muted
@@ -1936,6 +2063,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "通知栏",
                                 active = false,
                                 busy = false,
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 onDismiss()
@@ -1951,6 +2081,9 @@ private fun HubRealCapabilitiesDrawer(
                                 label = "锁屏",
                                 active = false,
                                 busy = false,
+                                accent = accent,
+                                accentBright = accentBright,
+                                accentSoft = accentSoft,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 onDismiss()
@@ -2009,7 +2142,7 @@ private fun HubRealCapabilitiesDrawer(
                                             fontSize = 11.sp,
                                         )
                                     }
-                                    Text("远程桌面 →", color = Color(0xFF7DD3FC), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("远程桌面 →", color = accentBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -2026,6 +2159,9 @@ private fun LiveHardwareTile(
     label: String,
     active: Boolean,
     busy: Boolean,
+    accent: Color,
+    accentBright: Color,
+    accentSoft: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -2037,10 +2173,10 @@ private fun LiveHardwareTile(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(shape)
-                .background(if (active) Color(0x3638BDF8) else Color(0x16FFFFFF))
+                .background(if (active) accent.copy(alpha = 0.22f) else Color(0x16FFFFFF))
                 .border(
                     0.7.dp,
-                    if (active) Color(0x997DD3FC) else Color(0x26FFFFFF),
+                    if (active) accentBright.copy(alpha = 0.60f) else Color(0x26FFFFFF),
                     shape,
                 )
                 .padding(vertical = 12.dp, horizontal = 6.dp),
@@ -2048,7 +2184,7 @@ private fun LiveHardwareTile(
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = label,
-                tint = if (active) Color(0xFFE0F2FE) else Color(0xD8CBD5E1),
+                tint = if (active) accentSoft else Color(0xD8CBD5E1),
                 modifier = Modifier.size(19.dp),
             )
             Text(

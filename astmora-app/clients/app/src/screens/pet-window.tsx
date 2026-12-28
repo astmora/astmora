@@ -843,7 +843,9 @@ export function PetWindowScreen() {
 
   return (
     <div
-      className="relative flex h-screen w-screen items-end justify-center overflow-hidden bg-transparent select-none"
+      className={`relative flex h-screen w-screen items-end overflow-hidden bg-transparent select-none ${
+        wingSide === 'left' ? 'justify-end' : 'justify-start'
+      }`}
       onMouseMove={(e) => {
         const rect = e.currentTarget.getBoundingClientRect()
         const nx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 4.5
@@ -871,11 +873,11 @@ export function PetWindowScreen() {
         <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_72%_74%,rgba(56,189,248,0.11),transparent_48%)]" />
       )}
 
-      {/* Desktop Adaptive Side-Wing Stage (232x268 compact <-> 588x368 side-wing expanded) */}
+      {/* Ultra-Compact Floating Ceramic Head + Single-Row Unified Obsidian Liquid-Glass Capsule */}
       <div
-        className={`flex items-end gap-2.5 ${
-          wingSide === 'left' ? 'flex-row' : 'flex-row-reverse'
-        } ${inTauri ? 'relative h-full w-full justify-center px-2 pb-2 pt-1.5' : 'fixed right-6 bottom-5 z-20 px-2 pb-2'}`}
+        className={`flex flex-col gap-2.5 ${
+          wingSide === 'left' ? 'items-end' : 'items-start'
+        } ${inTauri ? 'relative px-2 pb-2 pt-1.5' : 'fixed right-5 bottom-4 z-20 px-2 pb-2'}`}
         style={
           inTauri
             ? undefined
@@ -896,9 +898,9 @@ export function PetWindowScreen() {
           }, 380)
         }}
       >
-        {/* Adaptive Side Wing (blooms LEFT when docked right, RIGHT when docked left!) */}
-        {wingExpanded && (
-          <div className="flex h-full w-[336px] shrink-0 flex-col justify-end gap-2">
+        {/* Above-Capsule Floating Sheets (Capability Panel / Confirm / Chat Drawer / Speech Card) */}
+        {(menuOpen || chatExpanded || showSubtitleCard || Boolean(topConfirm)) && (
+          <div className="flex w-[344px] flex-col gap-2">
             {menuOpen ? (
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -998,8 +1000,44 @@ export function PetWindowScreen() {
                   </button>
                 </div>
 
-                {/* Companion Appearance & Voice Preferences */}
+                {/* Companion Appearance & Voice Preferences (includes TTS & Continuous toggles) */}
                 <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleToggleTts}
+                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <span className="flex items-center gap-1">
+                      {ttsEnabled ? (
+                        <Volume2 className={`size-3 ${accentText}`} />
+                      ) : (
+                        <VolumeX className="size-3 text-slate-500" />
+                      )}
+                      <span>语音播报</span>
+                    </span>
+                    <span className={`font-semibold ${ttsEnabled ? accentText : 'text-slate-500'}`}>
+                      {ttsEnabled ? '开' : '关'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleContinuous}
+                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <span className="flex items-center gap-1">
+                      <InfinityIcon
+                        className={`size-3 ${continuousMode ? 'text-emerald-300' : 'text-slate-500'}`}
+                      />
+                      <span>连续对话</span>
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        continuousMode ? 'text-emerald-300' : 'text-slate-500'
+                      }`}
+                    >
+                      {continuousMode ? '开' : '单轮'}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleTogglePersona()}
@@ -1097,10 +1135,10 @@ export function PetWindowScreen() {
                   </div>
                 )}
 
-                {/* Side-Wing Multi-Turn Conversation Stream (336x286) */}
+                {/* Above-Capsule Multi-Turn Conversation Stream */}
                 {chatExpanded && (
                   <div
-                    className={`flex h-[286px] w-full flex-col rounded-[22px] border border-white/15 bg-[#070B16]/94 text-slate-100 shadow-[0_18px_46px_rgba(2,6,18,0.72)] backdrop-blur-2xl ${wingEdgeAccent}`}
+                    className={`flex h-[288px] w-full flex-col rounded-[22px] border border-white/15 bg-[#070B16]/94 text-slate-100 shadow-[0_18px_46px_rgba(2,6,18,0.72)] backdrop-blur-2xl ${wingEdgeAccent}`}
                   >
                     <div className="flex items-center justify-between border-b border-white/[0.08] px-3.5 py-2">
                       <span className="text-[11.5px] font-semibold text-slate-300">
@@ -1139,7 +1177,7 @@ export function PetWindowScreen() {
                     >
                       {transcript.length === 0 && !partialUserText ? (
                         <p className="py-6 text-center text-[12px] text-slate-400">
-                          输入文字或点击右侧语音球，即可与{isGirl ? '小柠' : '小墨'}连续对话
+                          输入文字或点击语音按钮，即可与{isGirl ? '小柠' : '小墨'}连续对话
                         </p>
                       ) : (
                         transcript.map((item) => (
@@ -1170,7 +1208,7 @@ export function PetWindowScreen() {
                   </div>
                 )}
 
-                {/* Side-Wing Compact Speech Card (floats gracefully beside the robot!) */}
+                {/* Above-Capsule Compact Speech Card */}
                 {showSubtitleCard && (
                   <button
                     type="button"
@@ -1190,9 +1228,7 @@ export function PetWindowScreen() {
                         setWhisper('')
                       }
                     }}
-                    className={`flex w-full cursor-pointer flex-col items-start gap-1 rounded-[18px] border border-white/15 bg-[#070B16]/92 px-4 py-3 text-left shadow-[0_14px_36px_rgba(2,6,18,0.65)] backdrop-blur-2xl transition-colors hover:border-white/28 ${wingEdgeAccent} ${
-                      keyboardMode ? '' : 'mb-16'
-                    }`}
+                    className={`flex w-full cursor-pointer flex-col items-start gap-1 rounded-[18px] border border-white/15 bg-[#070B16]/92 px-4 py-3 text-left shadow-[0_14px_36px_rgba(2,6,18,0.65)] backdrop-blur-2xl transition-colors hover:border-white/28 ${wingEdgeAccent}`}
                   >
                     {activeToolLabel ? (
                       <span className={`text-[12px] font-medium ${accentText}`}>
@@ -1232,334 +1268,128 @@ export function PetWindowScreen() {
                     ) : null}
                   </button>
                 )}
-
-                {/* Side-Wing Seamless Single-Pill Liquid-Glass Input Bar (336x46) */}
-                {(keyboardMode || chatExpanded) && (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      handleSubmitText()
-                    }}
-                    className={`flex h-[46px] w-full items-center gap-2 rounded-full border bg-[#0C1426]/94 px-1.5 shadow-[0_14px_34px_rgba(2,6,18,0.62)] backdrop-blur-2xl ${accentBorder}`}
-                  >
-                    <button
-                      type="button"
-                      aria-label="收起对话侧翼"
-                      onClick={() => {
-                        setKeyboardMode(false)
-                        setChatExpanded(false)
-                      }}
-                      className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/10 text-slate-100 transition-colors hover:bg-white/20 hover:text-white"
-                    >
-                      <X className="size-3.5" />
-                    </button>
-
-                    <input
-                      ref={textInputRef}
-                      type="text"
-                      value={textDraft}
-                      onChange={(e) => setTextDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                          e.preventDefault()
-                          handleSubmitText()
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault()
-                          setKeyboardMode(false)
-                          setChatExpanded(false)
-                        }
-                      }}
-                      placeholder={`和 ${isGirl ? '小柠' : '小墨'} 对话，或下达控屏指令…`}
-                      className="min-w-0 flex-1 bg-transparent px-1 text-[13px] text-white placeholder-slate-400/70 outline-none"
-                    />
-
-                    <button
-                      type="submit"
-                      aria-label="发送"
-                      disabled={!textDraft.trim()}
-                      className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all ${
-                        textDraft.trim()
-                          ? 'bg-slate-50 text-slate-950 hover:bg-white'
-                          : 'bg-white/10 text-slate-500'
-                      }`}
-                    >
-                      <ArrowUp className="size-3.5" />
-                    </button>
-                  </form>
-                )}
               </>
             )}
           </div>
         )}
 
-        {/* Compact Edge-Anchored Robot Column (216px — sleek 136x170 robot, NEVER jumps!) */}
-        <div className="flex w-[216px] shrink-0 flex-col items-center justify-end gap-1.5">
-          {/* Pure Unobstructed Living Robot Silhouette */}
-          <div
-            role="button"
-            tabIndex={0}
-            className="relative flex cursor-pointer items-center justify-center outline-none"
-            onPointerDown={(e) => {
-              if (e.button === 1) {
-                e.preventDefault()
-                toggleVoice()
-                return
-              }
-              if (e.button !== 0) return
-              downPosRef.current = { x: e.clientX, y: e.clientY }
-              dragMovedRef.current = false
-              if (!inTauri) {
-                browserDragOriginRef.current = {
-                  x: e.clientX,
-                  y: e.clientY,
-                  ox: browserOffset.x,
-                  oy: browserOffset.y,
-                }
-              }
-            }}
-            onPointerMove={(e) => {
-              if (!downPosRef.current || dragMovedRef.current) return
-              const dx = e.clientX - downPosRef.current.x
-              const dy = e.clientY - downPosRef.current.y
-              if (Math.hypot(dx, dy) > 5) {
-                dragMovedRef.current = true
-                downPosRef.current = null
-                if (inTauri) {
-                  void invokePetAction('drag')
-                }
-              }
-            }}
-            onPointerUp={() => {
-              downPosRef.current = null
-              browserDragOriginRef.current = null
-            }}
-            onClick={() => {
-              if (dragMovedRef.current) {
-                dragMovedRef.current = false
-                return
-              }
-              setClicked(true)
-              const prof = getRobotProfileSnapshot()
-              if (prof.sfx_enabled && ttsEnabledRef.current) {
-                playRobotSfx('greet', prof.persona, true)
-              }
-              if (clickAnimTimerRef.current !== null) window.clearTimeout(clickAnimTimerRef.current)
-              clickAnimTimerRef.current = window.setTimeout(() => setClicked(false), 320)
-
-              const now = Date.now()
-              if (now - lastRobotClickRef.current <= 260) {
-                lastRobotClickRef.current = 0
-                if (singleClickTimerRef.current !== null) {
-                  window.clearTimeout(singleClickTimerRef.current)
-                  singleClickTimerRef.current = null
-                }
-                if (inTauri) {
-                  void invokePetAction('open_workbench')
-                }
-                return
-              }
-              lastRobotClickRef.current = now
-              singleClickTimerRef.current = window.setTimeout(() => {
-                singleClickTimerRef.current = null
-                if (menuOpen) {
-                  setMenuOpen(false)
-                  return
-                }
-                if (isSpeaking) {
-                  toggleVoice()
-                  return
-                }
-                if (chatExpanded) {
-                  setChatExpanded(false)
-                  setKeyboardMode(false)
-                  return
-                }
-                if (pendingConfirms.length > 0) {
-                  setMenuOpen(true)
-                  return
-                }
-                toggleVoice()
-              }, 240)
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault()
-              setMenuOpen((prev) => !prev)
-            }}
-          >
-            <div className="relative flex items-center justify-center">
-              {/* True Studio Dual-Foot Contact Grounding (ZERO background fog/blob!) */}
-              <svg
-                viewBox="0 0 180 36"
-                className="pointer-events-none absolute -bottom-1 left-1/2 w-[176px] -translate-x-1/2 overflow-visible"
-                aria-hidden="true"
-              >
-                <defs>
-                  <radialGradient id="petFootAO" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stopColor="#000000" stopOpacity="0.28" />
-                    <stop offset="60%" stopColor="#000000" stopOpacity="0.10" />
-                    <stop offset="100%" stopColor="#000000" stopOpacity="0" />
-                  </radialGradient>
-                </defs>
-                <ellipse cx="90" cy="19" rx="44" ry="4.5" fill="url(#petFootAO)" opacity="0.65" />
-                <ellipse cx="70" cy="18" rx="22" ry="3.2" fill="url(#petFootAO)" />
-                <ellipse cx="110" cy="18" rx="22" ry="3.2" fill="url(#petFootAO)" />
-                {/* Back half of 3D perspective floor ring (behind sneakers) when active */}
-                {(isVoiceBusy || pendingConfirms.length > 0 || reaction === 'stop') && (
-                  <path
-                    d="M 30 17 A 60 8.8 0 0 1 150 17"
-                    fill="none"
-                    stroke={
-                      reaction === 'stop'
-                        ? '#f43f5e'
-                        : pendingConfirms.length > 0
-                          ? '#f59e0b'
-                          : isSpeaking
-                            ? '#2dd4bf'
-                            : isThinking
-                              ? '#818cf8'
-                              : isGirl
-                                ? '#fb7185'
-                                : '#38bdf8'
-                    }
-                    strokeWidth="1.05"
-                    strokeOpacity="0.38"
-                  />
-                )}
-              </svg>
-
-              <AstmoraRobotAvatar
-                mood={robotMood}
-                variant="living"
-                noBackdrop
-                gazeX={gaze.x}
-                gazeY={gaze.y}
-                level={voiceLevel}
-                hovered={hovered}
-                clicked={clicked}
-                size={168}
-              />
-
-              {/* Front half of 3D perspective floor ring (in front of sneakers) when active */}
-              {(isVoiceBusy || pendingConfirms.length > 0 || reaction === 'stop') && (
-                <svg
-                  viewBox="0 0 180 36"
-                  className="pointer-events-none absolute -bottom-1 left-1/2 w-[176px] -translate-x-1/2 overflow-visible"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M 30 17 A 60 8.8 0 0 0 150 17"
-                    fill="none"
-                    stroke={
-                      reaction === 'stop'
-                        ? '#f43f5e'
-                        : pendingConfirms.length > 0
-                          ? '#f59e0b'
-                          : isSpeaking
-                            ? '#2dd4bf'
-                            : isThinking
-                              ? '#818cf8'
-                              : isGirl
-                                ? '#fb7185'
-                                : '#38bdf8'
-                    }
-                    strokeWidth="1.4"
-                    strokeOpacity={isSpeaking ? 0.86 : 0.72}
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M 56 24.4 A 60 8.8 0 0 0 124 24.4"
-                    fill="none"
-                    stroke="#f0f9ff"
-                    strokeWidth="0.95"
-                    strokeOpacity={0.52 + voiceLevel * 0.32}
-                    strokeLinecap="round"
-                  />
-                  {(isListening || isSpeaking) && (
-                    <path
-                      d="M 18 17 A 72 11.2 0 0 0 162 17"
-                      fill="none"
-                      stroke={isSpeaking ? '#2dd4bf' : isGirl ? '#fb7185' : '#38bdf8'}
-                      strokeWidth="0.95"
-                      strokeOpacity={0.28 + voiceLevel * 0.3}
-                      strokeLinecap="round"
-                      className="animate-pulse"
-                    />
-                  )}
-                </svg>
-              )}
-            </div>
-          </div>
-
-          {/* Sculpted Compact Floating Glass Controls below sneakers (216px) */}
-          <div className="relative flex w-full flex-col items-center gap-1.5">
+        {/* Single-Row Unified Obsidian Liquid-Glass Capsule + Stationary 58px Ceramic Head */}
+        <div className="relative flex items-end">
+          {/* Micro Hover Tooltip Pill (zero clutter when idle or when any card is open!) */}
+          {dockVisible && hoverHint && !menuOpen && !chatExpanded && !showSubtitleCard && (
             <div
-              className={`flex w-full flex-col gap-1.5 transition-all duration-200 ${
-                dockVisible
-                  ? 'pointer-events-auto translate-y-0 scale-100 opacity-100'
-                  : 'pointer-events-none translate-y-2 scale-[0.96] opacity-0'
+              className={`pointer-events-none absolute -top-7 rounded-full border bg-[#0E1628]/94 px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-slate-100 shadow-[0_6px_16px_rgba(2,6,18,0.5)] backdrop-blur-xl ${accentBorder} ${
+                wingSide === 'left' ? 'right-14' : 'left-14'
               }`}
             >
-              {/* Row 1: Compact Floating Translucent Micro-Pills */}
-              <div className="flex items-center justify-between gap-1">
+              {hoverHint}
+            </div>
+          )}
+
+          <div
+            className={`relative flex h-[46px] items-center rounded-full transition-all duration-200 ${
+              wingSide === 'left' ? 'flex-row' : 'flex-row-reverse'
+            } ${
+              dockVisible
+                ? `border bg-gradient-to-b from-[#131C31]/94 to-[#0B1120]/96 shadow-[0_14px_34px_rgba(2,6,18,0.58),inset_0_1px_0_rgba(255,255,255,0.12)] backdrop-blur-2xl ${
+                    keyboardMode || chatExpanded || isVoiceBusy ? accentBorder : 'border-white/18'
+                  }`
+                : 'border border-transparent bg-transparent shadow-none'
+            }`}
+          >
+            {/* Unified Inline Text Composer (merges seamlessly into the SAME 46px row!) */}
+            {(keyboardMode || chatExpanded) && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  handleSubmitText()
+                }}
+                className="flex h-full w-[254px] shrink-0 items-center gap-1.5 px-2"
+              >
                 <button
                   type="button"
-                  onClick={() => void handleTogglePersona()}
-                  onMouseEnter={() => setHoverHint('切换形象')}
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`flex h-[22px] min-w-0 cursor-pointer items-center gap-1 rounded-full border bg-[#0A1020]/86 px-2 text-[9.5px] font-medium text-slate-100 shadow-[0_6px_16px_rgba(2,6,18,0.45)] backdrop-blur-xl transition-colors hover:text-white ${accentBorder}`}
+                  aria-label="收起文字对话"
+                  onClick={() => {
+                    setKeyboardMode(false)
+                    setChatExpanded(false)
+                  }}
+                  className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/10 text-slate-100 transition-colors hover:bg-white/20 hover:text-white"
                 >
-                  <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass}`} />
-                  <span className="shrink-0 font-semibold">{isGirl ? '小柠' : '小墨'}</span>
-                  <span className="text-white/25">·</span>
-                  <span className="truncate text-slate-300">{hoverHint || statusTag}</span>
+                  <X className="size-3.5" />
                 </button>
 
-                <div className="flex h-[22px] shrink-0 items-center gap-0.5 rounded-full border border-white/15 bg-[#0A1020]/86 px-1 shadow-[0_6px_16px_rgba(2,6,18,0.45)] backdrop-blur-xl">
-                  <button
-                    type="button"
-                    aria-label={ttsEnabled ? '关闭语音播报' : '开启语音播报'}
-                    onClick={handleToggleTts}
-                    onMouseEnter={() => setHoverHint(ttsEnabled ? '播报：开' : '播报：关')}
-                    onMouseLeave={() => setHoverHint('')}
-                    className={`flex size-[18px] cursor-pointer items-center justify-center rounded-full transition-colors ${
-                      ttsEnabled
-                        ? `${accentText} hover:bg-white/12`
-                        : 'text-slate-500 hover:bg-white/10 hover:text-slate-300'
-                    }`}
-                  >
-                    {ttsEnabled ? <Volume2 className="size-2.5" /> : <VolumeX className="size-2.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleSetMode(activeMode === 'drive' ? 'background' : 'drive')
+                <input
+                  ref={textInputRef}
+                  type="text"
+                  value={textDraft}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      handleSubmitText()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setKeyboardMode(false)
+                      setChatExpanded(false)
                     }
-                    onMouseEnter={() => setHoverHint('主屏 / 隔离')}
-                    onMouseLeave={() => setHoverHint('')}
-                    className="flex h-[18px] cursor-pointer items-center gap-1 rounded-full px-1 text-[9.5px] font-medium text-slate-200 transition-colors hover:bg-white/12 hover:text-white"
-                  >
-                    <span
-                      className={`size-1.5 rounded-full ${
-                        activeMode === 'drive' ? 'bg-emerald-400' : 'bg-sky-400'
-                      }`}
-                    />
-                    <span>{activeMode === 'drive' ? '主屏' : '隔离'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="打开工作台"
-                    onClick={() => void invokePetAction('open_workbench')}
-                    onMouseEnter={() => setHoverHint('打开工作台')}
-                    onMouseLeave={() => setHoverHint('')}
-                    className="flex size-[18px] cursor-pointer items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-white/12 hover:text-white"
-                  >
-                    <LayoutGrid className="size-2.5" />
-                  </button>
-                </div>
-              </div>
+                  }}
+                  placeholder={`和 ${isGirl ? '小柠' : '小墨'} 对话，或下达控屏指令…`}
+                  className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-white placeholder-slate-400/70 outline-none"
+                />
 
-              {/* Row 2: 5 Jewel-Compact Floating Glass Orbs (32px side orbs + 44px hero voice orb) */}
-              <div className="flex h-[46px] w-full items-center justify-between px-0.5">
+                <button
+                  type="submit"
+                  aria-label="发送"
+                  disabled={!textDraft.trim()}
+                  className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all ${
+                    textDraft.trim()
+                      ? 'bg-slate-50 text-slate-950 hover:bg-white'
+                      : 'bg-white/10 text-slate-500'
+                  }`}
+                >
+                  <ArrowUp className="size-3.5" />
+                </button>
+              </form>
+            )}
+
+            {/* Compact Single-Row Quick Controls (appear smoothly beside the head on hover/active) */}
+            {dockVisible && (
+              <div
+                className={`flex h-full items-center gap-1 ${
+                  wingSide === 'left' ? 'flex-row pl-2 pr-1' : 'flex-row-reverse pl-1 pr-2'
+                }`}
+              >
+                {(keyboardMode || chatExpanded) && (
+                  <span className="mx-0.5 h-4 w-px shrink-0 bg-white/14" />
+                )}
+
+                <button
+                  type="button"
+                  aria-label="能力与设置"
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  onMouseEnter={() => setHoverHint('能力与设置')}
+                  onMouseLeave={() => setHoverHint('')}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                    menuOpen
+                      ? `${accentSoftBg} ${accentText} ring-1 ring-white/20`
+                      : 'text-slate-200/85 hover:bg-white/12 hover:text-white'
+                  }`}
+                >
+                  <Zap className="size-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="区域截图"
+                  disabled={screenshotBusy}
+                  onClick={() => void handleScreenshot()}
+                  onMouseEnter={() => setHoverHint('区域截图')}
+                  onMouseLeave={() => setHoverHint('')}
+                  className="flex size-7 cursor-pointer items-center justify-center rounded-full text-slate-200/85 transition-colors hover:bg-white/12 hover:text-white disabled:opacity-40"
+                >
+                  <Crop className="size-3.5" />
+                </button>
+
                 <button
                   type="button"
                   aria-label="文字对话"
@@ -1573,32 +1403,47 @@ export function PetWindowScreen() {
                       setKeyboardMode(true)
                     }
                   }}
-                  onMouseEnter={() => setHoverHint('文字对话')}
+                  onMouseEnter={() =>
+                    setHoverHint(keyboardMode || chatExpanded ? '收起文字对话' : '文字对话')
+                  }
                   onMouseLeave={() => setHoverHint('')}
-                  className={`flex size-[32px] cursor-pointer items-center justify-center rounded-full border bg-[#0E1628]/86 shadow-[0_6px_18px_rgba(2,6,18,0.48)] backdrop-blur-xl transition-all hover:scale-105 hover:bg-[#16223A]/92 ${
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
                     keyboardMode || chatExpanded
-                      ? `${accentBorder} text-white`
-                      : 'border-white/20 text-slate-100 hover:border-sky-400/50 hover:text-white'
+                      ? `${accentSoftBg} ${accentText} ring-1 ring-white/20`
+                      : 'text-slate-200/85 hover:bg-white/12 hover:text-white'
                   }`}
                 >
-                  <MessageSquare className="size-[13.5px]" />
+                  <MessageSquare className="size-3.5" />
                 </button>
+
+                <span className="mx-0.5 h-4 w-px shrink-0 bg-white/12" />
 
                 <button
                   type="button"
-                  aria-label="区域截图"
-                  disabled={screenshotBusy}
-                  onClick={() => void handleScreenshot()}
-                  onMouseEnter={() => setHoverHint('区域截图')}
+                  onClick={() =>
+                    void handleSetMode(activeMode === 'drive' ? 'background' : 'drive')
+                  }
+                  onMouseEnter={() =>
+                    setHoverHint(activeMode === 'drive' ? '物理主屏 · 点切隔离' : '隔离屏 · 点切主屏')
+                  }
                   onMouseLeave={() => setHoverHint('')}
-                  className="flex size-[32px] cursor-pointer items-center justify-center rounded-full border border-white/20 bg-[#0E1628]/86 text-slate-100 shadow-[0_6px_18px_rgba(2,6,18,0.48)] backdrop-blur-xl transition-all hover:scale-105 hover:border-sky-400/50 hover:bg-[#16223A]/92 hover:text-white disabled:opacity-40"
+                  className={`flex h-[26px] cursor-pointer items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition-colors ${
+                    activeMode === 'drive'
+                      ? 'border-emerald-400/35 bg-emerald-400/12 text-emerald-100 hover:bg-emerald-400/22'
+                      : 'border-sky-400/35 bg-sky-400/12 text-sky-100 hover:bg-sky-400/22'
+                  }`}
                 >
-                  <Crop className="size-[13px]" />
+                  <span
+                    className={`size-1.5 rounded-full ${
+                      activeMode === 'drive' ? 'bg-emerald-400' : 'bg-sky-400'
+                    }`}
+                  />
+                  <span>{activeMode === 'drive' ? '主屏' : '隔离'}</span>
                 </button>
 
                 <button
                   type="button"
-                  aria-label={isSpeaking ? '打断播报' : micActive ? '停止聆听' : '开启连续对话'}
+                  aria-label={isSpeaking ? '打断播报' : micActive ? '停止聆听' : '开启语音对话'}
                   onClick={toggleVoice}
                   onMouseEnter={() =>
                     setHoverHint(
@@ -1607,63 +1452,170 @@ export function PetWindowScreen() {
                         : micActive
                           ? '结束对话'
                           : continuousMode
-                            ? '连续对话'
+                            ? '连续语音对话'
                             : '单轮语音',
                     )
                   }
                   onMouseLeave={() => setHoverHint('')}
-                  className="relative flex size-[44px] cursor-pointer items-center justify-center rounded-full border border-white/28 bg-[#0E1628]/68 shadow-[0_8px_22px_rgba(2,6,18,0.55)] backdrop-blur-xl transition-transform active:scale-95"
+                  className={`ml-0.5 flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[0_4px_14px_rgba(56,189,248,0.28)] transition-transform active:scale-95 ${voiceOrbBg}`}
+                  style={{
+                    transform:
+                      voiceLevel > 0.04 ? `scale(${(1 + voiceLevel * 0.08).toFixed(3)})` : undefined,
+                  }}
                 >
-                  <span
-                    className={`flex size-[35px] items-center justify-center rounded-full shadow-[0_4px_16px_rgba(56,189,248,0.28)] transition-transform ${voiceOrbBg}`}
-                    style={{
-                      transform:
-                        voiceLevel > 0.04 ? `scale(${(1 + voiceLevel * 0.09).toFixed(3)})` : undefined,
-                    }}
-                  >
-                    {isSpeaking ? (
-                      <Volume2 className="size-4 animate-pulse" />
-                    ) : micActive ? (
-                      <Square className="size-3 fill-current" />
-                    ) : (
-                      <Mic className="size-4" />
-                    )}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  aria-label={continuousMode ? '关闭连续对话' : '开启连续对话'}
-                  onClick={handleToggleContinuous}
-                  onMouseEnter={() => setHoverHint(continuousMode ? '连续：开' : '单轮：开')}
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`relative flex size-[32px] cursor-pointer items-center justify-center rounded-full border bg-[#0E1628]/86 shadow-[0_6px_18px_rgba(2,6,18,0.48)] backdrop-blur-xl transition-all hover:scale-105 hover:bg-[#16223A]/92 ${
-                    continuousMode
-                      ? 'border-emerald-400/50 text-emerald-300'
-                      : 'border-white/20 text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <InfinityIcon className="size-[13.5px]" />
-                  {continuousMode && (
-                    <span className="absolute bottom-1 size-1 rounded-full bg-emerald-400" />
+                  {isSpeaking ? (
+                    <Volume2 className="size-3.5 animate-pulse" />
+                  ) : micActive ? (
+                    <Square className="size-2.5 fill-current" />
+                  ) : (
+                    <Mic className="size-3.5" />
                   )}
                 </button>
-
-                <button
-                  type="button"
-                  aria-label="能力面板"
-                  onClick={() => setMenuOpen((prev) => !prev)}
-                  onMouseEnter={() => setHoverHint('能力面板')}
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`flex size-[32px] cursor-pointer items-center justify-center rounded-full border bg-[#0E1628]/86 shadow-[0_6px_18px_rgba(2,6,18,0.48)] backdrop-blur-xl transition-all hover:scale-105 hover:bg-[#16223A]/92 ${
-                    menuOpen
-                      ? `${accentBorder} text-white`
-                      : 'border-white/20 text-slate-100 hover:border-sky-400/50 hover:text-white'
-                  }`}
-                >
-                  <Zap className="size-[13.5px]" />
-                </button>
               </div>
+            )}
+
+            {/* Stationary Ultra-Compact Living Ceramic Head Anchor (54x54, NEVER jumps!) */}
+            <div
+              role="button"
+              tabIndex={0}
+              className="relative flex size-[54px] shrink-0 cursor-pointer items-center justify-center outline-none -my-1"
+              onMouseEnter={() => setHoverHint(`${isGirl ? '小柠' : '小墨'} · ${statusTag}`)}
+              onMouseLeave={() => setHoverHint('')}
+              onPointerDown={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault()
+                  toggleVoice()
+                  return
+                }
+                if (e.button !== 0) return
+                downPosRef.current = { x: e.clientX, y: e.clientY }
+                dragMovedRef.current = false
+                if (!inTauri) {
+                  browserDragOriginRef.current = {
+                    x: e.clientX,
+                    y: e.clientY,
+                    ox: browserOffset.x,
+                    oy: browserOffset.y,
+                  }
+                }
+              }}
+              onPointerMove={(e) => {
+                if (!downPosRef.current || dragMovedRef.current) return
+                const dx = e.clientX - downPosRef.current.x
+                const dy = e.clientY - downPosRef.current.y
+                if (Math.hypot(dx, dy) > 5) {
+                  dragMovedRef.current = true
+                  downPosRef.current = null
+                  if (inTauri) {
+                    void invokePetAction('drag')
+                  }
+                }
+              }}
+              onPointerUp={() => {
+                downPosRef.current = null
+                browserDragOriginRef.current = null
+              }}
+              onClick={() => {
+                if (dragMovedRef.current) {
+                  dragMovedRef.current = false
+                  return
+                }
+                setClicked(true)
+                const prof = getRobotProfileSnapshot()
+                if (prof.sfx_enabled && ttsEnabledRef.current) {
+                  playRobotSfx('greet', prof.persona, true)
+                }
+                if (clickAnimTimerRef.current !== null) window.clearTimeout(clickAnimTimerRef.current)
+                clickAnimTimerRef.current = window.setTimeout(() => setClicked(false), 320)
+
+                const now = Date.now()
+                if (now - lastRobotClickRef.current <= 260) {
+                  lastRobotClickRef.current = 0
+                  if (singleClickTimerRef.current !== null) {
+                    window.clearTimeout(singleClickTimerRef.current)
+                    singleClickTimerRef.current = null
+                  }
+                  if (inTauri) {
+                    void invokePetAction('open_workbench')
+                  }
+                  return
+                }
+                lastRobotClickRef.current = now
+                singleClickTimerRef.current = window.setTimeout(() => {
+                  singleClickTimerRef.current = null
+                  if (menuOpen) {
+                    setMenuOpen(false)
+                    return
+                  }
+                  if (isSpeaking) {
+                    toggleVoice()
+                    return
+                  }
+                  if (chatExpanded) {
+                    setChatExpanded(false)
+                    setKeyboardMode(false)
+                    return
+                  }
+                  if (pendingConfirms.length > 0) {
+                    setMenuOpen(true)
+                    return
+                  }
+                  toggleVoice()
+                }, 240)
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                setMenuOpen((prev) => !prev)
+              }}
+            >
+              {/* Standalone Obsidian Liquid-Glass Pod (visible only in idle, melts seamlessly into bar!) */}
+              {!dockVisible && (
+                <span
+                  className={`pointer-events-none absolute inset-[4px] rounded-full border bg-gradient-to-b from-[#131C31]/92 to-[#0A101E]/95 shadow-[0_8px_22px_rgba(2,6,18,0.55)] backdrop-blur-xl ${accentBorder}`}
+                />
+              )}
+
+              {/* Subtle voice/alert pulse aura around the head */}
+              {(isVoiceBusy || pendingConfirms.length > 0 || reaction === 'stop') && (
+                <span
+                  className={`pointer-events-none absolute inset-[2px] animate-pulse rounded-full border ${
+                    reaction === 'stop'
+                      ? 'border-rose-400/70'
+                      : pendingConfirms.length > 0
+                        ? 'border-amber-400/70'
+                        : isSpeaking
+                          ? 'border-teal-400/70'
+                          : isThinking
+                            ? 'border-indigo-400/70'
+                            : isGirl
+                              ? 'border-rose-400/70'
+                              : 'border-sky-400/70'
+                  }`}
+                />
+              )}
+
+              <AstmoraRobotAvatar
+                mood={robotMood}
+                variant="head"
+                noBackdrop
+                gazeX={gaze.x}
+                gazeY={gaze.y}
+                level={voiceLevel}
+                hovered={hovered}
+                clicked={clicked}
+                size={52}
+              />
+
+              {/* Idle Live Mode Micro-Dot */}
+              {!dockVisible && (
+                <span
+                  className={`pointer-events-none absolute right-1 bottom-1 size-2.5 rounded-full ring-2 ring-[#0A101E] ${
+                    activeMode === 'drive' && wsConnected && !topConfirm && reaction !== 'stop'
+                      ? 'bg-emerald-400'
+                      : statusDotClass
+                  }`}
+                />
+              )}
             </div>
           </div>
         </div>

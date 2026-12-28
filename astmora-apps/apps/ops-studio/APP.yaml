@@ -1,7 +1,7 @@
 schema_version: 1
 id: ops-studio
 name: 运维工作台 (SSH · SQL · Redis · ES)
-version: 1.1.1
+version: 1.1.2
 category: ops
 tags:
 - ops

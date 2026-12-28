@@ -563,6 +563,39 @@ pub struct BillingCheckoutResponse {
     pub entitlement: Option<SignedEntitlementToken>,
 }
 
+/// Official managed AI gateway credentials & credit status issued by Hub (`GET /api/v1/billing/gateway`).
+///
+/// The actual LLM traffic goes directly from the user's `astmora-server` to `public_base_url`
+/// (an `astmora-router` instance), while Hub remains the billing ledger & key-provisioning control plane.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingGatewayDto {
+    pub enabled: bool,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub credits_balance: i64,
+    #[serde(default)]
+    pub monthly_credits: i64,
+    #[serde(default)]
+    pub credits_used_30d: i64,
+    #[serde(default)]
+    pub billing_enforced: bool,
+    #[serde(default)]
+    pub depleted: bool,
+    #[serde(default)]
+    pub web_search_supported: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AdminUpdateBillingConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1294,6 +1294,11 @@ pub async fn acp_turn(
                 acp_mode: body.mode,
                 acp_model: body.model,
                 mcp_servers: Vec::new(),
+                extra_writable_roots: if body.read_only {
+                    Vec::new()
+                } else {
+                    state.runtime.security_policy().extra_writable_roots
+                },
             },
             None,
             Some(&mut cancel_rx),

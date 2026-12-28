@@ -271,8 +271,8 @@ use overlay_draw::{draw_live_overlays, ActiveOverlay, AiOperatorState};
 use robot_sfx::{RobotSfxKind, RobotSfxPlayer};
 use robot_draw::{
     build_robot_input_region_ex, draw_astmora_robot, RobotHit, RobotLayout, RobotMood,
-    RobotRenderState, ROBOT_CANVAS_H, ROBOT_CANVAS_W, ROBOT_COL_W, WING_EDGE_PAD, WING_SHIFT_X,
-    WING_W,
+    RobotRenderState, CAPSULE_BOTTOM_CLEARANCE, INPUT_BAR_EDGE_PAD, INPUT_BAR_W, ROBOT_CANVAS_H,
+    ROBOT_CANVAS_W, ROBOT_COL_W, WING_SHIFT_X, WING_W,
 };
 use smart_intent::{
     is_emergency_stop_voice_command, is_end_dialogue_voice_command, is_noise_or_dismissive_filler,
@@ -352,10 +352,10 @@ window.astmora-transparent {
     color: #ffffff;
     border: none;
     box-shadow: none;
-    padding: 4px 8px;
-    font-size: 13.5px;
+    padding: 2px 6px;
+    font-size: 12.5px;
     caret-color: #7dd3fc;
-    min-height: 32px;
+    min-height: 28px;
     min-width: 0;
 }
 .astmora-input-entry:focus {
@@ -367,15 +367,15 @@ window.astmora-transparent {
     color: rgba(203, 213, 225, 0.56);
 }
 .astmora-input-mic-btn {
-    min-width: 32px;
-    min-height: 32px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.11);
+    background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     color: #f8fafc;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    font-size: 13px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
     box-shadow: none;
 }
 .astmora-input-mic-btn:hover {
@@ -383,15 +383,15 @@ window.astmora-transparent {
     color: #ffffff;
 }
 .astmora-input-send-btn {
-    min-width: 32px;
-    min-height: 32px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0;
     border-radius: 999px;
     background-color: #f8fafc;
     background-image: none;
     color: #090e1b;
     border: none;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 700;
     box-shadow: none;
 }
@@ -860,8 +860,13 @@ struct UiRefs {
 }
 
 fn sync_input_shape_if_needed(state: &mut PetUiState, refs: &UiRefs) {
-    let dock_active = !state.menu_open
-        && (state.hovered || state.dock_open > 0.05 || state.keyboard_mode || state.chat_expanded);
+    let voice_active = !matches!(state.voice_phase, VoicePhase::Idle | VoicePhase::Standby);
+    let dock_active = state.hovered
+        || state.dock_open > 0.05
+        || state.menu_open
+        || state.keyboard_mode
+        || state.chat_expanded
+        || voice_active;
     let next = (
         state.dock_on_left,
         dock_active,
@@ -1087,40 +1092,44 @@ fn submit_inline_text(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
 }
 
 fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
-    let wing_bottom = if state.keyboard_mode { 66 } else { 82 };
-    refs.whisper_box.set_margin_bottom(wing_bottom);
+    refs.whisper_box.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
 
-    let (align, m_start, m_end, inp_start, inp_end, wing_cls, rm_cls) = if state.dock_on_left {
-        (
-            Align::Start,
-            WING_EDGE_PAD,
-            0,
-            WING_EDGE_PAD + 6,
-            0,
-            "astmora-wing-left",
-            "astmora-wing-right",
-        )
-    } else {
-        (
-            Align::End,
-            0,
-            WING_EDGE_PAD,
-            0,
-            WING_EDGE_PAD + 6,
-            "astmora-wing-right",
-            "astmora-wing-left",
-        )
-    };
+    // Floating cards stack cleanly ABOVE the single-row capsule flush with the anchor edge;
+    // Inline input_bar sits on the inward half of the unified single-row capsule.
+    let (card_align, card_start, card_end, inp_align, inp_start, inp_end, wing_cls, rm_cls) =
+        if state.dock_on_left {
+            (
+                Align::End,
+                0,
+                8,
+                Align::Start,
+                INPUT_BAR_EDGE_PAD,
+                0,
+                "astmora-wing-left",
+                "astmora-wing-right",
+            )
+        } else {
+            (
+                Align::Start,
+                8,
+                0,
+                Align::End,
+                0,
+                INPUT_BAR_EDGE_PAD,
+                "astmora-wing-right",
+                "astmora-wing-left",
+            )
+        };
 
-    refs.whisper_box.set_halign(align);
-    refs.whisper_box.set_margin_start(m_start);
-    refs.whisper_box.set_margin_end(m_end);
+    refs.whisper_box.set_halign(card_align);
+    refs.whisper_box.set_margin_start(card_start);
+    refs.whisper_box.set_margin_end(card_end);
 
-    refs.chat_drawer.set_halign(align);
-    refs.chat_drawer.set_margin_start(m_start);
-    refs.chat_drawer.set_margin_end(m_end);
+    refs.chat_drawer.set_halign(card_align);
+    refs.chat_drawer.set_margin_start(card_start);
+    refs.chat_drawer.set_margin_end(card_end);
 
-    refs.input_bar.set_halign(align);
+    refs.input_bar.set_halign(inp_align);
     refs.input_bar.set_margin_start(inp_start);
     refs.input_bar.set_margin_end(inp_end);
 
@@ -1638,6 +1647,12 @@ fn handle_obsidian_menu_click(
             }
             refs.drawing.queue_draw();
         }
+        RobotHit::MenuToggleContinuous => {
+            let mut s = state.borrow_mut();
+            s.continuous_mode = !s.continuous_mode;
+            s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
+            refs.drawing.queue_draw();
+        }
         RobotHit::MenuToggleWake => {
             let mut s = state.borrow_mut();
             s.wake_word_enabled = !s.wake_word_enabled;
@@ -1873,14 +1888,14 @@ fn build_controller_inner(
     pet_overlay.add(&drawing);
     pet_overlay.show();
 
-    // Clickable Adaptive Side-Wing Speech Card (364px wide, blooms LEFT when docked right / RIGHT when docked left!)
+    // Clickable Above-Capsule Speech Card (aligned flush above the single-row capsule!)
     let whisper_box = EventBox::new();
     whisper_box.set_visible_window(false);
-    whisper_box.set_halign(Align::Start);
+    whisper_box.set_halign(Align::End);
     whisper_box.set_valign(Align::End);
-    whisper_box.set_margin_bottom(92);
-    whisper_box.set_margin_start(WING_EDGE_PAD);
-    whisper_box.set_margin_end(0);
+    whisper_box.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
+    whisper_box.set_margin_start(0);
+    whisper_box.set_margin_end(8);
     whisper_box.set_size_request(WING_W, -1);
 
     let whisper_card = GtkBox::new(Orientation::Vertical, 3);
@@ -1914,15 +1929,16 @@ fn build_controller_inner(
     whisper_box.add(&whisper_card);
     whisper_box.hide();
 
-    // Adaptive Side-Wing Multi-Turn Conversation Stream (336x286 right above the Side-Wing pill input!)
+    // Above-Capsule Multi-Turn Conversation Stream (344x292 right above the unified capsule!)
     let chat_drawer = GtkBox::new(Orientation::Vertical, 0);
     chat_drawer.style_context().add_class("astmora-chat-drawer");
     chat_drawer.style_context().add_class("astmora-wing-left");
-    chat_drawer.set_halign(Align::Start);
+    chat_drawer.set_halign(Align::End);
     chat_drawer.set_valign(Align::End);
-    chat_drawer.set_margin_bottom(64);
-    chat_drawer.set_margin_start(WING_EDGE_PAD);
-    chat_drawer.set_size_request(WING_W, 286);
+    chat_drawer.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
+    chat_drawer.set_margin_start(0);
+    chat_drawer.set_margin_end(8);
+    chat_drawer.set_size_request(WING_W, 292);
 
     let chat_header = GtkBox::new(Orientation::Horizontal, 6);
     chat_header.style_context().add_class("astmora-chat-header");
@@ -1953,14 +1969,14 @@ fn build_controller_inner(
     chat_drawer.pack_start(&chat_scroll, true, true, 0);
     chat_drawer.hide();
 
-    // Seamless Single-Pill Side-Wing Input Bar nested inside the 336x46 Cairo glass pill
-    let input_bar = GtkBox::new(Orientation::Horizontal, 8);
+    // Seamless Inline Composer nested inside the single-row 46px Obsidian Liquid-Glass Capsule
+    let input_bar = GtkBox::new(Orientation::Horizontal, 6);
     input_bar.style_context().add_class("astmora-input-bar");
     input_bar.set_halign(Align::Start);
     input_bar.set_valign(Align::End);
     input_bar.set_margin_bottom(12);
-    input_bar.set_margin_start(WING_EDGE_PAD + 6);
-    input_bar.set_size_request(WING_W - 12, 38);
+    input_bar.set_margin_start(INPUT_BAR_EDGE_PAD);
+    input_bar.set_size_request(INPUT_BAR_W, 38);
 
     let input_mic_btn = Button::with_label("✕");
     input_mic_btn.style_context().add_class("astmora-input-mic-btn");
@@ -2276,6 +2292,7 @@ fn build_controller_inner(
                 menu_open: s.menu_open,
                 keyboard_mode: s.keyboard_mode,
                 chat_expanded: s.chat_expanded,
+                bubble_visible: s.bubble_visible,
                 subtitle_shift: s.subtitle_shift,
                 metrics: s.metrics_sampler.latest(),
                 telemetry_mode: s.telemetry_mode,
@@ -2606,44 +2623,6 @@ fn build_controller_inner(
                 };
                 if !was_drag {
                     match hit {
-                        RobotHit::DockPersona => {
-                            let mut s = st.borrow_mut();
-                            s.persona_girl = !s.persona_girl;
-                            s.ai_operator.persona_girl = s.persona_girl;
-                            let next_persona = if s.persona_girl { "girl" } else { "boy" };
-                            s.client.send(LiveOutbound::SetRobotProfile {
-                                persona: Some(next_persona.to_owned()),
-                                sfx_enabled: None,
-                            });
-                            s.click_t = 0.9;
-                            s.sfx.play(RobotSfxKind::Greet, s.persona_girl, s.sfx_enabled);
-                            let hint = if s.persona_girl {
-                                rf.input_entry
-                                    .set_placeholder_text(Some("和 小柠 对话，或下达控屏指令…"));
-                                "已切换为小柠 · 女款猫耳"
-                            } else {
-                                rf.input_entry
-                                    .set_placeholder_text(Some("和 小墨 对话，或下达控屏指令…"));
-                                "已切换为小墨 · 男款冰蓝"
-                            };
-                            set_whisper_text(&mut s, &rf, hint, 2400);
-                            rf.drawing.queue_draw();
-                        }
-                        RobotHit::DockTts => {
-                            let mut s = st.borrow_mut();
-                            s.tts_reply_enabled = !s.tts_reply_enabled;
-                            s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
-                            if !s.tts_reply_enabled {
-                                s.voice.send(VoiceCmd::InterruptPlayback);
-                            }
-                            let hint = if s.tts_reply_enabled {
-                                "语音播报已开启"
-                            } else {
-                                "语音播报已静音"
-                            };
-                            set_whisper_text(&mut s, &rf, hint, 1800);
-                            rf.drawing.queue_draw();
-                        }
                         RobotHit::DockMode => {
                             let mut s = st.borrow_mut();
                             let next_mode = if s.mode == ControlMode::Drive {
@@ -2655,10 +2634,6 @@ fn build_controller_inner(
                             s.human_takeover = false;
                             s.client.send(LiveOutbound::SetMode(next_mode));
                             rf.drawing.queue_draw();
-                        }
-                        RobotHit::DockWorkbench => {
-                            let host = st.borrow().host.clone();
-                            host.show_main_window();
                         }
                         RobotHit::DockMore => {
                             toggle_obsidian_menu(&st, &rf);
@@ -2680,47 +2655,6 @@ fn build_controller_inner(
                         }
                         RobotHit::DockScreenshot => {
                             trigger_pet_screenshot(&st, &rf);
-                        }
-                        RobotHit::DockContinuous => {
-                            let mut s = st.borrow_mut();
-                            s.click_t = 0.7;
-                            s.last_interaction_at = Instant::now();
-                            s.proactive_unanswered_streak = 0;
-                            let in_call = !matches!(
-                                s.voice_phase,
-                                VoicePhase::Idle | VoicePhase::Standby
-                            );
-                            if !in_call {
-                                // One-tap instant continuous full-duplex conversation!
-                                if s.human_takeover {
-                                    s.human_takeover = false;
-                                    s.client.send(LiveOutbound::ResumeAgent);
-                                }
-                                s.continuous_mode = true;
-                                s.voice_mode = VoiceMode::FullDuplex;
-                                s.voice.send(VoiceCmd::SetContinuousMode(true));
-                                s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
-                                s.voice.send(VoiceCmd::StartListening {
-                                    mode: VoiceMode::FullDuplex,
-                                });
-                                set_whisper_text(
-                                    &mut s,
-                                    &rf,
-                                    "连续对话已开启 · 请直接说话",
-                                    4500,
-                                );
-                            } else {
-                                s.continuous_mode = !s.continuous_mode;
-                                s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
-                                let hint = if s.continuous_mode {
-                                    "连续对话：已开启"
-                                } else {
-                                    "单轮语音：说完自动闭麦"
-                                };
-                                set_whisper_text(&mut s, &rf, hint, 2200);
-                            }
-                            sync_voice_buttons(&s, &rf);
-                            rf.drawing.queue_draw();
                         }
                         RobotHit::Robot => {
                             // Unified Left-Click:
@@ -2781,6 +2715,7 @@ fn build_controller_inner(
                         | RobotHit::MenuScreenshot
                         | RobotHit::MenuTogglePip
                         | RobotHit::MenuToggleTts
+                        | RobotHit::MenuToggleContinuous
                         | RobotHit::MenuToggleWake
                         | RobotHit::MenuToggleProactive
                         | RobotHit::MenuTogglePersona
@@ -2937,13 +2872,19 @@ fn build_controller_inner(
                     }
                 }
 
-                // Smooth hover focus & quick-pill slide-out interpolation
+                // Smooth hover focus & single-row capsule unfurl interpolation
+                let voice_active_now = !matches!(s.voice_phase, VoicePhase::Idle | VoicePhase::Standby);
                 let hover_target = if s.hovered || s.menu_open || s.keyboard_mode || s.chat_expanded {
                     1.0
                 } else {
                     0.0
                 };
-                let dock_target = if !s.menu_open && (s.hovered || s.keyboard_mode || s.chat_expanded) {
+                let dock_target = if s.hovered
+                    || s.menu_open
+                    || s.keyboard_mode
+                    || s.chat_expanded
+                    || voice_active_now
+                {
                     1.0
                 } else {
                     0.0

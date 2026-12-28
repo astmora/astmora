@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::proto::{
     sign_http_request, AddGroupAgentRequest, AdminAddMeshGroupMemberRequest,
     AdminCreateMeshGroupRequest, AuthRequest, AuthResponse, BillingCheckoutRequest,
-    BillingCheckoutResponse, BillingPlansResponse, ClaimGroupTaskRequest, ControlInviteKind,
+    BillingCheckoutResponse, BillingGatewayDto, BillingPlansResponse, ClaimGroupTaskRequest,
+    ControlInviteKind,
     ControlInviteView, ControlInvitesResponse, ControlSessionsResponse, CreateDomainRouteRequest,
     CreateGroupRequest, CreateGroupTaskRequest, CreateMeshGroupInviteRequest,
     CreateMeshGroupRequest, CreatePairInviteRequest, CreatePairInviteResponse, DeviceView,
@@ -1428,6 +1429,18 @@ impl HubClient {
             "/api/v1/billing/checkout",
             Some(req),
             token.as_deref(),
+        )
+        .await
+    }
+
+    /// Fetch the Hub-provisioned official AI gateway credentials (`astmora-router` URL,
+    /// per-account API key, recommended model list, and Credits balance).
+    pub async fn billing_gateway(&self) -> Result<BillingGatewayDto, HubClientError> {
+        self.send_signed::<(), BillingGatewayDto>(
+            Method::GET,
+            "/api/v1/billing/gateway",
+            None,
+            true,
         )
         .await
     }

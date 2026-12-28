@@ -65,6 +65,7 @@ export function HostSpaceSwitcher({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
+  const switchSeqRef = useRef(0)
 
   const syncFromStore = useCallback(() => {
     setHosts(listSavedHosts())
@@ -145,34 +146,45 @@ export function HostSpaceSwitcher({
   }, [open, probeAllHosts])
 
   const handleSelectLocal = async () => {
+    const seq = ++switchSeqRef.current
     setSwitchingKey('__local__')
     setError('')
     try {
       await switchToLocalSpace()
+      if (switchSeqRef.current !== seq) return
       setOpen(false)
       onAfterSelect?.()
     } catch (caught) {
+      if (switchSeqRef.current !== seq) return
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setSwitchingKey('')
+      if (switchSeqRef.current === seq) {
+        setSwitchingKey('')
+      }
     }
   }
 
   const handleSelectHost = async (host: SavedHostProfile) => {
+    const seq = ++switchSeqRef.current
     setSwitchingKey(host.daemonId)
     setError('')
     try {
       await switchToSavedHost(host)
+      if (switchSeqRef.current !== seq) return
       setOpen(false)
       onAfterSelect?.()
     } catch (caught) {
+      if (switchSeqRef.current !== seq) return
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setSwitchingKey('')
+      if (switchSeqRef.current === seq) {
+        setSwitchingKey('')
+      }
     }
   }
 
   const handleSelectMeshNode = async (node: MeshNodeSummary) => {
+    const seq = ++switchSeqRef.current
     setSwitchingKey(node.node_id)
     setError('')
     try {
@@ -181,12 +193,16 @@ export function HostSpaceSwitcher({
         name: node.name,
         hubUrl: meshStatus?.hub_url,
       })
+      if (switchSeqRef.current !== seq) return
       setOpen(false)
       onAfterSelect?.()
     } catch (caught) {
+      if (switchSeqRef.current !== seq) return
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setSwitchingKey('')
+      if (switchSeqRef.current === seq) {
+        setSwitchingKey('')
+      }
     }
   }
 
@@ -259,7 +275,7 @@ export function HostSpaceSwitcher({
             <div className="max-h-72 space-y-1 overflow-y-auto p-2">
               <button
                 type="button"
-                disabled={Boolean(switchingKey)}
+                disabled={switchingKey === '__local__'}
                 onClick={() => void handleSelectLocal()}
                 className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
                   !space.isRemote
@@ -309,7 +325,7 @@ export function HostSpaceSwitcher({
                   <button
                     key={host.daemonId}
                     type="button"
-                    disabled={Boolean(switchingKey)}
+                    disabled={switchingKey === host.daemonId}
                     onClick={() => void handleSelectHost(host)}
                     className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
                       isActive ? 'bg-brand/12 text-foreground' : 'text-foreground hover:bg-muted'
@@ -364,7 +380,7 @@ export function HostSpaceSwitcher({
                   <button
                     key={node.node_id}
                     type="button"
-                    disabled={Boolean(switchingKey)}
+                    disabled={switchingKey === node.node_id}
                     onClick={() => void handleSelectMeshNode(node)}
                     className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
                       isActive ? 'bg-brand/12 text-foreground' : 'text-foreground hover:bg-muted'

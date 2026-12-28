@@ -33,7 +33,7 @@ import {
   type GroupView,
   type LocalGroupPolicy,
 } from '@/api'
-import { GroupAvatar } from '@/face'
+import { GroupAvatar, type GroupAvatarMember } from '@/face'
 import {
   Dialog,
   DialogContent,
@@ -94,6 +94,7 @@ function ToggleSwitch({
 export interface GroupSettingsPanelProps {
   groupId: string
   group: GroupView | null
+  avatarMembers?: GroupAvatarMember[]
   hasKey: boolean
   selfName?: string
   selfNodeId?: string
@@ -105,6 +106,7 @@ export interface GroupSettingsPanelProps {
 export function GroupSettingsPanel({
   groupId,
   group,
+  avatarMembers = [],
   hasKey,
   selfName,
   selfNodeId,
@@ -309,7 +311,7 @@ export function GroupSettingsPanel({
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <GroupAvatar
-              members={[]}
+              members={avatarMembers}
               fallbackSeed={groupId}
               fallbackName={effectiveGroup?.name || '群聊'}
               size={36}

@@ -27,8 +27,35 @@ services:
       ASTMORA_HUB_CORS_ORIGINS: ${ASTMORA_HUB_CORS_ORIGINS:-}
       ASTMORA_HUB_ALLOW_REGISTER: ${ASTMORA_HUB_ALLOW_REGISTER:-true}
       ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL: ${ASTMORA_HUB_ALLOW_ANONYMOUS_ENROLL:-false}
+      # Optional Hub <-> astmora-router official AI gateway bridge
+      ASTMORA_HUB_ROUTER_URL: ${ASTMORA_HUB_ROUTER_URL:-}
+      ASTMORA_HUB_ROUTER_PUBLIC_URL: ${ASTMORA_HUB_ROUTER_PUBLIC_URL:-}
+      ASTMORA_HUB_ROUTER_ADMIN_TOKEN: ${ASTMORA_HUB_ROUTER_ADMIN_TOKEN:-}
+      ASTMORA_HUB_ROUTER_INTERNAL_TOKEN: ${ASTMORA_HUB_ROUTER_INTERNAL_TOKEN:-}
+      ASTMORA_HUB_GATEWAY_DEFAULT_MODEL: ${ASTMORA_HUB_GATEWAY_DEFAULT_MODEL:-}
+      ASTMORA_HUB_GATEWAY_MODELS: ${ASTMORA_HUB_GATEWAY_MODELS:-}
     volumes:
       - hub_data:/var/lib/astmora-hub/data
+
+  # Optional co-deployed astmora-router (start with: docker compose --profile gateway up -d)
+  astmora-router:
+    profiles: ["gateway"]
+    image: ${ASTMORA_ROUTER_IMAGE:-astmora/router:latest}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    ports:
+      - "${ASTMORA_ROUTER_PORT:-20168}:20168/tcp"
+    environment:
+      ROUTER_CONFIG: /etc/astmora-router/config.yaml
+      ROUTER_HUB_URL: http://astmora-hub:16880
+      ROUTER_HUB_INTERNAL_TOKEN: ${ASTMORA_HUB_ROUTER_INTERNAL_TOKEN:-}
+    volumes:
+      - ${ASTMORA_ROUTER_CONFIG_DIR:-./router}:/etc/astmora-router
+      - router_data:/var/lib/astmora-router/data
 
   astmora-server:
     build:
@@ -62,5 +89,6 @@ services:
 
 volumes:
   hub_data:
+  router_data:
   server_workspace:
   server_config:

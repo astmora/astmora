@@ -26,6 +26,10 @@ const DEFAULT_RPC_TIMEOUT_SECS: u64 = 15;
 const MAX_RPC_TIMEOUT_SECS: u64 = 60;
 const HEALTH_POLL_INTERVAL_MS: u64 = 120;
 const DEFAULT_STARTUP_WAIT_SECS: u64 = 8;
+/// Cooldown after a managed `http_service` plugin fails to start with the same fingerprint.
+/// Prevents `GET /api/plugins` + `plugin.runtime_changed` SSE from creating an infinite
+/// respawn storm that saturates WebView HTTP/1.1 connection pools.
+const FAILED_START_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Realtime event pushed over `GET /api/plugins/events` (SSE) to workbench hosts & sandboxes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +100,7 @@ struct ManagedProcessEntry {
 }
 
 type SharedProcMap = Arc<Mutex<BTreeMap<String, ManagedProcessEntry>>>;
+type FailedStartMap = Arc<Mutex<BTreeMap<String, (String, std::time::Instant, String)>>>;
 
 static ACTIVE_SUPERVISORS: OnceLock<std::sync::Mutex<Vec<Weak<Mutex<BTreeMap<String, ManagedProcessEntry>>>>>> =
     OnceLock::new();
@@ -208,6 +213,7 @@ pub struct PluginRuntimeSupervisor {
     credentials: CredentialStore,
     http: reqwest::Client,
     procs: SharedProcMap,
+    failed_starts: FailedStartMap,
     events: PluginEventBus,
 }
 
@@ -382,6 +388,7 @@ impl PluginRuntimeSupervisor {
             credentials,
             http,
             procs,
+            failed_starts: Arc::new(Mutex::new(BTreeMap::new())),
             events,
         }
     }
@@ -627,6 +634,17 @@ impl PluginRuntimeSupervisor {
             }
         }
 
+        // Fast-path: if this exact launch fingerprint recently crashed on startup, return the
+        // cached error immediately without respawning or re-emitting `plugin.runtime_changed`.
+        {
+            let failed = self.failed_starts.lock().await;
+            if let Some((cached_fp, failed_at, cached_err)) = failed.get(&launch.plugin_id) {
+                if *cached_fp == fp && failed_at.elapsed() < FAILED_START_COOLDOWN {
+                    return Err(cached_err.clone());
+                }
+            }
+        }
+
         let raw_cmd = launch
             .spec
             .command
@@ -680,13 +698,22 @@ impl PluginRuntimeSupervisor {
             std_cmd.env(k, v);
         }
 
-        let mut child = spawn_managed_child(std_cmd).map_err(|e| {
-            format!(
-                "启动托管插件 `{}` 失败（命令 {}）: {e}",
-                launch.plugin_id,
-                resolved_cmd.display()
-            )
-        })?;
+        let mut child = match spawn_managed_child(std_cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_text = format!(
+                    "启动托管插件 `{}` 失败（命令 {}）: {e}",
+                    launch.plugin_id,
+                    resolved_cmd.display()
+                );
+                let mut failed = self.failed_starts.lock().await;
+                failed.insert(
+                    launch.plugin_id.clone(),
+                    (fp, std::time::Instant::now(), err_text.clone()),
+                );
+                return Err(err_text);
+            }
+        };
         let pid = child.id();
         let started_at = Utc::now().to_rfc3339();
 
@@ -764,6 +791,7 @@ impl PluginRuntimeSupervisor {
         };
 
         if ready {
+            self.failed_starts.lock().await.remove(&launch.plugin_id);
             let mut guard = self.procs.lock().await;
             guard.insert(
                 launch.plugin_id.clone(),
@@ -789,16 +817,31 @@ impl PluginRuntimeSupervisor {
             Ok(snap)
         } else {
             let _ = child.start_kill();
-            self.events.publish(
-                "plugin.runtime_changed",
-                &launch.plugin_id,
-                json!({ "state": "error", "error": err_msg }),
-            );
-            Err(err_msg.unwrap_or_else(|| "托管服务启动失败".to_owned()))
+            let err_text = err_msg.unwrap_or_else(|| "托管服务启动失败".to_owned());
+            let should_publish = {
+                let mut failed = self.failed_starts.lock().await;
+                let unchanged = failed
+                    .get(&launch.plugin_id)
+                    .is_some_and(|(old_fp, _, old_err)| *old_fp == fp && *old_err == err_text);
+                failed.insert(
+                    launch.plugin_id.clone(),
+                    (fp, std::time::Instant::now(), err_text.clone()),
+                );
+                !unchanged
+            };
+            if should_publish {
+                self.events.publish(
+                    "plugin.runtime_changed",
+                    &launch.plugin_id,
+                    json!({ "state": "error", "error": err_text }),
+                );
+            }
+            Err(err_text)
         }
     }
 
     pub async fn stop(&self, plugin_id: &str) {
+        self.failed_starts.lock().await.remove(plugin_id);
         let mut guard = self.procs.lock().await;
         if let Some(mut entry) = guard.remove(plugin_id) {
             let _ = entry.child.start_kill();
