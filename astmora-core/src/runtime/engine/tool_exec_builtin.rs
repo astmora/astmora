@@ -770,6 +770,7 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
                 {
                     let resolved = resolve_path(raw_path, base_cwd);
+                    self.lsp.record_pre_edit_baseline(&resolved);
                     self.checkpoints.record_before_write(
                         &agent.id,
                         &session.id,
@@ -789,6 +790,7 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
                 {
                     let resolved = resolve_path(raw_path, base_cwd);
+                    self.lsp.record_pre_edit_baseline(&resolved);
                     self.checkpoints.record_before_write(
                         &agent.id,
                         &session.id,
@@ -809,6 +811,7 @@ impl Runtime {
                 match prepared {
                     Ok(Ok(plan)) => {
                         for path in plan.touched_paths() {
+                            self.lsp.record_pre_edit_baseline(path);
                             self.checkpoints.record_before_write(
                                 &agent.id,
                                 &session.id,

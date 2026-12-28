@@ -1460,6 +1460,42 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Replace hot session entries and rolling summary when branching or switching branches in the
+    /// non-destructive Session Tree (`/tree`), resetting ACP cursor state cleanly.
+    pub async fn replace_entries_and_summary(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        entries: Vec<SessionEntry>,
+        summary: Option<String>,
+    ) -> Result<HotSession, DomainError> {
+        validate_id(agent_id)?;
+        validate_id(session_id)?;
+        let lock = self.session_lock(agent_id, session_id);
+        let _guard = lock.lock().await;
+        let path = self.paths.session_json_path(agent_id, session_id);
+        if !path.exists() {
+            return Err(DomainError::SessionNotFound {
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+            });
+        }
+        let mut session: HotSession = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
+        session.entries = entries;
+        session.summary = summary;
+        if max_seq < session.watermark_seq {
+            session.watermark_seq = max_seq.max(0);
+        }
+        session.acp_session_id = None;
+        session.acp_pending_sync_seqs.clear();
+        session.acp_synced_guide_hash = None;
+        session.acp_usage = None;
+        session.updated_at = Utc::now();
+        atomic_write_json(&path, &session)?;
+        Ok(session)
+    }
+
     /// Remove specific entries by `seq` from a hot session (and `acp_pending_sync_seqs`)
     /// without resetting the live ACP session state. Used when rolling back an unanswered
     /// system-injected prompt (e.g. a timed-out main-event digest) prior to retry.

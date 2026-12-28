@@ -124,6 +124,123 @@ impl Runtime {
         Ok(report)
     }
 
+    /// List all non-destructive Session Tree branches (`/tree`) for `(agent_id, session_id)`.
+    pub async fn list_session_tree(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<crate::runtime::session_tree::BranchSummaryView>, DomainError> {
+        let session = if session_id == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(agent_id).await?
+        } else {
+            self.sessions.get(agent_id, session_id).await?
+        };
+        Ok(self
+            .session_trees
+            .list_branches(agent_id, session_id, &session))
+    }
+
+    /// Branch non-destructively from `fork_seq` (inclusive), preserving the current branch
+    /// (with a Git Shadow Tree code snapshot) and optionally carrying a concise summary of the
+    /// abandoned branch's touched files & tools onto the new branch.
+    pub async fn branch_session_tree(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        fork_seq: i64,
+        label: Option<&str>,
+        carry_abandoned_summary: bool,
+    ) -> Result<crate::runtime::session_tree::BranchMutationResult, DomainError> {
+        let session = if session_id == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(agent_id).await?
+        } else {
+            self.sessions.get(agent_id, session_id).await?
+        };
+        let ws = session
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let res = self.session_trees.branch_from(
+            agent_id,
+            session_id,
+            &session,
+            fork_seq,
+            label,
+            Some(&ws),
+            carry_abandoned_summary,
+        )?;
+        let _ = self.tasks.cancel_inflight_compact(
+            agent_id,
+            session_id,
+            "cancelled by session tree branch",
+        );
+        self.acp.close_window(agent_id, session_id).await;
+        self.store_prefix_anchor(agent_id, session_id, None);
+        self.store_capability_snapshot(agent_id, session_id, None);
+        self.clear_session_ephemeral_state(agent_id, session_id);
+        let _ = self
+            .sessions
+            .replace_entries_and_summary(
+                agent_id,
+                session_id,
+                res.entries.clone(),
+                res.summary.clone(),
+            )
+            .await?;
+        Ok(res)
+    }
+
+    /// Switch back to any previously saved Session Tree branch, saving the active branch first
+    /// and optionally restoring the target branch's Git Shadow Tree workspace snapshot.
+    pub async fn switch_session_tree_branch(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        branch_id: &str,
+        restore_files: bool,
+    ) -> Result<crate::runtime::session_tree::BranchMutationResult, DomainError> {
+        let session = if session_id == MAIN_SESSION_ID {
+            self.sessions.load_or_create_main(agent_id).await?
+        } else {
+            self.sessions.get(agent_id, session_id).await?
+        };
+        let ws = session
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let res = self.session_trees.switch_branch(
+            agent_id,
+            session_id,
+            &session,
+            branch_id,
+            Some(&ws),
+            restore_files,
+        )?;
+        let _ = self.tasks.cancel_inflight_compact(
+            agent_id,
+            session_id,
+            "cancelled by session tree switch",
+        );
+        self.acp.close_window(agent_id, session_id).await;
+        self.store_prefix_anchor(agent_id, session_id, None);
+        self.store_capability_snapshot(agent_id, session_id, None);
+        self.clear_session_ephemeral_state(agent_id, session_id);
+        let _ = self
+            .sessions
+            .replace_entries_and_summary(
+                agent_id,
+                session_id,
+                res.entries.clone(),
+                res.summary.clone(),
+            )
+            .await?;
+        Ok(res)
+    }
+
     /// Create a new interactive chat session (`SessionKind::Main`) for `agent_id` alongside `main`,
     /// allowing multi-thread conversations without erasing previous history.
     pub async fn create_chat_session(

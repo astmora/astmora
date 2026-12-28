@@ -21,6 +21,9 @@ pub(super) struct RoundLoopState<'a> {
     pub(super) max_tool_rounds: usize,
     pub(super) empty_thinking_retries: &'a mut u8,
     pub(super) premature_stop_nudges: &'a mut u8,
+    pub(super) verify_before_done_nudged: &'a mut bool,
+    pub(super) unverified_code_edits: &'a mut Vec<String>,
+    pub(super) unresolved_diag_files: &'a mut Vec<String>,
     pub(super) round_budget_warned: &'a mut bool,
     pub(super) attention_nudges: &'a mut u8,
     pub(super) turn_retries: &'a mut usize,
@@ -531,6 +534,71 @@ impl Runtime {
                 }
             }
         }
+        if verify_before_done_guard_enabled()
+            && !*state.verify_before_done_nudged
+            && !state.agent.is_hub
+            && !state.has_remote_device
+            && matches!(state.session.kind, SessionKind::Main | SessionKind::Fork)
+            && state.round + 2 < state.max_tool_rounds
+        {
+            let nudge_opt = if !state.unresolved_diag_files.is_empty()
+                && (state.allowed_tools.contains("edit") || state.allowed_tools.contains("write"))
+            {
+                Some(format!(
+                    "[System verify] Unresolved AST/LSP error diagnostics were reported on edited file(s) ({}). Fix all reported syntax/type errors and re-run the relevant build/test command via `bash` before giving your final answer.",
+                    state.unresolved_diag_files.join(", ")
+                ))
+            } else if !state.unverified_code_edits.is_empty()
+                && state.allowed_tools.contains("bash")
+                && workspace_has_build_or_test_manifest(state.base_cwd)
+            {
+                Some(format!(
+                    "[System verify] You modified source file(s) ({}) since your last verification command. Run the relevant build/test command via `bash` to verify your changes compile and pass before concluding.",
+                    state.unverified_code_edits.join(", ")
+                ))
+            } else {
+                None
+            };
+            if let Some(nudge_msg) = nudge_opt {
+                *state.verify_before_done_nudged = true;
+                let nudge_time = Utc::now();
+                let nudge_seq = self.archive.append(&NewHistoryEntry {
+                    agent_id: &state.agent.id,
+                    session_id: &state.session.id,
+                    session_kind: state.session.kind,
+                    role: MessageRole::User,
+                    content: &nudge_msg,
+                    thinking: None,
+                    tool_calls: &[],
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_path: None,
+                    created_at: nudge_time,
+                })?;
+                *state.session = self
+                    .sessions
+                    .append_entries(
+                        &state.agent.id,
+                        &state.session.id,
+                        vec![SessionEntry {
+                            seq: nudge_seq,
+                            role: MessageRole::User,
+                            content: nudge_msg,
+                            thinking: None,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_path: None,
+                            tool_paths: Vec::new(),
+                            responses_output: Vec::new(),
+                            created_at: nudge_time,
+                        }],
+                    )
+                    .await?;
+                return Ok(RoundBatchAction::Continue);
+            }
+        }
         if self
             .drain_and_persist_steering(state.agent, state.session, state.events)
             .await?
@@ -804,6 +872,14 @@ impl Runtime {
                     if matches!(call.name.as_str(), "edit" | "apply_patch") {
                         *state.turn_edit_mismatches += 1;
                     }
+                } else {
+                    track_verify_before_done_state(
+                        &call.name,
+                        &call.arguments,
+                        &out,
+                        state.unverified_code_edits,
+                        state.unresolved_diag_files,
+                    );
                 }
 
                 pending_tool_records.push(PendingToolRecord {
@@ -1134,6 +1210,162 @@ impl Runtime {
         }
 
         Ok(RoundBatchAction::Proceed)
+    }
+}
+
+fn verify_before_done_guard_enabled() -> bool {
+    std::env::var("ASTMORA_VERIFY_BEFORE_DONE")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
+}
+
+fn workspace_has_build_or_test_manifest(dir: &Path) -> bool {
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.py",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Makefile",
+        "CMakeLists.txt",
+    ];
+    MANIFESTS.iter().any(|m| dir.join(m).is_file())
+}
+
+fn is_source_code_path(raw: &str) -> bool {
+    let ext = Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+    )
+}
+
+fn track_verify_before_done_state(
+    tool_name: &str,
+    arguments: &Value,
+    out: &ToolExecutionOutput,
+    unverified_code_edits: &mut Vec<String>,
+    unresolved_diag_files: &mut Vec<String>,
+) {
+    match tool_name {
+        "write" | "edit" | "apply_patch" => {
+            let mut touched: Vec<&str> = Vec::new();
+            if let Some(p) = out.tool_path.as_deref() {
+                touched.push(p);
+            }
+            for p in &out.tool_paths {
+                if !touched.contains(&p.as_str()) {
+                    touched.push(p.as_str());
+                }
+            }
+            let has_error_diag = serde_json::from_str::<Value>(&out.content)
+                .ok()
+                .and_then(|v| v.get("diagnostics").and_then(Value::as_array).cloned())
+                .is_some_and(|arr| {
+                    arr.iter().any(|d| {
+                        d.get("severity")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                    })
+                });
+
+            for p in touched {
+                if !is_source_code_path(p) {
+                    continue;
+                }
+                let short = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p)
+                    .to_owned();
+                if !unverified_code_edits.contains(&short) {
+                    unverified_code_edits.push(short.clone());
+                }
+                if has_error_diag {
+                    if !unresolved_diag_files.contains(&short) {
+                        unresolved_diag_files.push(short);
+                    }
+                } else {
+                    unresolved_diag_files.retain(|x| x != &short);
+                }
+            }
+        }
+        "bash" => {
+            let is_readonly = arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(super::super::security::is_strictly_readonly_shell_command);
+            // Any successful non-trivial command (tests, builds, typechecks, linters) clears
+            // the pending unverified-edit marker; pure `ls`/`cat`/`pwd` does not count as verification.
+            if !is_readonly {
+                unverified_code_edits.clear();
+                unresolved_diag_files.clear();
+            }
+        }
+        "symbols" => {
+            if arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "diagnostics" | "diag" | "check"))
+            {
+                let has_errs = serde_json::from_str::<Value>(&out.content)
+                    .ok()
+                    .and_then(|v| v.get("error_count").and_then(Value::as_u64))
+                    .unwrap_or(0)
+                    > 0;
+                if !has_errs {
+                    unresolved_diag_files.clear();
+                }
+            }
+        }
+        "codemode" => {
+            for p in &out.tool_paths {
+                if is_source_code_path(p) {
+                    let short = Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p)
+                        .to_owned();
+                    if !unverified_code_edits.contains(&short) {
+                        unverified_code_edits.push(short);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

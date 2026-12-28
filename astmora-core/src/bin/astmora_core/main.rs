@@ -1160,6 +1160,70 @@ async fn main() {
                             Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
                         }
                     }
+                    "session.tree" => {
+                        let agent_id = params
+                            .get("agent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(HUB_AGENT_ID);
+                        let session_id = params
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(MAIN_SESSION_ID);
+                        match boot.runtime.list_session_tree(agent_id, session_id).await {
+                            Ok(branches) => json!({ "id": req_id, "ok": true, "result": branches }),
+                            Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                    "session.branch" => {
+                        let agent_id = params
+                            .get("agent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(HUB_AGENT_ID);
+                        let session_id = params
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(MAIN_SESSION_ID);
+                        let fork_seq = params.get("fork_seq").and_then(Value::as_i64).unwrap_or(0);
+                        let label = params.get("label").and_then(Value::as_str);
+                        let carry_summary = params
+                            .get("carry_summary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        match boot
+                            .runtime
+                            .branch_session_tree(agent_id, session_id, fork_seq, label, carry_summary)
+                            .await
+                        {
+                            Ok(res) => json!({ "id": req_id, "ok": true, "result": res }),
+                            Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                    "session.switch_branch" => {
+                        let agent_id = params
+                            .get("agent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(HUB_AGENT_ID);
+                        let session_id = params
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(MAIN_SESSION_ID);
+                        let branch_id = params
+                            .get("branch_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("main");
+                        let restore_files = params
+                            .get("restore_files")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        match boot
+                            .runtime
+                            .switch_session_tree_branch(agent_id, session_id, branch_id, restore_files)
+                            .await
+                        {
+                            Ok(res) => json!({ "id": req_id, "ok": true, "result": res }),
+                            Err(e) => json!({ "id": req_id, "ok": false, "error": e.to_string() }),
+                        }
+                    }
                     "runtime.wait_idle" => {
                         let timeout = params
                             .get("timeout_secs")

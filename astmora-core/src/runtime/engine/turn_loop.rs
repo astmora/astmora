@@ -4,12 +4,12 @@ use super::*;
 /// `run_session_loop` (normal return, `?` early return, upstream LLM error, cancellation, or the
 /// future being aborted/dropped). It only clears the focus when it is still exactly the
 /// auto-created item and no manual `deferred_stack` was pushed in the meantime.
-struct LeanAutoFocusGuard<'a> {
-    runtime: &'a Runtime,
-    agent_id: String,
-    session_id: String,
-    auto_focus_id: String,
-    events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+pub(in crate::runtime) struct LeanAutoFocusGuard<'a> {
+    pub(in crate::runtime) runtime: &'a Runtime,
+    pub(in crate::runtime) agent_id: String,
+    pub(in crate::runtime) session_id: String,
+    pub(in crate::runtime) auto_focus_id: String,
+    pub(in crate::runtime) events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
 }
 
 impl Drop for LeanAutoFocusGuard<'_> {
@@ -134,12 +134,13 @@ impl Runtime {
             );
 
             // Lean task windows (`chat-*` / worktree) behave like `Fork` sub-windows with
-            // silent kernel-managed focus so coding turns avoid manual `window_attention` ceremony.
-            let is_lean_task = crate::runtime::context::is_lean_surface_window(
+            // silent kernel-managed focus so coding/quick turns avoid manual `window_attention` ceremony.
+            let is_lean_task = (crate::runtime::context::is_lean_surface_window(
                 agent,
                 &session,
                 self.tool_surface(),
-            ) && session.kind == SessionKind::Main;
+            ) || session.id.starts_with("chat-"))
+                && session.kind == SessionKind::Main;
             let mut auto_focus_id: Option<String> = None;
             if is_lean_task {
                 let needs_focus = self
@@ -529,18 +530,22 @@ impl Runtime {
                     &session.id,
                     session.watermark_seq,
                     user_seq,
-                    "[实时语音通话] 当前回复将实时转语音播报：请自然口语化、简短直接（日常回答尽量 1~3 句、不超过 80 字，严禁 Markdown 标题/粗体/表格/代码块/长列表）；需查状态、控设备或派任务时再调用工具。",
+                    "[实时语音通话] 当前回复将实时转语音播报：请保持自然口语风格、优先 1~3 句先给核心结论（复杂问题简明说清要点，严禁 Markdown 标题/粗体/表格/代码块/长列表）；需要查证、控设备、查记忆或派任务时照常调用工具。",
                 );
             }
             let effective_reasoning_effort: Option<String> = if is_voice_turn {
                 let voice_effort = std::env::var("ASTMORA_VOICE_REASONING_EFFORT")
                     .ok()
-                    .map(|s| s.trim().to_owned())
+                    .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "low".to_owned());
-                match agent.reasoning_effort.as_deref().map(str::trim) {
-                    Some("none") | Some("minimal") => agent.reasoning_effort.clone(),
-                    _ => Some(voice_effort),
+                if matches!(voice_effort.as_str(), "inherit" | "default" | "auto") {
+                    agent.reasoning_effort.clone()
+                } else {
+                    match agent.reasoning_effort.as_deref().map(str::trim) {
+                        Some("none") | Some("minimal") => agent.reasoning_effort.clone(),
+                        _ => Some(voice_effort),
+                    }
                 }
             } else if let Some(override_effort) = decision_reasoning_override {
                 Some(override_effort)
@@ -552,6 +557,9 @@ impl Runtime {
             let mut last_assistant_seq = None;
             let mut empty_thinking_retries: u8 = 0;
             let mut premature_stop_nudges: u8 = 0;
+            let mut verify_before_done_nudged = false;
+            let mut unverified_code_edits: Vec<String> = Vec::new();
+            let mut unresolved_diag_files: Vec<String> = Vec::new();
             let mut round_budget_warned = false;
             let mut attention_nudges: u8 = 0;
             let mut overflow_retries: u8 = 0;
@@ -1209,6 +1217,9 @@ impl Runtime {
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
+                        verify_before_done_nudged: &mut verify_before_done_nudged,
+                        unverified_code_edits: &mut unverified_code_edits,
+                        unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,
@@ -1251,6 +1262,9 @@ impl Runtime {
                         max_tool_rounds,
                         empty_thinking_retries: &mut empty_thinking_retries,
                         premature_stop_nudges: &mut premature_stop_nudges,
+                        verify_before_done_nudged: &mut verify_before_done_nudged,
+                        unverified_code_edits: &mut unverified_code_edits,
+                        unresolved_diag_files: &mut unresolved_diag_files,
                         round_budget_warned: &mut round_budget_warned,
                         attention_nudges: &mut attention_nudges,
                         turn_retries: &mut turn_retries,

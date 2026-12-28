@@ -758,6 +758,10 @@ fn extract_local_imports(
 }
 
 fn extract_repo_symbol_map(root: &Path, files: &[String]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
     let py_local_pkgs = detect_python_local_packages(files);
     let mut ranked: Vec<(u8, &String)> = files
         .iter()
@@ -766,10 +770,21 @@ fn extract_repo_symbol_map(root: &Path, files: &[String]) -> Vec<String> {
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
     let has_non_test_source = ranked.iter().any(|(tier, _)| *tier <= 2);
 
-    let mut lines = Vec::new();
-    let mut total_bytes = 0usize;
+    // Phase 1: Parse top source files with compiled Tree-sitter AST (strict <45ms budget)
+    // and gather per-file symbols + cross-file identifier usage for PageRank-style ranking.
+    struct FileAnalysis {
+        rel: String,
+        tier: u8,
+        imports: Vec<String>,
+        symbols: Vec<(String, String)>, // (bare_name, formatted_label)
+    }
+
+    let mut analyzed: Vec<FileAnalysis> = Vec::new();
+    let mut global_ident_file_freq: HashMap<String, usize> = HashMap::new();
+    const MAX_ANALYZED_FILES: usize = 64;
+
     for (tier, rel) in ranked {
-        if lines.len() >= 16 {
+        if analyzed.len() >= MAX_ANALYZED_FILES || started.elapsed() > Duration::from_millis(45) {
             break;
         }
         if has_non_test_source && tier >= 3 {
@@ -796,25 +811,84 @@ fn extract_repo_symbol_map(root: &Path, files: &[String]) -> Vec<String> {
             continue;
         };
         let imports = extract_local_imports(&text, lang, &py_local_pkgs);
-        let entries = crate::runtime::symbols::extract_symbols(&text, lang);
-        let mut syms: Vec<String> = Vec::new();
+        let entries = crate::runtime::ast_engine::extract_ast_symbols_for_path(&text, &full)
+            .unwrap_or_else(|| crate::runtime::symbols::extract_symbols(&text, lang));
+        if let Some(ident_counts) =
+            crate::runtime::ast_engine::extract_identifier_counts(&text, &full)
+        {
+            for ident in ident_counts.keys() {
+                *global_ident_file_freq.entry(ident.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut syms: Vec<(String, String)> = Vec::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
         for entry in entries {
             if (entry.kind == "mod" && entry.name == "tests")
                 || entry.parent.as_deref() == Some("mod tests")
+                || entry.parent.as_deref() == Some("tests")
                 || entry.name.starts_with("test_")
                 || entry.kind == "impl"
             {
                 continue;
             }
             let formatted = if entry.kind == "method" {
-                entry.name
+                entry.name.clone()
             } else {
                 format!("{} {}", entry.kind, entry.name)
             };
-            push_unique_str(&mut syms, formatted);
+            if seen_labels.insert(formatted.clone()) {
+                syms.push((entry.name, formatted));
+            }
         }
         if imports.is_empty() && syms.is_empty() {
             continue;
+        }
+        analyzed.push(FileAnalysis {
+            rel: rel.clone(),
+            tier,
+            imports,
+            symbols: syms,
+        });
+    }
+
+    // Phase 2: Score files & symbols by cross-file reference centrality (symbols referenced across
+    // multiple files in the repo float to the top, giving the LLM the architectural backbone first).
+    let mut scored: Vec<(u8, usize, String, Vec<String>, Vec<String>)> = analyzed
+        .into_iter()
+        .map(|mut fa| {
+            let mut file_centrality = 0usize;
+            let mut ranked_syms: Vec<(usize, usize, String)> = fa
+                .symbols
+                .drain(..)
+                .enumerate()
+                .map(|(orig_idx, (bare, label))| {
+                    // Subtract 1 for defining file itself; clamp at 0.
+                    let cross_refs = global_ident_file_freq
+                        .get(&bare)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(1);
+                    file_centrality = file_centrality.saturating_add(cross_refs);
+                    (cross_refs, orig_idx, label)
+                })
+                .collect();
+            ranked_syms.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let top_labels: Vec<String> = ranked_syms.into_iter().map(|(_, _, l)| l).collect();
+            (fa.tier, file_centrality, fa.rel, fa.imports, top_labels)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+    });
+
+    let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
+    for (_tier, _centrality, rel, imports, syms) in scored {
+        if lines.len() >= 16 {
+            break;
         }
         let sym_str = if syms.len() > 10 {
             format!("{}, (+{} more)", syms[..10].join(", "), syms.len() - 10)

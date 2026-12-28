@@ -51,6 +51,9 @@ pub enum LspLanguage {
     JavaScript,
     Python,
     Go,
+    CCpp,
+    Java,
+    Kotlin,
 }
 
 impl LspLanguage {
@@ -62,6 +65,9 @@ impl LspLanguage {
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::CCpp),
+            "java" => Some(Self::Java),
+            "kt" | "kts" => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -76,6 +82,10 @@ impl LspLanguage {
             "jsx" => "javascriptreact",
             "py" | "pyi" => "python",
             "go" => "go",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+            "java" => "java",
+            "kt" | "kts" => "kotlin",
             _ => return None,
         })
     }
@@ -89,6 +99,9 @@ impl LspLanguage {
                 ("pyright-langserver", &["--stdio"]),
             ],
             Self::Go => &[("gopls", &[])],
+            Self::CCpp => &[("clangd", &["--background-index=false"])],
+            Self::Java => &[("jdtls", &[])],
+            Self::Kotlin => &[("kotlin-language-server", &[])],
         }
     }
 }
@@ -103,6 +116,9 @@ struct LspManagerInner {
     overrides: Mutex<HashMap<LspLanguage, (PathBuf, Vec<String>)>>,
     resolved_bins: Mutex<HashMap<LspLanguage, Option<(PathBuf, Vec<String>)>>>,
     clients: AsyncMutex<HashMap<(PathBuf, LspLanguage), Arc<LspClient>>>,
+    /// Per-file pre-edit diagnostic fingerprints `(line, message)` used to tag newly introduced
+    /// diagnostics (`[NEW]`) and separate them from pre-existing repository noise.
+    pre_edit_baselines: Mutex<HashMap<PathBuf, HashSet<(usize, String)>>>,
 }
 
 impl LspManager {
@@ -184,7 +200,16 @@ impl LspManager {
         let manifest_ok = match lang {
             LspLanguage::Rust => has_manifest_in_tree(workspace_root, "Cargo.toml"),
             LspLanguage::Go => has_manifest_in_tree(workspace_root, "go.mod"),
-            LspLanguage::TypeScript | LspLanguage::JavaScript | LspLanguage::Python => true,
+            LspLanguage::Java => {
+                has_manifest_in_tree(workspace_root, "pom.xml")
+                    || has_manifest_in_tree(workspace_root, "build.gradle")
+                    || has_manifest_in_tree(workspace_root, "build.gradle.kts")
+            }
+            LspLanguage::TypeScript
+            | LspLanguage::JavaScript
+            | LspLanguage::Python
+            | LspLanguage::CCpp
+            | LspLanguage::Kotlin => true,
         };
         if !manifest_ok {
             return None;
@@ -232,6 +257,39 @@ impl LspManager {
             .expect("lsp bin mutex poisoned");
         cache.insert(lang, found.clone());
         found
+    }
+
+    /// Snapshot fast (<1ms) pre-edit syntax/LSP baseline diagnostics before mutating `path` so
+    /// post-edit collection can clearly flag newly introduced errors (`[NEW]`).
+    pub fn record_pre_edit_baseline(&self, path: &Path) {
+        if !Self::is_enabled() || !path.is_file() {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if meta.len() > MAX_LSP_FILE_BYTES {
+            return;
+        }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut baseline = HashSet::new();
+        if let Ok(src) = std::fs::read_to_string(&canon) {
+            if let Some(ast_diags) =
+                super::ast_engine::check_ast_syntax_diagnostics(&src, &canon, "")
+            {
+                for d in ast_diags {
+                    baseline.insert((d.line, d.message));
+                }
+            }
+        }
+        let mut guard = self
+            .inner
+            .pre_edit_baselines
+            .lock()
+            .expect("lsp baselines poisoned");
+        // Keep any richer LSP baseline already cached for this file, merging in fresh AST errors.
+        let entry = guard.entry(canon).or_default();
+        entry.extend(baseline);
     }
 
     /// Collect immediate built-in syntax diagnostics and (when available) persistent stdio LSP
@@ -341,14 +399,30 @@ impl LspManager {
                 all_diags.extend(builtin);
                 continue;
             }
+            // Instant (<1ms) in-process Tree-sitter AST syntax guard for all supported languages.
+            let mut ast_had_errors = false;
+            if let Ok(src) = std::fs::read_to_string(path) {
+                if let Some(ast_diags) =
+                    super::ast_engine::check_ast_syntax_diagnostics(&src, path, &display_path)
+                {
+                    if !ast_diags.is_empty() {
+                        ast_had_errors = true;
+                        all_diags.extend(ast_diags);
+                    }
+                }
+            }
             if let Some(lang) = LspLanguage::from_path(path) {
-                by_lang
-                    .entry(lang)
-                    .or_insert_with(|| {
-                        lang_order.push(lang);
-                        Vec::new()
-                    })
-                    .push(path.clone());
+                // Skip slow subprocess fallbacks if Tree-sitter already found syntax errors,
+                // while still querying live LSP servers if available for richer type diagnostics.
+                if !ast_had_errors || self.resolve_server_command_for(&canon_ws, lang).is_some() {
+                    by_lang
+                        .entry(lang)
+                        .or_insert_with(|| {
+                            lang_order.push(lang);
+                            Vec::new()
+                        })
+                        .push(path.clone());
+                }
             }
         }
 
@@ -404,6 +478,7 @@ impl LspManager {
                             all_diags.extend(rs_diags);
                         }
                     }
+                    LspLanguage::CCpp | LspLanguage::Java | LspLanguage::Kotlin => {}
                 }
                 continue;
             };
@@ -440,8 +515,205 @@ impl LspManager {
             }
         }
 
+        // Deduplicate by (path, line, message) and apply delta tagging against pre-edit baselines.
+        dedup_and_tag_delta_diagnostics(&self.inner.pre_edit_baselines, &canon_ws, &unique_paths, &mut all_diags);
         sort_and_cap_diagnostics(&mut all_diags);
         all_diags
+    }
+
+    /// Real stdio JSON-RPC LSP `textDocument/definition` query. Returns `None` when no LSP
+    /// server is installed/reachable for `file_path` so callers can seamlessly fall back to AST.
+    pub async fn lsp_goto_definition(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        line_1idx: usize,
+        col_1idx: usize,
+        timeout: Duration,
+    ) -> Option<Vec<Value>> {
+        let (canon_ws, canon_file, client) = self
+            .prepare_navigation_client(workspace_root, file_path, timeout)
+            .await?;
+        let uri = path_to_file_uri(&canon_file);
+        let resp = client
+            .send_request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line_1idx.saturating_sub(1),
+                        "character": col_1idx.saturating_sub(1),
+                    }
+                }),
+                timeout,
+            )
+            .await
+            .ok()?;
+        let result = resp.get("result")?;
+        let locs = parse_lsp_locations(&canon_ws, result);
+        if locs.is_empty() {
+            None
+        } else {
+            Some(locs)
+        }
+    }
+
+    /// Real stdio JSON-RPC LSP `textDocument/references` query.
+    pub async fn lsp_find_references(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        line_1idx: usize,
+        col_1idx: usize,
+        limit: usize,
+        timeout: Duration,
+    ) -> Option<Vec<Value>> {
+        let (canon_ws, canon_file, client) = self
+            .prepare_navigation_client(workspace_root, file_path, timeout)
+            .await?;
+        let uri = path_to_file_uri(&canon_file);
+        let resp = client
+            .send_request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line_1idx.saturating_sub(1),
+                        "character": col_1idx.saturating_sub(1),
+                    },
+                    "context": { "includeDeclaration": true }
+                }),
+                timeout,
+            )
+            .await
+            .ok()?;
+        let result = resp.get("result")?;
+        let mut locs = parse_lsp_locations(&canon_ws, result);
+        locs.truncate(limit);
+        if locs.is_empty() {
+            None
+        } else {
+            Some(locs)
+        }
+    }
+
+    /// Real stdio JSON-RPC LSP `textDocument/hover` query.
+    pub async fn lsp_hover(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        line_1idx: usize,
+        col_1idx: usize,
+        timeout: Duration,
+    ) -> Option<String> {
+        let (_canon_ws, canon_file, client) = self
+            .prepare_navigation_client(workspace_root, file_path, timeout)
+            .await?;
+        let uri = path_to_file_uri(&canon_file);
+        let resp = client
+            .send_request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line_1idx.saturating_sub(1),
+                        "character": col_1idx.saturating_sub(1),
+                    }
+                }),
+                timeout,
+            )
+            .await
+            .ok()?;
+        extract_lsp_hover_text(resp.get("result")?)
+    }
+
+    /// Real stdio JSON-RPC LSP `textDocument/codeAction` query for quick-fix discovery.
+    pub async fn lsp_code_actions(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        start_line_1idx: usize,
+        end_line_1idx: usize,
+        timeout: Duration,
+    ) -> Option<Vec<Value>> {
+        let (_canon_ws, canon_file, client) = self
+            .prepare_navigation_client(workspace_root, file_path, timeout)
+            .await?;
+        let uri = path_to_file_uri(&canon_file);
+        let start_l = start_line_1idx.saturating_sub(1);
+        let end_l = end_line_1idx.max(start_line_1idx).saturating_sub(1);
+        let resp = client
+            .send_request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "range": {
+                        "start": { "line": start_l, "character": 0 },
+                        "end": { "line": end_l, "character": 1000 }
+                    },
+                    "context": { "diagnostics": [] }
+                }),
+                timeout,
+            )
+            .await
+            .ok()?;
+        let arr = resp.get("result").and_then(Value::as_array)?;
+        let actions: Vec<Value> = arr
+            .iter()
+            .take(15)
+            .filter_map(|item| {
+                let title = item.get("title").and_then(Value::as_str)?.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("quickfix");
+                let is_preferred = item
+                    .get("isPreferred")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some(json!({
+                    "title": title,
+                    "kind": kind,
+                    "is_preferred": is_preferred,
+                }))
+            })
+            .collect();
+        Some(actions)
+    }
+
+    async fn prepare_navigation_client(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        timeout: Duration,
+    ) -> Option<(PathBuf, PathBuf, Arc<LspClient>)> {
+        if !Self::is_enabled() || !file_path.is_file() {
+            return None;
+        }
+        let lang = LspLanguage::from_path(file_path)?;
+        let canon_ws = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let canon_file = file_path
+            .canonicalize()
+            .unwrap_or_else(|_| file_path.to_path_buf());
+        let (program, args) = self.resolve_server_command_for(&canon_ws, lang)?;
+        let (client, _) = self
+            .get_or_start_client(
+                &canon_ws,
+                lang,
+                &program,
+                &args,
+                Self::cold_start_grace_timeout(timeout),
+                &[],
+            )
+            .await
+            .ok()?;
+        client.ensure_file_synced(&canon_file);
+        Some((canon_ws, canon_file, client))
     }
 
     async fn get_or_start_client(
@@ -1151,6 +1423,57 @@ impl LspClient {
             ) {
                 break;
             }
+        }
+    }
+
+    fn ensure_file_synced(&self, file_path: &Path) {
+        if !self.is_alive() {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(file_path) else {
+            return;
+        };
+        let Some(language_id) = LspLanguage::document_language_id(file_path) else {
+            return;
+        };
+        let uri = path_to_file_uri(file_path);
+        let uri_key = canonical_uri_key(&uri);
+        let (method, params) = {
+            let mut versions = self.doc_versions.lock().expect("lsp versions poisoned");
+            if let Some(ver) = versions.get_mut(&uri_key) {
+                *ver += 1;
+                (
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": *ver },
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )
+            } else {
+                versions.insert(uri_key, 1);
+                (
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": language_id,
+                            "version": 1,
+                            "text": text
+                        }
+                    }),
+                )
+            }
+        };
+        if self
+            .write_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params
+            }))
+            .is_err()
+        {
+            self.alive.store(false, Ordering::Relaxed);
         }
     }
 
@@ -2227,12 +2550,150 @@ fn parse_diagnostic_array(container: &Value, field: &str) -> Vec<RawLspDiagnosti
     out
 }
 
+fn dedup_and_tag_delta_diagnostics(
+    baselines: &Mutex<HashMap<PathBuf, HashSet<(usize, String)>>>,
+    workspace_root: &Path,
+    edited_paths: &[PathBuf],
+    diags: &mut Vec<EditDiagnostic>,
+) {
+    // 1. Deduplicate identical (path, line, message) entries and suppress fallback syntax
+    //    duplicates when an AST diagnostic already reported the exact same line.
+    let mut seen: HashSet<(String, usize, String)> = HashSet::new();
+    diags.retain(|d| seen.insert((d.path.clone(), d.line, d.message.clone())));
+
+    // 2. Compare against pre-edit baselines per edited file so newly introduced errors get
+    //    highlighted (`[NEW] `) when pre-existing noise is also present, then refresh cache.
+    let mut path_by_display: HashMap<String, PathBuf> = HashMap::new();
+    for p in edited_paths {
+        path_by_display.insert(format_display_path(workspace_root, p), p.clone());
+    }
+
+    let mut guard = baselines.lock().expect("lsp baselines poisoned");
+    let mut new_sets: HashMap<PathBuf, HashSet<(usize, String)>> = HashMap::new();
+    let mut file_has_preexisting: HashSet<String> = HashSet::new();
+
+    for d in diags.iter() {
+        if let Some(canon) = path_by_display.get(&d.path) {
+            if let Some(base) = guard.get(canon) {
+                if base.contains(&(d.line, d.message.clone())) {
+                    file_has_preexisting.insert(d.path.clone());
+                }
+            }
+            new_sets
+                .entry(canon.clone())
+                .or_default()
+                .insert((d.line, d.message.clone()));
+        }
+    }
+
+    for d in diags.iter_mut() {
+        if file_has_preexisting.contains(&d.path) {
+            if let Some(canon) = path_by_display.get(&d.path) {
+                let was_preexisting = guard
+                    .get(canon)
+                    .is_some_and(|b| b.contains(&(d.line, d.message.clone())));
+                if !was_preexisting && !d.message.starts_with("[NEW] ") {
+                    d.message = format!("[NEW] {}", d.message);
+                }
+            }
+        }
+    }
+
+    for p in edited_paths {
+        let updated = new_sets.remove(p).unwrap_or_default();
+        guard.insert(p.clone(), updated);
+    }
+}
+
+fn parse_lsp_locations(workspace_root: &Path, result: &Value) -> Vec<Value> {
+    let items: Vec<&Value> = if let Some(arr) = result.as_array() {
+        arr.iter().collect()
+    } else if result.is_object() {
+        vec![result]
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let (uri, range) = if let Some(target_uri) = item.get("targetUri").and_then(Value::as_str)
+        {
+            (
+                target_uri,
+                item.get("targetSelectionRange")
+                    .or_else(|| item.get("targetRange")),
+            )
+        } else if let Some(u) = item.get("uri").and_then(Value::as_str) {
+            (u, item.get("range"))
+        } else {
+            continue;
+        };
+        let Some(range) = range else {
+            continue;
+        };
+        let line = range["start"]["line"].as_u64().unwrap_or(0) as usize + 1;
+        let col = range["start"]["character"].as_u64().unwrap_or(0) as usize + 1;
+        let end_line = range["end"]["line"].as_u64().unwrap_or(0) as usize + 1;
+        let path_str = file_uri_to_display_path(workspace_root, uri);
+        if seen.insert((path_str.clone(), line, col)) {
+            out.push(json!({
+                "path": path_str,
+                "line": line,
+                "end_line": end_line.max(line),
+                "column": col,
+                "source": "lsp",
+            }));
+        }
+    }
+    out
+}
+
+fn file_uri_to_display_path(workspace_root: &Path, uri: &str) -> String {
+    if let Some(raw) = uri.strip_prefix("file://") {
+        let decoded = raw.replace("%20", " ");
+        let p = PathBuf::from(decoded);
+        return format_display_path(workspace_root, &p);
+    }
+    uri.to_owned()
+}
+
+fn extract_lsp_hover_text(result: &Value) -> Option<String> {
+    let contents = result.get("contents")?;
+    let raw = match contents {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(m) => m.get("value").and_then(Value::as_str),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(1200).collect())
+    }
+}
+
 fn sort_and_cap_diagnostics(diags: &mut Vec<EditDiagnostic>) {
     diags.sort_by(|a, b| {
+        let a_new = usize::from(!a.message.starts_with("[NEW] "));
+        let b_new = usize::from(!b.message.starts_with("[NEW] "));
         let a_rank = usize::from(a.severity != "error");
         let b_rank = usize::from(b.severity != "error");
-        a_rank
-            .cmp(&b_rank)
+        a_new
+            .cmp(&b_new)
+            .then_with(|| a_rank.cmp(&b_rank))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.col.cmp(&b.col))
@@ -2372,6 +2833,9 @@ fn find_seed_source_file(workspace_root: &Path, lang: LspLanguage) -> Option<Pat
         LspLanguage::JavaScript => &["src/index.js", "index.js"],
         LspLanguage::Python => &["main.py", "app.py", "src/main.py"],
         LspLanguage::Go => &["main.go", "cmd/main.go"],
+        LspLanguage::CCpp => &["src/main.cpp", "src/main.c", "main.cpp", "main.c"],
+        LspLanguage::Java => &["src/main/java/Main.java", "Main.java"],
+        LspLanguage::Kotlin => &["src/main/kotlin/Main.kt", "Main.kt"],
     };
     for rel in candidates {
         let p = workspace_root.join(rel);

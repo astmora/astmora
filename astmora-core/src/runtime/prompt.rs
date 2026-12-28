@@ -659,18 +659,18 @@ pub fn compile_system_prompt_with_constitution(
                  - Use `context_trim` (`meter`/`trim`) at natural subtask boundaries if bulky logs accumulate."
                     .to_owned()
             } else if is_lean_task {
-                let read_batch_tools = if is_remote {
-                    "`read` / `grep`"
+                let orient_tools = if is_remote {
+                    "batch 2–5 independent `read` / `grep` calls in a single turn"
                 } else {
-                    "`read` / `grep` / `symbols`"
+                    "use `symbols(outline|definition|references|call_graph|hover)`, `read(symbol=...)`, or `codemode` (sandboxed QuickJS `tools.batch([...])` + local filtering) to inspect multiple files in 1 round"
                 };
                 format!(
                     "## Task Execution Discipline\n\
-                     - Dedicated lightweight task window: keep internal reasoning brief and act immediately—never draft an entire implementation in thought and then discard it for a sanity-check `grep`/`glob`; once you have planned an edit, emit the edit tool call directly and rely on Auto-LSP and test output to iterate.\n\
-                     - `## Workspace Files` above shows the repository layout, manifest dependencies, and key source symbols; use it to orient without redundant `glob` scans, run targeted `grep` or `symbols(definition|references)` searches to locate relevant modules, and batch 2–5 independent {read_batch_tools} calls in a single turn rather than reading one file per round.\n\
-                     - Prefer `apply_patch` / `edit` for existing files and `write` for new files (Auto-LSP diagnostics with source lines return immediately on edits—fix reported errors right away).\n\
+                     - Dedicated lightweight task window: keep internal reasoning brief and act immediately—never draft an entire implementation in thought and then discard it for a sanity-check `grep`/`glob`; once you have planned an edit, emit the edit tool call directly and rely on instant Tree-sitter AST/Auto-LSP diagnostics and test output to iterate.\n\
+                     - `## Workspace Files` above shows the reference-ranked architecture layout, manifest dependencies, and key source symbols; orient without redundant `glob` scans and {orient_tools} instead of serial one-by-one reads.\n\
+                     - Prefer `apply_patch` for multi-file edits, `edit(edits=[...])` for atomic multi-hunk single-file edits, and `write` for new files (instant AST syntax + delta LSP diagnostics return immediately on edits—fix reported errors right away).\n\
                      - Keep code and tests lean and high-signal: write direct, idiomatic implementations without verbose docstrings, speculative abstractions, or unnecessary helper layers; write a compact, targeted test suite covering every requirement and edge case instead of dozens of repetitive tests.\n\
-                     - Verify ONLY with the focused/requested tests via `bash` (e.g. `cargo test <target>` or `pytest -q <test_file>`), never run `git commit`/`git push`/`git stash` or edit unrelated changelogs/docs (`CHANGES.md`, `CHANGELOG*`) unless explicitly asked, and stop immediately once all requested tests pass (no full-repo test runs, extra linters, or ad-hoc scratch scripts). Optional tool groups (`web`, `browser`, `credential`, `pty`, `memory`, `orchestration`) are deferred; call `activate_tools(groups=[...])` only when needed."
+                     - Verify with the focused/requested tests via `bash` (e.g. `cargo test <target>` or `pytest -q <test_file>`), never run `git commit`/`git push`/`git stash` or edit unrelated changelogs/docs (`CHANGES.md`, `CHANGELOG*`) unless explicitly asked, and stop immediately once all requested tests pass (no full-repo test runs, extra linters, or ad-hoc scratch scripts). Optional tool groups (`web`, `browser`, `credential`, `pty`, `memory`, `orchestration`) are deferred; call `activate_tools(groups=[...])` only when needed."
                 )
             } else if mode.policy().split_front_back_planes
                 && session.id == crate::domain::MAIN_SESSION_ID

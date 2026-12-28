@@ -178,6 +178,7 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
                 defs.push(def_edit());
                 defs.push(def_apply_patch());
                 defs.push(def_bash_with_credentials(p.bash_include_credentials));
+                defs.push(def_codemode());
             }
         }
         SessionKind::Fork => {
@@ -191,6 +192,7 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
                 defs.push(def_edit());
                 defs.push(def_apply_patch());
                 defs.push(def_bash_with_credentials(p.bash_include_credentials));
+                defs.push(def_codemode());
             }
             defs.push(def_session_done());
             if p.is_hub {
@@ -211,6 +213,9 @@ pub fn tool_definitions_for_profile(p: &ToolAssemblyProfile) -> Vec<ToolDefiniti
                     defs.push(def_apply_patch());
                 }
                 defs.push(def_bash_with_credentials(p.bash_include_credentials));
+                if p.allow_direct_exec {
+                    defs.push(def_codemode());
+                }
             }
         },
         SessionKind::Compact | SessionKind::Review => {}
@@ -597,11 +602,12 @@ pub fn bridge_hands_tool_definitions(
 fn def_read() -> ToolDefinition {
     ToolDefinition {
         name: "read".into(),
-        description: "Read a UTF-8 file with line numbers (default 500 lines / 36KB; pass start_line/end_line or tail_lines up to 800 lines / 48KB; use grep first for large logs/files) or an image (.png/.jpg/.webp/.gif) into vision. Batch independent reads in parallel.".into(),
+        description: "Read a UTF-8 file with line numbers (default 500 lines / 36KB; pass start_line/end_line, tail_lines, or AST `symbol` e.g. 'Foo::bar') or an image into vision. Batch independent reads in parallel.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "File path (abs or relative to cwd)." },
+                "symbol": { "type": "string", "description": "Optional AST symbol name (e.g. 'run' or 'Ledger::credit') to read directly with doc comments." },
                 "start_line": { "type": "integer", "minimum": 1, "description": "1-indexed start line." },
                 "end_line": { "type": "integer", "minimum": 1, "description": "1-indexed inclusive end line." },
                 "tail_lines": { "type": "integer", "minimum": 1, "maximum": 800, "description": "Read the last N lines of the file directly." }
@@ -614,7 +620,7 @@ fn def_read() -> ToolDefinition {
 fn def_glob() -> ToolDefinition {
     ToolDefinition {
         name: "glob".into(),
-        description: "Find files by glob (e.g. '**/*.rs'), respecting .gitignore, newest first. Parallel-safe.".into(),
+        description: "Find files by glob (e.g. '**/*.rs') or fuzzy query (e.g. 'turnloop'), respecting .gitignore. Parallel-safe.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -650,13 +656,16 @@ fn def_grep() -> ToolDefinition {
 fn def_symbols() -> ToolDefinition {
     ToolDefinition {
         name: "symbols".into(),
-        description: "Structural code navigation & project diagnostics (Rust/TS/JS/Python/Go/Kotlin/Java/C/C++/MD). Use 'outline' before reading large files; parallel-safe for outline/definition/references.".into(),
+        description: "Tree-sitter AST & LSP code navigation (Rust/TS/JS/Python/Go/Java/C/C++/Kotlin/MD): outline, definition, references, hover, call_graph (callers+callees), code_actions, diagnostics. Parallel-safe for read actions.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["outline", "definition", "references", "diagnostics"] },
-                "path": { "type": "string", "description": "File (for outline) or dir/file scope (default cwd)." },
-                "query": { "type": "string", "description": "Symbol name or substring (for definition/references)." },
+                "action": { "type": "string", "enum": ["outline", "definition", "references", "hover", "call_graph", "code_actions", "diagnostics"] },
+                "path": { "type": "string", "description": "File (for outline/hover/code_actions) or dir/file scope (default cwd)." },
+                "query": { "type": "string", "description": "Symbol name or Parent::method (for definition/references/hover/call_graph)." },
+                "line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed line for exact LSP definition/references/hover/code_actions." },
+                "column": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed column for exact LSP queries." },
+                "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed end line for code_actions." },
                 "kind": { "type": "string", "description": "Optional kind filter (fn, method, struct, enum, class, interface, trait, impl, type)." },
                 "exact": { "type": "boolean", "description": "Exact symbol match for definition." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 400 }
@@ -884,16 +893,33 @@ fn def_write() -> ToolDefinition {
 fn def_edit() -> ToolDefinition {
     ToolDefinition {
         name: "edit".into(),
-        description: "Replace a unique substring in an existing file (fails if missing or ambiguous unless replace_all=true). Use `apply_patch` for multi-hunk or multi-file changes.".into(),
+        description: "Atomically apply 1 edit (`old_text`/`new_text`) or multiple hunks (`edits: [{old_text, new_text, start_line?, end_line?, replace_all?}]`) to one file with indent-adaptive matching & instant AST/LSP delta diagnostics. Use `apply_patch` for multi-file changes.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
                 "old_text": { "type": "string" },
                 "new_text": { "type": "string" },
-                "replace_all": { "type": "boolean" }
+                "replace_all": { "type": "boolean" },
+                "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed start line to scope matching." },
+                "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed end line to scope matching." },
+                "edits": {
+                    "type": "array",
+                    "description": "Optional atomic list of edits for this file.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": { "type": "string" },
+                            "new_text": { "type": "string" },
+                            "replace_all": { "type": "boolean" },
+                            "start_line": { "type": "integer", "minimum": 1 },
+                            "end_line": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["old_text", "new_text"]
+                    }
+                }
             },
-            "required": ["path", "old_text", "new_text"]
+            "required": ["path"]
         }),
     }
 }
@@ -952,6 +978,21 @@ fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
                 "timeout": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Seconds (default 60)." }
             },
             "required": ["command"]
+        }),
+    }
+}
+
+fn def_codemode() -> ToolDefinition {
+    ToolDefinition {
+        name: "codemode".into(),
+        description: "Run sandboxed QuickJS script orchestrating `tools.read/glob/grep/symbols/bash/write/edit/apply_patch` and parallel `tools.batch([{tool,args}])`, filtering large results locally before returning (`return` / `text()` / `store()` / `load()`). Ideal for multi-file analysis & batch inspection.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "description": "JavaScript body (top-level `return` & `await` supported; zero OS/FS escape outside `tools.*`)." },
+                "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 120000 }
+            },
+            "required": ["code"]
         }),
     }
 }

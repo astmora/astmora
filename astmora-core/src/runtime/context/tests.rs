@@ -689,7 +689,7 @@ fn lean_task_window_dynamic_tool_assembly_and_credential_auto_mount() {
     agent.is_hub = false;
     agent.category = "engineering".into();
 
-    // 1. Lean `chat-*` task window mounts only core 8 coding tools + `activate_tools` (9 total)
+    // 1. Lean `chat-*` task window mounts only core 9 coding tools + `activate_tools` (10 total)
     let mut chat_sess = HotSession::new_main(&agent.id);
     chat_sess.id = "chat-wt2".into();
     chat_sess.cwd = Some(wt_dir.display().to_string());
@@ -708,6 +708,7 @@ fn lean_task_window_dynamic_tool_assembly_and_credential_auto_mount() {
             "edit",
             "apply_patch",
             "bash",
+            "codemode",
             "activate_tools"
         ]
     );
@@ -723,8 +724,9 @@ fn lean_task_window_dynamic_tool_assembly_and_credential_auto_mount() {
     let fork_ctx = mgr
         .assemble(&agent, &fork_sess, AssembleOptions::default())
         .unwrap();
-    assert_eq!(fork_ctx.tools.len(), 10);
+    assert_eq!(fork_ctx.tools.len(), 11);
     assert!(fork_ctx.tools.iter().any(|t| t.name == "session_done"));
+    assert!(fork_ctx.tools.iter().any(|t| t.name == "codemode"));
 
     // 3. `activated_tool_groups` dynamically unlocks web / browser / credential
     chat_sess.activated_tool_groups = vec!["web".into(), "browser".into(), "credential".into()];

@@ -1,10 +1,14 @@
+pub mod ast_engine;
+pub mod bash_condenser;
 pub mod board_ops;
 pub mod checkpoint;
+pub mod codemode;
 pub mod compact;
 pub mod context;
 pub mod credential_ops;
 pub mod decision_router;
 pub mod distill;
+pub mod edit_engine;
 pub mod engine;
 pub mod events;
 pub mod extensions;
@@ -35,6 +39,7 @@ pub mod related_tests;
 pub mod sandbox;
 pub mod scheduler;
 pub mod security;
+pub mod session_tree;
 pub mod steering;
 pub mod symbols;
 mod tool_defs;
@@ -48,15 +53,19 @@ pub mod worktree;
 #[cfg(test)]
 mod acp_parity_tests;
 #[cfg(test)]
+mod coding_upgrade_tests;
+#[cfg(test)]
 mod decision_plan_tests;
 #[cfg(test)]
 mod tests;
 
+pub use ast_engine::{AstCallEdge, AstHoverInfo, AstLang, AstReference, AstSymbolSpan};
 pub use board_ops::{BoardContextMode, BoardCounts, BoardSnapshot, WindowAttentionView};
 pub use checkpoint::{
     CheckpointStore, CheckpointSummary, FileSnapshot, RewindReport, RewindUndoSummary,
     TurnCheckpoint, UndoRewindReport,
 };
+pub use codemode::CodemodeStore;
 pub use compact::{
     render_compact_prompt, CompactPolicy, SessionHealthReport, SESSION_COMPACT_CAPABILITY_ID,
 };
@@ -133,6 +142,9 @@ pub use security::{
     detect_mutating_git_command, is_read_only_git_guard_env_enabled, ApprovalBroker,
     ApprovalDecision, ApprovalRequest, GuardVerdict, MutatingGitViolation, PermissionMode,
     ReviewStageSpec, RiskLevel, SecurityPolicy, READ_ONLY_GIT_GUARD_ENV,
+};
+pub use session_tree::{
+    BranchMutationResult, BranchSummaryView, SessionBranchNode, SessionTreeStore,
 };
 pub use steering::{
     classify_turn_intent, evaluate_focus_nudge, is_discovery_bash_command,

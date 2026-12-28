@@ -33,6 +33,7 @@ ratatui = { version = "0.30", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls", "stream", "system-proxy"] }
 ring = "0.17"
+rquickjs = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
@@ -45,6 +46,15 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"

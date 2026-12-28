@@ -67,7 +67,7 @@ use crate::runtime::{
         evaluate_tool_security, ApprovalBroker, ApprovalDecision, ApprovalRequest, GuardVerdict,
         PermissionMode, ReviewStageSpec, RiskLevel, SecurityPolicy,
     },
-    symbols::execute_symbols,
+    symbols::execute_symbols_with_lsp,
     tools::{
         allowed_memory_scopes, attach_path_ambiguity_warning_public, classify_tool_safety,
         execute_bash_streaming, execute_edit, execute_glob, execute_grep, execute_read,
@@ -98,6 +98,7 @@ pub(in crate::runtime) use helpers::{
     is_truncated_tool_call_error, resolve_max_output_tokens_for_model, resolve_turn_engine,
     BackgroundJobGuard, CollabTrace, MAX_COLLAB_HOPS,
 };
+pub(in crate::runtime) use turn_loop::LeanAutoFocusGuard;
 
 /// Explicit orthogonal kernel execution policy governing front/back plane separation,
 /// fork defaults, and local capability forging without coupling `astmora-core` to any
@@ -239,8 +240,10 @@ pub struct Runtime {
     pub(in crate::runtime) mcp: McpClientManager,
     pub(in crate::runtime) extensions: ExtensionRegistry,
     checkpoints: CheckpointStore,
+    session_trees: crate::runtime::session_tree::SessionTreeStore,
     pub(in crate::runtime) worktrees: crate::runtime::worktree::WorktreeManager,
     pub(in crate::runtime) lsp: crate::runtime::lsp::LspManager,
+    pub(in crate::runtime) codemode_store: crate::runtime::codemode::CodemodeStore,
     security_policy: Arc<RwLock<SecurityPolicy>>,
     project_hooks: Arc<RwLock<Vec<HookRule>>>,
     policy_loaded_files: Arc<RwLock<Vec<PathBuf>>>,
@@ -338,6 +341,8 @@ impl Runtime {
         .with_disabled_plugins_handle(disabled_plugins.clone());
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
         let checkpoints = CheckpointStore::new(agents.paths().data_dir());
+        let session_trees =
+            crate::runtime::session_tree::SessionTreeStore::new(agents.paths().data_dir());
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
         let board = BoardStore::from_shared(memory.shared_db())
             .or_else(|_| BoardStore::open(agents.paths().db_path()))
@@ -390,8 +395,10 @@ impl Runtime {
             mcp: McpClientManager::new().with_credentials(credentials),
             extensions,
             checkpoints,
+            session_trees,
             worktrees,
             lsp: crate::runtime::lsp::LspManager::new(),
+            codemode_store: crate::runtime::codemode::CodemodeStore::new(),
             security_policy: Arc::new(RwLock::new(loaded_policy.policy)),
             project_hooks: Arc::new(RwLock::new(loaded_policy.hooks)),
             policy_loaded_files: Arc::new(RwLock::new(loaded_policy.loaded_files)),
@@ -478,6 +485,8 @@ impl Runtime {
         .with_disabled_plugins_handle(disabled_plugins.clone());
         let (events_tx, _) = broadcast::channel(BROADCAST_EVENT_CAPACITY);
         let checkpoints = CheckpointStore::new(agents.paths().data_dir());
+        let session_trees =
+            crate::runtime::session_tree::SessionTreeStore::new(agents.paths().data_dir());
         let worktrees = crate::runtime::worktree::WorktreeManager::new(agents.paths().data_dir());
         let board = BoardStore::from_shared(shared_db.clone())
             .or_else(|_| BoardStore::open(agents.paths().db_path()))
@@ -510,8 +519,10 @@ impl Runtime {
             mcp: McpClientManager::new().with_credentials(credentials),
             extensions,
             checkpoints,
+            session_trees,
             worktrees,
             lsp: crate::runtime::lsp::LspManager::new(),
+            codemode_store: crate::runtime::codemode::CodemodeStore::new(),
             security_policy: Arc::new(RwLock::new(SecurityPolicy::workspace_write())),
             project_hooks: Arc::new(RwLock::new(Vec::new())),
             policy_loaded_files: Arc::new(RwLock::new(Vec::new())),

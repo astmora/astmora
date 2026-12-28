@@ -101,7 +101,22 @@ pub fn classify_tool_safety(name: &str, arguments: &Value) -> ToolSafetyClass {
         "symbols"
             if matches!(
                 action.as_str(),
-                "outline" | "definition" | "def" | "definitions" | "references" | "refs" | "ref"
+                "outline"
+                    | "definition"
+                    | "def"
+                    | "definitions"
+                    | "references"
+                    | "refs"
+                    | "ref"
+                    | "hover"
+                    | "doc"
+                    | "call_graph"
+                    | "calls"
+                    | "callers"
+                    | "callees"
+                    | "code_actions"
+                    | "quickfix"
+                    | "fixes"
             ) =>
         {
             ToolSafetyClass::ReadOnlySpeculative
@@ -568,23 +583,62 @@ pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         return read_file_tail_lines(&path, tail_count, file_bytes, &canonical, None);
     }
 
-    let start = args
-        .get("start_line")
-        .or_else(|| args.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n.max(1) as usize)
-        .unwrap_or(1);
-    let requested_end = args
-        .get("end_line")
-        .and_then(Value::as_u64)
-        .map(|n| n.max(start as u64) as usize)
-        .or_else(|| {
-            args.get("limit")
+    // Optional AST symbol-targeted read (`read(path="...", symbol="Foo::bar")`):
+    // locates the exact symbol span including leading doc comments in <1ms.
+    let resolved_symbol_span = if let Some(sym_query) = args
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if file_bytes <= 2 * 1024 * 1024 {
+            match std::fs::read_to_string(&path) {
+                Ok(src) => match super::ast_engine::find_symbol_span(&src, &path, sym_query) {
+                    Some(span) => Some(span),
+                    None => {
+                        return ToolExecutionOutput::err(format!(
+                            "symbol `{sym_query}` not found in {}; use `symbols(action=\"outline\", path=...)` to inspect available symbols",
+                            path.display()
+                        ));
+                    }
+                },
+                Err(e) => return ToolExecutionOutput::err(format!("read file failed: {e}")),
+            }
+        } else {
+            return ToolExecutionOutput::err(format!(
+                "file too large for symbol lookup ({file_bytes} bytes): {canonical}"
+            ));
+        }
+    } else {
+        None
+    };
+
+    let start = resolved_symbol_span
+        .as_ref()
+        .map(|s| s.doc_start_line.max(1))
+        .unwrap_or_else(|| {
+            args.get("start_line")
+                .or_else(|| args.get("offset"))
                 .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
+                .map(|n| n.max(1) as usize)
+                .unwrap_or(1)
         });
-    let has_explicit_range = requested_end.is_some()
+    let requested_end = resolved_symbol_span
+        .as_ref()
+        .map(|s| s.end_line.max(start))
+        .or_else(|| {
+            args.get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n.max(start as u64) as usize)
+                .or_else(|| {
+                    args.get("limit")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                        .map(|limit| start.saturating_add(limit as usize).saturating_sub(1))
+                })
+        });
+    let has_explicit_range = resolved_symbol_span.is_some()
+        || requested_end.is_some()
         || args
             .get("start_line")
             .or_else(|| args.get("offset"))
@@ -696,6 +750,9 @@ pub fn execute_read(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         "truncated": truncated,
         "content": rendered,
     });
+    if let Some(span) = resolved_symbol_span {
+        payload["symbol"] = json!(span);
+    }
     if truncated {
         payload["hint"] = json!(
             "File truncated; use grep to locate specific matches or pass start_line/end_line to read targeted slices."
@@ -1001,82 +1058,83 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
     let Some(raw_path) = args.get("path").and_then(Value::as_str).map(str::trim) else {
         return ToolExecutionOutput::err("missing required parameter: path");
     };
-    let Some(old_text) = args
-        .get("old_text")
-        .or_else(|| args.get("oldText"))
-        .and_then(Value::as_str)
-    else {
-        return ToolExecutionOutput::err("missing required parameter: old_text");
-    };
-    let Some(new_text) = args
-        .get("new_text")
-        .or_else(|| args.get("newText"))
-        .and_then(Value::as_str)
-    else {
-        return ToolExecutionOutput::err("missing required parameter: new_text");
-    };
-    if old_text.is_empty() {
-        return ToolExecutionOutput::err("old_text cannot be empty");
+    if raw_path.is_empty() {
+        return ToolExecutionOutput::err("path cannot be empty");
     }
-    let replace_all = args
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+
+    let specs: Vec<super::edit_engine::SingleEditSpec> = if let Some(edits_val) = args.get("edits")
+    {
+        match serde_json::from_value::<Vec<super::edit_engine::SingleEditSpec>>(edits_val.clone()) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return ToolExecutionOutput::err("edits array cannot be empty"),
+            Err(e) => return ToolExecutionOutput::err(format!("invalid `edits` array: {e}")),
+        }
+    } else {
+        let Some(old_text) = args
+            .get("old_text")
+            .or_else(|| args.get("oldText"))
+            .and_then(Value::as_str)
+        else {
+            return ToolExecutionOutput::err(
+                "missing required parameter: old_text (or `edits` array)",
+            );
+        };
+        let Some(new_text) = args
+            .get("new_text")
+            .or_else(|| args.get("newText"))
+            .and_then(Value::as_str)
+        else {
+            return ToolExecutionOutput::err(
+                "missing required parameter: new_text (or `edits` array)",
+            );
+        };
+        let replace_all = args
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let start_line = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let end_line = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        vec![super::edit_engine::SingleEditSpec {
+            old_text: old_text.to_owned(),
+            new_text: new_text.to_owned(),
+            replace_all,
+            start_line,
+            end_line,
+        }]
+    };
 
     let path = resolve_path(raw_path, base_cwd);
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => return ToolExecutionOutput::err(format!("read failed: {e}")),
     };
-    let match_count = existing.matches(old_text).count();
-    let (updated, replacements, relaxed_mode) = if match_count > 0 {
-        if match_count > 1 && !replace_all {
-            let match_lines: Vec<usize> = existing
-                .match_indices(old_text)
-                .take(10)
-                .map(|(byte_idx, _)| {
-                    existing[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
-                })
-                .collect();
-            return ToolExecutionOutput::err(format!(
-                "old_text matched {match_count} times in {} (at lines {:?}); provide more context or set replace_all=true",
-                path.display(),
-                match_lines
-            ));
-        }
-        let next = if replace_all {
-            existing.replace(old_text, new_text)
-        } else {
-            existing.replacen(old_text, new_text, 1)
-        };
-        (next, if replace_all { match_count } else { 1 }, false)
-    } else if !replace_all {
-        match relaxed_unique_replace(&existing, old_text, new_text) {
-            Ok(Some(next)) => (next, 1, true),
-            Ok(None) => {
-                return ToolExecutionOutput::err(format_edit_not_found_error(
-                    &path, &existing, old_text,
-                ))
-            }
-            Err(ambiguous_msg) => {
-                return ToolExecutionOutput::err(format!("{ambiguous_msg} in {}", path.display()))
-            }
-        }
-    } else {
-        return ToolExecutionOutput::err(format_edit_not_found_error(&path, &existing, old_text));
+
+    let summary = match super::edit_engine::apply_edits_in_memory(&path, &existing, &specs) {
+        Ok(s) => s,
+        Err(msg) => return ToolExecutionOutput::err(msg),
     };
-    if let Err(err) = atomic_write_bytes(&path, updated.as_bytes()) {
+
+    if let Err(err) = atomic_write_bytes(&path, summary.updated_content.as_bytes()) {
         return ToolExecutionOutput::err(format!("write failed: {err}"));
     }
     let canonical = path.canonicalize().unwrap_or(path).display().to_string();
     let mut payload = json!({
         "ok": true,
         "path": canonical,
-        "replacements": replacements,
-        "bytes": updated.len(),
+        "replacements": summary.total_replacements,
+        "edits_applied": summary.edits_applied,
+        "bytes": summary.updated_content.len(),
     });
-    if relaxed_mode {
-        payload["match_mode"] = json!("relaxed_whitespace");
+    if summary.match_modes.len() == 1 && summary.match_modes[0] != "exact" {
+        payload["match_mode"] = json!(summary.match_modes[0]);
+    } else if summary.match_modes.iter().any(|&m| m != "exact") {
+        payload["match_modes"] = json!(summary.match_modes);
     }
     ToolExecutionOutput {
         ok: true,
@@ -1089,15 +1147,6 @@ pub fn execute_edit(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         error_code: None,
         spilled_path: None,
     }
-}
-
-fn format_edit_not_found_error(path: &Path, existing: &str, old_text: &str) -> String {
-    let file_lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
-    let query_lines: Vec<&str> = old_text.lines().collect();
-    let closest = super::patch::format_closest_file_window(&file_lines, &query_lines, 10, 1200)
-        .map(|snippet| format!("\n{snippet}"))
-        .unwrap_or_default();
-    format!("old_text not found in {}{closest}", path.display())
 }
 
 #[cfg(unix)]
@@ -1505,6 +1554,21 @@ fn format_bash_output_payload(
     );
     payload["stdout"] = json!(stdout);
     payload["stderr"] = json!(stderr);
+    let cmd_ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    let masked_test_fail =
+        cmd_ok && super::bash_condenser::detect_masked_test_failure(&raw_stdout, &raw_stderr);
+    if !cmd_ok || masked_test_fail {
+        if let Some(digest) =
+            super::bash_condenser::extract_failure_digest(&raw_stdout, &raw_stderr)
+        {
+            payload["failure_digest"] = json!(digest);
+        }
+        if masked_test_fail {
+            payload["warning"] = json!(
+                "Command exited 0 (likely masked by a shell pipe such as `| tail` or `| head`), but output contains test failures."
+            );
+        }
+    }
     if (stdout_trunc || stderr_trunc) && spill_path.is_some() {
         payload["full_output_path"] = json!(spill_path
             .as_ref()
@@ -1886,11 +1950,67 @@ pub fn execute_glob(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
 
     // Newest modified files first for relevant workspace search.
     matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    // FFF-style fuzzy path fallback: if `pattern` has no glob metacharacters (`* ? [ {`) and
+    // yielded 0 exact hits, scan workspace files and rank by fuzzy subsequence / segment score.
+    let mut fuzzy_used = false;
+    let has_glob_meta = pattern.contains(['*', '?', '[', '{']);
+    if matched.is_empty() && !has_glob_meta {
+        let mut all_files: Vec<(String, std::time::SystemTime)> = Vec::new();
+        let mut cmd_all = std::process::Command::new("rg");
+        cmd_all
+            .arg("--files")
+            .arg("--glob")
+            .arg("!.git/**")
+            .arg("--glob")
+            .arg("!.data/**")
+            .arg("--glob")
+            .arg("!.astmora/**");
+        apply_root_fs_rg_guards(&mut cmd_all, &search_root);
+        cmd_all.current_dir(&search_root);
+        if let Ok(res) = run_rg_streaming(
+            cmd_all,
+            MAX_GLOB_CANDIDATES,
+            MAX_GLOB_STDOUT_BYTES,
+            GLOB_RG_TIMEOUT,
+            false,
+        ) {
+            for rel in res.lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                let mtime = std::fs::metadata(search_root.join(rel))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                all_files.push((rel.to_owned(), mtime));
+            }
+        } else {
+            let mut budget = WalkBudget::new(MAX_WALK_VISITED_ENTRIES, GLOB_RG_TIMEOUT);
+            walk_files_for_glob(
+                &search_root,
+                &search_root,
+                "**/*",
+                &mut all_files,
+                MAX_GLOB_CANDIDATES,
+                &mut budget,
+            );
+        }
+
+        let mut scored: Vec<(i32, std::time::SystemTime, String)> = all_files
+            .into_iter()
+            .filter_map(|(rel, mtime)| {
+                fuzzy_path_score(pattern, &rel).map(|score| (score, mtime, rel))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        if !scored.is_empty() {
+            fuzzy_used = true;
+            matched = scored.into_iter().map(|(_, m, r)| (r, m)).collect();
+        }
+    }
+
     let total_found = matched.len();
     let truncated = candidate_cap_hit || total_found > limit;
     let files: Vec<String> = matched.into_iter().take(limit).map(|(p, _)| p).collect();
 
-    ToolExecutionOutput::ok_json(json!({
+    let mut payload = json!({
         "ok": true,
         "base": search_root.display().to_string(),
         "pattern": pattern,
@@ -1898,7 +2018,62 @@ pub fn execute_glob(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
         "total_found": total_found,
         "truncated": truncated,
         "files": files,
-    }))
+    });
+    if fuzzy_used {
+        payload["match_mode"] = json!("fuzzy");
+    }
+    ToolExecutionOutput::ok_json(payload)
+}
+
+/// FFF-style fuzzy file path scorer (higher is better; `None` if query is not a subsequence).
+fn fuzzy_path_score(query: &str, rel_path: &str) -> Option<i32> {
+    let q_lower: Vec<char> = query.trim().to_ascii_lowercase().chars().collect();
+    if q_lower.is_empty() {
+        return None;
+    }
+    let p_lower_str = rel_path.to_ascii_lowercase();
+    let basename = p_lower_str.rsplit('/').next().unwrap_or(&p_lower_str);
+
+    // Tier boosts: exact basename / prefix / substring
+    let mut score = if basename == q_lower.iter().collect::<String>() {
+        10_000
+    } else if basename.starts_with(&q_lower.iter().collect::<String>()) {
+        6_000
+    } else if basename.contains(&q_lower.iter().collect::<String>()) {
+        4_000
+    } else if p_lower_str.contains(&q_lower.iter().collect::<String>()) {
+        2_500
+    } else {
+        0
+    };
+
+    // Subsequence match over path characters with word-boundary & consecutive bonuses.
+    let p_chars: Vec<char> = p_lower_str.chars().collect();
+    let mut qi = 0usize;
+    let mut last_match_idx: Option<usize> = None;
+    for (pi, &ch) in p_chars.iter().enumerate() {
+        if qi < q_lower.len() && ch == q_lower[qi] {
+            score += 20;
+            if let Some(prev) = last_match_idx {
+                if pi == prev + 1 {
+                    score += 35; // contiguous run
+                }
+            }
+            if pi == 0 || matches!(p_chars[pi - 1], '/' | '_' | '-' | '.') {
+                score += 40; // segment/word boundary
+            }
+            last_match_idx = Some(pi);
+            qi += 1;
+        }
+    }
+    if qi < q_lower.len() {
+        return None;
+    }
+    // Prefer shorter paths & source files over tests/docs
+    score -= (p_chars.len() as i32).min(400);
+    let tier = super::context::repo_path_priority_tier(rel_path) as i32;
+    score -= tier * 150;
+    Some(score)
 }
 
 fn grep_line_file_key(line: &str) -> Option<&str> {
@@ -2477,92 +2652,6 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
         _ => None,
-    }
-}
-
-/// Strictly-unique relaxed fallback for `execute_edit` when exact substring match finds 0 hits:
-/// 1. CRLF-normalized exact match (when file uses `\r\n` and `old_text` uses `\n`).
-/// 2. Line-wise trailing-whitespace-trimmed match (requires exact count == 1; errors if ambiguous).
-fn relaxed_unique_replace(
-    existing: &str,
-    old_text: &str,
-    new_text: &str,
-) -> Result<Option<String>, String> {
-    let eol = if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-
-    // Pass 1: CRLF normalization when line-ending styles differ.
-    if eol == "\r\n" && !old_text.contains("\r\n") && old_text.contains('\n') {
-        let old_crlf = old_text.replace('\n', "\r\n");
-        let count = existing.matches(&old_crlf).count();
-        if count == 1 {
-            let new_crlf = new_text.replace("\r\n", "\n").replace('\n', "\r\n");
-            return Ok(Some(existing.replacen(&old_crlf, &new_crlf, 1)));
-        }
-        if count > 1 {
-            return Err(format!(
-                "old_text matched {count} times after CRLF normalization; provide more context"
-            ));
-        }
-    }
-
-    // Pass 2: Line-wise trailing-whitespace-trimmed unique match.
-    let old_norm = old_text.replace("\r\n", "\n");
-    let old_trimmed_block = old_norm.strip_suffix('\n').unwrap_or(&old_norm);
-    let old_lines: Vec<&str> = old_trimmed_block.split('\n').collect();
-    if old_lines.is_empty() || old_lines.iter().all(|l| l.trim().is_empty()) {
-        return Ok(None);
-    }
-
-    let had_trailing_nl = existing.ends_with('\n');
-    let stripped = existing
-        .strip_suffix("\r\n")
-        .or_else(|| existing.strip_suffix('\n'))
-        .unwrap_or(existing);
-    let mut file_lines: Vec<String> = stripped
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
-        .collect();
-
-    if old_lines.len() > file_lines.len() {
-        return Ok(None);
-    }
-
-    let mut match_starts = Vec::new();
-    for start in 0..=(file_lines.len() - old_lines.len()) {
-        let all_match = old_lines
-            .iter()
-            .enumerate()
-            .all(|(off, pat)| file_lines[start + off].trim_end() == pat.trim_end());
-        if all_match {
-            match_starts.push(start);
-        }
-    }
-
-    match match_starts.len() {
-        0 => Ok(None),
-        1 => {
-            let idx = match_starts[0];
-            let new_norm = new_text.replace("\r\n", "\n");
-            let new_block = new_norm.strip_suffix('\n').unwrap_or(&new_norm);
-            let replacement_lines: Vec<String> = if new_norm.is_empty() {
-                Vec::new()
-            } else {
-                new_block.split('\n').map(ToOwned::to_owned).collect()
-            };
-            file_lines.splice(idx..idx + old_lines.len(), replacement_lines);
-            let mut out = file_lines.join(eol);
-            if had_trailing_nl && !out.is_empty() {
-                out.push_str(eol);
-            }
-            Ok(Some(out))
-        }
-        n => Err(format!(
-            "old_text matched {n} times after trimming trailing whitespace; provide more surrounding context"
-        )),
     }
 }
 

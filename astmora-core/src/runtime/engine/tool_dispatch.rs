@@ -2,7 +2,7 @@ use super::*;
 
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn dispatch_tool(
+    pub(in crate::runtime) async fn dispatch_tool(
         &self,
         agent: &AgentConfig,
         session: &HotSession,
@@ -218,6 +218,7 @@ impl Runtime {
                 collab_trace,
                 defer_lsp,
                 extra_lsp_paths,
+                allowed_tools,
             )
             .await;
 
@@ -256,6 +257,7 @@ impl Runtime {
         collab_trace: &CollabTrace,
         defer_lsp: bool,
         extra_lsp_paths: &[PathBuf],
+        allowed_tools: Option<&HashSet<String>>,
     ) -> ToolExecutionOutput {
         if !args.is_object() {
             return ToolExecutionOutput::err(format!(
@@ -314,12 +316,28 @@ impl Runtime {
         }
         match tool_name {
             "symbols" => {
-                execute_symbols(
+                execute_symbols_with_lsp(
                     args,
                     base_cwd,
                     &self.workspace_root,
                     bash_sandbox.as_ref(),
+                    Some(&self.lsp),
                     cancel_rx,
+                )
+                .await
+            }
+            "codemode" => {
+                self.exec_codemode(
+                    agent,
+                    session,
+                    call_id,
+                    args,
+                    base_cwd,
+                    events,
+                    cancel_rx,
+                    fork_depth,
+                    collab_trace,
+                    allowed_tools,
                 )
                 .await
             }
@@ -902,6 +920,219 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_codemode(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        parent_call_id: &str,
+        args: &Value,
+        base_cwd: &Path,
+        events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        fork_depth: usize,
+        collab_trace: &CollabTrace,
+        allowed_tools: Option<&HashSet<String>>,
+    ) -> ToolExecutionOutput {
+        const CODEMODE_SUBTOOLS: &[&str] = &[
+            "read",
+            "glob",
+            "grep",
+            "symbols",
+            "bash",
+            "write",
+            "edit",
+            "apply_patch",
+        ];
+        let allowed_sub: HashSet<String> = match allowed_tools {
+            Some(parent_set) => CODEMODE_SUBTOOLS
+                .iter()
+                .filter(|&&t| parent_set.contains(t))
+                .map(|&t| t.to_owned())
+                .collect(),
+            None => CODEMODE_SUBTOOLS.iter().map(|&t| t.to_owned()).collect(),
+        };
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let rt_single = self.clone();
+        let ag_single = agent.clone();
+        let sess_single = session.clone();
+        let cwd_single = base_cwd.to_path_buf();
+        let ev_single = events.clone();
+        let cancel_single = cancel_rx.clone();
+        let trace_single = collab_trace.clone();
+        let allow_single = allowed_sub.clone();
+        let pid_single = parent_call_id.to_owned();
+        let sub_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cnt_single = Arc::clone(&sub_counter);
+        let h_single = rt_handle.clone();
+
+        let exec_single: crate::runtime::codemode::SubtoolExecutor =
+            Arc::new(move |sub_name: &str, sub_args: Value| {
+                let norm = sub_name.trim().to_ascii_lowercase();
+                if !allow_single.contains(&norm) {
+                    return ToolExecutionOutput::err(format!(
+                        "tool `{sub_name}` is not permitted inside codemode for this session"
+                    ));
+                }
+                let idx = cnt_single.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let call = ToolCall {
+                    id: format!("{pid_single}:cm:{idx}"),
+                    name: norm,
+                    arguments: sub_args,
+                };
+                let mut c_rx = cancel_single.clone();
+                h_single.block_on(Box::pin(rt_single.dispatch_tool_with_lsp(
+                    &ag_single,
+                    &sess_single,
+                    &call,
+                    &cwd_single,
+                    ev_single.clone(),
+                    &mut c_rx,
+                    fork_depth,
+                    &trace_single,
+                    false,
+                    &[],
+                    Some(&allow_single),
+                )))
+            });
+
+        let rt_batch = self.clone();
+        let ag_batch = agent.clone();
+        let sess_batch = session.clone();
+        let cwd_batch = base_cwd.to_path_buf();
+        let ev_batch = events.clone();
+        let cancel_batch = cancel_rx.clone();
+        let trace_batch = collab_trace.clone();
+        let allow_batch = allowed_sub;
+        let pid_batch = parent_call_id.to_owned();
+        let cnt_batch = Arc::clone(&sub_counter);
+        let h_batch = rt_handle;
+
+        let exec_batch: crate::runtime::codemode::BatchSubtoolExecutor =
+            Arc::new(move |calls: Vec<(String, Value)>| {
+                h_batch.block_on(async {
+                    let mut results: Vec<Option<ToolExecutionOutput>> = vec![None; calls.len()];
+                    let mut idx = 0usize;
+                    while idx < calls.len() {
+                        let (ref raw_name, ref raw_args) = calls[idx];
+                        let norm = raw_name.trim().to_ascii_lowercase();
+                        let class = rt_batch.classify_call_safety(&norm, raw_args);
+                        if class == ToolSafetyClass::ReadOnlySpeculative {
+                            let start = idx;
+                            while idx < calls.len() {
+                                let n = calls[idx].0.trim().to_ascii_lowercase();
+                                if rt_batch.classify_call_safety(&n, &calls[idx].1)
+                                    != ToolSafetyClass::ReadOnlySpeculative
+                                {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            let futs = (start..idx).map(|pos| {
+                                let norm_n = calls[pos].0.trim().to_ascii_lowercase();
+                                let args_v = calls[pos].1.clone();
+                                let rt_c = rt_batch.clone();
+                                let ag_c = ag_batch.clone();
+                                let sess_c = sess_batch.clone();
+                                let cwd_c = cwd_batch.clone();
+                                let ev_c = ev_batch.clone();
+                                let mut c_rx = cancel_batch.clone();
+                                let tr_c = trace_batch.clone();
+                                let allow_c = allow_batch.clone();
+                                let call_seq = cnt_batch
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                let cid = format!("{pid_batch}:cm:{call_seq}");
+                                async move {
+                                    if !allow_c.contains(&norm_n) {
+                                        return (
+                                            pos,
+                                            ToolExecutionOutput::err(format!(
+                                                "tool `{norm_n}` is not permitted inside codemode"
+                                            )),
+                                        );
+                                    }
+                                    let call = ToolCall {
+                                        id: cid,
+                                        name: norm_n,
+                                        arguments: args_v,
+                                    };
+                                    let out = Box::pin(rt_c.dispatch_tool_with_lsp(
+                                        &ag_c,
+                                        &sess_c,
+                                        &call,
+                                        &cwd_c,
+                                        ev_c,
+                                        &mut c_rx,
+                                        fork_depth,
+                                        &tr_c,
+                                        false,
+                                        &[],
+                                        Some(&allow_c),
+                                    ))
+                                    .await;
+                                    (pos, out)
+                                }
+                            });
+                            for (pos, out) in futures::future::join_all(futs).await {
+                                results[pos] = Some(out);
+                            }
+                        } else {
+                            let pos = idx;
+                            idx += 1;
+                            let out = if !allow_batch.contains(&norm) {
+                                ToolExecutionOutput::err(format!(
+                                    "tool `{raw_name}` is not permitted inside codemode"
+                                ))
+                            } else {
+                                let call_seq = cnt_batch
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                let call = ToolCall {
+                                    id: format!("{pid_batch}:cm:{call_seq}"),
+                                    name: norm,
+                                    arguments: raw_args.clone(),
+                                };
+                                let mut c_rx = cancel_batch.clone();
+                                Box::pin(rt_batch.dispatch_tool_with_lsp(
+                                    &ag_batch,
+                                    &sess_batch,
+                                    &call,
+                                    &cwd_batch,
+                                    ev_batch.clone(),
+                                    &mut c_rx,
+                                    fork_depth,
+                                    &trace_batch,
+                                    false,
+                                    &[],
+                                    Some(&allow_batch),
+                                ))
+                                .await
+                            };
+                            results[pos] = Some(out);
+                        }
+                    }
+                    results
+                        .into_iter()
+                        .map(|o| o.unwrap_or_else(|| ToolExecutionOutput::err("missing batch result")))
+                        .collect()
+                })
+            });
+
+        let session_key = format!("{}::{}", agent.id, session.id);
+        let outcome = crate::runtime::codemode::execute_codemode(
+            args,
+            session_key,
+            self.codemode_store.clone(),
+            exec_single,
+            exec_batch,
+            cancel_rx.clone(),
+        )
+        .await;
+        outcome.output
     }
 }
 

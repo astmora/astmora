@@ -3298,6 +3298,106 @@ async fn execute_slash_command(
             Some("last") => execute_rewind(runtime, screen, None, false).await,
             Some(cp_id) => execute_rewind(runtime, screen, Some(cp_id), false).await,
         },
+        "/tree" => {
+            let sub_parts: Vec<&str> = rest_args.unwrap_or("").split_whitespace().collect();
+            match sub_parts.first().copied() {
+                None | Some("list") | Some("ls") => {
+                    match runtime
+                        .list_session_tree(&screen.agent_id, &screen.session_id)
+                        .await
+                    {
+                        Ok(branches) => {
+                            let mut lines = vec![format!(
+                                "◆ 会话树分支（共 {} 条 · 用法 `/tree branch <seq> [标签]` / `/tree switch <id> [--restore]`）：",
+                                branches.len()
+                            )];
+                            for b in branches {
+                                let marker = if b.is_active { "●" } else { "○" };
+                                let snap = if b.has_code_snapshot { " [代码快照]" } else { "" };
+                                let parent = b
+                                    .parent_id
+                                    .as_deref()
+                                    .map(|p| format!(" ← {p}@{}", b.fork_seq))
+                                    .unwrap_or_default();
+                                lines.push(format!(
+                                    "  {marker} `{}` ({}){parent} · {} 条消息{snap} {}",
+                                    b.id, b.label, b.entry_count, b.last_user_preview
+                                ));
+                            }
+                            screen.push_system(lines.join("\n"));
+                        }
+                        Err(err) => screen.push_error(err.to_string()),
+                    }
+                }
+                Some("branch") | Some("fork") => {
+                    let seq = sub_parts
+                        .get(1)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let label = if sub_parts.len() > 2 {
+                        Some(sub_parts[2..].join(" "))
+                    } else {
+                        None
+                    };
+                    match runtime
+                        .branch_session_tree(
+                            &screen.agent_id,
+                            &screen.session_id,
+                            seq,
+                            label.as_deref(),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            screen.push_system(format!(
+                                "◆ 已从 seq={seq} 无损创建新分支 `{}`（{}），原分支 `{}` 已保留（含代码快照）。",
+                                res.active_branch_id, res.branch.label, res.previous_branch_id
+                            ));
+                        }
+                        Err(err) => screen.push_error(err.to_string()),
+                    }
+                }
+                Some("switch") | Some("checkout") => {
+                    let Some(target_id) = sub_parts.get(1).copied() else {
+                        screen.push_error("用法：/tree switch <branch_id> [--restore]");
+                        return;
+                    };
+                    let restore_files = sub_parts
+                        .iter()
+                        .any(|s| *s == "--restore" || *s == "-r" || *s == "restore");
+                    match runtime
+                        .switch_session_tree_branch(
+                            &screen.agent_id,
+                            &screen.session_id,
+                            target_id,
+                            restore_files,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let file_note = if res.files_restored {
+                                "（已同步恢复该分支代码快照）"
+                            } else {
+                                ""
+                            };
+                            screen.push_system(format!(
+                                "◆ 已切换至会话分支 `{}`（{} · {} 条消息）{file_note}",
+                                res.active_branch_id,
+                                res.branch.label,
+                                res.entries.len()
+                            ));
+                        }
+                        Err(err) => screen.push_error(err.to_string()),
+                    }
+                }
+                Some(other) => {
+                    screen.push_error(format!(
+                        "未知 /tree 子命令 `{other}`（支持：list | branch <seq> [label] | switch <branch_id> [--restore]）"
+                    ));
+                }
+            }
+        }
         "/mode" | "/security" => match arg {
             None => {
                 let policy = runtime.security_policy();

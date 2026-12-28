@@ -46,6 +46,11 @@ pub const SLASH_SPECS: &[SlashSpec] = &[
         key: "",
     },
     SlashSpec {
+        cmd: "/tree",
+        desc: "无损会话树分支管理 (/tree | /tree branch <seq> [label] | /tree switch <id> [--restore])",
+        key: "",
+    },
+    SlashSpec {
         cmd: "/mode",
         desc: "查看或切换安全权限档位 (read_only|workspace_write|danger_full_access)",
         key: "",
@@ -2475,9 +2480,12 @@ mod tests {
         assert_eq!(ranked[0].cmd, "/review");
         assert!(ranked.iter().any(|i| i.cmd == "/diff"));
 
-        // Fuzzy slash matching ranks prefix first, then substring (`/worktree`), then description (`/diff`).
+        // Fuzzy slash matching ranks exact prefix first (`/tree`), then substring (`/worktree`), then description (`/diff`).
         let tree_hits: Vec<&str> = matching_slashes("/tree").iter().map(|s| s.cmd).collect();
-        assert_eq!(tree_hits.first().copied(), Some("/worktree"));
+        assert_eq!(tree_hits.first().copied(), Some("/tree"));
+        assert!(tree_hits.contains(&"/worktree"), "tree_hits={tree_hits:?}");
+        let ktree_hits: Vec<&str> = matching_slashes("/ktree").iter().map(|s| s.cmd).collect();
+        assert_eq!(ktree_hits.first().copied(), Some("/worktree"));
         let git_hits: Vec<&str> = matching_slashes("/git").iter().map(|s| s.cmd).collect();
         assert!(git_hits.contains(&"/diff"), "git_hits={git_hits:?}");
         assert!(git_hits.contains(&"/worktree"), "git_hits={git_hits:?}");

@@ -122,12 +122,25 @@ pub struct DiagnosticEntry {
     pub message: String,
 }
 
-/// Execute the built-in `symbols` tool (`outline` | `definition` | `references` | `diagnostics`).
+/// Execute the built-in `symbols` tool (`outline` | `definition` | `references` | `hover` | `call_graph` | `code_actions` | `diagnostics`).
 pub async fn execute_symbols(
     args: &Value,
     base_cwd: &Path,
     workspace_root: &Path,
     sandbox: Option<&SandboxConfig>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> ToolExecutionOutput {
+    execute_symbols_with_lsp(args, base_cwd, workspace_root, sandbox, None, cancel_rx).await
+}
+
+/// Execute `symbols` with optional live `LspManager` backing for LSP-first `definition`,
+/// `references`, `hover`, and `code_actions`, seamlessly falling back to compiled Tree-sitter AST.
+pub async fn execute_symbols_with_lsp(
+    args: &Value,
+    base_cwd: &Path,
+    workspace_root: &Path,
+    sandbox: Option<&SandboxConfig>,
+    lsp: Option<&super::lsp::LspManager>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> ToolExecutionOutput {
     let action = args
@@ -144,32 +157,209 @@ pub async fn execute_symbols(
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || execute_outline(&args, &cwd, &root))
                 .await
-                .unwrap_or_else(|e| ToolExecutionOutput::err(format!("symbols outline task failed: {e}")))
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutput::err(format!("symbols outline task failed: {e}"))
+                })
         }
         "definition" | "def" | "definitions" => {
+            if let (Some(lsp_mgr), Some(raw_path), Some(line), Some(col)) = (
+                lsp,
+                args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                args.get("line").and_then(Value::as_u64).filter(|&n| n >= 1),
+                args.get("column").and_then(Value::as_u64).filter(|&n| n >= 1),
+            ) {
+                let target = resolve_path(raw_path, base_cwd);
+                if target.is_file() {
+                    if let Some(locs) = lsp_mgr
+                        .lsp_goto_definition(
+                            workspace_root,
+                            &target,
+                            line as usize,
+                            col as usize,
+                            Duration::from_millis(2500),
+                        )
+                        .await
+                    {
+                        return ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "action": "definition",
+                            "backend": "lsp",
+                            "count": locs.len(),
+                            "definitions": locs,
+                        }));
+                    }
+                }
+            }
             let args = args.clone();
             let cwd = base_cwd.to_path_buf();
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || execute_definition(&args, &cwd, &root))
                 .await
-                .unwrap_or_else(|e| ToolExecutionOutput::err(format!("symbols definition task failed: {e}")))
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutput::err(format!("symbols definition task failed: {e}"))
+                })
         }
         "references" | "refs" | "ref" => {
+            if let (Some(lsp_mgr), Some(raw_path), Some(line), Some(col)) = (
+                lsp,
+                args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                args.get("line").and_then(Value::as_u64).filter(|&n| n >= 1),
+                args.get("column").and_then(Value::as_u64).filter(|&n| n >= 1),
+            ) {
+                let target = resolve_path(raw_path, base_cwd);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60)
+                    .clamp(1, 200) as usize;
+                if target.is_file() {
+                    if let Some(locs) = lsp_mgr
+                        .lsp_find_references(
+                            workspace_root,
+                            &target,
+                            line as usize,
+                            col as usize,
+                            limit,
+                            Duration::from_millis(3000),
+                        )
+                        .await
+                    {
+                        return ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "action": "references",
+                            "backend": "lsp",
+                            "count": locs.len(),
+                            "references": locs,
+                        }));
+                    }
+                }
+            }
             let args = args.clone();
             let cwd = base_cwd.to_path_buf();
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || execute_references(&args, &cwd, &root))
                 .await
-                .unwrap_or_else(|e| ToolExecutionOutput::err(format!("symbols references task failed: {e}")))
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutput::err(format!("symbols references task failed: {e}"))
+                })
+        }
+        "hover" | "doc" => {
+            if let (Some(lsp_mgr), Some(raw_path), Some(line), Some(col)) = (
+                lsp,
+                args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                args.get("line").and_then(Value::as_u64).filter(|&n| n >= 1),
+                args.get("column").and_then(Value::as_u64).filter(|&n| n >= 1),
+            ) {
+                let target = resolve_path(raw_path, base_cwd);
+                if target.is_file() {
+                    if let Some(hover_text) = lsp_mgr
+                        .lsp_hover(
+                            workspace_root,
+                            &target,
+                            line as usize,
+                            col as usize,
+                            Duration::from_millis(2500),
+                        )
+                        .await
+                    {
+                        return ToolExecutionOutput::ok_json(json!({
+                            "ok": true,
+                            "action": "hover",
+                            "backend": "lsp",
+                            "path": display_rel_path(&target, workspace_root),
+                            "line": line,
+                            "column": col,
+                            "hover": hover_text,
+                        }));
+                    }
+                }
+            }
+            let args = args.clone();
+            let cwd = base_cwd.to_path_buf();
+            let root = workspace_root.to_path_buf();
+            tokio::task::spawn_blocking(move || execute_hover_ast(&args, &cwd, &root))
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutput::err(format!("symbols hover task failed: {e}"))
+                })
+        }
+        "call_graph" | "calls" | "callers" | "callees" => {
+            let args = args.clone();
+            let cwd = base_cwd.to_path_buf();
+            let root = workspace_root.to_path_buf();
+            tokio::task::spawn_blocking(move || execute_call_graph(&args, &cwd, &root))
+                .await
+                .unwrap_or_else(|e| {
+                    ToolExecutionOutput::err(format!("symbols call_graph task failed: {e}"))
+                })
+        }
+        "code_actions" | "quickfix" | "fixes" => {
+            let Some(raw_path) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolExecutionOutput::err(
+                    "`symbols(action=\"code_actions\")` requires parameter `path`",
+                );
+            };
+            let target = resolve_path(raw_path, base_cwd);
+            if !target.is_file() {
+                return ToolExecutionOutput::err(format!("file not found: {}", target.display()));
+            }
+            let start_line = args
+                .get("line")
+                .or_else(|| args.get("start_line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n.max(start_line as u64) as usize)
+                .unwrap_or(start_line);
+            if let Some(lsp_mgr) = lsp {
+                if let Some(actions) = lsp_mgr
+                    .lsp_code_actions(
+                        workspace_root,
+                        &target,
+                        start_line,
+                        end_line,
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                {
+                    return ToolExecutionOutput::ok_json(json!({
+                        "ok": true,
+                        "action": "code_actions",
+                        "backend": "lsp",
+                        "path": display_rel_path(&target, workspace_root),
+                        "line": start_line,
+                        "end_line": end_line,
+                        "count": actions.len(),
+                        "actions": actions,
+                    }));
+                }
+            }
+            ToolExecutionOutput::ok_json(json!({
+                "ok": true,
+                "action": "code_actions",
+                "backend": "none",
+                "path": display_rel_path(&target, workspace_root),
+                "count": 0,
+                "actions": [],
+                "note": "No live language server available for this file type; use `symbols(action=\"diagnostics\")` for compiler/AST diagnostics.",
+            }))
         }
         "diagnostics" | "diag" | "check" => {
             execute_diagnostics(args, base_cwd, workspace_root, sandbox, cancel_rx).await
         }
         "" => ToolExecutionOutput::err(
-            "missing required parameter: action (`outline`, `definition`, `references`, or `diagnostics`)",
+            "missing required parameter: action (`outline`, `definition`, `references`, `hover`, `call_graph`, `code_actions`, or `diagnostics`)",
         ),
         other => ToolExecutionOutput::err(format!(
-            "unknown symbols action `{other}` (expected `outline`, `definition`, `references`, or `diagnostics`)"
+            "unknown symbols action `{other}` (expected `outline`, `definition`, `references`, `hover`, `call_graph`, `code_actions`, or `diagnostics`)"
         )),
     }
 }
@@ -211,7 +401,8 @@ fn execute_outline(args: &Value, base_cwd: &Path, workspace_root: &Path) -> Tool
         .unwrap_or(150)
         .clamp(1, 400) as usize;
 
-    let mut symbols = extract_symbols(&content, lang);
+    let mut symbols = super::ast_engine::extract_ast_symbols_for_path(&content, &path)
+        .unwrap_or_else(|| extract_symbols(&content, lang));
     if let Some(kf) = &kind_filter {
         symbols.retain(|s| s.kind.eq_ignore_ascii_case(kf));
     }
@@ -280,7 +471,9 @@ fn execute_definition(args: &Value, base_cwd: &Path, workspace_root: &Path) -> T
             continue;
         }
         let rel = display_rel_path(&path, workspace_root);
-        for sym in extract_symbols(&content, lang) {
+        let syms = super::ast_engine::extract_ast_symbols_for_path(&content, &path)
+            .unwrap_or_else(|| extract_symbols(&content, lang));
+        for sym in syms {
             if let Some(kf) = &kind_filter {
                 if !sym.kind.eq_ignore_ascii_case(kf) {
                     continue;
@@ -385,13 +578,35 @@ fn execute_references(args: &Value, base_cwd: &Path, workspace_root: &Path) -> T
         if !content.contains(query) {
             continue;
         }
+        let rel = display_rel_path(&path, workspace_root);
+        if !include_comments {
+            let remaining = limit.saturating_sub(matches.len());
+            if let Some(ast_refs) =
+                super::ast_engine::extract_ast_references(&content, &path, query, remaining + 1)
+            {
+                for r in ast_refs {
+                    if matches.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    matches.push(json!({
+                        "path": rel,
+                        "line": r.line,
+                        "column": r.column,
+                        "is_definition": r.is_definition,
+                        "enclosing_symbol": r.enclosing_symbol,
+                        "snippet": r.snippet,
+                    }));
+                }
+                continue;
+            }
+        }
         let def_lines: HashSet<usize> = extract_symbols(&content, lang)
             .into_iter()
             .filter(|s| s.name == query)
             .map(|s| s.line)
             .collect();
 
-        let rel = display_rel_path(&path, workspace_root);
         let comment_prefix = lang.line_comment_prefix();
         let mut in_block_comment = false;
 
@@ -445,6 +660,158 @@ fn execute_references(args: &Value, base_cwd: &Path, workspace_root: &Path) -> T
         "count": matches.len(),
         "truncated": truncated,
         "references": matches,
+    }))
+}
+
+fn execute_hover_ast(args: &Value, base_cwd: &Path, workspace_root: &Path) -> ToolExecutionOutput {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let search_root = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| resolve_path(p, base_cwd))
+        .unwrap_or_else(|| base_cwd.to_path_buf());
+    if !search_root.exists() {
+        return ToolExecutionOutput::err(format!("path not found: {}", search_root.display()));
+    }
+    let Some(query) = query else {
+        return ToolExecutionOutput::err(
+            "`symbols(action=\"hover\")` requires `query` (or `path` + `line` + `column` with an active LSP server)",
+        );
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 30) as usize;
+    let files = collect_source_files(&search_root);
+    let mut hits: Vec<Value> = Vec::new();
+    let needle_lower = query
+        .rsplit([':', '.'])
+        .next()
+        .unwrap_or(query)
+        .to_ascii_lowercase();
+    for (path, _lang) in files {
+        if hits.len() >= limit {
+            break;
+        }
+        let Ok(content) = read_utf8_source(&path) else {
+            continue;
+        };
+        if !content.to_ascii_lowercase().contains(&needle_lower) {
+            continue;
+        }
+        let rel = display_rel_path(&path, workspace_root);
+        for info in super::ast_engine::extract_hover_info(&content, &path, query) {
+            if hits.len() >= limit {
+                break;
+            }
+            hits.push(json!({
+                "path": rel,
+                "kind": info.kind,
+                "name": info.name,
+                "parent": info.parent,
+                "line": info.line,
+                "end_line": info.end_line,
+                "signature": info.signature,
+                "doc": info.doc,
+            }));
+        }
+    }
+    ToolExecutionOutput::ok_json(json!({
+        "ok": true,
+        "action": "hover",
+        "backend": "ast",
+        "query": query,
+        "count": hits.len(),
+        "items": hits,
+    }))
+}
+
+fn execute_call_graph(args: &Value, base_cwd: &Path, workspace_root: &Path) -> ToolExecutionOutput {
+    let Some(query) = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolExecutionOutput::err(
+            "`symbols(action=\"call_graph\")` requires parameter `query` (function or method name)",
+        );
+    };
+    let search_root = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| resolve_path(p, base_cwd))
+        .unwrap_or_else(|| base_cwd.to_path_buf());
+    if !search_root.exists() {
+        return ToolExecutionOutput::err(format!("path not found: {}", search_root.display()));
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(40)
+        .clamp(1, 150) as usize;
+    let target_name = query.rsplit([':', '.']).next().unwrap_or(query).trim();
+    let files = collect_source_files(&search_root);
+
+    let mut callers: Vec<Value> = Vec::new();
+    let mut callees: Vec<Value> = Vec::new();
+    let mut seen_callees: HashSet<(String, String)> = HashSet::new();
+
+    for (path, _lang) in files {
+        let Ok(content) = read_utf8_source(&path) else {
+            continue;
+        };
+        if !content.contains(target_name) {
+            continue;
+        }
+        let Some(edges) = super::ast_engine::extract_call_edges(&content, &path) else {
+            continue;
+        };
+        let rel = display_rel_path(&path, workspace_root);
+        for edge in edges {
+            if edge.callee == target_name && edge.caller != target_name && callers.len() < limit {
+                callers.push(json!({
+                    "path": rel,
+                    "caller": edge.caller,
+                    "caller_parent": edge.caller_parent,
+                    "caller_line": edge.caller_line,
+                    "call_line": edge.call_line,
+                    "snippet": edge.snippet,
+                }));
+            }
+            if edge.caller == target_name
+                && edge.callee != target_name
+                && callees.len() < limit
+                && seen_callees.insert((rel.clone(), edge.callee.clone()))
+            {
+                callees.push(json!({
+                    "path": rel,
+                    "callee": edge.callee,
+                    "call_line": edge.call_line,
+                    "snippet": edge.snippet,
+                }));
+            }
+        }
+    }
+
+    ToolExecutionOutput::ok_json(json!({
+        "ok": true,
+        "action": "call_graph",
+        "backend": "ast",
+        "query": query,
+        "caller_count": callers.len(),
+        "callee_count": callees.len(),
+        "callers": callers,
+        "callees": callees,
     }))
 }
 
@@ -955,6 +1322,11 @@ fn parse_node_check_diagnostics(
 // ---------------------------------------------------------------------------
 
 pub fn extract_symbols(source: &str, lang: SourceLang) -> Vec<SymbolEntry> {
+    if let Some(ast_lang) = super::ast_engine::AstLang::from_source_lang(lang) {
+        if let Some(syms) = super::ast_engine::extract_ast_symbols(source, ast_lang) {
+            return syms;
+        }
+    }
     match lang {
         SourceLang::Python => extract_python_symbols(source),
         SourceLang::Markdown => extract_markdown_symbols(source),
