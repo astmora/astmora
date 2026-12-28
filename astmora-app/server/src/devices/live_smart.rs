@@ -2997,8 +2997,18 @@ where
             && eff_disp
                 .as_deref()
                 .is_some_and(|d| astmora_control::isolated_x11::is_isolated_display_alias(Some(d)))
-            && astmora_control::isolated_x11::focus_window_by_app(&app_name).await
+            && {
+                #[cfg(windows)]
+                {
+                    astmora_control::isolated_win::focus_window_by_app(&app_name).await
+                }
+                #[cfg(not(windows))]
+                {
+                    astmora_control::isolated_x11::focus_window_by_app(&app_name).await
+                }
+            }
         {
+            let iso_disp = astmora_control::isolated_x11::platform_isolated_display_name();
             let hint = format!("已为你切回 {app_name}");
             record_smart_turn(&target.id, &cmd_text, "open_app", &hint);
             sync_live_action_to_hub_session(&runtime, &target.name, &cmd_text, "open_app", &hint)
@@ -3007,7 +3017,7 @@ where
                 json!({
                     "ok": true,
                     "source": "instant",
-                    "display": "ISO-X11",
+                    "display": iso_disp,
                     "focused_existing": true,
                     "clocks": { "total_ms": started.elapsed().as_millis() as u64 },
                 }),
@@ -3751,7 +3761,14 @@ where
                         astmora_control::isolated_x11::is_isolated_display_alias(Some(d))
                     });
                 let focused_existing = if is_local_iso {
-                    astmora_control::isolated_x11::focus_window_by_app(&lead_app).await
+                    #[cfg(windows)]
+                    {
+                        astmora_control::isolated_win::focus_window_by_app(&lead_app).await
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        astmora_control::isolated_x11::focus_window_by_app(&lead_app).await
+                    }
                 } else {
                     false
                 };
@@ -3782,7 +3799,19 @@ where
                     if is_local_iso {
                         for _ in 0..10 {
                             tokio::time::sleep(Duration::from_millis(250)).await;
-                            if astmora_control::isolated_x11::focus_window_by_app(&lead_app).await {
+                            let focused = {
+                                #[cfg(windows)]
+                                {
+                                    astmora_control::isolated_win::focus_window_by_app(&lead_app)
+                                        .await
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    astmora_control::isolated_x11::focus_window_by_app(&lead_app)
+                                        .await
+                                }
+                            };
+                            if focused {
                                 tokio::time::sleep(Duration::from_millis(250)).await;
                                 break;
                             }

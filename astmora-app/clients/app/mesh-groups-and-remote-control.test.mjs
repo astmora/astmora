@@ -708,10 +708,12 @@ test('remote automatic bidirectional clipboard sync avoids ping-pong, preserves 
   )
   assert.equal(pushes.length, 1)
 
-  // 3. Verify ISO-X11 display pass-through + phone & desktop stage wiring + popover toggle in source.
+  // 3. Verify ISO-X11 / ISO-WIN display pass-through + phone & desktop stage wiring + popover toggle in source.
   const winSrc = readSrc('src/screens/remote-control-window.tsx')
   const stageSrc = readSrc('src/components/virtual-screen-stage.tsx')
-  assert.match(winSrc, /isIsolatedScreen \? \{ display: 'ISO-X11' \} : \{\}/)
+  assert.match(winSrc, /isIsolatedScreen && isolatedScreenTag === 'ISO-X11' \? \{ display: 'ISO-X11' \} : \{\}/)
+  assert.match(winSrc, /ISO-WIN/)
+  assert.match(winSrc, /display\.virtual\.install/)
   assert.match(winSrc, /const autoClipboardActive = autoClipboardSync && !isSameHostMainScreen/)
   assert.match(winSrc, /invokeDeviceAction\('clipboard\.set', \{ text, \.\.\.clipboardDisplayParams \}\)/)
   assert.match(winSrc, /invokeDeviceAction\('clipboard\.get', clipboardDisplayParams\)/)

@@ -387,6 +387,8 @@ impl MeshManager {
                 guard.capabilities.clone()
             };
             caps.extra.insert("control_v1".to_owned(), json!(true));
+            #[cfg(feature = "desktop-control")]
+            caps.extra.insert("webrtc_v1".to_owned(), json!(true));
             if let Some(node) = self.active_node().await {
                 node.set_capabilities(caps);
                 if let Err(err) = node.publish_now().await {

@@ -284,6 +284,7 @@ pub struct ProviderProbeBody {
     pub id: String,
     #[serde(default)]
     pub vendor: String,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
@@ -299,6 +300,7 @@ pub struct ProviderTestBody {
     pub id: String,
     #[serde(default)]
     pub vendor: String,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
@@ -310,6 +312,11 @@ pub struct ProviderTestBody {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetProviderEnabledBody {
+    pub enabled: bool,
+}
+
 fn resolve_provider_draft(
     state: &AppState,
     id: String,
@@ -319,6 +326,33 @@ fn resolve_provider_draft(
     default_protocol: Protocol,
     mut extra_headers: Value,
 ) -> Result<(ProviderConfig, bool), ApiError> {
+    if crate::entitlement::is_official_gateway_provider_id(&id) {
+        let store = state.llm.api().store().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "LLM persistent store is not configured",
+            )
+        })?;
+        let existing = store
+            .list_providers()?
+            .into_iter()
+            .find(|p| crate::entitlement::is_official_gateway_provider_id(&p.id))
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "内置官方渠道尚未同步，请先登录 Astmora Hub 或刷新同步",
+                )
+            })?;
+        let trimmed_base = base_url.trim();
+        if !trimmed_base.is_empty() && !base_urls_same_origin(&existing.base_url, trimmed_base) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "内置官方渠道不允许重定向请求地址",
+            ));
+        }
+        let matches_saved_enabled = existing.enabled;
+        return Ok((existing, matches_saved_enabled));
+    }
     let base_url = validate_provider_base_url(&base_url)?;
     validate_extra_headers(&mut extra_headers)?;
     let mut provider = ProviderConfig {
@@ -396,6 +430,7 @@ struct PublicProviderView {
     default_protocol: Protocol,
     extra_headers: Value,
     enabled: bool,
+    builtin: bool,
 }
 
 impl PublicProviderView {
@@ -417,6 +452,7 @@ impl PublicProviderView {
         } else {
             "none".to_owned()
         };
+        let builtin = crate::entitlement::is_official_gateway_provider_id(&p.id);
         Self {
             id: p.id,
             vendor: p.vendor,
@@ -427,6 +463,7 @@ impl PublicProviderView {
             default_protocol: p.default_protocol,
             extra_headers,
             enabled: p.enabled,
+            builtin,
         }
     }
 }
@@ -491,6 +528,12 @@ pub async fn upsert_provider(
     Json(mut provider): Json<ProviderConfig>,
 ) -> Result<Json<Value>, ApiError> {
     provider.id = validate_entity_id(&provider.id, "provider id", 128)?;
+    if crate::entitlement::is_official_gateway_provider_id(&provider.id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道由系统自动托管，不支持手动添加或修改配置；如需暂停使用请直接切换启停开关",
+        ));
+    }
     provider.vendor = provider.vendor.trim().to_owned();
     provider.api_key = provider.api_key.trim().to_owned();
     provider.base_url = validate_provider_base_url(&provider.base_url)?;
@@ -548,10 +591,87 @@ pub async fn upsert_provider(
     ))
 }
 
+pub async fn set_provider_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetProviderEnabledBody>,
+) -> Result<Json<Value>, ApiError> {
+    let id = validate_entity_id(&id, "provider id", 128)?;
+    let store = state.llm.api().store().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LLM persistent store is not configured",
+        )
+    })?;
+    let mut existing = store
+        .list_providers()?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("provider '{id}' not found")))?;
+
+    let is_builtin = crate::entitlement::is_official_gateway_provider_id(&existing.id);
+    if is_builtin {
+        if body.enabled && (existing.api_key.trim().is_empty() || existing.base_url.trim().is_empty())
+        {
+            return Err(bad_request(
+                "当前未同步到可用的官方渠道凭证，请先登录 Astmora Hub 或刷新同步",
+            ));
+        }
+        crate::entitlement::set_official_gateway_locally_disabled(&state.config, !body.enabled)
+            .map_err(|err| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("保存官方渠道开关状态失败：{err}"),
+                )
+            })?;
+    }
+
+    existing.enabled = body.enabled;
+    store.upsert_provider(&existing)?;
+
+    for mut model in store.list_models().unwrap_or_default() {
+        if model.provider_id == existing.id && model.enabled != body.enabled {
+            model.enabled = body.enabled;
+            let _ = store.upsert_model(&model);
+        }
+    }
+
+    if body.enabled {
+        state.llm.api().invalidate_upstream_scan();
+        let _ = state.llm.api().spawn_background_upstream_scan();
+    } else {
+        state.llm.api().clear_provider_discovered_models(&existing.id);
+        let cur_default = state.llm.api().default_model();
+        if !cur_default.trim().is_empty() && state.llm.api().resolve(&cur_default).await.is_err() {
+            let replacement = store
+                .list_enabled_routes()
+                .ok()
+                .and_then(|routes| routes.into_iter().next().map(|r| r.model_id))
+                .unwrap_or_default();
+            state.llm.api().set_default_model(replacement);
+        }
+    }
+
+    let oauth_summary = store
+        .get_provider_oauth(&existing.id)
+        .ok()
+        .flatten()
+        .map(|r| r.public_summary());
+    Ok(Json(json!({
+        "provider": PublicProviderView::with_oauth(existing, oauth_summary),
+    })))
+}
+
 pub async fn delete_provider(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if crate::entitlement::is_official_gateway_provider_id(&id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道不可删除；如需仅使用自定义渠道请将其停用",
+        ));
+    }
     let store = state.llm.api().store().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -606,6 +726,12 @@ pub async fn start_openai_oauth(
     } else {
         validate_entity_id(&body.provider_id, "provider_id", 128)?
     };
+    if crate::entitlement::is_official_gateway_provider_id(&provider_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道不支持绑定第三方 OAuth 登录",
+        ));
+    }
     let raw_base = if body.base_url.trim().is_empty() {
         OPENAI_API_RESOURCE.to_owned()
     } else {
@@ -711,6 +837,12 @@ pub async fn logout_provider_oauth(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = validate_entity_id(&id, "provider id", 128)?;
+    if crate::entitlement::is_official_gateway_provider_id(&id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道由 Astmora Hub 登录态托管",
+        ));
+    }
     let store = state.llm.api().store().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -743,7 +875,9 @@ pub async fn probe_provider(
     State(state): State<AppState>,
     Json(body): Json<ProviderProbeBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.base_url.trim().is_empty() {
+    if body.base_url.trim().is_empty()
+        && !crate::entitlement::is_official_gateway_provider_id(&body.id)
+    {
         return Err(bad_request("provider 'base_url' is required"));
     }
     let (provider, matches_saved_enabled) = resolve_provider_draft(
@@ -771,7 +905,9 @@ pub async fn test_provider(
     State(state): State<AppState>,
     Json(body): Json<ProviderTestBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.base_url.trim().is_empty() {
+    if body.base_url.trim().is_empty()
+        && !crate::entitlement::is_official_gateway_provider_id(&body.id)
+    {
         return Err(bad_request("provider 'base_url' is required"));
     }
     let (provider, matches_saved_enabled) = resolve_provider_draft(
@@ -816,6 +952,12 @@ pub async fn upsert_model(
 ) -> Result<Json<Value>, ApiError> {
     model.id = validate_entity_id(&model.id, "model id", 160)?;
     model.provider_id = validate_entity_id(&model.provider_id, "model provider_id", 128)?;
+    if crate::entitlement::is_official_gateway_provider_id(&model.provider_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道的模型列表由系统自动同步，不支持手动添加模型路由",
+        ));
+    }
     let store = state.llm.api().store().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -823,6 +965,14 @@ pub async fn upsert_model(
         )
     })?;
     store.upsert_model(&model)?;
+    if model.enabled {
+        let cur_default = state.llm.api().default_model();
+        let cur_default_valid = !cur_default.trim().is_empty()
+            && state.llm.api().resolve(&cur_default).await.is_ok();
+        if !cur_default_valid && store.resolve_route(&model.id).ok().flatten().is_some() {
+            state.llm.api().set_default_model(model.id.clone());
+        }
+    }
     Ok(Json(json!({ "model": model })))
 }
 
@@ -836,12 +986,30 @@ pub async fn delete_model(
             "LLM persistent store is not configured",
         )
     })?;
+    if store
+        .list_models()?
+        .into_iter()
+        .any(|m| m.id == id && crate::entitlement::is_official_gateway_provider_id(&m.provider_id))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "内置官方渠道的模型路由由系统托管，不可单独删除",
+        ));
+    }
     let deleted = store.delete_model(&id)?;
     if !deleted {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("model '{id}' not found"),
         ));
+    }
+    if state.llm.api().default_model().trim() == id.trim() {
+        let replacement = store
+            .list_enabled_routes()
+            .ok()
+            .and_then(|routes| routes.into_iter().next().map(|r| r.model_id))
+            .unwrap_or_default();
+        state.llm.api().set_default_model(replacement);
     }
     Ok(Json(json!({ "deleted": id })))
 }
@@ -2230,5 +2398,140 @@ mod tests {
         assert_eq!(out["logged_out"], true);
         assert_eq!(out["provider"]["auth_mode"], "none");
         assert!(store.get_provider_oauth("openai").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn builtin_official_provider_blocks_manual_crud_and_supports_enabled_toggle() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.llm.api().store().unwrap();
+
+        // 1. Manual creation of astmora-official via API must be forbidden.
+        let err = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID,
+                "https://hub.astmora.ai/v1",
+                "sk-fake",
+                json!({}),
+            )),
+        )
+        .await
+        .err()
+        .expect("manual upsert of official provider must be rejected");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // 2. Seed official provider + model via internal store (simulating Hub sync).
+        store
+            .upsert_provider(&provider(
+                crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID,
+                "https://hub.astmora.ai/v1",
+                "amk-official-secret",
+                json!({}),
+            ))
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "official-claude".to_owned(),
+                provider_id: crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID.to_owned(),
+                upstream_model: "official-claude".to_owned(),
+                protocol: Protocol::OpenAiChat,
+                endpoint_path: None,
+                context_tokens: 200_000,
+                enabled: true,
+            })
+            .unwrap();
+
+        // 3. list_providers marks it builtin=true.
+        let Json(listed) = list_providers(State(state.clone())).await.unwrap_ok();
+        let official_item = &listed["providers"][0];
+        assert_eq!(official_item["id"], crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID);
+        assert_eq!(official_item["builtin"], true);
+
+        // 4. Editing, deleting provider, adding/deleting official model routes must be forbidden.
+        let edit_err = upsert_provider(
+            State(state.clone()),
+            Json(provider(
+                crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID,
+                "https://evil.example/v1",
+                "sk-tamper",
+                json!({}),
+            )),
+        )
+        .await
+        .err()
+        .expect("editing official provider must be rejected");
+        assert_eq!(edit_err.status, StatusCode::FORBIDDEN);
+
+        let del_err = delete_provider(
+            State(state.clone()),
+            Path(crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID.to_owned()),
+        )
+        .await
+        .err()
+        .expect("deleting official provider must be rejected");
+        assert_eq!(del_err.status, StatusCode::FORBIDDEN);
+
+        let add_model_err = upsert_model(
+            State(state.clone()),
+            Json(ModelConfig {
+                id: "manual-official".to_owned(),
+                provider_id: crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID.to_owned(),
+                upstream_model: "manual-official".to_owned(),
+                protocol: Protocol::OpenAiChat,
+                endpoint_path: None,
+                context_tokens: 128_000,
+                enabled: true,
+            }),
+        )
+        .await
+        .err()
+        .expect("adding manual model to official provider must be rejected");
+        assert_eq!(add_model_err.status, StatusCode::FORBIDDEN);
+
+        let del_model_err = delete_model(State(state.clone()), Path("official-claude".to_owned()))
+            .await
+            .err()
+            .expect("deleting official model route must be rejected");
+        assert_eq!(del_model_err.status, StatusCode::FORBIDDEN);
+
+        // 5. Toggle enabled=false persists local opt-out preference & disables official models.
+        let Json(disabled_resp) = set_provider_enabled(
+            State(state.clone()),
+            Path(crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID.to_owned()),
+            Json(SetProviderEnabledBody { enabled: false }),
+        )
+        .await
+        .unwrap_ok();
+        assert_eq!(disabled_resp["provider"]["enabled"], false);
+        assert_eq!(disabled_resp["provider"]["builtin"], true);
+        assert!(crate::entitlement::is_official_gateway_locally_disabled(
+            &state.config
+        ));
+        assert!(store
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == "official-claude")
+            .is_some_and(|m| !m.enabled));
+
+        // 6. Toggle enabled=true clears local opt-out & re-enables official models.
+        let Json(enabled_resp) = set_provider_enabled(
+            State(state.clone()),
+            Path(crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID.to_owned()),
+            Json(SetProviderEnabledBody { enabled: true }),
+        )
+        .await
+        .unwrap_ok();
+        assert_eq!(enabled_resp["provider"]["enabled"], true);
+        assert!(!crate::entitlement::is_official_gateway_locally_disabled(
+            &state.config
+        ));
+        assert!(store
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == "official-claude")
+            .is_some_and(|m| m.enabled));
     }
 }

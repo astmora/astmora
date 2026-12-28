@@ -595,7 +595,21 @@ pub fn compile_system_prompt_with_constitution(
     let mut env_lines = if let Some(dev) = remote_device {
         format_remote_device_context_lines(dev, false, false, None)
     } else {
-        vec![format!("- workspace_root: `{}`", workspace_root.display())]
+        #[allow(unused_mut)]
+        let mut lines = vec![format!("- workspace_root: `{}`", workspace_root.display())];
+        #[cfg(windows)]
+        {
+            let shell_hint = match super::tools::resolve_host_shell().map(|s| s.kind) {
+                Ok(super::tools::HostShellKind::PowerShell) => {
+                    "- host_shell: Windows PowerShell (`bash` tool executes via PowerShell `-NoProfile -Command` with UTF-8 output; use PowerShell syntax, `;` instead of `&&` on Windows PowerShell 5.1)"
+                }
+                _ => {
+                    "- host_shell: Windows Git Bash / MSYS2 (`bash` tool executes via Git Bash `--noprofile --norc -c`; native Windows commands like `powershell -NoProfile -Command ...` and `cmd //c ...` also work directly)"
+                }
+            };
+            lines.push(shell_hint.to_owned());
+        }
+        lines
     };
     env_lines.push(format!(
         "- session_id: `{}` ({:?})",
@@ -686,7 +700,7 @@ pub fn compile_system_prompt_with_constitution(
                      - **快路径（前脑直接办妥）**：日常问答、需求澄清、方案讨论、以及只读速查（并发使用 {read_batch_tools} / `memory_recall` / `kb_search` / `shared_memory`）直接在 1~2 轮内干脆回答。\n\
                      - **行动路径（写文件 / 跑命令 / 改代码 / 长任务一律入后脑）**：前脑不直接修改工作区源码或运行 shell 命令；一切需要动手落盘、编译测试、浏览器实操或多步持续执行的任务，**立即调用 `brain_dispatch(action=\"dispatch\", title=..., goal=...)`** 派给你的动态**后脑（`brain-ops`）**行动（后脑按需激活，拥有完整读写/命令/Fork 能力，与前脑共享 `shared_memory`，完成后自动回传主脑向主人汇总），然后用 1~2 句自然语言告知主人已交给后台行动，**严禁**派后轮询或虚构未实测结果。\n\
                      - **单步并行子窗**：若确需开启独立临时 Fork，调用 `session_open`（默认后台异步执行，完成后自动回调）。\n\
-                     - **跨智能体协作（`collab_send`）**：遇到超出自身职责/管辖项目的需求，直接 `collab_send(to: \"intelligence-hub\", message: \"...\")` 上报智能中枢调度；如遇到真实的平台/工具 Bug、持续摩擦或能力缺口（非瞬时 429/网络抖动），用 `report_feedback` 上报至「问题与优化反馈群」由智能中枢后台统一分诊优化。\n\
+                     - **跨智能体协作（`collab_send`）与统一任务闭环（`work_task`）**：遇到超出自身职责/管辖项目的需求，直接 `collab_send(to: \"intelligence-hub\", message: \"...\")` 上报智能中枢调度；多步交付任务可用 `work_task` 建卡拆步；如遇到真实的平台/工具 Bug、持续摩擦或能力缺口（非瞬时 429/网络抖动），用 `report_feedback` 直接在「任务」中心建故障单由智能中枢后台统一分诊优化。\n\
                      - **语音对话直答**：若主人消息以 `[语音]` 开头，优先用 1~3 句自然口语说出核心结论，不念文件路径、JSON 或 Markdown 符号。"
                 )
             } else {
@@ -773,7 +787,7 @@ pub fn compile_system_prompt_with_constitution(
                 static_parts.push(
                     "## Back Brain Action Discipline (后台行动执行台)\n\
                      - 你当前运行在该智能体的动态「后台（`brain-ops`）」行动执行台，专注承接前脑转交的重执行任务或外部直接指派的工作，绝不阻塞前脑（`main`）的人机/对外对话。\n\
-                     - 你拥有完整的实操执行工具与 `session_open` 并行子窗口能力，并与前脑共享同一份工作记忆（`shared_memory`）；关键上下文与中间产出可随时写入 `shared_memory`；若发现真实的平台/工具 Bug 或能力缺口（非瞬时限流），可用 `report_feedback` 上报至「问题与优化反馈群」。\n\
+                     - 你拥有完整的实操执行工具与 `session_open` 并行子窗口能力，并与前脑共享同一份工作记忆（`shared_memory`）；关键上下文与中间产出可随时写入 `shared_memory`；若发现真实的平台/工具 Bug 或能力缺口（非瞬时限流），可用 `report_feedback` 直接在「任务」中心建故障单（并自动关联当前父任务与复盘记录）。\n\
                      - **长作业防超时与托管隔离修复铁律**：超过 2~3 分钟的外部耗时作业（如视频渲染、长编译、大批量训练）请后台启动后用 `schedule(action=\"add\", delay={amount:<正整数>, unit:\"minute\"})` 定时回查，**严禁**在单条 `bash` 里死等直到回合超时；承接源码缺陷修复需隔离改动时，**必须优先通过托管工作树 `session_open(role=\"forge\", worktree=true)`**（自动挂载 `<repo>/.astmora/worktrees/`、自动共享 `CARGO_TARGET_DIR`、结束自动在隔离 `astmora/*` 分支落本地 checkpoint commit 并接入 `/api/worktrees` 合入/清理闭环），**严禁**用 `bash` 在 `/tmp` 手搓野 `git worktree add`、严禁拷贝主仓脏文件到 `/tmp` 或在 `/tmp` 下另建 Cargo `target/` 目录；隔离分支验证通过后须保持分支本地已提交（绝不留 detached HEAD 脏目录），**严禁**未经确认直接重启生产服务或执行 `git push`。\n\
                      - 若本轮来自结构化调度指令，完成后务必调用 `directive_report(directive_id=..., status=\"done\"|\"failed\"|\"waiting_decision\", summary=..., artifacts=[...])` 提交基于实测的精炼汇报；若是主人直接在本后台窗口对话，直接干脆作答。"
                         .to_owned(),
@@ -798,16 +812,16 @@ pub fn compile_system_prompt_with_constitution(
         SessionKind::Main if is_lean_task => None,
         SessionKind::Main if is_lean_main_surface => Some(
             "## Lean Surface Execution Discipline（精简工具面执行规则）\n\
-             - **内核自动托管焦点（免仪式直执）**：当前运行在 Lean 精简工具面，内核已自动托管本窗口基础焦点，**无需调用 `window_attention`** 即可直接调用 `read` / `edit` / `apply_patch` / `bash`；仅当需要多任务挂起栈、DAG 编排或 `collab_send` 跨专家协作时，再按需调用 `activate_tools(groups=[\"orchestration\"])`。\n\
+             - **内核自动托管焦点（免仪式直执）**：当前运行在 Lean 精简工具面，内核已自动托管本窗口基础焦点，**无需调用 `window_attention`** 即可直接调用 `read` / `edit` / `apply_patch` / `bash`；仅当需要多任务挂起栈或 `collab_send` 跨专家协作时，再按需调用 `activate_tools(groups=[\"orchestration\"])`。\n\
              - **控制推理长度，原子编辑后立刻验证收工**：保持内部推理简短聚焦，读完关键文件后尽量用单次多文件 `apply_patch`（或同轮并发 `edit`）一次落盘并通过 `bash` 运行聚焦测试（如 `cargo test <target>` / `pytest <file>`）；严禁未经要求执行 `git commit`/`git push`/`git stash` 或修改无关 `CHANGES.md`/文档；全部需求与聚焦测试通过后**立刻收工作答**，严禁通过额外润色、整仓全量回归、linter 或冗余命令空耗时间。"
         ),
         SessionKind::Fork if is_lean_task => None,
         SessionKind::Main => Some(
-            "## Window Attention & Main-Session DAG Discipline（内核强制注意力规则）\n\
+            "## Window Attention & Task Center Discipline（内核注意力与任务规则）\n\
              - **干活前必设焦点**：在调用写文件、执行命令、开子窗口或委派等干活工具前，**必须先调用 `window_attention(action: \"focus\", title: \"正在做什么\")`**（纯闲聊/只读查询无需设置；可在同一轮先发 `window_attention(action: \"focus\", ...)` 再紧跟并发 `session_open` / 干活工具，内核会先激活焦点再立即并发执行后续工具，无需为此单独空跑一轮）。\n\
              - **中途切换自动入栈（LIFO）**：处理中遇到紧急插队事项时，直接调用 `window_attention(action: \"focus\", title: \"新事项\")`，内核会自动把原焦点压入挂起栈。\n\
              - **结束前必清空并排空挂起栈**：完成当前事项时调用 `window_attention(action: \"complete\")`；若挂起栈非空，内核会自动弹出上一条中断事项让你恢复执行，直到当前焦点与挂起栈全部清空才允许结束回合。\n\
-             - **主会话专属 DAG 与定时时间线**：多步骤复杂任务用 `dag_board(action: \"create\")` 建 DAG 依赖图；主会话自身只需设一个总编排焦点（不要用主会话焦点去重复绑定每个子节点），开子窗口 `session_open` / 委派 `hub_orchestrate` 时传入 `dag_id` + `dag_node_id` 即可自动把节点绑定到对应执行窗口并自动完结归档；定时提醒/巡检用 `schedule` 管理。\n\
+             - **多步任务与定时时间线**：多步骤复杂任务统一使用 `work_task` 创建任务卡、拆解步骤并派发（支持 `current_window` / `ephemeral_window` / `delegate_agent`），由统一任务中心自动同步进度、流转链路与代码 Diff 验收；定时提醒/巡检用 `schedule` 管理。\n\
              - **按需工具装配**：`browser`、`device`、`credential`、`pty` 等低频工具默认延迟加载；需要时调用 `activate_tools(groups=[...])` 即时挂载。"
         ),
         SessionKind::Background => Some(
@@ -819,7 +833,7 @@ pub fn compile_system_prompt_with_constitution(
         SessionKind::Fork | SessionKind::Compact => Some(
             "## Window Attention Discipline（子窗口注意力规则）\n\
              - 本窗口启动时，内核已自动把你的初始焦点 `current_focus` 设为当前指派目标——**不要为同一任务再次调用 `window_attention(action: \"focus\")`**（否则会把初始目标压入挂起栈）。\n\
-             - 仅在中途需要插队处理计划外子事项时才调用 `window_attention(action: \"focus\", title: \"新事项\")`，并在处理完后调用 `window_attention(action: \"complete\")` 弹回原焦点；全部完成后调用 `session_done`（会自动清空焦点并完结关联 DAG 节点）。"
+             - 仅在中途需要插队处理计划外子事项时才调用 `window_attention(action: \"focus\", title: \"新事项\")`，并在处理完后调用 `window_attention(action: \"complete\")` 弹回原焦点；全部完成后调用 `session_done`（会自动清空焦点并同步关联任务步骤）。"
         ),
     };
     if let Some(att_block) = attention_discipline {

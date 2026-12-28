@@ -228,7 +228,9 @@ export function GlobalVirtualScreenPip() {
       ? `#${state.displayId}`
       : '主屏'
     : state.display && state.display !== 'auto'
-      ? state.display === '@virtual' || state.display.toUpperCase() === 'ISO-X11'
+      ? state.display === '@virtual' ||
+        state.display.toUpperCase() === 'ISO-X11' ||
+        state.display.toUpperCase() === 'ISO-WIN'
         ? '隔离屏'
         : state.display.replace(/^\\\\\.\\/, '')
       : '主屏'

@@ -29,7 +29,7 @@ use astmora_core::{
     domain::{
         DagStatus, HotSession, NewHistoryEntry, SessionEntry, SessionPlanPhase, SessionPlanState,
     },
-    llm::{CompletionRequest, LlmClient, LlmMessage, LlmStreamEvent, MessageRole},
+    llm::{CompletionRequest, ImageAttachment, LlmClient, LlmMessage, LlmStreamEvent, MessageRole},
     runtime::decision_router::{DecisionRouteInput, IntentRoute, RecentTurnDigest},
 };
 
@@ -2169,15 +2169,48 @@ async fn handle_voice_session(
                                 }
                             }
                             "text_input" => {
-                                let text = parsed
+                                let raw_text = parsed
                                     .get("text")
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .trim()
                                     .to_owned();
-                                if text.is_empty() {
+                                let images: Vec<ImageAttachment> = parsed
+                                    .get("images")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| {
+                                                let mime = item
+                                                    .get("mime_type")
+                                                    .or_else(|| item.get("media_type"))
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| s.starts_with("image/"))
+                                                    .unwrap_or("image/png");
+                                                let b64 = item
+                                                    .get("data_base64")
+                                                    .or_else(|| item.get("data"))
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty() && s.len() <= 12 * 1024 * 1024)?;
+                                                Some(ImageAttachment {
+                                                    mime_type: mime.to_owned(),
+                                                    data_base64: b64.to_owned(),
+                                                })
+                                            })
+                                            .take(4)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if raw_text.is_empty() && images.is_empty() {
                                     continue;
                                 }
+                                let text = if raw_text.is_empty() {
+                                    "请看看这张截图".to_owned()
+                                } else {
+                                    raw_text
+                                };
                                 // Handle pending confirm resolution WITHOUT aborting an active
                                 // turn that is currently awaiting the confirmation result.
                                 if !pending_confirms.is_empty() {
@@ -2254,6 +2287,7 @@ async fn handle_voice_session(
                                     device_focus.clone(),
                                     new_gen,
                                     text,
+                                    images,
                                     out_tx.clone(),
                                     tts_tx.clone(),
                                     active_turn_gen.clone(),
@@ -2722,6 +2756,7 @@ async fn handle_voice_session(
                             device_focus.clone(),
                             new_gen,
                             trimmed,
+                            Vec::new(),
                             out_tx.clone(),
                             tts_tx.clone(),
                             active_turn_gen.clone(),
@@ -3745,6 +3780,7 @@ async fn run_unified_voice_turn(
     device_focus: Arc<StdMutex<VoiceDeviceFocus>>,
     turn_id: u64,
     spoken_text: String,
+    images: Vec<ImageAttachment>,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
     tts_tx: mpsc::UnboundedSender<TtsJob>,
     active_turn_gen: Arc<AtomicU64>,
@@ -3866,7 +3902,7 @@ async fn run_unified_voice_turn(
             .control_mode
             == ControlMode::Background
         {
-            Some("ISO-X11".to_owned())
+            Some("@virtual".to_owned())
         } else {
             None
         };
@@ -3998,6 +4034,7 @@ async fn run_unified_voice_turn(
         is_multi_device_collab,
         turn_id,
         spoken_text,
+        images,
         out_tx,
         tts_tx,
         active_turn_gen,
@@ -4774,6 +4811,7 @@ async fn run_hub_voice_turn(
     force_tools_orchestration: bool,
     turn_id: u64,
     spoken_text: String,
+    images: Vec<ImageAttachment>,
     out_tx: mpsc::UnboundedSender<OutboundWs>,
     tts_tx: mpsc::UnboundedSender<TtsJob>,
     active_turn_gen: Arc<AtomicU64>,
@@ -4798,6 +4836,7 @@ async fn run_hub_voice_turn(
     }
 
     if !force_tools_orchestration
+        && images.is_empty()
         && try_run_voice_chat_fast_lane(
             &state,
             &cfg,
@@ -4826,7 +4865,7 @@ async fn run_hub_voice_turn(
         agent_id: cfg.agent_id.clone(),
         session_id: cfg.session_id.clone(),
         message,
-        images: Vec::new(),
+        images,
         model_override: None,
     };
 

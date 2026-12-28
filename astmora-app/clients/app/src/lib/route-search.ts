@@ -51,9 +51,15 @@ export type ExtRouteSearch = {
   id?: string
 }
 
+export type TasksRouteSearch = {
+  id?: string
+  status?: string
+}
+
 export type RouteSearchMap = {
   '/': MessagesRouteSearch
   '/home': HomeRouteSearch
+  '/tasks': TasksRouteSearch
   '/apps': AppsRouteSearch
   '/ext': ExtRouteSearch
   '/contacts': ContactsRouteSearch
@@ -223,10 +229,21 @@ export function validateAppsSearch(search: Record<string, unknown>): AppsRouteSe
   }
 }
 
+export function validateTasksSearch(search: Record<string, unknown>): TasksRouteSearch {
+  const id = typeof search.id === 'string' && search.id.trim() ? search.id.trim() : undefined
+  const status =
+    typeof search.status === 'string' && search.status.trim() ? search.status.trim() : undefined
+  return {
+    ...(id ? { id } : {}),
+    ...(status ? { status } : {}),
+  }
+}
+
 export function resolveKeepAliveRouteKey(pathname: string): KeepAliveRouteKey | null {
   const trimmed = pathname.trim()
   if (trimmed === '' || trimmed === '/') return '/'
   if (trimmed === '/home' || trimmed.startsWith('/home/')) return '/home'
+  if (trimmed === '/tasks' || trimmed.startsWith('/tasks/')) return '/tasks'
   if (trimmed === '/apps' || trimmed.startsWith('/apps/')) return '/apps'
   if (trimmed === '/ext' || trimmed.startsWith('/ext/')) return '/ext'
   if (trimmed === '/contacts' || trimmed.startsWith('/contacts/')) return '/contacts'
@@ -259,6 +276,8 @@ export function validateRouteSearchForKey<K extends KeepAliveRouteKey>(
       return validateMessagesSearch(record) as RouteSearchMap[K]
     case '/home':
       return validateHomeSearch(record) as RouteSearchMap[K]
+    case '/tasks':
+      return validateTasksSearch(record) as RouteSearchMap[K]
     case '/contacts':
       return validateContactsSearch(record) as RouteSearchMap[K]
     case '/plugins':

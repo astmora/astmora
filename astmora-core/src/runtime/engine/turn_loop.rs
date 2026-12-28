@@ -189,26 +189,20 @@ impl Runtime {
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
-            let mut effective_model = model_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    session
+            let mut effective_model =
+                self.candidate_api_model_for_session(agent, &session, model_override);
+            if effective_model.is_empty() && session.id != MAIN_SESSION_ID {
+                if let Ok(main_sess) = self.sessions.get(&agent.id, MAIN_SESSION_ID).await {
+                    if let Some(m) = main_sess
                         .model
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    (agent.engine == crate::domain::SessionEngine::Api
-                        || crate::domain::is_hub_mind_session_id(&session.id))
-                    .then_some(agent.model.as_deref())
-                    .flatten()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                })
-                .unwrap_or(&self.default_model)
-                .to_owned();
+                    {
+                        effective_model = m.to_owned();
+                    }
+                }
+            }
 
             let base_cwd = self.resolve_session_cwd(agent, &session);
             let has_remote_device = crate::domain::agent::normalize_device_id(

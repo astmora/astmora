@@ -3,6 +3,8 @@ import { useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Bell,
   BookOpen,
+  BrainCircuit,
+  ClipboardList,
   Cpu,
   FileText,
   Folder,
@@ -28,6 +30,7 @@ import { useEffect, useState } from 'react'
 import { effectiveGroupKind, listAgents, listGroups, SERVICE_NOTICES_ID } from '@/api'
 import { APPS_QUERY_KEY, fetchAppsState, openExternalUrl } from '@/components/apps/api'
 import { AppTileIcon } from '@/components/apps/app-icon'
+import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
 import { fetchPlugins } from '@/components/plugins/api'
 import { collectPluginCommands, dispatchPluginToast } from '@/lib/plugin-contributions'
 import { executePluginAction } from '@/lib/plugin-runtime-host'
@@ -558,6 +561,17 @@ export function CommandMenu() {
             <span className="ms-auto truncate text-xs text-muted-foreground">智能体技能、系统扩展、角色模板与 MCP 服务</span>
           </CommandItem>
           <CommandItem
+            value="任务中心 工单 任务卡 执行链路 验收 diff tasks tickets work orders"
+            onSelect={() => {
+              setOpen(false)
+              void navigate({ to: '/tasks', search: {} })
+            }}
+          >
+            <ClipboardList size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>任务中心</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">全智能体任务卡、执行链路、隔离分支验收与复盘</span>
+          </CommandItem>
+          <CommandItem
             value="触发器 定时 cron webhook 外部触发 自动化 脚本 triggers schedule"
             onSelect={() => {
               setOpen(false)
@@ -567,6 +581,17 @@ export function CommandMenu() {
             <Zap size={16} strokeWidth={1.5} className="text-muted-foreground" />
             <span>触发器</span>
             <span className="ms-auto truncate text-xs text-muted-foreground">定时任务、外部 Webhook 与自动化脚本</span>
+          </CommandItem>
+          <CommandItem
+            value="中枢控制台 后脑进化 进化建议 活跃基因 回滚 后脑巡检 平衡守护 自治 hub console gatekeeper autonomy evolution patrol"
+            onSelect={() => {
+              setOpen(false)
+              openHubConsole('evolution')
+            }}
+          >
+            <BrainCircuit size={16} strokeWidth={1.5} className="text-muted-foreground" />
+            <span>中枢控制台 · 后脑进化</span>
+            <span className="ms-auto truncate text-xs text-muted-foreground">待拍板建设建议、活跃基因回滚与后脑巡检</span>
           </CommandItem>
           <CommandItem
             value="凭证管理 密钥 外部系统 token secret credentials vault"

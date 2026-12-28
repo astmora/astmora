@@ -1,7 +1,9 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useTabRouteSearch } from '@/lib/tab-route-context'
 import {
+  ArrowUpDown,
   ChevronRight,
   Cpu,
   CreditCard,
@@ -136,10 +138,24 @@ const ACTIVE_NAV_CLASS =
 const INACTIVE_NAV_CLASS =
   'text-muted-foreground hover:bg-background/70 hover:text-foreground dark:hover:bg-muted/50'
 
+type ModelsSubTab = 'providers' | 'groups' | 'capabilities' | 'share'
+
+const MODELS_SUB_TABS: ReadonlyArray<{
+  id: ModelsSubTab
+  label: string
+  icon: typeof Cpu
+}> = [
+  { id: 'providers', label: '渠道与模型', icon: Cpu },
+  { id: 'groups', label: '能力分组', icon: ArrowUpDown },
+  { id: 'capabilities', label: '增强能力', icon: SlidersHorizontal },
+  { id: 'share', label: '算力分享', icon: KeyRound },
+]
+
 export function Settings() {
   const { tab: searchTab } = useTabRouteSearch('/settings')
   const navigate = useNavigate()
   const activeTab: SettingsTab = searchTab ?? DEFAULT_SETTINGS_TAB
+  const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>('providers')
   const availableUpdate = useAvailableUpdate()
 
   const pluginsQuery = useQuery({
@@ -322,11 +338,38 @@ export function Settings() {
               {activeTab === 'channels' && <ChannelsManager />}
 
               {activeTab === 'models' && (
-                <div className="space-y-6">
-                  <LlmProviderManager />
-                  <ModelGroupsCard />
-                  <EnhancedCapabilitiesCard />
-                  <ComputeShareCard />
+                <div className="space-y-4">
+                  <div
+                    role="tablist"
+                    aria-label="模型与引擎分区"
+                    className="flex flex-wrap items-center gap-1 border-b border-border pb-3"
+                  >
+                    {MODELS_SUB_TABS.map((sub) => {
+                      const SubIcon = sub.icon
+                      const active = modelsSubTab === sub.id
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setModelsSubTab(sub.id)}
+                          className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs transition-all ${
+                            active
+                              ? ACTIVE_NAV_CLASS
+                              : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                          }`}
+                        >
+                          <SubIcon size={13} strokeWidth={1.65} className="shrink-0" />
+                          <span>{sub.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {modelsSubTab === 'providers' && <LlmProviderManager />}
+                  {modelsSubTab === 'groups' && <ModelGroupsCard />}
+                  {modelsSubTab === 'capabilities' && <EnhancedCapabilitiesCard />}
+                  {modelsSubTab === 'share' && <ComputeShareCard />}
                 </div>
               )}
 

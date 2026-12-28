@@ -143,12 +143,15 @@ test('shell, sidebar, overlays, and command menu cleanly integrate DesktopStatus
   const appSidebarSource = read('./src/components/layout/app-sidebar.tsx')
 
   assert.match(shellSource, /<DesktopStatusBar\s*\/>/)
+  assert.match(shellSource, /<GlobalHubConsoleController\s*\/>/)
   assert.match(shellSource, /--desktop-statusbar-height/)
   assert.match(sidebarSource, /--desktop-statusbar-height/)
   assert.match(decisionSource, /useStatusBarVisible/)
   assert.match(pipSource, /useStatusBarVisible/)
   assert.match(cmdSource, /toggleStatusBarVisible/)
+  assert.match(cmdSource, /openHubConsole\('evolution'\)/)
   assert.match(barSource, /<HostSpaceSwitcher\s+variant="statusbar"\s*\/>/)
+  assert.match(barSource, /openHubConsole\('evolution'\)/)
   assert.match(appSidebarSource, /\{!statusBarVisible && <HostSpaceSwitcher variant="rail" \/>\}/)
 
   // Ensure bottom status bar itself never uses role="dialog" or native-overlay markers that collapse Tauri native browser

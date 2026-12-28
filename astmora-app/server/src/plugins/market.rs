@@ -388,6 +388,12 @@ const GIT_SAFE_ARGS: &[&str] = &[
     "credential.helper=",
     "-c",
     "core.askPass=",
+    // Preserve exact blob bytes (LF) on Windows where Git defaults to core.autocrlf=true;
+    // otherwise text files get rewritten to CRLF and fail canonical tree_sha256 verification.
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "core.eol=lf",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -972,12 +978,67 @@ async fn git_output_to_result(
     Ok(output)
 }
 
+async fn cache_needs_lf_normalization(cache_dir: &Path) -> bool {
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    let args = vec![
+        "-C".to_owned(),
+        cache_str,
+        "config".to_owned(),
+        "--local".to_owned(),
+        "--get".to_owned(),
+        "core.autocrlf".to_owned(),
+    ];
+    match run_git_command(&args).await {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim() != "false"
+        }
+        _ => true,
+    }
+}
+
+async fn persist_repo_lf_config(cache_dir: &Path) {
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    for (key, val) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
+        let mut args = git_base_args();
+        for s in ["-C", &cache_str, "config", "--local", key, val] {
+            args.push(s.to_owned());
+        }
+        if let Err(e) = run_git_command(&args).await {
+            tracing::warn!(key, detail = %e, "failed to persist local git lf config");
+        }
+    }
+}
+
+/// Self-heals an existing remote market cache whose working tree was checked out under
+/// Windows `core.autocrlf=true` (CRLF), rewriting tracked files with exact LF blob bytes.
+pub(crate) async fn ensure_cached_repo_lf(cache_dir: &Path) {
+    if !cache_dir.join(".git").is_dir() || !cache_needs_lf_normalization(cache_dir).await {
+        return;
+    }
+    persist_repo_lf_config(cache_dir).await;
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    let mut rt_args = git_base_args();
+    for s in ["-C", &cache_str, "read-tree", "--empty"] {
+        rt_args.push(s.to_owned());
+    }
+    if run_git_command(&rt_args).await.is_ok() {
+        let mut co_args = git_base_args();
+        for s in ["-C", &cache_str, "checkout", "-f", "HEAD", "--"] {
+            co_args.push(s.to_owned());
+        }
+        if let Err(e) = run_git_command(&co_args).await {
+            tracing::warn!(detail = %e, "failed to rewrite cached market working tree to LF");
+        }
+    }
+}
+
 async fn git_fetch_and_checkout(
     location: &str,
     branch: &str,
     cache_dir: &Path,
 ) -> Result<(), MarketSyncError> {
     let cache_str = cache_dir.to_string_lossy().to_string();
+    let needs_lf_rewrite = cache_needs_lf_normalization(cache_dir).await;
     // Self-heal a stale cached remote (e.g. an old ssh URL after the source moved).
     let mut args = git_base_args();
     for s in ["-C", &cache_str, "remote", "set-url", "origin", location] {
@@ -985,6 +1046,9 @@ async fn git_fetch_and_checkout(
     }
     if let Err(e) = run_git_command(&args).await {
         tracing::warn!(detail = %e, "failed to align cached market remote url");
+    }
+    if needs_lf_rewrite {
+        persist_repo_lf_config(cache_dir).await;
     }
 
     let mut args = git_base_args();
@@ -995,11 +1059,20 @@ async fn git_fetch_and_checkout(
     }
     git_output_to_result("git fetch", run_git_command(&args).await).await?;
 
+    if needs_lf_rewrite {
+        let mut rt_args = git_base_args();
+        for s in ["-C", &cache_str, "read-tree", "--empty"] {
+            rt_args.push(s.to_owned());
+        }
+        let _ = run_git_command(&rt_args).await;
+    }
+
     let mut args = git_base_args();
     for s in [
         "-C",
         &cache_str,
         "checkout",
+        "-f",
         "-B",
         &branch,
         "FETCH_HEAD",
@@ -1022,7 +1095,18 @@ async fn git_clone_fresh(
     let cache_str = cache_dir.to_string_lossy().to_string();
     let mut args = git_base_args();
     for s in [
-        "clone", "--depth", "1", "--branch", &branch, "--", &location, &cache_str,
+        "clone",
+        "--config",
+        "core.autocrlf=false",
+        "--config",
+        "core.eol=lf",
+        "--depth",
+        "1",
+        "--branch",
+        &branch,
+        "--",
+        &location,
+        &cache_str,
     ] {
         args.push(s.to_owned());
     }
@@ -1653,10 +1737,16 @@ impl PluginMarketManager {
             {
                 // Staged cleanly from the pinned git_tag snapshot.
             } else {
+                if repo_root.starts_with(self.cache_root()) {
+                    ensure_cached_repo_lf(&repo_root).await;
+                }
                 let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
                 copy_dir_filtered(&src_dir, stage.path())?;
             }
         } else {
+            if repo_root.starts_with(self.cache_root()) {
+                ensure_cached_repo_lf(&repo_root).await;
+            }
             let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
             copy_dir_filtered(&src_dir, stage.path())?;
         }
@@ -2785,5 +2875,60 @@ nav_entry:
             .await
             .unwrap_err();
         assert!(err.contains("零信任安全扫描未通过"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn ensure_cached_repo_lf_heals_crlf_working_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("cache");
+        let app_dir = repo.join("apps/demo-app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("APP.yaml"),
+            "schema_version: 1\nid: demo-app\nname: Demo\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        let expected_sha = compute_tree_sha256(&app_dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@astmora.ai"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        // Simulate a Windows cache previously checked out with core.autocrlf=true (CRLF bytes on disk).
+        run(&["config", "core.autocrlf", "true"]);
+        run(&["rm", "--cached", "-r", "-q", "."]);
+        run(&["checkout", "-f", "HEAD", "--"]);
+        let crlf_bytes = std::fs::read(app_dir.join("APP.yaml")).unwrap();
+        assert!(
+            crlf_bytes.windows(2).any(|w| w == b"\r\n"),
+            "precondition: simulated Windows checkout should contain CRLF"
+        );
+        assert_ne!(compute_tree_sha256(&app_dir).unwrap(), expected_sha);
+
+        // Self-heal must flip local config to LF and rewrite working tree to canonical LF bytes.
+        ensure_cached_repo_lf(&repo).await;
+        let healed_bytes = std::fs::read(app_dir.join("APP.yaml")).unwrap();
+        assert!(
+            !healed_bytes.windows(2).any(|w| w == b"\r\n"),
+            "healed APP.yaml must not contain CRLF"
+        );
+        assert_eq!(compute_tree_sha256(&app_dir).unwrap(), expected_sha);
     }
 }

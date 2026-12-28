@@ -775,12 +775,9 @@ impl Runtime {
         };
         let outcome = match session_res {
             Ok(session) => {
-                let (effective_engine, effective_model_override) =
-                    crate::runtime::engine::resolve_turn_engine(
-                        &target_agent,
-                        &session,
-                        model_override,
-                    );
+                let (effective_engine, effective_model_override) = self
+                    .resolve_effective_turn_engine(&target_agent, &session, model_override)
+                    .await;
                 match effective_engine {
                     crate::domain::SessionEngine::Acp { agent_id: acp_id } => {
                         Box::pin(self.run_acp_session_turn(

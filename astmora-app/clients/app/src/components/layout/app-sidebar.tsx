@@ -6,6 +6,7 @@ import {
   ArrowUp,
   BookOpen,
   Check,
+  ClipboardList,
   ExternalLink,
   EyeOff,
   Folder,
@@ -69,6 +70,7 @@ import { ContextMenuSurface } from '@/components/ui/context-menu-surface'
 import { openCommandMenu } from '@/components/command-menu'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
 import { useStatusBarVisible } from '@/lib/status-bar'
+import { getWorkTaskCounts, WORK_TASKS_UPDATED_EVENT } from '@/lib/tasks-api'
 import { AstmoraLogo } from '@/components/icons/astmora-icons'
 import {
   fetchPlugins,
@@ -270,7 +272,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     | {
         kind: 'builtin'
         label: string
-        to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
+        to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
         search?: Record<string, unknown>
         hideableId?: HideableBuiltinNavId
         x: number
@@ -307,6 +309,21 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     staleTime: 15_000,
     retry: false,
   })
+  const taskCountsQuery = useQuery({
+    queryKey: ['work-task-counts'],
+    queryFn: () => getWorkTaskCounts().catch(() => null),
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+    retry: false,
+  })
+
+  useEffect(() => {
+    const onTasksUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ['work-task-counts'] })
+    }
+    window.addEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+    return () => window.removeEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+  }, [queryClient])
 
   const rawSidebarNavItems = useMemo(
     () =>
@@ -336,7 +353,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
     e: ReactMouseEvent,
     cfg: {
       label: string
-      to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
+      to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
       search?: Record<string, unknown>
       hideableId?: HideableBuiltinNavId
     },
@@ -347,7 +364,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   }
 
   const openInNewWorkspaceTab = (
-    to: '/home' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings',
+    to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/ext' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings',
     search?: Record<string, unknown>,
   ) => {
     createWorkspaceTab(to)
@@ -556,6 +573,7 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
   const totalMessagesUnread = noticeUnread + groupUnread.loudUnread
 
   const homeActive = path === '/home' || path.startsWith('/home/')
+  const tasksActive = path === '/tasks' || path.startsWith('/tasks/')
   const appsActive = path === '/apps' || path.startsWith('/apps/')
   const remoteControlActive = path === '/remote-control' || path.startsWith('/remote-control/')
   const messagesActive = path === '/'
@@ -969,6 +987,24 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                 }
               />
               <RailLink
+                to="/tasks"
+                search={{}}
+                active={tasksActive}
+                expanded={false}
+                icon={ClipboardList}
+                shortLabel="任务"
+                label={
+                  (taskCountsQuery.data?.needs_attention ?? 0) > 0
+                    ? `任务中心（${taskCountsQuery.data?.needs_attention} 项待验收/待批准）`
+                    : '任务中心 · 全智能体工作流与执行闭环'
+                }
+                dot={(taskCountsQuery.data?.running ?? 0) > 0 ? 'running' : undefined}
+                badge={taskCountsQuery.data?.needs_attention ?? 0}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '任务', to: '/tasks' })
+                }
+              />
+              <RailLink
                 to="/remote-control"
                 search={{}}
                 active={remoteControlActive}
@@ -1078,6 +1114,24 @@ export function AppSidebar({ hideBrandLogo = false }: { hideBrandLogo?: boolean 
                     to: '/',
                     search: { agent: activeAgent || lastDesktopAgent, window: '' },
                   })
+                }
+              />
+              <RailLink
+                to="/tasks"
+                search={{}}
+                active={tasksActive}
+                expanded={expanded}
+                icon={ClipboardList}
+                shortLabel="任务"
+                label={
+                  (taskCountsQuery.data?.needs_attention ?? 0) > 0
+                    ? `任务中心（${taskCountsQuery.data?.needs_attention} 项待验收/待批准）`
+                    : '任务中心 · 全智能体工作流与执行闭环'
+                }
+                dot={(taskCountsQuery.data?.running ?? 0) > 0 ? 'running' : undefined}
+                badge={taskCountsQuery.data?.needs_attention ?? 0}
+                onContextMenu={(e) =>
+                  openBuiltinContextMenu(e, { label: '任务', to: '/tasks' })
                 }
               />
               <RailLink
@@ -2096,7 +2150,7 @@ function RailLink({
   onClick,
   onContextMenu,
 }: {
-  to: '/home' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
+  to: '/home' | '/tasks' | '/apps' | '/remote-control' | '/' | '/contacts' | '/files' | '/world' | '/library' | '/plugins' | '/triggers' | '/credentials' | '/settings'
   search?: Record<string, unknown>
   active: boolean
   expanded?: boolean

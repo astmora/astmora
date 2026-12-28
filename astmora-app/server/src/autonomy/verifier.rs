@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
 
 use astmora_core::domain::HotSession;
 use astmora_core::runtime::{Runtime, TurnRequest};
@@ -261,12 +260,48 @@ pub fn run_verifier<'a>(
             } => {
                 let dir = resolve_work_dir(workspace_root, job_work_dir, cwd.as_deref());
                 let timeout = Duration::from_secs(timeout_secs.unwrap_or(120).clamp(5, 600));
-                let mut child = Command::new("bash");
-                child.arg("-lc").arg(cmd).current_dir(&dir);
+                let mut child = match astmora_core::runtime::tools::build_tokio_shell_command(cmd) {
+                    Ok((c, _)) => c,
+                    Err(err) => {
+                        return VerifyOutcome {
+                            passed: false,
+                            output: format!("failed to resolve host shell: {err}"),
+                            error_sig: err,
+                        };
+                    }
+                };
+                child.current_dir(&dir);
                 // Ensure cargo/node user bins are on PATH for Rust/TS verification
-                if let Ok(home) = std::env::var("HOME") {
+                let home_opt = std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("USERPROFILE")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                if let Some(home) = home_opt {
                     let cur = std::env::var("PATH").unwrap_or_default();
-                    child.env("PATH", format!("{home}/.cargo/bin:{home}/.local/bin:{cur}"));
+                    let sep = if cfg!(windows) { ';' } else { ':' };
+                    let cargo_bin = std::path::PathBuf::from(&home).join(".cargo").join("bin");
+                    let local_bin = std::path::PathBuf::from(&home).join(".local").join("bin");
+                    let existing_env_path = child
+                        .as_std()
+                        .get_envs()
+                        .find_map(|(k, v)| {
+                            k.to_str()
+                                .filter(|name| name.eq_ignore_ascii_case("PATH"))
+                                .and_then(|_| v.and_then(|val| val.to_str()).map(str::to_owned))
+                        })
+                        .unwrap_or(cur);
+                    child.env(
+                        "PATH",
+                        format!(
+                            "{}{sep}{}{sep}{existing_env_path}",
+                            cargo_bin.display(),
+                            local_bin.display()
+                        ),
+                    );
                 }
                 match tokio::time::timeout(timeout, child.output()).await {
                     Ok(Ok(out)) => {

@@ -14,12 +14,12 @@ export type PageRouteKind =
   | 'apps'
   | 'embedded-app'
   | 'projects'
-  | 'kanban'
   | 'world'
   | 'files'
   | 'library'
   | 'plugins'
   | 'contacts'
+  | 'tasks'
   | 'triggers'
   | 'credentials'
   | 'settings'
@@ -152,18 +152,6 @@ export function resolveRoutePageContext(
     if (task) details['任务'] = task
     title = project ? `项目 · ${project}` : '项目管理'
     subtitle = section || '研发项目与任务协同'
-  } else if (path.startsWith('/kanban')) {
-    routeKind = 'kanban'
-    const mode = cleanString(search.mode)
-    const project = cleanString(search.project)
-    const task = cleanString(search.task)
-    if (mode) details['视图模式'] = mode
-    if (project) details['筛选项目'] = project
-    if (task) details['任务'] = task
-    if (mode === 'topology') title = '全局看板 · 神经拓扑'
-    else if (mode === 'runtime') title = '全局看板 · 全局态势'
-    else title = '全局看板'
-    subtitle = '多智能体任务与运行态势'
   } else if (path.startsWith('/world')) {
     routeKind = 'world'
     title = routeDisplayTitle?.trim() || '数字世界 · 3D 智能体空间'
@@ -182,6 +170,10 @@ export function resolveRoutePageContext(
     if (agent) details['智能体'] = agent
     title = agent ? `通讯录 · ${agent}` : '通讯录'
     subtitle = '智能体团队与成员配置'
+  } else if (path.startsWith('/tasks')) {
+    routeKind = 'tasks'
+    title = '任务中心'
+    subtitle = '全智能体工作流任务卡、执行链路、隔离分支验收与问题复盘'
   } else if (path.startsWith('/triggers')) {
     routeKind = 'triggers'
     title = '触发器'
@@ -340,7 +332,7 @@ export function getPageQuickPrompts(ctx: PageContextSnapshot): string[] {
         '帮我拆解下一步开发任务',
         '检查项目近期风险与阻塞项',
       ]
-    case 'kanban':
+    case 'tasks':
       return [
         '汇总当前运行中任务与阻塞情况',
         '分析待处理任务的优先级排序',
@@ -438,7 +430,7 @@ export function pageBindingKey(ctx: PageContextSnapshot): string {
     const id = cleanString(ctx.search.id)
     if (id) return `ext:${id}`
   }
-  if (ctx.routeKind === 'projects' || ctx.routeKind === 'kanban') {
+  if (ctx.routeKind === 'projects') {
     const project = cleanString(ctx.search.project)
     if (project) return `project:${project}`
   }
@@ -454,7 +446,7 @@ export function pageBindingKey(ctx: PageContextSnapshot): string {
 /**
  * Automatically bind a page to its specialist owner Agent when available:
  * - `/ext?id=plugin:<pluginId>` -> non-hub agent whose `plugins` includes `<pluginId>` (e.g. `comfyui-lead`)
- * - `/projects?project=<slug>` or `/kanban?project=<slug>` -> owner agent whose `ownedProjects` includes `<slug>`
+ * - `/projects?project=<slug>` -> owner agent whose `ownedProjects` includes `<slug>`
  * - `/` with `?agent=<id>` -> that active chat agent
  * - Fallback: preferred agent -> hub agent -> first agent
  */
@@ -496,8 +488,8 @@ export function resolveDefaultAgentForPage(
     }
   }
 
-  // 2. Project / Kanban scoped page: match project owner
-  if (ctx.routeKind === 'projects' || ctx.routeKind === 'kanban') {
+  // 2. Project scoped page: match project owner
+  if (ctx.routeKind === 'projects') {
     const slug = cleanString(ctx.search.project).toLowerCase()
     if (slug) {
       const owner = agents.find((a) => {

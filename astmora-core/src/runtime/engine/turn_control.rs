@@ -453,8 +453,9 @@ impl Runtime {
                         }
                     }
                 }
-                let (effective_engine, effective_model_override) =
-                    resolve_turn_engine(&agent, &session, req.model_override.as_deref());
+                let (effective_engine, effective_model_override) = self
+                    .resolve_effective_turn_engine(&agent, &session, req.model_override.as_deref())
+                    .await;
                 let pre_turn_max_seq = session.entries.last().map(|e| e.seq).unwrap_or(0);
                 let (engine_label, is_acp) = match &effective_engine {
                     crate::domain::SessionEngine::Acp { agent_id } => {

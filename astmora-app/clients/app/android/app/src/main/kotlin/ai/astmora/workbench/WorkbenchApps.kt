@@ -450,7 +450,6 @@ private fun resolveAppAccent(
     val lowerId = id.lowercase()
     // Give each core workbench app a distinct chromatic silhouette when sharing defaults
     when {
-        lowerId.contains("backbrain") -> return Color(0xFF3B82F6)
         lowerId.contains("ops-studio") || lowerId == "ops" -> return Color(0xFF0EA5E9)
         lowerId.contains("comfyui") -> return Color(0xFF8B5CF6)
         lowerId.contains("mijia") -> return Color(0xFF00B894)
@@ -472,7 +471,6 @@ private fun resolveAppIconRes(id: String, iconName: String = "", category: Strin
     val icon = iconName.trim().lowercase()
     val lowerId = id.lowercase()
     return when {
-        lowerId.contains("backbrain") -> R.drawable.ic_lucide_brain
         icon.contains("kanban") || lowerId.contains("studio") || lowerId.contains("astmora-pm") -> R.drawable.ic_lucide_kanban
         icon == "home" || lowerId.contains("mijia") || category.equals("life", ignoreCase = true) -> R.drawable.ic_lucide_home
         icon == "server" || lowerId.contains("ops") || category.equals("ops", ignoreCase = true) -> R.drawable.ic_lucide_server

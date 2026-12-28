@@ -920,15 +920,26 @@ export function RemoteControlWindowScreen() {
   const isPhone = resolvedAsset ? isPhoneAsset(resolvedAsset) : target.isPhone
   const isFloatingPhone = isPhone && isDesktopNative
   const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
+  const targetPlatform = (resolvedAsset?.host_platform || target.platform || '').trim().toLowerCase()
+  const metaDispUpper = typeof meta?.display === 'string' ? meta.display.toUpperCase() : ''
+  const targetDispUpper = target.display.toUpperCase()
   const isIsolatedScreen =
-    (typeof meta?.display === 'string' && meta.display.toUpperCase() === 'ISO-X11') ||
-    target.display.toUpperCase() === 'ISO-X11' ||
+    metaDispUpper === 'ISO-X11' ||
+    metaDispUpper === 'ISO-WIN' ||
+    targetDispUpper === 'ISO-X11' ||
+    targetDispUpper === 'ISO-WIN' ||
     target.display === '@virtual' ||
-    meta?.source === 'isolated_x11'
+    target.display === '@isolated' ||
+    meta?.source === 'isolated_x11' ||
+    meta?.source === 'isolated_win'
+  const isolatedScreenTag =
+    metaDispUpper === 'ISO-WIN' || targetDispUpper === 'ISO-WIN' || targetPlatform === 'windows'
+      ? 'ISO-WIN'
+      : 'ISO-X11'
   const isSameHostMainScreen = Boolean(resolvedAsset?.is_local && !isIsolatedScreen)
   const clipboardDisplayParams = useMemo<Record<string, unknown>>(
-    () => (isIsolatedScreen ? { display: 'ISO-X11' } : {}),
-    [isIsolatedScreen],
+    () => (isIsolatedScreen && isolatedScreenTag === 'ISO-X11' ? { display: 'ISO-X11' } : {}),
+    [isIsolatedScreen, isolatedScreenTag],
   )
   const autoClipboardActive = autoClipboardSync && !isSameHostMainScreen
   const displayTitle = target.name || resolvedAsset?.name || target.assetId || '远程控制'
@@ -2836,13 +2847,13 @@ export function RemoteControlWindowScreen() {
             type="button"
             title={
               isIsolatedScreen
-                ? '当前为常驻隔离屏（多智能体复用、不抢主屏键鼠）· 点击切换到主屏幕'
-                : '当前为主屏幕 · 点击切回常驻隔离屏（ISO-X11）'
+                ? `当前为常驻隔离屏（${isolatedScreenTag}，多智能体复用、不抢主屏键鼠）· 点击切换到主屏幕`
+                : `当前为主屏幕 · 点击切回常驻隔离屏（${isolatedScreenTag}）`
             }
             onClick={() => {
-              const nextDisp = isIsolatedScreen ? 'main' : 'ISO-X11'
+              const nextDisp = isIsolatedScreen ? 'main' : isolatedScreenTag
               setTarget((prev) => ({ ...prev, display: nextDisp }))
-              showToast(nextDisp === 'ISO-X11' ? '已切到常驻隔离屏' : '已切到主屏幕')
+              showToast(nextDisp === 'main' ? '已切到主屏幕' : `已切到常驻隔离屏 (${isolatedScreenTag})`)
             }}
             className={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
               isIsolatedScreen
@@ -3855,7 +3866,7 @@ export function RemoteControlWindowScreen() {
                 </div>
                 <div className="mt-0.5 text-[10px] text-slate-400">
                   {isIsolatedScreen
-                    ? '本机 ↔ 隔离屏 (ISO-X11) Ctrl+C/V 自动互通'
+                    ? `本机 ↔ 隔离屏 (${isolatedScreenTag}) Ctrl+C/V 自动互通`
                     : '本机 ↔ 远端主机 Ctrl+C/V 自动互通'}
                 </div>
                 {clipboardSyncStatus && autoClipboardSync && (
@@ -3901,7 +3912,7 @@ export function RemoteControlWindowScreen() {
                 {isIsolatedScreen ? '立即推送到隔离屏' : '推送到远端剪贴板'}
               </div>
               <div className="text-[10px] text-slate-400">
-                {isIsolatedScreen ? '本机 → 隔离屏 (ISO-X11)' : '本机 → 远端主机'}
+                {isIsolatedScreen ? `本机 → 隔离屏 (${isolatedScreenTag})` : '本机 → 远端主机'}
               </div>
             </div>
           </button>
@@ -3916,7 +3927,7 @@ export function RemoteControlWindowScreen() {
                 {isIsolatedScreen ? '立即拉取隔离屏剪贴板' : '拉取到本机剪贴板'}
               </div>
               <div className="text-[10px] text-slate-400">
-                {isIsolatedScreen ? '隔离屏 (ISO-X11) → 本机' : '远端主机 → 本机'}
+                {isIsolatedScreen ? `隔离屏 (${isolatedScreenTag}) → 本机` : '远端主机 → 本机'}
               </div>
             </div>
           </button>
@@ -4060,6 +4071,59 @@ export function RemoteControlWindowScreen() {
                 {virtualStatus.detail && (
                   <div className="text-[10px] text-slate-400">{virtualStatus.detail}</div>
                 )}
+                {targetPlatform === 'windows' && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-white/8 pt-1.5">
+                    <span className="text-[10px] text-emerald-300/90">
+                      AI 隐藏隔离屏（ISO-WIN）免驱动可用
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTarget((prev) => ({ ...prev, display: 'ISO-WIN' }))
+                        setDesktopPopover('none')
+                        showToast('已切换到 Windows 零抢占隐藏隔离屏 (ISO-WIN)')
+                      }}
+                      className="shrink-0 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                    >
+                      切到 ISO-WIN
+                    </button>
+                  </div>
+                )}
+                {!virtualStatus.driverReady &&
+                  (virtualStatus.needsAclRepair || virtualStatus.bundled) && (
+                    <button
+                      type="button"
+                      disabled={virtualApplying}
+                      onClick={async () => {
+                        setVirtualApplying(true)
+                        try {
+                          await invokeDeviceAction('display.virtual.install', {
+                            repairOnly: Boolean(virtualStatus.needsAclRepair),
+                          })
+                          showToast(
+                            virtualStatus.needsAclRepair
+                              ? 'ZakoVDD 驱动权限已修复'
+                              : 'ZakoVDD 虚拟屏驱动安装成功',
+                          )
+                          await refreshVirtualDisplayStatus()
+                        } catch (err) {
+                          showToast(
+                            err instanceof Error ? err.message : '驱动安装/修复失败',
+                          )
+                        } finally {
+                          setVirtualApplying(false)
+                        }
+                      }}
+                      className="mt-1.5 flex h-7 w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-40"
+                    >
+                      {virtualApplying && <Loader2 size={11.5} className="animate-spin" />}
+                      <span>
+                        {virtualStatus.needsAclRepair
+                          ? '一键修复 ZakoVDD 驱动权限'
+                          : '一键安装内置 ZakoVDD 驱动'}
+                      </span>
+                    </button>
+                  )}
               </div>
             ) : (
               <div className="text-[10px] text-slate-400">

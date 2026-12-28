@@ -170,6 +170,6 @@ pub use web::{
     WebRuntimeContext, WebSearchHit, WebSearchOutcome,
 };
 pub use worktree::{
-    WorktreeFinalizeOutcome, WorktreeManager, WorktreeMergeResult, WorktreeRecord,
-    WorktreeRemoveResult, WorktreeStatus,
+    DevBranchCommit, DevBranchStatus, WorktreeFinalizeOutcome, WorktreeManager,
+    WorktreeMergeResult, WorktreeRecord, WorktreeRemoveResult, WorktreeStatus, EVOLVE_DEV_BRANCH,
 };

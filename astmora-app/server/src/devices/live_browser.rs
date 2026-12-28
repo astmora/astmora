@@ -443,9 +443,15 @@ pub async fn ensure_visible_cdp_browser(
     let profile_arg = format!("--user-data-dir={}", profile_dir.display());
 
     let mut cmd = Command::new(&chrome_bin);
-    let in_isolated_x11 = virtual_info.is_some_and(|(vname, ..)| {
-        astmora_control::isolated_x11::is_isolated_display_alias(Some(vname))
-    });
+    let in_isolated_x11 = cfg!(target_os = "linux")
+        && virtual_info.is_some_and(|(vname, ..)| {
+            astmora_control::isolated_x11::is_isolated_display_alias(Some(vname))
+        });
+    let in_isolated_win = cfg!(windows)
+        && virtual_info.is_some_and(|(vname, ..)| {
+            astmora_control::isolated_win::is_isolated_win_alias(Some(vname))
+                || astmora_control::isolated_x11::is_isolated_display_alias(Some(vname))
+        });
     if in_isolated_x11 {
         astmora_control::isolated_x11::apply_isolated_std_env(&mut cmd);
     } else {
@@ -460,6 +466,11 @@ pub async fn ensure_visible_cdp_browser(
         "--no-default-browser-check".to_owned(),
         "--new-window".to_owned(),
     ];
+
+    if in_isolated_win {
+        args.push("--disable-gpu".to_owned());
+        args.push("--disable-gpu-compositing".to_owned());
+    }
 
     if let Some((_, vx, vy, vw, vh)) = virtual_info {
         args.push(format!("--window-position={vx},{vy}"));
@@ -527,7 +538,14 @@ pub async fn ensure_visible_cdp_browser(
     #[cfg(not(target_os = "linux"))]
     let spawned_via_systemd = false;
 
-    if !spawned_via_systemd {
+    let spawned_in_isolated_win = if in_isolated_win {
+        astmora_control::isolated_win::spawn_process_in_isolated(&chrome_bin, &args).is_ok()
+    } else {
+        false
+    };
+
+    let mut spawned_win_pid: Option<u32> = None;
+    if !spawned_via_systemd && !spawned_in_isolated_win {
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -536,6 +554,7 @@ pub async fn ensure_visible_cdp_browser(
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("无法启动可见浏览器 ({}): {e}", chrome_bin.display()))?;
+        spawned_win_pid = Some(child.id());
 
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -546,7 +565,16 @@ pub async fn ensure_visible_cdp_browser(
         sleep(Duration::from_millis(150)).await;
         if is_cdp_alive(http).await {
             if let Some((vname, ..)) = virtual_info {
-                ensure_cdp_windows_on_virtual_display(vname, true).await;
+                if !in_isolated_x11 && !in_isolated_win {
+                    ensure_cdp_windows_on_virtual_display(vname, true).await;
+                    if let Some(pid) = spawned_win_pid {
+                        let disp_c = vname.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            astmora_control::move_pid_windows_to_display(pid, &disp_c);
+                        })
+                        .await;
+                    }
+                }
             }
             return Ok(());
         }

@@ -546,6 +546,7 @@ internal fun ConfigCenterPanel(
                         }
                     } else {
                         providers.forEach { prov ->
+                            val isBuiltin = prov.builtin || prov.id.equals("astmora-official", ignoreCase = true)
                             Box(
                                 modifier = Modifier
                                     .padding(horizontal = 14.dp)
@@ -558,11 +559,17 @@ internal fun ConfigCenterPanel(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = !busy) {
-                                        editingProvider = prov
-                                        presetProvider = null
-                                        providerDialogOpen = true
-                                    }
+                                    .then(
+                                        if (!isBuiltin) {
+                                            Modifier.clickable(enabled = !busy) {
+                                                editingProvider = prov
+                                                presetProvider = null
+                                                providerDialogOpen = true
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                             ) {
                                 Box(
@@ -580,38 +587,62 @@ internal fun ConfigCenterPanel(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Text(
-                                            text = prov.id,
+                                            text = if (isBuiltin) "官方渠道" else prov.id,
                                             color = colors.foreground,
                                             fontSize = 13.5.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
-                                        StatusPill(
-                                            text = if (prov.defaultProtocol == "openai_responses") "Responses" else "Chat",
-                                            active = false,
-                                        )
-                                        if (prov.hasApiKey) {
-                                            StatusPill(text = "Key 已配", active = true)
+                                        if (isBuiltin) {
+                                            StatusPill(text = "内置托管", active = true)
+                                        } else {
+                                            StatusPill(
+                                                text = if (prov.defaultProtocol == "openai_responses") "Responses" else "Chat",
+                                                active = false,
+                                            )
+                                            if (prov.hasApiKey) {
+                                                StatusPill(text = "Key 已配", active = true)
+                                            }
                                         }
                                     }
                                     Text(
-                                        text = prov.baseUrl,
+                                        text = if (isBuiltin) "由 Astmora Hub 自动托管，不可手动增删或修改配置" else prov.baseUrl,
                                         color = colors.mutedForeground,
                                         fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = if (isBuiltin) FontFamily.Default else FontFamily.Monospace,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                TextButton(label = "删除", enabled = !busy) {
-                                    scope.launch {
-                                        busy = true
-                                        WorkbenchApi.deleteLlmProvider(prov.id)
-                                            .onSuccess {
-                                                noticeText = "已删除渠道 ${prov.id}"
-                                                reloadAll()
+                                if (isBuiltin) {
+                                    WorkbenchSwitch(
+                                        checked = prov.enabled,
+                                        onCheckedChange = { nextEnabled ->
+                                            if (busy) return@WorkbenchSwitch
+                                            scope.launch {
+                                                busy = true
+                                                errorText = ""
+                                                WorkbenchApi.setLlmProviderEnabled(prov.id, nextEnabled)
+                                                    .onSuccess {
+                                                        noticeText = if (nextEnabled) "已启用官方渠道" else "已停用官方渠道"
+                                                        reloadAll()
+                                                    }
+                                                    .onFailure { errorText = it.message ?: "切换状态失败" }
+                                                busy = false
                                             }
-                                            .onFailure { errorText = it.message ?: "删除失败" }
-                                        busy = false
+                                        },
+                                    )
+                                } else {
+                                    TextButton(label = "删除", enabled = !busy) {
+                                        scope.launch {
+                                            busy = true
+                                            WorkbenchApi.deleteLlmProvider(prov.id)
+                                                .onSuccess {
+                                                    noticeText = "已删除渠道 ${prov.id}"
+                                                    reloadAll()
+                                                }
+                                                .onFailure { errorText = it.message ?: "删除失败" }
+                                            busy = false
+                                        }
                                     }
                                 }
                             }
@@ -1433,11 +1464,12 @@ private fun LlmProviderEditDialog(
                 horizontalArrangement = Arrangement.End,
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                val reservedOfficialId = existing == null && id.trim().equals("astmora-official", ignoreCase = true)
                 TextButton(label = "取消", enabled = !busy, onClick = onDismiss)
                 Spacer(modifier = Modifier.size(8.dp))
                 SmallButton(
                     label = if (busy) "保存中" else "保存渠道",
-                    enabled = !busy && id.isNotBlank() && baseUrl.isNotBlank(),
+                    enabled = !busy && id.isNotBlank() && baseUrl.isNotBlank() && !reservedOfficialId,
                 ) {
                     onSave(id, vendor.ifBlank { id }, baseUrl, apiKey, protocol, enabled)
                 }

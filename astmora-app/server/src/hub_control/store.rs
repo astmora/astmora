@@ -178,6 +178,10 @@ fn default_proactive_patrol_daily_cap() -> u32 {
     2
 }
 
+fn default_feedback_group_poll_mins() -> u64 {
+    10
+}
+
 /// Autonomous policy governing `intelligence-hub` background loops, models, and safety rails.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubAutonomyPolicy {
@@ -204,6 +208,17 @@ pub struct HubAutonomyPolicy {
     pub proactive_patrol_idle_mins: u64,
     #[serde(default = "default_proactive_patrol_daily_cap")]
     pub proactive_patrol_daily_cap: u32,
+    /// User-toggleable cross-device Feedback Group integration:
+    /// - In `client` mode: sanitized platform anomalies are posted to `feedback_group_id` when enabled.
+    /// - In `maintainer` mode: `intelligence-hub` periodically polls `feedback_group_id` and creates `/tasks` tickets.
+    #[serde(default)]
+    pub feedback_group_enabled: bool,
+    /// Target cross-device Hub group ID (e.g. `grp_...`). Empty falls back to `ASTMORA_OFFICIAL_FEEDBACK_GROUP_ID`.
+    #[serde(default)]
+    pub feedback_group_id: String,
+    /// Maintainer polling cadence in minutes for watching the Feedback Group (default 10 mins).
+    #[serde(default = "default_feedback_group_poll_mins")]
+    pub feedback_group_poll_mins: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_model: Option<String>,
     #[serde(default, alias = "tactical_model", skip_serializing_if = "Option::is_none")]
@@ -239,6 +254,9 @@ impl HubAutonomyPolicy {
             proactive_patrol_enabled: true,
             proactive_patrol_idle_mins: default_proactive_patrol_idle_mins(),
             proactive_patrol_daily_cap: default_proactive_patrol_daily_cap(),
+            feedback_group_enabled: false,
+            feedback_group_id: String::new(),
+            feedback_group_poll_mins: default_feedback_group_poll_mins(),
             research_model: None,
             dispatch_model: None,
             action_model: None,
@@ -254,6 +272,15 @@ impl HubAutonomyPolicy {
             enabled: true,
             ..Self::disabled_default()
         }
+    }
+
+    pub fn effective_feedback_group_id(&self) -> Option<String> {
+        let configured = self.feedback_group_id.trim();
+        if !configured.is_empty() {
+            return Some(configured.to_owned());
+        }
+        let fallback = crate::autonomy::evolution::default_official_feedback_group_id();
+        (!fallback.is_empty()).then_some(fallback)
     }
 
     pub fn sanitize(&mut self) {
@@ -276,6 +303,12 @@ impl HubAutonomyPolicy {
             default_proactive_patrol_daily_cap()
         } else {
             self.proactive_patrol_daily_cap.clamp(1, 12)
+        };
+        self.feedback_group_id = self.feedback_group_id.trim().to_owned();
+        self.feedback_group_poll_mins = if self.feedback_group_poll_mins == 0 {
+            default_feedback_group_poll_mins()
+        } else {
+            self.feedback_group_poll_mins.clamp(1, 1_440)
         };
         self.cycle_timeout_secs = if self.cycle_timeout_secs == 0 {
             default_cycle_timeout_secs()

@@ -9735,10 +9735,30 @@ internal fun classifyAndroidSystemInjectedMessage(text: String): AndroidSystemIn
         val preview = if (body.isBlank()) {
             hit
         } else {
-            val candidate = body.lines()
+            val lines = body.lines()
                 .map { it.replace(Regex("^#{1,6}\\s*"), "").replace(Regex("^[-*]\\s*"), "").trim() }
-                .firstOrNull { it.isNotEmpty() && !it.startsWith("]") && !it.startsWith("原任务：") && !it.startsWith("目标：") }
-                ?: body
+                .filter { it.isNotEmpty() && !it.startsWith("]") }
+            val digestHeaderRegex = Regex("^以下\\s*(\\d+)\\s*项后台执行脑结果待你向主人消化汇报")
+            val digestBatchCount = if (hit == "[事件 · 执行脑回报汇总]") {
+                lines.firstOrNull()?.let { digestHeaderRegex.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+                    ?.takeIf { it > 1 }
+            } else {
+                null
+            }
+            val rawCandidate = lines.firstOrNull {
+                !it.startsWith("原任务：") &&
+                    !it.startsWith("目标：") &&
+                    !digestHeaderRegex.containsMatchIn(it)
+            } ?: lines.firstOrNull() ?: body
+            val cleaned = rawCandidate
+                .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+                .replace(Regex("\\s*\\(`(?:dir|fb|sched)_[a-zA-Z0-9_-]+`\\)"), "")
+                .trim()
+            val candidate = if (digestBatchCount != null && cleaned.isNotEmpty()) {
+                "$cleaned 等 ${digestBatchCount} 项"
+            } else {
+                cleaned
+            }
             if (candidate.length > 48) candidate.take(47) + "…" else candidate
         }
         return AndroidSystemInjectedMeta(badge = badge, preview = preview)

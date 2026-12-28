@@ -490,6 +490,7 @@ impl AutonomyToolProvider {
                     self.kernel.runtime(),
                     self.kernel.experiences(),
                     input,
+                    self.kernel.evolution_mode(),
                 )
                 .await
                 {

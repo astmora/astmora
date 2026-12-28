@@ -5,8 +5,10 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  Globe,
   KeyRound,
   Laptop,
+  Link2,
   Loader2,
   LogIn,
   Maximize2,
@@ -374,6 +376,18 @@ export function RemoteControlScreen() {
   const meshReady = meshStatus?.status === 'ready'
   const oneTime = invites.one_time ?? null
   const permanent = invites.permanent ?? null
+  const webRemoteUrl = useMemo(() => {
+    const explicit = meshStatus?.web_remote_url?.trim()
+    if (explicit) return explicit
+    const hub = meshStatus?.hub_url?.trim()
+    if (!hub) return ''
+    return `${hub.replace(/\/+$/, '')}/remote`
+  }, [meshStatus?.hub_url, meshStatus?.web_remote_url])
+
+  const buildWebRemoteShareUrl = (code: string) => {
+    if (!webRemoteUrl) return ''
+    return `${webRemoteUrl}?code=${encodeURIComponent(code)}`
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
@@ -605,6 +619,57 @@ export function RemoteControlScreen() {
               )}
             </div>
 
+            {/* Hub Web Remote Entry URL */}
+            {meshReady && webRemoteUrl && (
+              <div className="space-y-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Globe size={13.5} className="text-emerald-500" />
+                    <span>Hub Web 浏览器远控入口</span>
+                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                      P2P 直连优先
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="flex h-9 min-w-0 flex-1 items-center rounded-md border border-border bg-card px-2.5 font-mono text-xs text-foreground select-all">
+                    <span className="truncate">{webRemoteUrl}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyText('web-entry', webRemoteUrl)}
+                    title="复制 Hub Web 远控入口地址"
+                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                  >
+                    {copiedKey === 'web-entry' ? (
+                      <>
+                        <Check size={13} className="text-emerald-500" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy size={13} />
+                        <span>复制地址</span>
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={webRemoteUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="在浏览器中打开 Web 远控入口"
+                    className="inline-flex h-9 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                  >
+                    <ExternalLink size={13} />
+                    <span>打开</span>
+                  </a>
+                </div>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  无需安装客户端：任意电脑浏览器打开此地址并输入下方邀请码，通过 Hub 定位源电脑后优先建立 WebRTC P2P 直连控制。
+                </p>
+              </div>
+            )}
+
             {/* Card 1: One-Time Invite Code */}
             <div className="space-y-3 rounded-lg border border-border bg-background/70 p-4">
               <div className="flex items-center justify-between gap-2">
@@ -644,6 +709,26 @@ export function RemoteControlScreen() {
                       </>
                     )}
                   </button>
+                  {webRemoteUrl && (
+                    <button
+                      type="button"
+                      onClick={() => copyText('ot-web', buildWebRemoteShareUrl(oneTime.code!))}
+                      title="复制带一次性邀请码的浏览器远控直达链接"
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
+                    >
+                      {copiedKey === 'ot-web' ? (
+                        <>
+                          <Check size={13.5} />
+                          <span>已复制链接</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link2 size={13.5} />
+                          <span>Web 链接</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busyKind !== null || !meshReady}
@@ -752,6 +837,26 @@ export function RemoteControlScreen() {
                       </>
                     )}
                   </button>
+                  {webRemoteUrl && (
+                    <button
+                      type="button"
+                      onClick={() => copyText('perm-web', buildWebRemoteShareUrl(permanent.code!))}
+                      title="复制带永久邀请码的浏览器远控直达链接"
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
+                    >
+                      {copiedKey === 'perm-web' ? (
+                        <>
+                          <Check size={13.5} />
+                          <span>已复制链接</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link2 size={13.5} />
+                          <span>Web 链接</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busyKind !== null || !meshReady}

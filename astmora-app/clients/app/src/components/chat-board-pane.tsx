@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import {
   AlarmClock,
   ArrowRight,
   Check,
+  ClipboardList,
   RefreshCw,
   Sparkles,
   Star,
@@ -25,7 +27,11 @@ import {
   type BoardSnapshot,
   type WindowAttentionView,
 } from '@/api'
-import { DagGraphCard } from '@/components/dag-graph'
+import {
+  listWorkTasks,
+  WORK_TASKS_UPDATED_EVENT,
+  type WorkTaskListItem,
+} from '@/lib/tasks-api'
 
 const PROCESS_SPLIT_RATIO_KEY = 'astmora-process-split-ratio'
 const MIN_SPLIT_RATIO = 0.16
@@ -127,6 +133,7 @@ export function ProcessBoardSplit({
   onInspectWindow: (agentId: string, sessionId: string) => void
   children?: ReactNode
 }) {
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [splitRatio, setSplitRatio] = useState<number | null>(readSplitRatio)
   const [activeTab, setActiveTab] = useState<BoardTab>('all')
@@ -163,6 +170,24 @@ export function ProcessBoardSplit({
     refetchInterval: live ? 3_000 : 12_000,
   })
 
+  const tasksQuery = useQuery({
+    queryKey: ['board-work-tasks', agentId],
+    queryFn: () => listWorkTasks({ owner_agent_id: agentId, limit: 20 }),
+    enabled: Boolean(agentId && isMainSession),
+    staleTime: 8_000,
+    refetchInterval: live ? 6_000 : 20_000,
+    retry: false,
+  })
+
+  useEffect(() => {
+    if (!agentId || !isMainSession) return
+    const onTasksUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ['board-work-tasks', agentId] })
+    }
+    window.addEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+    return () => window.removeEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+  }, [agentId, isMainSession, queryClient])
+
   if (!agentId) {
     return children ? (
       <div className="flex min-h-0 flex-1 flex-col">{children}</div>
@@ -192,12 +217,15 @@ export function ProcessBoardSplit({
   const activeGoalText = focus?.title || currentWindow?.goal?.trim() || ''
   const stack = currentWindow?.deferred_stack ?? []
   const reversedStack = [...stack].reverse()
-  const activeDags = isMainSession ? (snap?.active_dags ?? []) : []
-  const archivedDags = isMainSession ? (snap?.archived_dags ?? []) : []
+  const allAgentTasks: WorkTaskListItem[] = isMainSession ? (tasksQuery.data?.items ?? []) : []
+  const activeTasks = allAgentTasks.filter(
+    (t) => t.status !== 'done' && t.status !== 'cancelled',
+  )
+  const completedTasks = allAgentTasks.filter((t) => t.status === 'done').slice(0, 6)
   const schedules = isMainSession ? (snap?.schedules ?? []) : []
 
   const inProgressCount =
-    (activeGoalText ? 1 : 0) + activeDags.length + otherBusyWindows.length
+    (activeGoalText ? 1 : 0) + activeTasks.length + otherBusyWindows.length
   const pendingCount = stack.length + schedules.length
 
   const budget = ctxQuery.data?.budget
@@ -217,6 +245,7 @@ export function ProcessBoardSplit({
   const invalidateBoard = () => {
     void queryClient.invalidateQueries({ queryKey: ['board', agentId] })
     void queryClient.invalidateQueries({ queryKey: ['board', ''] })
+    void queryClient.invalidateQueries({ queryKey: ['board-work-tasks', agentId] })
     void queryClient.invalidateQueries({ queryKey: ['schedules'] })
     void queryClient.invalidateQueries({ queryKey: ['triggers'] })
   }
@@ -338,16 +367,16 @@ export function ProcessBoardSplit({
 
   const hasTrajectoryPane = Boolean(children)
   const hasTaskListItems =
-    activeDags.length > 0 ||
+    activeTasks.length > 0 ||
     otherBusyWindows.length > 0 ||
     reversedStack.length > 0 ||
     schedules.length > 0 ||
-    archivedDags.length > 0
+    completedTasks.length > 0
   const hasResizableTasks = hasTrajectoryPane && hasTaskListItems
 
   const allTabCount =
-    activeDags.length + stack.length + otherBusyWindows.length + schedules.length
-  const plansTabCount = activeDags.length + otherBusyWindows.length + archivedDags.length
+    activeTasks.length + stack.length + otherBusyWindows.length + schedules.length
+  const plansTabCount = activeTasks.length + otherBusyWindows.length + completedTasks.length
 
   const showPlans = !isMainSession ? false : activeTab === 'all' || activeTab === 'plans'
   const showStack = activeTab === 'all'
@@ -355,7 +384,7 @@ export function ProcessBoardSplit({
 
   const hasVisibleActiveRows =
     (showPlans &&
-      (activeDags.length > 0 || otherBusyWindows.length > 0 || archivedDags.length > 0)) ||
+      (activeTasks.length > 0 || otherBusyWindows.length > 0 || completedTasks.length > 0)) ||
     (showStack && reversedStack.length > 0) ||
     (showSchedules && schedules.length > 0)
 
@@ -371,7 +400,7 @@ export function ProcessBoardSplit({
 
   const statusDotClass = activeGoalText
     ? 'bg-amber-500 dark:bg-amber-400 animate-pulse'
-    : activeDags.length > 0
+    : activeTasks.length > 0
       ? 'bg-status-running animate-pulse'
       : 'bg-muted-foreground/50'
 
@@ -551,11 +580,6 @@ export function ProcessBoardSplit({
                   <p className="mt-1.5 text-[12.5px] font-medium leading-snug text-foreground">
                     {activeGoalText}
                   </p>
-                  {focus?.dag_node_id ? (
-                    <p className="mt-1 font-mono text-[10px] text-status-running">
-                      关联步骤 · {focus.dag_node_id}
-                    </p>
-                  ) : null}
                   {goalError ? (
                     <p className="mt-1 text-[10.5px] text-destructive">{goalError}</p>
                   ) : null}
@@ -616,17 +640,41 @@ export function ProcessBoardSplit({
                     </div>
                   ) : (
                     <>
-                      {/* Active Task Plans */}
-                      {showPlans && activeDags.length > 0 ? (
-                        <div className="space-y-1.5">
-                          <GroupDivider label="任务计划" />
-                          {activeDags.map((dag) => (
-                            <DagGraphCard
-                              key={dag.id}
-                              dag={dag}
-                              compact
-                              onInspectWindow={onInspectWindow}
-                            />
+                      {/* Active Work Tasks */}
+                      {showPlans && activeTasks.length > 0 ? (
+                        <div className="space-y-1">
+                          <GroupDivider label="进行中任务" />
+                          {activeTasks.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() =>
+                                void navigate({ to: '/tasks', search: { id: t.id } as never })
+                              }
+                              className="group flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-menu-hover/65"
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-2">
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${
+                                    t.status === 'review'
+                                      ? 'bg-emerald-500'
+                                      : t.status === 'blocked'
+                                        ? 'bg-amber-500'
+                                        : 'bg-status-running animate-pulse'
+                                  }`}
+                                />
+                                <ClipboardList size={12} className="shrink-0 text-muted-foreground" />
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                  {t.code}
+                                </span>
+                                <span className="truncate text-[12px] text-foreground/95">
+                                  {t.title}
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                                {t.steps_total > 0 ? `${t.steps_done}/${t.steps_total}` : t.status}
+                              </span>
+                            </button>
                           ))}
                         </div>
                       ) : null}
@@ -759,20 +807,30 @@ export function ProcessBoardSplit({
                         </div>
                       ) : null}
 
-                      {/* Completed / Archived Plans */}
-                      {showPlans && archivedDags.length > 0 ? (
-                        <div className="space-y-1.5 pt-0.5">
-                          <GroupDivider label={`已完成计划 (${archivedDags.length})`} />
-                          <div className="space-y-2">
-                            {archivedDags.map((dag) => (
-                              <DagGraphCard
-                                key={dag.id}
-                                dag={dag}
-                                compact
-                                onInspectWindow={onInspectWindow}
-                              />
-                            ))}
-                          </div>
+                      {/* Completed Tasks */}
+                      {showPlans && completedTasks.length > 0 ? (
+                        <div className="space-y-1 pt-0.5">
+                          <GroupDivider label={`已完成任务 (${completedTasks.length})`} />
+                          {completedTasks.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() =>
+                                void navigate({ to: '/tasks', search: { id: t.id } as never })
+                              }
+                              className="group flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left opacity-80 transition-colors hover:bg-menu-hover/65 hover:opacity-100"
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-2">
+                                <Check size={11.5} className="shrink-0 text-emerald-500" />
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                  {t.code}
+                                </span>
+                                <span className="truncate text-[11.5px] text-muted-foreground">
+                                  {t.title}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
                         </div>
                       ) : null}
                     </>

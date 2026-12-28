@@ -882,11 +882,12 @@ impl DeviceControlToolProvider {
             && target.is_local
             && !target.is_phone()
             && snap.control_mode == crate::devices::takeover::ControlMode::Background
-            && astmora_control::isolated_x11::is_active();
+            && astmora_control::isolated_x11::is_any_isolated_active();
+        let iso_name = astmora_control::isolated_x11::platform_isolated_display_name();
         let disp: &str = if explicit_main {
             "main"
         } else if force_local_iso {
-            astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME
+            iso_name
         } else {
             raw_disp.as_str()
         };
@@ -901,10 +902,7 @@ impl DeviceControlToolProvider {
                 || rpc_action == "control.batch")
         {
             if let Some(obj) = params.as_object_mut() {
-                obj.insert(
-                    "display".to_owned(),
-                    Value::String(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned()),
-                );
+                obj.insert("display".to_owned(), Value::String(iso_name.to_owned()));
             }
         }
         let gesture = build_ai_gesture_event(&target.id, did, rpc_action, &params);
@@ -1098,13 +1096,14 @@ impl DeviceControlToolProvider {
             Err(err) => return ToolExecutionOutput::err(err),
         };
 
-        // Fixed dual-screen policy for ALL agents on local Linux desktop:
-        // Always reuse the persistent `ISO-X11` isolated desktop by default unless the caller
+        // Fixed dual-screen policy for ALL agents on local Linux (`ISO-X11`) & Windows (`ISO-WIN`):
+        // Always reuse the persistent OS isolated desktop by default unless the caller
         // explicitly asked for `main` / `主屏` / `主屏幕` (or a specific physical monitor).
         if target.is_local
             && !target.is_phone()
-            && (astmora_control::isolated_x11::is_active()
-                || astmora_control::isolated_x11::is_background_isolated_preferred())
+            && (astmora_control::isolated_x11::is_any_isolated_active()
+                || astmora_control::isolated_x11::is_background_isolated_preferred()
+                || astmora_control::isolated_win::is_supported())
             && matches!(
                 rpc_action.as_str(),
                 "control.observe"
@@ -1130,7 +1129,10 @@ impl DeviceControlToolProvider {
                 if let Some(obj) = rpc_params.as_object_mut() {
                     obj.insert(
                         "display".to_owned(),
-                        Value::String(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME.to_owned()),
+                        Value::String(
+                            astmora_control::isolated_x11::platform_isolated_display_name()
+                                .to_owned(),
+                        ),
                     );
                 }
             }
@@ -1524,11 +1526,13 @@ fn build_rpc_invocation(
                 let rpc = match op.as_str() {
                     "status" | "list" => "display.virtual.status",
                     "apply" | "open" | "close" | "resize" => "display.virtual.apply",
+                    "install" | "repair" => "display.virtual.install",
+                    "uninstall" => "display.virtual.uninstall",
                     "windows" => "desktop.windows",
                     "shuttle" | "move_window" => "desktop.window.shuttle",
                     other => {
                         return Err(format!(
-                            "桌面虚拟屏不支持 op=`{other}`（可选：status / apply / windows / shuttle）"
+                            "桌面虚拟屏不支持 op=`{other}`（可选：status / apply / install / uninstall / windows / shuttle）"
                         ))
                     }
                 };
@@ -1936,7 +1940,7 @@ pub fn device_control_tool_def() -> ToolDefinition {
             },
             "display": {
                 "type": "string",
-                "description": "Desktop screen target (fixed dual-screen model on Linux): `ISO-X11` (or `隔离屏`, DEFAULT for all agents — persistent reusable isolated desktop that keeps logged-in WeChat/Chrome alive across server restarts and never hijacks host mouse/keyboard) vs `main` (or `主屏幕` — user's real physical main screen, use ONLY when user explicitly asks to operate their main screen)."
+                "description": "Desktop screen target (fixed dual-screen model on Linux & Windows): `@virtual` / `隔离屏` (`ISO-X11` on Linux, `ISO-WIN` on Windows — DEFAULT for all agents, zero-mouse-hijack persistent isolated desktop) vs `main` (or `主屏幕` — user's real physical main screen, use ONLY when user explicitly asks to operate their main screen)."
             },
             "display_id": { "type": "integer", "description": "Android displayId (0=main screen, >0=virtual display)." },
             "omit_image": { "type": "boolean", "description": "Set true on `screen` to return only OCR/UI targets without image bytes." },

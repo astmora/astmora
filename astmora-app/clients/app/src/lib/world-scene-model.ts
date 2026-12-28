@@ -30,6 +30,8 @@ export type WorldApprovalLike = {
   resolved_by?: string | null
 }
 
+export type WorldWorkerRoleCategory = 'hub' | 'engineering' | 'product' | 'data' | 'media' | 'general'
+
 export type WorldWorker = {
   key: string
   agentId: string
@@ -37,6 +39,7 @@ export type WorldWorker = {
   name: string
   badge: string
   roleLabel: string
+  roleCategory?: WorldWorkerRoleCategory
   projectSlug: string
   roomId: string
   status: WorldWorkerStatus
@@ -99,6 +102,30 @@ export type WorldFeedItem = {
   tone: 'ok' | 'warn' | 'info' | 'danger'
 }
 
+export type WorldTaskBrief = {
+  id: string
+  code: string
+  title: string
+  status: string
+  approvalState?: string
+  priority?: string
+  ownerAgentId: string
+  ownerName: string
+  projectSlug: string
+  updatedAt?: string
+}
+
+export type WorldTaskSummary = {
+  total: number
+  running: number
+  queued: number
+  blocked: number
+  review: number
+  pendingApproval: number
+  needsAttention: number
+  done: number
+}
+
 export type WorldTelemetry = {
   totalWorkers: number
   workingCount: number
@@ -111,6 +138,7 @@ export type WorldTelemetry = {
   evolutionCommitted24h: number
   activeRuns: number
   totalModelCalls24h: number
+  taskSummary?: WorldTaskSummary
 }
 
 export type WorldSnapshot = {
@@ -120,6 +148,7 @@ export type WorldSnapshot = {
   racks: WorldRack[]
   links: WorldLink[]
   feed: WorldFeedItem[]
+  tasks?: WorldTaskBrief[]
   telemetry: WorldTelemetry
 }
 
@@ -214,11 +243,38 @@ export type LiveDeviceLike = {
   online?: boolean
 }
 
+export type LiveTaskCountsLike = {
+  total?: number
+  queued?: number
+  running?: number
+  blocked?: number
+  review?: number
+  done?: number
+  cancelled?: number
+  needs_attention?: number
+  pending_approval?: number
+}
+
+export type LiveTaskItemLike = {
+  id: string
+  code?: string
+  title: string
+  status: string
+  priority?: string
+  approval_state?: string
+  owner_agent_id?: string
+  updated_at?: string
+}
+
 export type BuildLiveWorldInput = {
   overview?: LiveOverviewLike | null
   agents?: LiveAgentLike[]
   approvals?: WorldApprovalLike[]
   devices?: LiveDeviceLike[]
+  tasks?: {
+    counts?: LiveTaskCountsLike | null
+    items?: LiveTaskItemLike[]
+  } | null
 }
 
 const ROOM_ACCENTS = ['#c8963e', '#5b7c8d', '#6b7d6e', '#82738c', '#8c7662', '#5f7382'] as const
@@ -245,6 +301,19 @@ function pickPalette<T>(arr: readonly T[], seed: string): T {
 }
 
 const DEFAULT_ACCESSORIES: readonly WorldWorkerAccessory[] = ['headphones', 'glasses', 'cap', 'none']
+
+export function resolveWorkerRoleCategory(
+  agentId: string,
+  category?: string,
+): WorldWorkerRoleCategory {
+  const cat = (category ?? '').trim().toLowerCase()
+  if (agentId === 'intelligence-hub' || cat === 'meta' || cat === 'hub') return 'hub'
+  if (cat === 'engineering' || cat === 'code' || cat === 'infra' || cat === 'ops') return 'engineering'
+  if (cat === 'product' || cat === 'qa' || cat === 'experience') return 'product'
+  if (cat === 'data' || cat === 'analytics') return 'data'
+  if (cat === 'media' || cat === 'creative' || cat === 'design') return 'media'
+  return 'general'
+}
 
 export function pickWorkerAccessory(agentId: string, category?: string): WorldWorkerAccessory {
   const cat = (category ?? '').trim().toLowerCase()
@@ -288,8 +357,10 @@ function normalizeSlug(raw: string | undefined | null): string {
 }
 
 const DESK_SPACING_X = 2.55
+const HUB_DESK_SPACING_X = 3.15
 const DESK_SPACING_Z = 2.45
 const ROOM_PAD_X = 1.25
+const HUB_ROOM_PAD_X = 1.55
 const ROOM_PAD_Z = 1.25
 const MAX_DESKS_PER_ROW = 3
 const MAX_ROOMS_PER_ROW = 4
@@ -305,11 +376,12 @@ function placeWorkersGrid(
 ): void {
   const cols = Math.min(MAX_DESKS_PER_ROW, Math.max(1, list.length))
   const rows = Math.ceil(Math.max(1, list.length) / cols)
+  const spacingX = room.isHub ? HUB_DESK_SPACING_X : DESK_SPACING_X
   for (let idx = 0; idx < list.length; idx += 1) {
     const col = idx % cols
     const row = Math.floor(idx / cols)
     const worker = list[idx]
-    worker.x = Number((room.x + (col - (cols - 1) / 2) * DESK_SPACING_X).toFixed(3))
+    worker.x = Number((room.x + (col - (cols - 1) / 2) * spacingX).toFixed(3))
     worker.z = Number(
       (room.z + (room.isHub && list.length === 1 ? 0.1 : (row - (rows - 1) / 2) * DESK_SPACING_Z)).toFixed(3),
     )
@@ -341,7 +413,7 @@ export function layoutWorldGeometry(
     const rows = Math.ceil(count / cols)
     if (room.id === 'hub-core' || room.isHub) {
       room.isHub = true
-      room.width = Math.max(5.4, (cols - 1) * DESK_SPACING_X + ROOM_PAD_X * 2)
+      room.width = Math.max(5.4, (cols - 1) * HUB_DESK_SPACING_X + HUB_ROOM_PAD_X * 2)
       room.depth = Math.max(4.8, (rows - 1) * DESK_SPACING_Z + ROOM_PAD_Z * 2)
     } else {
       room.width = Math.max(3.8, (cols - 1) * DESK_SPACING_X + ROOM_PAD_X * 2)
@@ -457,6 +529,45 @@ function classifyFeedCategory(kind: string | undefined): WorldFeedItem['category
   return 'system'
 }
 
+function deviceKindPriority(kind?: string): number {
+  const k = (kind ?? '').trim().toLowerCase()
+  if (k === 'server') return 0
+  if (k === 'mesh') return 1
+  if (k === 'desktop') return 2
+  if (k === 'android' || k === 'ios' || k === 'phone') return 3
+  if (k === 'web') return 5
+  return 4
+}
+
+function localizeFeedVerb(verb?: string): string {
+  const v = (verb ?? '').trim()
+  switch (v.toLowerCase()) {
+    case 'committed':
+      return '进化晋升'
+    case 'staging_queued':
+      return '待晋升'
+    case 'rejected':
+      return '已驳回'
+    case 'failed':
+      return '执行失败'
+    case 'running':
+      return '执行中'
+    case 'noop':
+      return '无需变更'
+    default:
+      return v
+  }
+}
+
+function taskAttentionRank(task: LiveTaskItemLike): number {
+  if (task.approval_state === 'pending') return 0
+  if (task.status === 'review') return 1
+  if (task.status === 'running') return 2
+  if (task.status === 'blocked') return 3
+  if (task.status === 'queued') return 4
+  return 5
+}
+
 export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapshot {
   const overview = input.overview ?? null
   const registeredAgents = input.agents ?? []
@@ -464,6 +575,8 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
   const liveRuns = overview?.live_runs ?? []
   const approvals = input.approvals ?? []
   const devices = input.devices ?? []
+  const rawTasks = input.tasks?.items ?? []
+  const rawTaskCounts = input.tasks?.counts ?? null
 
   const agentMetaMap = new Map<
     string,
@@ -550,7 +663,11 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
       ensureRoom('hub-core', hubRoomTitle)
       return 'hub-core'
     }
-    const slug = normalizeSlug(preferredSlug) || normalizeSlug(meta?.ownedProjects[0])
+    const ownedSlug = normalizeSlug(meta?.ownedProjects[0])
+    const pref = normalizeSlug(preferredSlug)
+    // Runtime overview tags unowned live runs with "system"; keep them anchored in general-guild
+    // so agents never jump rooms when starting or finishing a turn.
+    const slug = (pref && pref !== 'system' ? pref : '') || ownedSlug
     if (!slug) {
       ensureRoom('general-guild', '综合专席')
       return 'general-guild'
@@ -605,6 +722,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
       name: displayName,
       badge: makeWorkerBadge(displayName, run.agent_id),
       roleLabel: run.agent_category || meta?.roleName || '智能体',
+      roleCategory: resolveWorkerRoleCategory(run.agent_id, run.agent_category || meta?.category),
       projectSlug: roomId,
       roomId,
       status,
@@ -639,6 +757,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
         name: displayName,
         badge: makeWorkerBadge(displayName, oa.id),
         roleLabel: oa.category || meta?.roleName || '智能体',
+        roleCategory: resolveWorkerRoleCategory(oa.id, oa.category || meta?.category),
         projectSlug: roomId,
         roomId,
         status: isError ? 'error' : oa.running ? 'working' : 'idle',
@@ -668,6 +787,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
       name: meta.name,
       badge: makeWorkerBadge(meta.name, agentId),
       roleLabel: meta.roleName,
+      roleCategory: resolveWorkerRoleCategory(agentId, meta.category),
       projectSlug: roomId,
       roomId,
       status: isWorking ? 'working' : 'idle',
@@ -697,6 +817,7 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
         name,
         badge: makeWorkerBadge(name, req.agent_id),
         roleLabel: meta?.roleName || '智能体',
+        roleCategory: resolveWorkerRoleCategory(req.agent_id, meta?.category),
         projectSlug: roomId,
         roomId,
         status: 'approval',
@@ -725,6 +846,48 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
     ensureRoom('hub-core', hubRoomTitle)
   }
 
+  // Attribute active/open work tasks to their owning agent's room so openIssues & Wall Screen stay live
+  const openTasks = rawTasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled')
+  const openTaskCountByRoom = new Map<string, number>()
+  const tasks: WorldTaskBrief[] = [...openTasks]
+    .sort((a, b) => {
+      const rankDiff = taskAttentionRank(a) - taskAttentionRank(b)
+      if (rankDiff !== 0) return rankDiff
+      return (b.updated_at ?? '').localeCompare(a.updated_at ?? '')
+    })
+    .slice(0, 16)
+    .map((task) => {
+      const ownerId = (task.owner_agent_id ?? '').trim() || 'intelligence-hub'
+      const meta = agentMetaMap.get(ownerId)
+      const roomId = agentMetaMap.has(ownerId)
+        ? resolveAgentRoom(ownerId)
+        : normalizeSlug(meta?.ownedProjects[0]) || 'hub-core'
+      return {
+        id: task.id,
+        code: (task.code ?? '').trim() || task.id.slice(0, 8),
+        title: task.title,
+        status: task.status,
+        approvalState: task.approval_state,
+        priority: task.priority,
+        ownerAgentId: ownerId,
+        ownerName: meta?.name || ownerId,
+        projectSlug: roomId,
+        updatedAt: task.updated_at,
+      }
+    })
+  for (const task of openTasks) {
+    const ownerId = (task.owner_agent_id ?? '').trim()
+    if (!ownerId || !agentMetaMap.has(ownerId)) continue
+    const roomId = resolveAgentRoom(ownerId)
+    openTaskCountByRoom.set(roomId, (openTaskCountByRoom.get(roomId) ?? 0) + 1)
+  }
+  for (const [roomId, count] of openTaskCountByRoom.entries()) {
+    const room = roomMap.get(roomId)
+    if (room && count > room.openIssues) {
+      room.openIssues = count
+    }
+  }
+
   // Prune empty 0-worker probe/smoke rooms so the campus reflects active/owned teams cleanly
   const statsByRoom = new Map<string, { total: number; working: number; approval: number }>()
   for (const w of workers) {
@@ -750,7 +913,28 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
       return a.name.localeCompare(b.name, 'zh-CN')
     })
 
-  const racks: WorldRack[] = devices.slice(0, 8).map((dev) => ({
+  // Prioritize online physical/mesh nodes and filter stale offline browser tabs so active servers
+  // are never crowded out of the 8 physical 3D racks.
+  const nonOfflineWeb = devices.filter(
+    (d) => d.online === true || (d.kind ?? '').trim().toLowerCase() !== 'web',
+  )
+  const candidateDevices = nonOfflineWeb.length > 0 ? nonOfflineWeb : devices
+  const sortedDevices = [...candidateDevices].sort((a, b) => {
+    const onlineDiff = Number(b.online === true) - Number(a.online === true)
+    if (onlineDiff !== 0) return onlineDiff
+    return deviceKindPriority(a.kind) - deviceKindPriority(b.kind)
+  })
+  const dedupedRackDevices: LiveDeviceLike[] = []
+  const seenOfflineRackNames = new Set<string>()
+  for (const dev of sortedDevices) {
+    const label = (dev.name || dev.kind || dev.id).trim().toLowerCase()
+    if (dev.online !== true && seenOfflineRackNames.has(label)) continue
+    if (dev.online !== true) seenOfflineRackNames.add(label)
+    dedupedRackDevices.push(dev)
+    if (dedupedRackDevices.length >= 8) break
+  }
+
+  const racks: WorldRack[] = dedupedRackDevices.map((dev) => ({
     id: dev.id,
     name: (dev.name || dev.kind || dev.id).trim(),
     online: dev.online === true,
@@ -837,12 +1021,18 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
     })
   }
   for (const item of overview?.activity_feed ?? []) {
+    const rawActor = (item.actor ?? '').trim()
+    const actorMeta = rawActor ? agentMetaMap.get(rawActor) : undefined
+    const actorLabel = actorMeta?.name || rawActor || '系统'
     feed.push({
-      id: `feed:act:${item.id || `${item.actor}:${item.ts}`}`,
+      id: `feed:act:${item.id || `${rawActor}:${item.ts}`}`,
       ts: item.ts || '',
       category: classifyFeedCategory(item.kind),
-      actor: item.actor || '系统',
-      text: [item.verb, item.title, item.note].filter(Boolean).join(' · ') || '状态更新',
+      actor: actorLabel,
+      agentId: actorMeta ? rawActor : undefined,
+      text:
+        [localizeFeedVerb(item.verb), item.title, item.note].filter(Boolean).join(' · ') ||
+        '状态更新',
       tone: item.tone === 'warn' ? 'warn' : item.tone === 'ok' ? 'ok' : 'info',
     })
   }
@@ -852,6 +1042,38 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
     0,
   )
 
+  const totalOnlineDevices =
+    devices.length > 0 ? devices.filter((d) => d.online === true).length : racks.filter((r) => r.online).length
+  const totalManagedDevices =
+    devices.length > 0 ? Math.max(racks.length, candidateDevices.length) : racks.length
+
+  const taskSummary: WorldTaskSummary | undefined =
+    rawTaskCounts || rawTasks.length > 0
+      ? {
+          total: rawTaskCounts?.total ?? rawTasks.length,
+          running:
+            rawTaskCounts?.running ?? rawTasks.filter((t) => t.status === 'running').length,
+          queued: rawTaskCounts?.queued ?? rawTasks.filter((t) => t.status === 'queued').length,
+          blocked:
+            rawTaskCounts?.blocked ?? rawTasks.filter((t) => t.status === 'blocked').length,
+          review: rawTaskCounts?.review ?? rawTasks.filter((t) => t.status === 'review').length,
+          pendingApproval:
+            rawTaskCounts?.pending_approval ??
+            rawTasks.filter((t) => t.approval_state === 'pending').length,
+          needsAttention:
+            rawTaskCounts?.needs_attention ??
+            rawTasks.filter(
+              (t) =>
+                t.approval_state === 'pending' || t.status === 'review' || t.status === 'blocked',
+            ).length,
+          done: rawTaskCounts?.done ?? rawTasks.filter((t) => t.status === 'done').length,
+        }
+      : undefined
+
+  const openTaskTotal = taskSummary
+    ? taskSummary.running + taskSummary.queued + taskSummary.blocked + taskSummary.review
+    : 0
+
   return {
     mode: 'live',
     rooms,
@@ -859,18 +1081,23 @@ export function buildLiveWorldSnapshot(input: BuildLiveWorldInput): WorldSnapsho
     racks,
     links,
     feed: feed.slice(0, 40),
+    tasks,
     telemetry: {
       totalWorkers: workers.length,
       workingCount: workers.filter((w) => w.status === 'working').length,
       approvalCount: workers.filter((w) => w.status === 'approval').length,
       errorCount: workers.filter((w) => w.status === 'error').length,
       projectCount: rooms.length,
-      onlineDevices: racks.filter((r) => r.online).length,
-      totalDevices: racks.length,
-      openIssues: rooms.reduce((sum, r) => sum + r.openIssues, 0),
+      onlineDevices: totalOnlineDevices,
+      totalDevices: totalManagedDevices,
+      openIssues: Math.max(
+        rooms.reduce((sum, r) => sum + r.openIssues, 0),
+        openTaskTotal,
+      ),
       evolutionCommitted24h: overview?.evolution?.last_24h?.committed ?? 0,
       activeRuns: liveRuns.length,
       totalModelCalls24h,
+      taskSummary,
     },
   }
 }
@@ -1008,6 +1235,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: 'Astmora · 决策主脑',
       badge: '中枢',
       roleLabel: '决策主脑',
+      roleCategory: 'hub',
       projectSlug: 'hub-core',
       roomId: 'hub-core',
       status: 'working',
@@ -1031,6 +1259,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: 'Astmora · 后台',
       badge: '后台',
       roleLabel: '后台',
+      roleCategory: 'data',
       projectSlug: 'hub-core',
       roomId: 'hub-core',
       status: 'idle',
@@ -1052,6 +1281,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: 'Astmora 负责人',
       badge: '负责',
       roleLabel: '项目负责人',
+      roleCategory: 'engineering',
       projectSlug: 'astmora-core',
       roomId: 'astmora-core',
       status: 'approval',
@@ -1092,6 +1322,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: '前端实作窗口',
       badge: '前端',
       roleLabel: 'Fork 子窗口',
+      roleCategory: 'media',
       projectSlug: 'astmora-core',
       roomId: 'astmora-core',
       status: 'working',
@@ -1114,6 +1345,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: 'Rust 内核架构师',
       badge: '内核',
       roleLabel: '系统工程',
+      roleCategory: 'engineering',
       projectSlug: 'astmora-core',
       roomId: 'astmora-core',
       status: 'working',
@@ -1136,6 +1368,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: '产品体验官',
       badge: '体验',
       roleLabel: '真机验收',
+      roleCategory: 'product',
       projectSlug: 'store-experience',
       roomId: 'store-experience',
       status: 'approval',
@@ -1174,6 +1407,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       name: '运维巡检员',
       badge: '运维',
       roleLabel: '基础设施',
+      roleCategory: 'engineering',
       projectSlug: 'store-experience',
       roomId: 'store-experience',
       status: 'idle',
@@ -1280,6 +1514,57 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
     },
   ]
 
+  const tasks: WorldTaskBrief[] = [
+    {
+      id: 'demo-task-1',
+      code: 'T-104',
+      title: '发布前强推清理工作区缓存并校验 Shadow Tree 回滚',
+      status: 'blocked',
+      approvalState: 'pending',
+      priority: 'high',
+      ownerAgentId: 'proj-astmora',
+      ownerName: 'Astmora 负责人',
+      projectSlug: 'astmora-core',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'demo-task-2',
+      code: 'T-105',
+      title: '真机回归验收：重置商城测试订单基线表并验证下单链路',
+      status: 'blocked',
+      approvalState: 'pending',
+      priority: 'medium',
+      ownerAgentId: 'product-experience-officer',
+      ownerName: '产品体验官',
+      projectSlug: 'store-experience',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'demo-task-3',
+      code: 'T-106',
+      title: '优化数字世界 3D 分包加载与雨夜光影渲染性能',
+      status: 'running',
+      approvalState: 'not_required',
+      priority: 'medium',
+      ownerAgentId: 'proj-astmora',
+      ownerName: '前端实作窗口',
+      projectSlug: 'astmora-core',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'demo-task-4',
+      code: 'T-107',
+      title: '巡检 4 台算力机柜在线心跳与离线节点自动告警',
+      status: 'queued',
+      approvalState: 'not_required',
+      priority: 'low',
+      ownerAgentId: 'store-ops',
+      ownerName: '运维巡检员',
+      projectSlug: 'store-experience',
+      updatedAt: nowIso,
+    },
+  ]
+
   return {
     mode: 'demo',
     rooms,
@@ -1287,6 +1572,7 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
     racks,
     links,
     feed,
+    tasks,
     telemetry: {
       totalWorkers: workers.length,
       workingCount: workers.filter((w) => w.status === 'working').length,
@@ -1299,6 +1585,16 @@ export function buildDemoWorldSnapshot(): WorldSnapshot {
       evolutionCommitted24h: 3,
       activeRuns: 3,
       totalModelCalls24h: 1284,
+      taskSummary: {
+        total: tasks.length,
+        running: 1,
+        queued: 1,
+        blocked: 2,
+        review: 0,
+        pendingApproval: 2,
+        needsAttention: 2,
+        done: 0,
+      },
     },
   }
 }

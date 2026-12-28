@@ -20,8 +20,10 @@ import {
 } from './src/lib/world-scene-model.ts'
 import {
   getWorldTheme,
+  resolveAutoWorldTheme,
   WORLD_THEME_LIST,
 } from './src/lib/world-themes.ts'
+import { WorldBehaviorController } from './src/components/world/world-behavior.ts'
 
 function assertNoOverlaps(snapshot) {
   for (let i = 0; i < snapshot.workers.length; i += 1) {
@@ -187,22 +189,34 @@ test('/world route is lazy-loaded, Keep-Alive aware, and isolated from non-world
   assert.doesNotMatch(messagesSource, /from\s+'three'/)
 })
 
-test('WORLD_THEME_LIST and getWorldTheme expose minimalist studio (default) and obsidian palettes cleanly', () => {
-  assert.equal(WORLD_THEME_LIST.length, 2)
+test('WORLD_THEME_LIST and getWorldTheme expose 4 curated photographic atmospheres cleanly', () => {
+  assert.equal(WORLD_THEME_LIST.length, 4)
   assert.deepEqual(
     WORLD_THEME_LIST.map((t) => t.id),
-    ['studio', 'obsidian'],
+    ['morning', 'studio', 'sunset', 'obsidian'],
   )
 
+  const morning = getWorldTheme('morning')
   const studio = getWorldTheme('studio')
+  const sunset = getWorldTheme('sunset')
   const obsidian = getWorldTheme('obsidian')
+  assert.equal(morning.isLight, true)
+  assert.equal(morning.hasSunMotes, true)
   assert.equal(studio.isLight, true)
+  assert.equal(sunset.isLight, true)
+  assert.equal(sunset.hasSunMotes, true)
   assert.equal(obsidian.isLight, false)
+  assert.equal(obsidian.hasRain, true)
   assert.equal(studio.bloomStrength, 0, 'daylight studio theme must disable bloom for crisp scale-model edges')
   assert.ok(obsidian.bloomThreshold >= 0.9, 'night obsidian theme must keep subtle high-threshold bloom')
   assert.equal(getWorldTheme('cyber').id, 'obsidian')
   assert.equal(getWorldTheme('non-existent').id, 'studio')
   assert.equal(getWorldTheme(null).id, 'studio')
+
+  assert.equal(resolveAutoWorldTheme(7), 'morning')
+  assert.equal(resolveAutoWorldTheme(14), 'studio')
+  assert.equal(resolveAutoWorldTheme(18), 'sunset')
+  assert.equal(resolveAutoWorldTheme(23), 'obsidian')
 })
 
 test('buildLiveWorldSnapshot prunes 0-worker probe rooms and keeps calm zero links when idle', () => {
@@ -464,4 +478,226 @@ test('demo direct conversation helpers generate contextual seed and replies', ()
 
   const reply = buildDemoAssistantReply(hub, '帮我总结今天的推进进展')
   assert.match(reply, /帮我总结今天的推进进展/)
+})
+
+test('buildLiveWorldSnapshot prioritizes online mesh/physical racks over stale offline web tabs', () => {
+  const devices = [
+    { id: 'web-1', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-2', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-3', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-4', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-5', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-6', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-7', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'web-8', name: 'Chrome · Linux', kind: 'web', online: false },
+    { id: 'mesh-1', name: 'DESKTOP-SK8HL3A', kind: 'mesh', online: true },
+    { id: 'mesh-2', name: 'workstation', kind: 'mesh', online: true },
+    { id: 'home', name: 'home-server', kind: 'desktop', online: true },
+    { id: 'off-1', name: 'OPPO Pad', kind: 'desktop', online: false },
+  ]
+  const snapshot = buildLiveWorldSnapshot({
+    agents: [{ id: 'intelligence-hub', name: '傻妞', category: 'meta' }],
+    devices,
+  })
+
+  assert.equal(snapshot.telemetry.onlineDevices, 3)
+  assert.equal(snapshot.telemetry.totalDevices, 4)
+  assert.equal(snapshot.racks.length, 4)
+  assert.equal(snapshot.racks.filter((r) => r.online).length, 3)
+  assert.ok(snapshot.racks.some((r) => r.name === 'DESKTOP-SK8HL3A'))
+  assert.ok(snapshot.racks.some((r) => r.name === 'workstation'))
+  assert.equal(
+    snapshot.racks.some((r) => r.name === 'Chrome · Linux'),
+    false,
+    'offline browser tabs must not displace online mesh/server racks',
+  )
+})
+
+test('unowned running agents tagged project_slug=system remain anchored in general-guild', () => {
+  const snapshot = buildLiveWorldSnapshot({
+    overview: {
+      live_runs: [
+        {
+          id: 'run-sys-1',
+          project_slug: 'system',
+          project_name: '系统 / 通用',
+          agent_id: 'comfyui-lead',
+          agent_name: 'ComfyUI 导演',
+          session_id: 'main',
+          title: '生成分镜图',
+          last_tool: 'comfy_run',
+        },
+      ],
+      agents: [
+        { id: 'intelligence-hub', name: '傻妞', category: 'meta', owned_projects: [] },
+        { id: 'comfyui-lead', name: 'ComfyUI 导演', category: 'media', owned_projects: [], running: true },
+      ],
+    },
+  })
+
+  assert.equal(snapshot.rooms.some((r) => r.id === 'system'), false)
+  const worker = snapshot.workers.find((w) => w.agentId === 'comfyui-lead')
+  assert.ok(worker)
+  assert.equal(worker.roomId, 'general-guild')
+  assert.equal(worker.status, 'working')
+})
+
+test('buildLiveWorldSnapshot integrates Work Tasks into telemetry and Wall Screen without fake typing animation', () => {
+  const snapshot = buildLiveWorldSnapshot({
+    overview: {
+      agents: [
+        { id: 'intelligence-hub', name: '傻妞', category: 'meta', owned_projects: [] },
+        { id: 'proj-astmora', name: 'Astmora 负责人', category: 'engineering', owned_projects: ['astmora'] },
+      ],
+      activity_feed: [
+        { id: 'e1', kind: 'evolution_run', actor: 'intelligence-hub', verb: 'committed', title: '规则晋升', tone: 'ok' },
+      ],
+    },
+    tasks: {
+      counts: {
+        total: 10,
+        running: 2,
+        queued: 3,
+        blocked: 1,
+        review: 0,
+        done: 4,
+        cancelled: 0,
+        needs_attention: 1,
+        pending_approval: 1,
+      },
+      items: [
+        {
+          id: 't1',
+          code: 'T-57',
+          title: 'mesh_agent 文档缺口',
+          status: 'blocked',
+          approval_state: 'pending',
+          owner_agent_id: 'proj-astmora',
+          updated_at: '2026-12-28T00:01:00Z',
+        },
+        {
+          id: 't2',
+          code: 'T-36',
+          title: '后台作业超时修复',
+          status: 'running',
+          approval_state: 'not_required',
+          owner_agent_id: 'proj-astmora',
+          updated_at: '2026-12-24T09:53:00Z',
+        },
+      ],
+    },
+  })
+
+  assert.equal(snapshot.telemetry.workingCount, 0, 'historical tasks must not animate idle avatars as live typing')
+  assert.equal(snapshot.telemetry.openIssues, 6)
+  assert.equal(snapshot.telemetry.taskSummary?.pendingApproval, 1)
+  assert.equal(snapshot.tasks?.length, 2)
+  assert.equal(snapshot.tasks?.[0].code, 'T-57', 'pending_approval tasks sort ahead of running tasks')
+  assert.equal(snapshot.tasks?.[0].ownerName, 'Astmora 负责人')
+  assert.equal(snapshot.feed[0]?.actor, '傻妞', 'raw intelligence-hub actor resolves to display name')
+  assert.match(snapshot.feed[0]?.text ?? '', /进化晋升/)
+})
+
+test('WorldScreen isolates worker overlays in z-10, hides HUD/labels in cinemaMode, and uses PCFShadowMap', () => {
+  const worldSource = readFileSync(new URL('./src/screens/world.tsx', import.meta.url), 'utf8')
+  const engineSource = readFileSync(
+    new URL('./src/components/world/world-engine.ts', import.meta.url),
+    'utf8',
+  )
+
+  assert.match(worldSource, /className="pointer-events-none absolute inset-0 z-10 overflow-hidden"/)
+  assert.match(worldSource, /\{!cinemaMode && \(\s*<div className="pointer-events-none absolute top-3/)
+  assert.match(worldSource, /\{!cinemaMode && \(\s*<div className="pointer-events-none absolute inset-0 z-10/)
+  assert.doesNotMatch(engineSource, /PCFSoftShadowMap/)
+  assert.match(engineSource, /THREE\.PCFShadowMap/)
+})
+
+test('WorldBehaviorController autonomously strolls idle workers, recalls on activation, patrols Robo-Cat, and schedules Smart Director shots', () => {
+  const snapshot = buildLiveWorldSnapshot({
+    agents: [
+      { id: 'intelligence-hub', name: '傻妞', category: 'meta', ownedProjects: [] },
+      { id: 'proj-astmora', name: 'Astmora 负责人', category: 'engineering', ownedProjects: ['astmora'] },
+      { id: 'nabe-analyst', name: '纳贝专家', category: 'data', ownedProjects: ['nabe'] },
+      { id: 'comfyui-lead', name: 'ComfyUI 导演', category: 'media', ownedProjects: [] },
+    ],
+  })
+  const bounds = computeWorldBounds(snapshot)
+  const ctrl = new WorldBehaviorController()
+  ctrl.configure(bounds, snapshot)
+  ctrl.syncWorkers(snapshot.workers, null)
+
+  // Verify role categories populate cleanly for occupational desk kits
+  assert.equal(snapshot.workers.find((w) => w.agentId === 'intelligence-hub')?.roleCategory, 'hub')
+  assert.equal(snapshot.workers.find((w) => w.agentId === 'proj-astmora')?.roleCategory, 'engineering')
+  assert.equal(snapshot.workers.find((w) => w.agentId === 'nabe-analyst')?.roleCategory, 'data')
+  assert.equal(snapshot.workers.find((w) => w.agentId === 'comfyui-lead')?.roleCategory, 'media')
+
+  // Advance simulation ~20s: some idle specialists start strolling, while Shaniu stays at Hub dais
+  const catStart = ctrl.getCatPose()
+  for (let i = 0; i < 200; i += 1) {
+    ctrl.step(0.1, snapshot.workers, null)
+  }
+  const catMoved = ctrl.getCatPose()
+  assert.ok(Math.hypot(catMoved.x - catStart.x, catMoved.z - catStart.z) > 0.5, 'Robo-Cat must patrol')
+
+  const roamers = ctrl.getRoamingWorkers()
+  assert.ok(roamers.length >= 1 && roamers.length <= 2, 'idle specialists should stroll calmly (capped)')
+  const shaniuPose = ctrl.getPose('intelligence-hub:main')
+  assert.equal(shaniuPose?.mode, 'seated', 'Hub commander remains anchored at central dais')
+
+  // Selecting a roaming worker immediately recalls them to their desk
+  const roamingKey = roamers[0].key
+  ctrl.syncWorkers(snapshot.workers, roamingKey)
+  assert.equal(ctrl.getPose(roamingKey)?.mode, 'returning')
+
+  // Pet hop reaction lifts Robo-Cat smoothly
+  ctrl.triggerPetHop()
+  ctrl.step(0.4, snapshot.workers, roamingKey)
+  assert.ok(ctrl.getCatPose().hopHeight > 0.1)
+
+  // Smart Director cycles distinct shots without immediate repetition
+  const shot1 = ctrl.pollDirectorShot(0, snapshot, true)
+  const shot2 = ctrl.pollDirectorShot(8, snapshot, false)
+  assert.ok(shot1 && shot2)
+  assert.notDeepEqual(shot1, shot2)
+})
+
+test('Boss Avatar walks smoothly, stays outside Hub dais, greets nearby workers, and All-Hands Huddle gathers & dismisses cleanly', () => {
+  const snapshot = buildDemoWorldSnapshot()
+  const bounds = computeWorldBounds(snapshot)
+  const ctrl = new WorldBehaviorController()
+  ctrl.configure(bounds, snapshot)
+  ctrl.syncWorkers(snapshot.workers, null)
+
+  // Demo snapshot includes interactive task cards for the Task Dispatch Panel
+  assert.ok((snapshot.tasks?.length ?? 0) >= 4)
+
+  // Enable Boss Patrol mode and walk toward Hub dais -> clamped safely outside dais radius
+  ctrl.setBossActive(true)
+  assert.equal(ctrl.isBossActive(), true)
+  ctrl.setBossMoveTarget(0, 0)
+  for (let i = 0; i < 40; i += 1) {
+    ctrl.stepBoss(0.1, { forward: 0, right: 0 }, snapshot.workers)
+  }
+  const bossNearHub = ctrl.getBossPose()
+  assert.ok(Math.hypot(bossNearHub.x, bossNearHub.z) >= 2.8, 'Boss Avatar must not clip inside elevated Hub dais')
+  const nearbyHub = ctrl.findBossNearbyTarget(snapshot.workers)
+  assert.equal(nearbyHub?.kind, 'worker', 'Boss standing beside Hub dais detects Hub commander for Enter chat')
+
+  // Ring Command Bell -> All-Hands Huddle gathers idle non-commander workers around dais
+  const idleCount = snapshot.workers.filter((w) => !w.isHubCommander && w.status === 'idle').length
+  const gathered = ctrl.setHuddleActive(true, snapshot.workers, null)
+  assert.equal(ctrl.isHuddleActive(), true)
+  assert.equal(gathered, idleCount)
+  for (let i = 0; i < 60; i += 1) {
+    ctrl.step(0.1, snapshot.workers, null)
+  }
+  const huddled = ctrl.getRoamingWorkers().filter((p) => p.destination === 'huddle')
+  assert.ok(huddled.length >= 1)
+  assert.equal(huddled[0].moodEmoji, '📣')
+
+  // Dismiss huddle -> workers smoothly transition to returning to their desks
+  ctrl.setHuddleActive(false, snapshot.workers, null)
+  assert.equal(ctrl.isHuddleActive(), false)
+  assert.equal(ctrl.getPose(huddled[0].key)?.mode, 'returning')
 })

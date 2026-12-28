@@ -63,6 +63,9 @@ pub enum BusSignal {
     HubBrainsUpdated {
         payload: Value,
     },
+    WorkTasksUpdated {
+        payload: Value,
+    },
     VoiceCall {
         event: &'static str,
         call: Box<VoiceCallInvite>,
@@ -311,6 +314,12 @@ impl AttentionBus {
         let _ = self
             .signals
             .send(BusSignal::HubBrainsUpdated { payload });
+    }
+
+    pub fn emit_work_tasks_updated(&self, payload: Value) {
+        let _ = self
+            .signals
+            .send(BusSignal::WorkTasksUpdated { payload });
     }
 
     pub fn emit_device_control(&self, payload: Value) {

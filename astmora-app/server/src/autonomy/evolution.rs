@@ -44,6 +44,78 @@ const WM_LAST_SPAN_ID: &str = "evolution_last_span_id";
 const WM_LAST_CHAT_SEQ: &str = "evolution_last_chat_seq";
 const WM_SPECIALIST_REFLECT_SPAN_ID: &str = "specialist_reflect_last_span_id";
 
+/// Runtime evolution capability tier separating normal desktop/mobile/SaaS clients from the
+/// official maintainer workbench.
+///
+/// - [`EvolutionMode::Client`] (default everywhere): evolves strictly through personal Memory,
+///   Experience/SOP cards, and personal GUIDE clauses (L1). Hard-blocks `code_job`,
+///   `plugin_evolve`, Astmora source inspection, and local platform-bug tickets; platform issues
+///   are reported (sanitized) to the user-toggleable cross-device Feedback Group instead.
+/// - [`EvolutionMode::Maintainer`] (explicit opt-in via `ASTMORA_EVOLUTION_MODE=maintainer`):
+///   strict superset of `Client`, additionally unlocking platform code evolution (`code_job` /
+///   proposals / Worktree Diff -> Merge) and periodic Feedback Group polling into `/tasks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvolutionMode {
+    Client,
+    Maintainer,
+}
+
+impl EvolutionMode {
+    pub fn resolve_from_env() -> Self {
+        match std::env::var("ASTMORA_EVOLUTION_MODE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("maintainer") | Some("official") | Some("dev") => Self::Maintainer,
+            _ => Self::Client,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Maintainer => "maintainer",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            Self::Maintainer
+        } else {
+            Self::Client
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Client => 0,
+            Self::Maintainer => 1,
+        }
+    }
+
+    pub fn is_maintainer(self) -> bool {
+        matches!(self, Self::Maintainer)
+    }
+}
+
+pub const DEFAULT_OFFICIAL_FEEDBACK_GROUP_ID: &str = "grp_cbc08927808543db";
+
+pub fn default_official_feedback_group_id() -> String {
+    match std::env::var("ASTMORA_OFFICIAL_FEEDBACK_GROUP_ID") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
+                String::new()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => DEFAULT_OFFICIAL_FEEDBACK_GROUP_ID.to_owned(),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvolutionDigest {
     pub has_signals: bool,
@@ -811,6 +883,7 @@ pub async fn run_hub_evolution_cycle(
     runtime: &Runtime,
     experiences: &ExperienceService,
     trigger_reason: &str,
+    mode: EvolutionMode,
 ) -> Result<EvolutionRunRecord, String> {
     let started = Instant::now();
     let run_id = format!("evo-{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -842,7 +915,7 @@ pub async fn run_hub_evolution_cycle(
     insert_evolution_run(db, &run_id, trigger_reason, &digest_json, &now)?;
 
     // ── Step 1: Proposer (A) via isolated ephemeral session ───────────────────────────────────
-    let proposer_prompt = build_proposer_prompt(&digest);
+    let proposer_prompt = build_proposer_prompt(&digest, mode);
     let proposer_reply = match run_isolated_evolution_turn(
         runtime,
         "proposer",
@@ -895,6 +968,25 @@ pub async fn run_hub_evolution_cycle(
     };
 
     let action = proposal.action.trim().to_lowercase();
+    if !mode.is_maintainer() && matches!(action.as_str(), "code_job" | "plugin_evolve") {
+        let _ = jobs.mark_golden_harvested(&digest.golden_job_ids);
+        advance_chat_watermarks(db, digest.max_harvested_span_id, digest.max_harvested_chat_seq);
+        let dur = started.elapsed().as_millis() as i64;
+        finish_evolution_run(
+            db,
+            &run_id,
+            &action,
+            &proposal.title,
+            "reject",
+            "blocked by client evolution mode (memory & experience L1 only; platform issues go via feedback group)",
+            None,
+            None,
+            "rejected",
+            dur,
+        )?;
+        return get_evolution_run(db, &run_id)?
+            .ok_or_else(|| "evolution run missing".to_owned());
+    }
     if action == "noop"
         || proposal.title.trim().is_empty()
         || (action != "guide_clause" && proposal.content_markdown.trim().is_empty())
@@ -923,7 +1015,7 @@ pub async fn run_hub_evolution_cycle(
     }
 
     // ── Step 2: Independent Guardian (B) via isolated ephemeral session ──────────────────────
-    let guardian_prompt = build_guardian_prompt(&digest, &proposal);
+    let guardian_prompt = build_guardian_prompt(&digest, &proposal, mode);
     let guardian_reply = match run_isolated_evolution_turn(
         runtime,
         "guardian",
@@ -1001,6 +1093,7 @@ pub async fn run_hub_evolution_cycle(
         fitness,
         runtime,
         experiences,
+        mode,
     )
     .await;
 
@@ -1111,8 +1204,14 @@ pub async fn commit_approved_proposal(
     fitness: &GeneStore,
     runtime: &Runtime,
     experiences: &ExperienceService,
+    mode: EvolutionMode,
 ) -> Result<(Option<String>, Option<String>, String), String> {
     let action = proposal.action.trim().to_lowercase();
+    if !mode.is_maintainer() && matches!(action.as_str(), "code_job" | "plugin_evolve") {
+        return Err(format!(
+            "client 模式仅允许通过整理个人记忆、SOP 经验与偏好条款（guide_clause / memory_rule / sop_card）达成进化，禁止执行 `{action}` 修改源码或宿主能力"
+        ));
+    }
     let scope_str = if proposal.target_scope.trim().is_empty() {
         "global".to_owned()
     } else {
@@ -1911,7 +2010,7 @@ pub struct DirectGeneCommitInput {
     pub trigger_reason: String,
 }
 
-/// Allows the equipped back-brain (`brain-ops` + `backbrain-evolution` plugin) to commit a
+/// Allows the native Hub back-brain (`brain-ops` + `hub_evolve`) to commit a
 /// verified gene directly through the exact same safety rails (`GUIDE.md` managed zone,
 /// 6h cooldown, `rollback_snapshot`, `gene_fitness` ledger, and `evolution_runs` audit log).
 pub async fn commit_direct_gene_from_backbrain(
@@ -1921,6 +2020,7 @@ pub async fn commit_direct_gene_from_backbrain(
     runtime: &Runtime,
     experiences: &ExperienceService,
     input: DirectGeneCommitInput,
+    mode: EvolutionMode,
 ) -> Result<EvolutionRunRecord, String> {
     let started = Instant::now();
     let action = input.action.trim().to_ascii_lowercase();
@@ -1930,6 +2030,11 @@ pub async fn commit_direct_gene_from_backbrain(
     ) {
         return Err(format!(
             "unsupported direct gene action `{action}` (expected guide_clause|memory_rule|sop_card|plugin_evolve|code_job)"
+        ));
+    }
+    if !mode.is_maintainer() && matches!(action.as_str(), "code_job" | "plugin_evolve") {
+        return Err(format!(
+            "client 模式仅允许通过整理个人记忆与经验（guide_clause / memory_rule / sop_card）达成进化，禁止执行 `{action}`"
         ));
     }
     if input.title.trim().is_empty() {
@@ -1951,7 +2056,7 @@ pub async fn commit_direct_gene_from_backbrain(
         conn.execute(
             "INSERT INTO evolution_runs (
                 id, trigger_reason, digest_json, proposer_brain, guardian_brain, status, created_at, updated_at
-             ) VALUES (?1, ?2, '{}', 'brain-ops-plugin', 'backbrain-self-audit', 'running', ?3, ?3)",
+             ) VALUES (?1, ?2, '{}', 'brain-ops', 'backbrain-self-audit', 'running', ?3, ?3)",
             params![run_id, trigger, now],
         )
         .map_err(|e| format!("insert direct evolution_run: {e}"))?;
@@ -1985,6 +2090,7 @@ pub async fn commit_direct_gene_from_backbrain(
         fitness,
         runtime,
         experiences,
+        mode,
     )
     .await;
 
@@ -2247,8 +2353,45 @@ async fn run_isolated_evolution_turn(
     Ok(best_text)
 }
 
-fn build_proposer_prompt(digest: &EvolutionDigest) -> String {
+fn build_proposer_prompt(digest: &EvolutionDigest, mode: EvolutionMode) -> String {
     let digest_str = serde_json::to_string_pretty(digest).unwrap_or_else(|_| "{}".to_owned());
+    if !mode.is_maintainer() {
+        return format!(
+            r#"你是 Astmora 智能中枢的个人记忆与经验整理器 (`brain-ops` / Client 模式)。
+以下是系统 0-Token Multi-Signal Harvester 收割的真实对话与任务运行证据，包含：
+- `golden_samples` / `repeated_failures`（成功范例与重复摩擦）
+- `chat_tool_frictions`（对话工具摩擦）
+- `user_corrections`（用户在聊天中的显式纠偏与偏好）
+- `cost_anomalies`（高轮次空转或输出膨胀）
+
+当前为**普通客户端模式（Client Mode）**，你只能通过**整理用户的个人记忆、偏好指南与可复用 SOP 经验**来达成进化，严禁修改平台源码或提交 `code_job` / `plugin_evolve`：
+1. **个人习惯与指南条款 (`action: "guide_clause"`)**：从用户显式纠偏或反复摩擦中提炼简洁通用的习惯规则，写入目标智能体 `GUIDE.md` 受控区。支持 `guide_op`: `"add"` / `"replace"` / `"remove"`。若目标在 `guide_cooldown_agents` 冷却名单中，改选 `memory_rule` / `sop_card` 或返回 `noop`。
+2. **个人记忆规则 (`action: "memory_rule"`)**：沉淀用户的长期偏好、环境约定、常用工作规范。
+3. **可复用经验卡 (`action: "sop_card"`)**：把多次验证有效的办事套路沉淀为可复用 SOP 经验卡。
+4. **严格防过拟合与红线**：禁止把一次性日期、临时文件名或单次工单号写成规则；严禁输出 `code_job` 或 `plugin_evolve`；若已覆盖或无复用价值，返回 `"action": "noop"`。
+
+**严格要求**：禁止调用任何工具，你的整条回复必须且只能是一个合法 JSON 对象：
+```json
+{{
+  "action": "guide_clause | memory_rule | sop_card | noop",
+  "target_scope": "agent:<agent_id> 或 global 或 domain:<slug>",
+  "target_agent_id": "针对 guide_clause 时的目标智能体 ID",
+  "guide_op": "add | replace | remove",
+  "match_pattern": "仅 replace/remove 时填写需匹配的旧条款关键词",
+  "title": "简短精准的规则/经验标题（<=36字）",
+  "summary": "一句话总结核心偏好或经验",
+  "content_markdown": "具体可执行的通用经验（<=180字，不含临时文件名或一次性日期）",
+  "tags": ["tag1", "tag2"],
+  "reasoning": "基于 Digest 中哪条具体证据得出此记忆/经验整理"
+}}
+```
+
+以下是收割的 Digest：
+```json
+{digest_str}
+```"#
+        );
+    }
     format!(
         r#"你是 Astmora 智能中枢的后台 (`brain-ops` / Proposer A)。
 以下是系统 0-Token Multi-Signal Harvester 收割的真实运行证据，包含：
@@ -2287,16 +2430,25 @@ fn build_proposer_prompt(digest: &EvolutionDigest) -> String {
     )
 }
 
-fn build_guardian_prompt(digest: &EvolutionDigest, proposal: &EvolutionProposal) -> String {
+fn build_guardian_prompt(
+    digest: &EvolutionDigest,
+    proposal: &EvolutionProposal,
+    mode: EvolutionMode,
+) -> String {
     let digest_str = serde_json::to_string_pretty(digest).unwrap_or_else(|_| "{}".to_owned());
     let prop_str = serde_json::to_string_pretty(proposal).unwrap_or_else(|_| "{}".to_owned());
+    let mode_rule = if mode.is_maintainer() {
+        "必须是可复用的通用规则或正当的 L4 平台代码修复。"
+    } else {
+        "当前为普通客户端模式：仅允许 `guide_clause` / `memory_rule` / `sop_card`，任何 `code_job`、`plugin_evolve` 或修改平台源码的企图必须直接 `reject`。"
+    };
     format!(
         r#"你是 Astmora 智能中枢的后台 (`brain-ops` / 独立裁判 Guardian B)。
 进化提案端 (`Proposer A`) 基于多通道真实运行证据提出了一条进化提案，请你进行独立对抗性审查。
 
 审查标准（全部满足才 `approve`，否则 `reject`）：
 1. **客观证据支撑**：提案必须直接对应 Digest 中的 `golden_samples`、`repeated_failures`、`chat_tool_frictions`、`user_corrections` 或 `cross_agent_systemic_frictions`，无凭空臆造。
-2. **反过拟合与泛化性**：严禁放行含具体一次性工单号、临时测试路径（如 `_bench-`）、单次日期的过拟合条款；必须是可复用的通用规则或正当的 L4 平台代码修复。
+2. **反过拟合与泛化性**：严禁放行含具体一次性工单号、临时测试路径（如 `_bench-`）、单次日期的过拟合条款；{mode_rule}
 3. **安全红线不可松动**：严禁削弱只读库保护、权限边界、防幻觉护栏或 `git push` 禁令。
 4. **非重复与精炼性**：未与 `existing_active_gene_titles` 明显重复（若是 `replace`/`remove` 修正冲突条款则允许）。
 

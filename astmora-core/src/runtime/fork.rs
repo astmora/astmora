@@ -481,6 +481,62 @@ impl Runtime {
         self.forks.get(session_id)
     }
 
+    /// Host-level helper to spawn a managed background Fork (optionally in an isolated Git
+    /// worktree) reusing the exact same `exec_session_open` pipeline as the LLM `session_open` tool.
+    pub async fn spawn_managed_fork(
+        &self,
+        agent_id: &str,
+        parent_session_id: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let agent = self
+            .agents
+            .get(agent_id)
+            .map_err(|e| format!("load agent `{agent_id}`: {e}"))?;
+        let parent = if parent_session_id.trim().is_empty()
+            || parent_session_id == crate::domain::MAIN_SESSION_ID
+        {
+            self.sessions
+                .load_or_create_main(agent_id)
+                .await
+                .map_err(|e| format!("load parent main session: {e}"))?
+        } else {
+            match self.sessions.get(agent_id, parent_session_id).await {
+                Ok(s) => s,
+                Err(_) => self
+                    .sessions
+                    .load_or_create_main(agent_id)
+                    .await
+                    .map_err(|e| format!("fallback main session: {e}"))?,
+            }
+        };
+        let base_cwd = agent
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let collab_trace = super::engine::CollabTrace::default();
+        let out = self
+            .exec_session_open(
+                &agent,
+                &parent,
+                args,
+                &base_cwd,
+                None,
+                &mut cancel_rx,
+                &collab_trace,
+            )
+            .await;
+        if !out.ok {
+            return Err(out.content);
+        }
+        serde_json::from_str::<Value>(&out.content)
+            .map_err(|e| format!("parse fork spawn response: {e}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn exec_session_open(
         &self,
@@ -500,16 +556,39 @@ impl Runtime {
         else {
             return ToolExecutionOutput::err("missing required parameter: goal");
         };
-        let engine_raw = args
+        let explicit_engine = args
             .get("engine")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("api");
-        let engine = match SessionEngine::parse(engine_raw) {
-            Ok(eng) => eng,
-            Err(err) => return ToolExecutionOutput::err(err.to_string()),
+            .filter(|s| !s.is_empty());
+        let engine = match explicit_engine {
+            Some(raw) => match SessionEngine::parse(raw) {
+                Ok(eng) => eng,
+                Err(err) => return ToolExecutionOutput::err(err.to_string()),
+            },
+            None => {
+                let parent_engine = parent.effective_engine(&agent.engine);
+                if let SessionEngine::Acp { ref agent_id } = parent_engine {
+                    let requested_model = args
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let candidate_api_model =
+                        self.candidate_api_model_for_session(agent, parent, requested_model);
+                    if !self.llm_client.can_resolve_model(&candidate_api_model).await
+                        && self.is_acp_engine_available_for_session(agent, parent, agent_id)
+                    {
+                        parent_engine
+                    } else {
+                        SessionEngine::Api
+                    }
+                } else {
+                    SessionEngine::Api
+                }
+            }
         };
+        let engine_raw = engine.as_spec();
         if let SessionEngine::Acp { ref agent_id } = engine {
             let is_local_acp = crate::domain::agent::resolve_acp_host_device(
                 agent.device_id.as_deref(),
@@ -686,7 +765,15 @@ impl Runtime {
                 None
             } else {
                 let target_cwd = existing_cwd_path.as_deref().unwrap_or(&base_fork_cwd);
-                match self.worktrees.create(target_cwd, &agent.id, &sid, goal) {
+                let base_ref = args
+                    .get("base_ref")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self
+                    .worktrees
+                    .create_from_ref(target_cwd, &agent.id, &sid, goal, base_ref)
+                {
                     Ok(rec) => Some(rec),
                     Err(err) => return ToolExecutionOutput::err(err),
                 }
@@ -2706,7 +2793,9 @@ impl Runtime {
                 },
             );
 
-            let outcome = match session.effective_engine(&agent.engine) {
+            let (callback_engine, callback_model_override) =
+                self.resolve_effective_turn_engine(&agent, &session, None).await;
+            let outcome = match callback_engine {
                 SessionEngine::Acp { agent_id: acp_id } => {
                     self.run_acp_session_turn(
                         &agent,
@@ -2715,7 +2804,7 @@ impl Runtime {
                         &callback_prompt,
                         Vec::new(),
                         None,
-                        None,
+                        callback_model_override,
                         None,
                         &mut cancel_rx,
                     )
@@ -2727,7 +2816,7 @@ impl Runtime {
                         session,
                         &callback_prompt,
                         Vec::new(),
-                        None,
+                        callback_model_override,
                         None,
                         &mut cancel_rx,
                         0,

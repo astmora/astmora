@@ -556,8 +556,9 @@ impl Runtime {
 
         self.record_and_publish_schedule_fired(&sched, MAIN_SESSION_ID, true);
 
-        let (effective_engine, effective_model_override) =
-            super::engine::resolve_turn_engine(&agent, &session, None);
+        let (effective_engine, effective_model_override) = self
+            .resolve_effective_turn_engine(&agent, &session, None)
+            .await;
         let outcome = match effective_engine {
             crate::domain::SessionEngine::Acp { agent_id: acp_id } => {
                 Box::pin(self.run_acp_session_turn(

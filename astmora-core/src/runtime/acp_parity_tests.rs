@@ -1555,3 +1555,125 @@ async fn hub_ops_brain_and_fork_roles_acp_enforce_workspace_read_only_appropriat
         "zero-tool background window must advertise zero bridge tools: {companion_list}"
     );
 }
+
+#[tokio::test]
+async fn brain_ops_falls_back_to_agent_acp_when_no_api_model_configured_and_stays_api_when_available() {
+    use crate::domain::{SessionEngine, BRAIN_OPS_SESSION_ID};
+    use crate::llm::{CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError};
+
+    struct UnconfiguredApiLlm;
+    #[async_trait::async_trait]
+    impl LlmClient for UnconfiguredApiLlm {
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Err(LlmError::ModelNotFound("<default>".into()))
+        }
+
+        fn configured_default_model(&self) -> Option<String> {
+            Some(String::new())
+        }
+
+        async fn can_resolve_model(&self, _model: &str) -> bool {
+            false
+        }
+    }
+
+    // 1. ACP-only hub (no API model configured): `brain-ops` inherits `agent.engine` (ACP) instead
+    // of crashing with `model not found: <default>`.
+    let tmp = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(tmp.path().join(".data"));
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::open(paths.db_path()).unwrap();
+    let memory = MemoryStore::open(paths.clone()).unwrap();
+    let tasks = HubTaskStore::open(paths.clone()).unwrap();
+    let runtime = Runtime::with_custom_client(
+        Arc::new(UnconfiguredApiLlm),
+        AcpRuntime::default(),
+        "",
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        CapabilityRegistry::discover(tmp.path()),
+        CompactPolicy::default(),
+        tmp.path(),
+    );
+    let mock_acp = Arc::new(MockRemoteAcp::new());
+    runtime.set_remote_acp_executor(Some(mock_acp.clone()));
+
+    let mut cfg = runtime.agents().get(HUB_AGENT_ID).unwrap();
+    cfg.engine = SessionEngine::Acp {
+        agent_id: "claude".into(),
+    };
+    cfg.model = None;
+    cfg.device_id = Some("dev-mock".into());
+    runtime.agents().save(&cfg).unwrap();
+
+    // `brain-ops` starts with default `engine: SessionEngine::Api`
+    let ops = runtime
+        .sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    assert_eq!(ops.engine, SessionEngine::Api);
+
+    // Explicit `api:` override must NOT silently switch to ACP.
+    let (explicit_eng, explicit_model) = runtime
+        .resolve_effective_turn_engine(&cfg, &ops, Some("api:custom-api"))
+        .await;
+    assert_eq!(explicit_eng, SessionEngine::Api);
+    assert_eq!(explicit_model, Some("custom-api"));
+
+    // Default background turn falls back to ACP and succeeds!
+    let outcome = runtime
+        .run_turn(
+            crate::runtime::TurnRequest {
+                agent_id: HUB_AGENT_ID.into(),
+                session_id: BRAIN_OPS_SESSION_ID.into(),
+                message: "添加项目负责人".into(),
+                images: vec![],
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .expect("ACP-only brain-ops must succeed by inheriting agent ACP engine");
+    assert!(!outcome.content.is_empty());
+    assert_eq!(
+        mock_acp.requests.lock().unwrap().len(),
+        1,
+        "expected brain-ops turn to route via ACP"
+    );
+
+    // 2. Hybrid hub (ACP main + available API model): `brain-ops` keeps `SessionEngine::Api`.
+    let tmp2 = tempdir().unwrap();
+    let hybrid_runtime = runtime_with_hub_and_plain_agent(tmp2.path()).await;
+    let mock_acp2 = Arc::new(MockRemoteAcp::new());
+    hybrid_runtime.set_remote_acp_executor(Some(mock_acp2));
+    let mut cfg2 = hybrid_runtime.agents().get(HUB_AGENT_ID).unwrap();
+    cfg2.engine = SessionEngine::Acp {
+        agent_id: "claude".into(),
+    };
+    cfg2.device_id = Some("dev-mock".into());
+    hybrid_runtime.agents().save(&cfg2).unwrap();
+    let ops2 = hybrid_runtime
+        .sessions()
+        .load_or_create_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+        .await
+        .unwrap();
+    let (resolved_eng, _) = hybrid_runtime
+        .resolve_effective_turn_engine(&cfg2, &ops2, None)
+        .await;
+    assert_eq!(
+        resolved_eng,
+        SessionEngine::Api,
+        "hybrid setup with resolvable API model must keep brain-ops on Api"
+    );
+}

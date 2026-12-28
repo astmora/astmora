@@ -435,12 +435,13 @@ impl Runtime {
                     &session.id,
                     session.watermark_seq,
                 );
+                let live_default = self.live_default_model();
                 let eff_model = agent
                     .model
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&self.default_model);
+                    .unwrap_or(live_default.as_str());
                 let canonical_model = CanonicalModelTarget::from_api_model_id(eff_model);
                 let snap_key =
                     self.capability_snapshot_model_key(&agent, &session, &canonical_model);
@@ -479,6 +480,7 @@ impl Runtime {
         if !self.compact_policy.uses_default_context_tokens() {
             return None;
         }
+        let live_default = self.live_default_model();
         let effective_model = model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -489,7 +491,7 @@ impl Runtime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or(&self.default_model);
+            .unwrap_or(live_default.as_str());
         self.llm_client
             .resolve_context_tokens(effective_model)
             .await

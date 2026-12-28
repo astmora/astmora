@@ -51,6 +51,7 @@ pub struct HubSensorReport {
     pub feature_freeze_active: bool,
     pub feature_freeze_reasons: Vec<String>,
     pub actionable_self_heal_alerts: Vec<String>,
+    pub all_gateways_unreachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_quota: Option<RouterQuotaSnapshot>,
     pub router_quota_throttling: RouterQuotaThrottlingDecision,
@@ -296,7 +297,10 @@ impl HubControlService {
         let mut health_alerts = Vec::new();
         let actionable_self_heal_alerts = Vec::new();
         let routable_gateways = self.0.runtime.llm_client().routable_gateway_urls();
+        let routable_gateway_count = routable_gateways.len();
         let unreachable_gateways = detect_unreachable_gateways(routable_gateways);
+        let all_gateways_unreachable =
+            routable_gateway_count > 0 && unreachable_gateways.len() >= routable_gateway_count;
         if !unreachable_gateways.is_empty() {
             let detail = unreachable_gateways.join("；");
             if emit_notices {
@@ -378,6 +382,7 @@ impl HubControlService {
             feature_freeze_active,
             feature_freeze_reasons,
             actionable_self_heal_alerts,
+            all_gateways_unreachable,
             router_quota,
             router_quota_throttling,
         }
@@ -461,7 +466,8 @@ impl HubControlService {
             .get(HUB_AGENT_ID)
             .ok()
             .and_then(|a| a.model)
-            .unwrap_or_default()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.0.runtime.live_default_model())
     }
 
     pub(super) fn is_model_quota_exhausted(&self, model_id: &str) -> bool {
@@ -558,7 +564,10 @@ impl HubControlService {
         let brains = self.build_brain_status_views(&policy);
         let active_directives = self.0.directives.list_active_directives().unwrap_or_default();
         let pending_events_count = self.0.directives.count_pending_main_events();
+        let feedback_group = self.feedback_group_status_snapshot();
         json!({
+            "evolution_mode": self.evolution_mode().as_str(),
+            "feedback_group": feedback_group,
             "policy": policy,
             "brains": brains,
             "active_directives": active_directives,

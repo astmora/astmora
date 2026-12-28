@@ -76,6 +76,12 @@ pub enum VoicePhase {
 }
 
 #[derive(Clone, Debug)]
+pub struct VoiceImageInput {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum VoiceCmd {
     RefreshStatus,
     StartWakeStandby,
@@ -92,6 +98,7 @@ pub enum VoiceCmd {
     },
     SendTextInput {
         text: String,
+        images: Vec<VoiceImageInput>,
     },
     StopListening,
     SetTtsEnabled(bool),
@@ -745,6 +752,7 @@ async fn run_voice_loop(
                         call_id,
                         opening_line: Some(opening_line),
                         initial_user_text: None,
+                        initial_user_images: Vec::new(),
                         initial_idle_timeout_secs: listen_idle_timeout_secs.clamp(8, 120),
                         is_proactive_outreach,
                         start_mic: true,
@@ -764,6 +772,7 @@ async fn run_voice_loop(
                         call_id: None,
                         opening_line: None,
                         initial_user_text: Some(text),
+                        initial_user_images: Vec::new(),
                         initial_idle_timeout_secs: listen_idle_timeout_secs.clamp(12, 120),
                         is_proactive_outreach: false,
                         start_mic: true,
@@ -771,7 +780,7 @@ async fn run_voice_loop(
                 )
                 .await;
             }
-            VoiceCmd::SendTextInput { text } => {
+            VoiceCmd::SendTextInput { text, images } => {
                 ctx.interrupt_one_shot();
                 pending_cmd = run_full_duplex_session(
                     &mut ctx,
@@ -780,6 +789,7 @@ async fn run_voice_loop(
                         call_id: None,
                         opening_line: None,
                         initial_user_text: Some(text),
+                        initial_user_images: images,
                         initial_idle_timeout_secs: 90,
                         is_proactive_outreach: false,
                         start_mic: false,
@@ -1462,9 +1472,28 @@ struct DuplexSessionOpts {
     call_id: Option<String>,
     opening_line: Option<String>,
     initial_user_text: Option<String>,
+    initial_user_images: Vec<VoiceImageInput>,
     initial_idle_timeout_secs: u64,
     is_proactive_outreach: bool,
     start_mic: bool,
+}
+
+fn build_text_input_ws_payload(text: &str, images: &[VoiceImageInput]) -> String {
+    if images.is_empty() {
+        json!({ "type": "text_input", "text": text }).to_string()
+    } else {
+        let imgs: Vec<_> = images
+            .iter()
+            .take(4)
+            .map(|img| {
+                json!({
+                    "mime_type": img.mime_type,
+                    "data_base64": img.data_base64,
+                })
+            })
+            .collect();
+        json!({ "type": "text_input", "text": text, "images": imgs }).to_string()
+    }
 }
 
 async fn run_full_duplex_session(
@@ -1490,6 +1519,10 @@ async fn run_full_duplex_session(
         .as_ref()
         .and_then(|p| p.initial_user_text.clone())
         .filter(|s| !s.trim().is_empty());
+    let initial_user_images = opts
+        .as_ref()
+        .map(|p| p.initial_user_images.clone())
+        .unwrap_or_default();
     let precheck_has_aec = start_mic && detect_pulse_echo_cancel_source().is_some();
     let mut ws_url = match opts.as_ref() {
         Some(o) if o.opening_line.is_some() || o.call_id.is_some() => {
@@ -1596,10 +1629,11 @@ async fn run_full_duplex_session(
             .send(Message::Text(r#"{"type":"assistant_playback","speaking":true}"#.into()))
             .await;
         ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Speaking));
-    } else if let Some(user_text) = initial_user_text {
+    } else if initial_user_text.is_some() || !initial_user_images.is_empty() {
+        let user_text = initial_user_text.unwrap_or_else(|| "请看看这张截图".to_owned());
         user_turn_count = 1;
         thinking_active = true;
-        let payload = json!({ "type": "text_input", "text": user_text }).to_string();
+        let payload = build_text_input_ws_payload(&user_text, &initial_user_images);
         let _ = ws_tx.send(Message::Text(payload.into())).await;
         ctx.emit(VoiceEvent::PhaseChanged(VoicePhase::Thinking));
     } else {
@@ -1633,9 +1667,14 @@ async fn run_full_duplex_session(
                         deferred_cmd = Some(VoiceCmd::StartListening { mode: VoiceMode::LiveControl });
                         break;
                     }
-                    Some(VoiceCmd::SendTextInput { text }) => {
+                    Some(VoiceCmd::SendTextInput { text, images }) => {
                         let clean = text.trim();
-                        if !clean.is_empty() {
+                        if !clean.is_empty() || !images.is_empty() {
+                            let final_text = if clean.is_empty() {
+                                "请看看这张截图"
+                            } else {
+                                clean
+                            };
                             kill_duplex_player(&mut duplex_player, &mut drain_wait).await;
                             speaking_announced = false;
                             in_speaking_state = false;
@@ -1644,10 +1683,11 @@ async fn run_full_duplex_session(
                             user_turn_count = user_turn_count.saturating_add(1);
                             thinking_active = true;
                             waiting_for_reply_since = None;
-                            let payload = json!({ "type": "text_input", "text": clean }).to_string();
+                            let payload = build_text_input_ws_payload(final_text, &images);
                             if ws_tx.send(Message::Text(payload.into())).await.is_err() {
                                 deferred_cmd = Some(VoiceCmd::SendTextInput {
-                                    text: clean.to_owned(),
+                                    text: final_text.to_owned(),
+                                    images,
                                 });
                                 break;
                             }

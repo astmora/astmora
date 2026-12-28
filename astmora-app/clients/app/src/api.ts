@@ -149,6 +149,12 @@ export type LlmProviderOAuthSummary = {
   needsReauth: boolean
 }
 
+export const OFFICIAL_GATEWAY_PROVIDER_ID = 'astmora-official'
+
+export function isOfficialProviderId(id: string): boolean {
+  return id.trim().toLowerCase() === OFFICIAL_GATEWAY_PROVIDER_ID
+}
+
 export type LlmProviderAuthMode = 'api_key' | 'oauth' | 'none'
 
 export type LlmProviderView = {
@@ -160,6 +166,7 @@ export type LlmProviderView = {
   oauth?: LlmProviderOAuthSummary
   defaultProtocol: LlmProtocol
   enabled: boolean
+  builtin: boolean
 }
 
 export type StartOpenAiOAuthResult = {
@@ -198,9 +205,9 @@ export type LlmProviderInput = {
 export type LlmProviderProbeInput = {
   id?: string
   vendor?: string
-  base_url: string
+  base_url?: string
   api_key?: string
-  default_protocol: LlmProtocol
+  default_protocol?: LlmProtocol
 }
 
 export type LlmProviderScanReport = {
@@ -1216,7 +1223,12 @@ export async function loadModelCatalog(options?: {
       const id = typeof row.id === 'string' ? row.id.trim() : ''
       if (!id) continue
       const rawName = typeof row.name === 'string' && row.name.trim() ? row.name.trim() : id
-      const name = id === 'env-default' && rawName === 'env-default' ? '默认渠道' : rawName
+      const name =
+        id === 'astmora-official'
+          ? '官方渠道'
+          : id === 'env-default' && rawName === 'env-default'
+            ? '默认渠道'
+            : rawName
       const vendor = typeof row.vendor === 'string' ? row.vendor : ''
       const groupModels = Array.isArray(row.models)
         ? row.models.filter((m): m is string => typeof m === 'string' && m.length > 0)
@@ -1669,6 +1681,7 @@ function parseLlmProviderView(row: Row, fallback?: Partial<LlmProviderInput>): L
     oauth,
     defaultProtocol: parseLlmProtocol(row.default_protocol ?? fallback?.default_protocol),
     enabled: row.enabled !== false,
+    builtin: row.builtin === true || isOfficialProviderId(id),
   }
 }
 
@@ -1705,6 +1718,36 @@ export async function upsertLlmProvider(input: LlmProviderInput): Promise<LlmPro
       authMode: input.api_key ? 'api_key' : 'none',
       defaultProtocol: input.default_protocol,
       enabled: input.enabled,
+      builtin: isOfficialProviderId(input.id),
+    }
+  )
+}
+
+export async function setLlmProviderEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<LlmProviderView> {
+  const response = await fetch(
+    apiUrl(`/api/llm/providers/${encodeURIComponent(id)}/enabled`),
+    {
+      method: 'PATCH',
+      headers: { ...jsonHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    },
+  )
+  if (!response.ok) throw new Error(await readError(response, '切换渠道状态失败'))
+  const body = (await response.json()) as Row
+  const row = (body.provider ?? body) as Row
+  return (
+    parseLlmProviderView(row, { id, enabled }) ?? {
+      id,
+      vendor: '',
+      baseUrl: '',
+      hasApiKey: false,
+      authMode: 'none',
+      defaultProtocol: 'openai_chat',
+      enabled,
+      builtin: isOfficialProviderId(id),
     }
   )
 }
@@ -2737,6 +2780,18 @@ export async function listHubDecisions(params?: {
   return (await response.json()) as { items: HubDecisionRecord[]; total: number }
 }
 
+export type EvolutionMode = 'client' | 'maintainer'
+
+export type FeedbackGroupStatus = {
+  evolution_mode: EvolutionMode
+  enabled: boolean
+  group_id: string
+  effective_group_id: string
+  poll_mins: number
+  last_seen_seq: number
+  last_poll_at?: string | null
+}
+
 export type HubAutonomyPolicy = {
   enabled: boolean
   fixed_brain_windows?: boolean
@@ -2749,6 +2804,9 @@ export type HubAutonomyPolicy = {
   proactive_patrol_enabled?: boolean
   proactive_patrol_idle_mins?: number
   proactive_patrol_daily_cap?: number
+  feedback_group_enabled?: boolean
+  feedback_group_id?: string
+  feedback_group_poll_mins?: number
   research_model?: string | null
   dispatch_model?: string | null
   action_model?: string | null
@@ -2867,6 +2925,8 @@ export type HubMainEventRecord = {
 }
 
 export type HubAutonomyStatusResponse = {
+  evolution_mode?: EvolutionMode
+  feedback_group?: FeedbackGroupStatus
   policy: HubAutonomyPolicy
   brains?: HubBrainStatus[]
   active_directives?: HubDirectiveRecord[]
@@ -2985,6 +3045,7 @@ export type AutonomyPatrolStats = {
 }
 
 export type AutonomyOverviewResponse = {
+  evolution_mode?: EvolutionMode
   sensor: {
     energy: 'green' | 'yellow' | 'red' | 'draining' | string
     energy_reason: string
@@ -3014,6 +3075,30 @@ export async function getAutonomyOverview(): Promise<AutonomyOverviewResponse> {
   })
   if (!response.ok) throw new Error(await readError(response, '自治总览没有读到'))
   return (await response.json()) as AutonomyOverviewResponse
+}
+
+export type FeedbackGroupPollResult = {
+  ok: boolean
+  skipped?: boolean
+  reason?: string
+  group_id?: string
+  scanned?: number
+  anomaly_tickets_created?: number
+  anomaly_deduplicated?: number
+  human_feedback_count?: number
+  watcher_directive_id?: string | null
+  cursor_before?: number
+  cursor_after?: number
+}
+
+export async function pollFeedbackGroup(force = true): Promise<FeedbackGroupPollResult> {
+  const response = await fetch(apiUrl('/api/hub/feedback-group/poll'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ force }),
+  })
+  if (!response.ok) throw new Error(await readError(response, '巡检反馈群失败'))
+  return (await response.json()) as FeedbackGroupPollResult
 }
 
 export async function triggerAutonomyEvolution(
@@ -3334,8 +3419,6 @@ export type AttentionItem = {
   id: string
   title: string
   detail?: string
-  dag_id?: string
-  dag_node_id?: string
   started_at: string
   switched_at?: string
 }
@@ -3352,40 +3435,6 @@ export type WindowAttentionView = {
   updated_at: string
 }
 
-export type DagStatus = 'active' | 'archived'
-export type DagNodeStatus = 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled'
-
-export type DagNode = {
-  dag_id: string
-  id: string
-  title: string
-  detail?: string
-  depends_on: string[]
-  status: DagNodeStatus
-  window_agent_id?: string
-  window_session_id?: string
-  started_at?: string
-  finished_at?: string
-  result_summary?: string
-  created_at: string
-  updated_at: string
-}
-
-export type BoardDag = {
-  id: string
-  title: string
-  detail?: string
-  owner_agent_id: string
-  session_id: string
-  status: DagStatus
-  nodes: DagNode[]
-  created_at: string
-  started_at?: string
-  finished_at?: string
-  archived_at?: string
-  updated_at: string
-}
-
 export type BoardScheduleItem = {
   id: string
   agent_id: string
@@ -3397,16 +3446,11 @@ export type BoardScheduleItem = {
 export type BoardCounts = {
   busy_windows: number
   suspended_total: number
-  active_dags: number
-  archived_dags: number
-  running_nodes: number
   upcoming_schedules: number
 }
 
 export type BoardSnapshot = {
   windows: WindowAttentionView[]
-  active_dags: BoardDag[]
-  archived_dags: BoardDag[]
   schedules: BoardScheduleItem[]
   counts: BoardCounts
   generated_at: string
@@ -3417,7 +3461,7 @@ export async function getBoardSnapshot(params?: { agent?: string }): Promise<Boa
   if (params?.agent) qs.set('agent', params.agent)
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   const response = await fetch(apiUrl(`/api/board${suffix}`), { headers: jsonHeaders })
-  if (!response.ok) throw new Error(await readError(response, '读取看板失败'))
+  if (!response.ok) throw new Error(await readError(response, '读取会话状态失败'))
   return (await response.json()) as BoardSnapshot
 }
 
@@ -3427,8 +3471,6 @@ export async function mutateWindowAttention(payload: {
   action: 'focus' | 'switch' | 'complete' | 'clear_all'
   title?: string
   detail?: string
-  dag_id?: string
-  dag_node_id?: string
   summary?: string
 }): Promise<{ ok: boolean; action: string; attention: unknown; resumed_next?: AttentionItem | null }> {
   const response = await fetch(apiUrl('/api/board/attention'), {
@@ -3443,87 +3485,6 @@ export async function mutateWindowAttention(payload: {
     attention: unknown
     resumed_next?: AttentionItem | null
   }
-}
-
-export async function createBoardDag(payload: {
-  id?: string
-  title: string
-  detail?: string
-  owner_agent_id?: string
-  session_id?: string
-  nodes: Array<{ id?: string; title: string; detail?: string; depends_on?: string[] }>
-}): Promise<{ ok: boolean; dag: BoardDag }> {
-  const response = await fetch(apiUrl('/api/board/dags'), {
-    method: 'POST',
-    headers: { ...jsonHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  if (!response.ok) throw new Error(await readError(response, '创建 DAG 失败'))
-  return (await response.json()) as { ok: boolean; dag: BoardDag }
-}
-
-export async function startBoardDagNode(
-  dagId: string,
-  nodeId: string,
-  payload?: { window_agent_id?: string; window_session_id?: string },
-): Promise<{ ok: boolean; dag: BoardDag; node: DagNode }> {
-  const response = await fetch(
-    apiUrl(`/api/board/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/start`),
-    {
-      method: 'POST',
-      headers: { ...jsonHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
-    },
-  )
-  if (!response.ok) throw new Error(await readError(response, '启动 DAG 节点失败'))
-  return (await response.json()) as { ok: boolean; dag: BoardDag; node: DagNode }
-}
-
-export async function completeBoardDagNode(
-  dagId: string,
-  nodeId: string,
-  payload?: { status?: DagNodeStatus; failed?: boolean; result_summary?: string },
-): Promise<{
-  ok: boolean
-  dag: BoardDag
-  node: DagNode
-  unlocked_node_ids: string[]
-  dag_auto_archived: boolean
-}> {
-  const response = await fetch(
-    apiUrl(`/api/board/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/complete`),
-    {
-      method: 'POST',
-      headers: { ...jsonHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
-    },
-  )
-  if (!response.ok) throw new Error(await readError(response, '结束 DAG 节点失败'))
-  return (await response.json()) as {
-    ok: boolean
-    dag: BoardDag
-    node: DagNode
-    unlocked_node_ids: string[]
-    dag_auto_archived: boolean
-  }
-}
-
-export async function archiveBoardDag(dagId: string): Promise<{ ok: boolean; dag: BoardDag }> {
-  const response = await fetch(apiUrl(`/api/board/dags/${encodeURIComponent(dagId)}/archive`), {
-    method: 'POST',
-    headers: jsonHeaders,
-  })
-  if (!response.ok) throw new Error(await readError(response, '归档 DAG 失败'))
-  return (await response.json()) as { ok: boolean; dag: BoardDag }
-}
-
-export async function deleteBoardDag(dagId: string): Promise<{ ok: boolean; deleted: boolean }> {
-  const response = await fetch(apiUrl(`/api/board/dags/${encodeURIComponent(dagId)}`), {
-    method: 'DELETE',
-    headers: jsonHeaders,
-  })
-  if (!response.ok) throw new Error(await readError(response, '删除 DAG 失败'))
-  return (await response.json()) as { ok: boolean; deleted: boolean }
 }
 
 export type BrowserOpenEvent = {
@@ -3722,6 +3683,8 @@ export function watchEvents(
       let hubGatekeeperChanged = false
       let hubBrainsChanged = false
       let hubBrainsPayload: HubBrainsStatusResponse | undefined
+      let workTasksChanged = false
+      let workTasksPayload: unknown
       let browserOpen: BrowserOpenEvent | null = null
       let groupSignal: GroupSignalEvent | null = null
       try {
@@ -3824,6 +3787,9 @@ export function watchEvents(
             if (row.payload && typeof row.payload === 'object') {
               hubBrainsPayload = row.payload as HubBrainsStatusResponse
             }
+          } else if (row.type === 'work_tasks') {
+            workTasksChanged = true
+            workTasksPayload = row.payload
           } else if (row.type === 'group') {
             groupSignal = {
               event: typeof row.event === 'string' ? row.event : 'updated',
@@ -3931,6 +3897,14 @@ export function watchEvents(
         }
         if (hubBrainsPayload) {
           options.onHubBrains?.(hubBrainsPayload)
+        }
+        return
+      }
+      if (workTasksChanged) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('astmora:work-tasks', { detail: workTasksPayload ?? null }),
+          )
         }
         return
       }

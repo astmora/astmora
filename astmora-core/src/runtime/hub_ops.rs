@@ -698,12 +698,13 @@ impl Runtime {
         self.append_compact_user_message(&hub.id, &mut session, brief)
             .await?;
 
+        let live_default = self.live_default_model();
         let model = hub
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.default_model)
+            .unwrap_or(live_default.as_str())
             .to_owned();
 
         let mut max_output_tokens = super::engine::resolve_max_output_tokens_for_model(

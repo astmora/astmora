@@ -88,6 +88,12 @@ impl MeshManager {
             status: guard.status.clone(),
             relay_url: guard.relay_url.clone(),
             mesh_ip: guard.mesh_ip.clone(),
+            web_remote_url: (!guard.persisted.hub_url.trim().is_empty()).then(|| {
+                format!(
+                    "{}/remote",
+                    guard.persisted.hub_url.trim().trim_end_matches('/')
+                )
+            }),
             tun,
             last_error: guard.last_error.clone(),
             active_tunnels,
@@ -424,6 +430,10 @@ impl MeshManager {
         capabilities
             .extra
             .insert("control_v1".to_owned(), json!(true));
+        #[cfg(feature = "desktop-control")]
+        capabilities
+            .extra
+            .insert("webrtc_v1".to_owned(), json!(true));
         self.network.apply_capabilities(&mut capabilities);
         let hub_client = HubClient::new(hub_url.clone(), identity.secret_key.clone())
             .map_err(|e| BootNodeError::Other(format!("create hub client: {e}")))?;

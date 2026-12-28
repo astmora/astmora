@@ -121,16 +121,11 @@ export function defaultRouteDisplayInfo(
     const leaf = p ? p.split('/').filter(Boolean).pop() : ''
     return { title: leaf ? `文件 · ${leaf}` : '文件管理' }
   }
-  if (pathname.startsWith('/kanban')) {
-    const mode = typeof search.mode === 'string' ? search.mode : ''
-    if (mode === 'topology') return { title: '全局看板 · 神经拓扑' }
-    if (mode === 'runtime') return { title: '全局看板 · 全局态势' }
-    return { title: '全局看板' }
-  }
   if (pathname.startsWith('/world')) return { title: '数字世界' }
   if (pathname.startsWith('/projects')) return { title: '项目管理' }
   if (pathname.startsWith('/library')) return { title: '资料库' }
   if (pathname.startsWith('/plugins') || pathname.startsWith('/capabilities')) return { title: '能力中心' }
+  if (pathname.startsWith('/tasks')) return { title: '任务中心' }
   if (pathname.startsWith('/triggers')) return { title: '触发器' }
   if (pathname.startsWith('/credentials')) return { title: '凭证管理' }
   if (pathname.startsWith('/devices')) return { title: '设置 · 设备管理' }

@@ -487,11 +487,12 @@ impl Runtime {
             transcript
         );
 
+        let live_default = self.live_default_model();
         let model = cfg
             .model_override
             .as_deref()
             .or(agent.model.as_deref())
-            .unwrap_or(&self.default_model)
+            .unwrap_or(live_default.as_str())
             .to_owned();
 
         let req = CompletionRequest {
@@ -849,10 +850,11 @@ impl Runtime {
         }
 
         let cfg = self.memory_distill_config();
+        let live_default = self.live_default_model();
         let model = cfg
             .model_override
             .as_deref()
-            .unwrap_or(&self.default_model)
+            .unwrap_or(live_default.as_str())
             .to_owned();
         if model.trim().is_empty() {
             return Ok(report);

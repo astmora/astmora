@@ -182,7 +182,7 @@ fn load_daemon_file_config(home: &Path) -> DaemonFileConfig {
 /// Discover layered capability roots for `astmora-server`:
 /// 1. Primary workspace root (`<workspace>/_ai`, or `ASTMORA_CAPABILITIES_DIR`)
 /// 2. Optional explicit app fallback (`ASTMORA_APP_CAPABILITIES_DIR`)
-/// 3. Built-in server capabilities (`astmora-app/server/capabilities/`, e.g. `backbrain-evolution`)
+/// 3. Optional built-in server capabilities (`astmora-app/server/capabilities/`, when present)
 /// 4. Core built-in fallback roots (`ASTMORA_CORE_CAPABILITIES_DIR`, `astmora-core/capabilities/`)
 pub fn discover_app_capabilities(workspace_root: &Path) -> CapabilityRegistry {
     let mut reg = CapabilityRegistry::discover(workspace_root);

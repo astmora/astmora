@@ -113,10 +113,122 @@ pub struct SubmitFeedbackInput {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum FeedbackSubmitOutcome {
-    Accepted { record: FeedbackRecord },
-    Deduplicated { record: FeedbackRecord },
-    RateLimited { limit_per_hour: i64, reason: String },
-    RejectedNoise { reason: String },
+    Accepted {
+        record: FeedbackRecord,
+    },
+    Deduplicated {
+        record: FeedbackRecord,
+    },
+    ReportedToFeedbackGroup {
+        record: FeedbackRecord,
+        group_id: String,
+        seq: Option<i64>,
+    },
+    SuppressedClientLocal {
+        record: FeedbackRecord,
+        reason: String,
+    },
+    RateLimited {
+        limit_per_hour: i64,
+        reason: String,
+    },
+    RejectedNoise {
+        reason: String,
+    },
+}
+
+/// 0-Token sanitizer for anomaly text sent from `client` nodes to the shared Feedback Group:
+/// redacts API keys/tokens/Bearer secrets and masks local OS user directory names.
+pub fn sanitize_anomaly_text(raw: &str, max_chars: usize) -> String {
+    let mut out = raw.trim().to_owned();
+    if out.is_empty() {
+        return out;
+    }
+    // Redact Bearer / sk- / token= / api_key= / password= patterns without regex allocations.
+    let mut cleaned_tokens = Vec::new();
+    for part in out.split_whitespace() {
+        let lower = part.to_ascii_lowercase();
+        let replaced = if lower.starts_with("sk-") && part.len() >= 12 {
+            "[REDACTED_KEY]".to_owned()
+        } else if let Some(idx) = lower
+            .find("api_key=")
+            .or_else(|| lower.find("token="))
+            .or_else(|| lower.find("password="))
+            .or_else(|| lower.find("secret="))
+        {
+            let eq = part[idx..].find('=').map(|o| idx + o + 1).unwrap_or(part.len());
+            format!("{}[REDACTED]", &part[..eq])
+        } else if let Some(rest) = part.strip_prefix("/home/") {
+            if let Some(slash) = rest.find('/') {
+                format!("/home/<user>{}", &rest[slash..])
+            } else {
+                "/home/<user>".to_owned()
+            }
+        } else if let Some(rest) = part.strip_prefix("/Users/") {
+            if let Some(slash) = rest.find('/') {
+                format!("/Users/<user>{}", &rest[slash..])
+            } else {
+                "/Users/<user>".to_owned()
+            }
+        } else if let Some(idx) = lower.find("c:\\users\\") {
+            let after = &part[idx + 9..];
+            if let Some(slash) = after.find('\\') {
+                format!("{}C:\\Users\\<user>{}", &part[..idx], &after[slash..])
+            } else {
+                format!("{}C:\\Users\\<user>", &part[..idx])
+            }
+        } else {
+            part.to_owned()
+        };
+        cleaned_tokens.push(replaced);
+    }
+    // Mask token immediately following `Bearer`
+    for i in 0..cleaned_tokens.len() {
+        if cleaned_tokens[i].eq_ignore_ascii_case("bearer") && i + 1 < cleaned_tokens.len() {
+            cleaned_tokens[i + 1] = "[REDACTED_TOKEN]".to_owned();
+        }
+    }
+    out = cleaned_tokens.join(" ");
+    if out.chars().count() > max_chars {
+        let mut s: String = out.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    } else {
+        out
+    }
+}
+
+/// Pure 0-Token noise filter for human chat messages in the shared Feedback Group so
+/// casual acknowledgements ("好的", "收到", "ok", "谢谢", "+1") never trigger maintainer LLM triage.
+pub fn is_trivial_feedback_group_chatter(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed
+        .trim_matches(|c: char| c.is_ascii_punctuation() || "。！？，、~～!?. ".contains(c))
+        .to_ascii_lowercase();
+    if normalized.chars().count() < 4 {
+        return true;
+    }
+    matches!(
+        normalized.as_str(),
+        "好的"
+            | "收到"
+            | "谢谢"
+            | "感谢"
+            | "没问题"
+            | "辛苦了"
+            | "知道了"
+            | "ok"
+            | "okay"
+            | "thanks"
+            | "thank you"
+            | "got it"
+            | "lgtm"
+            | "nice"
+            | "good"
+    )
 }
 
 pub fn normalize_category(raw: Option<&str>, is_owner: bool) -> &'static str {

@@ -42,8 +42,8 @@ import { Input } from '@/components/ui/input'
 import { displayName, sortAgents } from '@/people'
 
 const WORKSPACE_ROUTES: Array<{ path: string; label: string; icon: string; color: string }> = [
+  { path: '/tasks', label: '任务中心', icon: 'check-square', color: '#20744a' },
   { path: '/files', label: '文件工作区', icon: 'folder', color: '#0ea5e9' },
-  { path: '/kanban', label: '全局看板', icon: 'kanban', color: '#6366f1' },
   { path: '/projects', label: '项目管理', icon: 'folder-kanban', color: '#8b5cf6' },
   { path: '/library', label: '资料库', icon: 'book-open', color: '#10b981' },
   { path: '/plugins', label: '能力中心', icon: 'sparkles', color: '#ec4899' },

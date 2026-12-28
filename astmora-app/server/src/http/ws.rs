@@ -667,6 +667,15 @@ async fn handle_socket(
                                 break;
                             }
                         }
+                        Ok(BusSignal::WorkTasksUpdated { payload }) => {
+                            let frame = json!({
+                                "type": "work_tasks",
+                                "payload": payload,
+                            });
+                            if bus_out.send(frame.to_string()).is_err() {
+                                break;
+                            }
+                        }
                         Ok(BusSignal::VoiceCall { event, call }) => {
                             let frame = json!({
                                 "type": "voice_call",

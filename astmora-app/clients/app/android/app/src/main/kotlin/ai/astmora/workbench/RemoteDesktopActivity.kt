@@ -2207,8 +2207,10 @@ class RemoteDesktopActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (text != null) {
             params.put("text", text.take(MAX_CLIPBOARD_CHARS))
         }
-        if (selectedDisplay.equals("ISO-X11", ignoreCase = true) || selectedDisplay == "@virtual") {
+        if (selectedDisplay.equals("ISO-X11", ignoreCase = true)) {
             params.put("display", "ISO-X11")
+        } else if (selectedDisplay.equals("ISO-WIN", ignoreCase = true) || selectedDisplay == "@virtual") {
+            params.put("display", selectedDisplay)
         }
         return params
     }

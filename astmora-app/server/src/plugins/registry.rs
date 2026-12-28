@@ -1334,6 +1334,23 @@ fn app_call_tool_def() -> astmora_core::llm::ToolDefinition {
     }
 }
 
+fn plugin_restart_tool_def() -> astmora_core::llm::ToolDefinition {
+    astmora_core::llm::ToolDefinition {
+        name: "plugin_restart".into(),
+        description: "一键重启插件型 MCP HTTP 长驻服务（会话内改插件 scripts 后必须重启才生效，本工具完成「精确停旧进程 → 重新拉起 → 同步声明式 mcp_servers」托管闭环，替代手工 pkill/setsid 配方）。传入 plugin_id 即返回重启后的运行时快照（pid/端口/base_url/mcp_url）。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "plugin_id": {
+                    "type": "string",
+                    "description": "要重启的插件 ID（例如 product-selector、astmora-studio），必须是已启用且声明了托管 http_service 运行时的插件。"
+                }
+            },
+            "required": ["plugin_id"]
+        }),
+    }
+}
+
 #[async_trait::async_trait]
 impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
     fn id(&self) -> &str {
@@ -1348,7 +1365,9 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
         match kind {
             astmora_core::domain::SessionKind::Main
             | astmora_core::domain::SessionKind::Fork
-            | astmora_core::domain::SessionKind::Background => vec![app_call_tool_def()],
+            | astmora_core::domain::SessionKind::Background => {
+                vec![app_call_tool_def(), plugin_restart_tool_def()]
+            }
             astmora_core::domain::SessionKind::Compact
             | astmora_core::domain::SessionKind::Review => Vec::new(),
         }
@@ -1356,7 +1375,7 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
 
     fn hub_tool_scope(&self, name: &str) -> Option<astmora_core::runtime::HubToolScope> {
         use astmora_core::runtime::HubToolScope;
-        if name == "app_call" {
+        if name == "app_call" || name == "plugin_restart" {
             Some(HubToolScope::MAIN_DECISION | HubToolScope::FORK_GENERAL)
         } else {
             None
@@ -1369,7 +1388,7 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
         _agent: &astmora_core::domain::AgentConfig,
         _session: &astmora_core::domain::HotSession,
     ) -> Option<astmora_core::runtime::ToolActivationPolicy> {
-        if name == "app_call" {
+        if name == "app_call" || name == "plugin_restart" {
             Some(astmora_core::runtime::ToolActivationPolicy::Resident)
         } else {
             None
@@ -1381,6 +1400,10 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
         name: &str,
         arguments: &Value,
     ) -> astmora_core::runtime::ToolSafetyClass {
+        if name == "plugin_restart" {
+            // Restarting a managed plugin runtime is a supervisor action, not a workspace write.
+            return astmora_core::runtime::ToolSafetyClass::ExclusiveSerial;
+        }
         if name == "app_call" {
             let action = arguments
                 .get("action")
@@ -1401,6 +1424,9 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
         name: &str,
         arguments: &Value,
     ) -> Option<astmora_core::runtime::ToolExecutionOutput> {
+        if name == "plugin_restart" {
+            return Some(self.exec_plugin_restart(arguments).await);
+        }
         if name != "app_call" {
             return None;
         }
@@ -1409,6 +1435,34 @@ impl astmora_core::runtime::ToolProvider for WorkbenchAppToolProvider {
 }
 
 impl WorkbenchAppToolProvider {
+    /// Managed one-shot restart of a plugin MCP HTTP service: precise stop of the old process
+    /// (supervisor-owned PID, immune to pkill self-match), respawn, and declarative
+    /// `mcp_servers` resync. Replaces the manual pgrep/setsid recipe for plugin script edits.
+    async fn exec_plugin_restart(&self, args: &Value) -> astmora_core::runtime::ToolExecutionOutput {
+        use astmora_core::runtime::ToolExecutionOutput;
+        let Some(plugin_id) = args
+            .get("plugin_id")
+            .or_else(|| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolExecutionOutput::err("plugin_restart 缺少必填参数 `plugin_id`");
+        };
+        if let Err(err) = validate_id(plugin_id) {
+            return ToolExecutionOutput::err(format!("无效的 plugin_id '{plugin_id}': {err}"));
+        }
+        match self.registry.restart_runtime(plugin_id).await {
+            Ok(runtime) => ToolExecutionOutput::ok_json(json!({
+                "ok": true,
+                "plugin_id": plugin_id,
+                "action": "restart",
+                "runtime": runtime,
+            })),
+            Err(err) => ToolExecutionOutput::err(err),
+        }
+    }
+
     async fn exec_app_call(&self, args: &Value) -> astmora_core::runtime::ToolExecutionOutput {
         use astmora_core::runtime::ToolExecutionOutput;
         let action = args
@@ -1507,5 +1561,25 @@ impl WorkbenchAppToolProvider {
                 "无效的 app_call action '{other}'（支持 'list'、'methods'、'call'）"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_restart_tests {
+    use super::plugin_restart_tool_def;
+
+    #[test]
+    fn plugin_restart_tool_def_declares_required_plugin_id() {
+        let def = plugin_restart_tool_def();
+        assert_eq!(def.name, "plugin_restart");
+        let required = def
+            .parameters
+            .get("required")
+            .and_then(|r| r.as_array())
+            .expect("required array");
+        assert!(
+            required.iter().any(|v| v.as_str() == Some("plugin_id")),
+            "plugin_restart must require plugin_id: {def:?}"
+        );
     }
 }

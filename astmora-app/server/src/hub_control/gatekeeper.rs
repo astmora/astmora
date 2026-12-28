@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex, RwLock, Weak,
     },
     time::{Duration, Instant},
@@ -37,7 +37,8 @@ use super::directives::{
     EnqueueMainEventInput, HubDirectiveRecord, MainEventKind, MainEventRecord, MainEventSeverity,
 };
 use super::feedback::{
-    severity_priority, FeedbackRecord, FeedbackStore, FeedbackSubmitOutcome, SubmitFeedbackInput,
+    is_trivial_feedback_group_chatter, sanitize_anomaly_text, severity_priority, FeedbackRecord,
+    FeedbackStore, FeedbackSubmitOutcome, SubmitFeedbackInput,
 };
 use super::store::{
     approval_red_line_reason, HubAutonomyPolicy, HubDecisionKind, HubDecisionRecord,
@@ -107,10 +108,11 @@ fn resolve_directive_event_severity(
         MainEventSeverity::Urgent
     } else if matches!(
         directive_source.trim(),
-        "autonomy_evolution_patrol" | "specialist_local_reflect"
+        "autonomy_evolution_patrol" | "specialist_local_reflect" | "sensor_anomaly"
     ) {
-        // Background self-evolution & local reflection stay completely non-intrusive even on
-        // transient timeout/failure (backoff handles retry without alerting front-brain).
+        // Background self-evolution, local reflection, and 0-token anomaly self-heal patrols stay
+        // non-intrusive even on failure so unconfigured models or broken infra never spam the
+        // owner's main chat window (real escalations use `waiting_decision` + `urgent`).
         MainEventSeverity::Silent
     } else if status == DirectiveStatus::Failed {
         MainEventSeverity::Normal
@@ -119,6 +121,14 @@ fn resolve_directive_event_severity(
     } else {
         MainEventSeverity::Normal
     }
+}
+
+pub(crate) fn is_deterministic_model_config_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("model not found")
+        || lower.contains("not installed or available")
+        || lower.contains("no remote acp executor")
+        || lower.contains("missing api key")
 }
 
 struct InFlightKeyGuard {
@@ -276,6 +286,7 @@ pub(crate) fn classify_lost_delegations(
 pub struct HubControlService(pub(super) Arc<HubControlInner>);
 
 pub(super) struct HubControlInner {
+    pub db: SharedSqlite,
     pub runtime: Runtime,
     pub bus: AttentionBus,
     pub config: ConfigStore,
@@ -287,6 +298,7 @@ pub(super) struct HubControlInner {
     pub devices: DeviceHub,
     pub(super) groups: RwLock<Option<crate::groups::GroupManager>>,
     pub(super) autonomy_kernel: RwLock<Option<crate::autonomy::AutonomyKernel>>,
+    pub(super) task_center: RwLock<Option<crate::tasks::TaskCenterService>>,
     policy: RwLock<HubGatekeeperPolicy>,
     pub(super) autonomy_policy: RwLock<HubAutonomyPolicy>,
     bus_notify: Arc<Notify>,
@@ -303,6 +315,9 @@ pub(super) struct HubControlInner {
     last_anomaly_scan_at: Mutex<Option<Instant>>,
     last_anomaly_dispatch_at: Mutex<Option<Instant>>,
     anomaly_scan_in_flight: AtomicBool,
+    evolution_mode: AtomicU8,
+    feedback_group_poll_in_flight: AtomicBool,
+    last_feedback_group_poll_at: Mutex<Option<Instant>>,
 }
 
 struct DirectiveExecutionGuard {
@@ -393,11 +408,12 @@ impl HubControlService {
     ) -> Result<Self, DomainError> {
         let decisions = HubDecisionStore::from_shared(db.clone())?;
         let directives = DirectiveStore::from_shared(db.clone())?;
-        let feedback = FeedbackStore::from_shared(db)?;
+        let feedback = FeedbackStore::from_shared(db.clone())?;
         let initial_policy = HubDecisionStore::load_policy(&config);
         let initial_autonomy_policy = HubDecisionStore::load_autonomy_policy(&config);
         runtime.register_hook(Arc::new(HubControlRuntimeHook));
         Ok(Self(Arc::new(HubControlInner {
+            db,
             runtime,
             bus,
             config,
@@ -409,6 +425,7 @@ impl HubControlService {
             devices,
             groups: RwLock::new(None),
             autonomy_kernel: RwLock::new(None),
+            task_center: RwLock::new(None),
             policy: RwLock::new(initial_policy),
             autonomy_policy: RwLock::new(initial_autonomy_policy),
             bus_notify: Arc::new(Notify::new()),
@@ -424,7 +441,21 @@ impl HubControlService {
             last_anomaly_scan_at: Mutex::new(Some(Instant::now())),
             last_anomaly_dispatch_at: Mutex::new(None),
             anomaly_scan_in_flight: AtomicBool::new(false),
+            evolution_mode: AtomicU8::new(crate::autonomy::EvolutionMode::resolve_from_env().to_u8()),
+            feedback_group_poll_in_flight: AtomicBool::new(false),
+            last_feedback_group_poll_at: Mutex::new(None),
         })))
+    }
+
+    pub fn evolution_mode(&self) -> crate::autonomy::EvolutionMode {
+        crate::autonomy::EvolutionMode::from_u8(self.0.evolution_mode.load(Ordering::SeqCst))
+    }
+
+    pub fn set_evolution_mode(&self, mode: crate::autonomy::EvolutionMode) {
+        self.0.evolution_mode.store(mode.to_u8(), Ordering::SeqCst);
+        if let Some(kernel) = self.autonomy_kernel() {
+            kernel.set_evolution_mode(mode);
+        }
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -555,18 +586,342 @@ impl HubControlService {
             policy.proactive_patrol_idle_mins,
             policy.proactive_patrol_daily_cap,
         );
+        kernel.set_evolution_mode(self.evolution_mode());
         kernel.attach_directive_dispatcher(self.directive_dispatcher());
         kernel.attach_router_quota_probe(self.router_quota_probe());
         kernel.attach_feedback_escalator(self.feedback_escalator());
         kernel.attach_proposal_notifier(self.proposal_notifier());
+        kernel.attach_feedback_group_poller(self.feedback_group_poller());
         if let Ok(mut guard) = self.0.autonomy_kernel.write() {
             *guard = Some(kernel);
         }
     }
 
+    /// Cycle-safe (`Weak`) callback invoked periodically by `AutonomyKernel` in `Maintainer` mode
+    /// to watch the configured Feedback Group and turn reported anomalies & user feedback into
+    /// `/tasks` work-order cards.
+    pub fn feedback_group_poller(&self) -> crate::autonomy::pump::FeedbackGroupPoller {
+        let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
+        Arc::new(move || {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let svc = HubControlService(inner);
+            if !svc.evolution_mode().is_maintainer() {
+                return;
+            }
+            let policy = svc.autonomy_policy();
+            if !policy.feedback_group_enabled || policy.effective_feedback_group_id().is_none() {
+                return;
+            }
+            let interval = Duration::from_secs(policy.feedback_group_poll_mins.max(1) * 60);
+            let due = svc
+                .0
+                .last_feedback_group_poll_at
+                .lock()
+                .ok()
+                .map(|g| g.map(|t| t.elapsed() >= interval).unwrap_or(true))
+                .unwrap_or(false);
+            if !due {
+                return;
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(err) = svc.poll_feedback_group_once(false).await {
+                        tracing::debug!(error = %err, "scheduled feedback-group poll skipped/failed");
+                    }
+                });
+            }
+        })
+    }
+
+    fn read_feedback_watermark(&self, key: &str) -> Option<String> {
+        let conn = self.0.db.lock().ok()?;
+        let _ = conn.execute_batch(crate::autonomy::schema::AUTONOMY_SCHEMA_SQL);
+        conn.query_row(
+            "SELECT value FROM autonomy_watermarks WHERE key = ?1",
+            rusqlite::params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    fn write_feedback_watermark(&self, key: &str, value: &str) {
+        if let Ok(conn) = self.0.db.lock() {
+            let _ = conn.execute_batch(crate::autonomy::schema::AUTONOMY_SCHEMA_SQL);
+            let now = Utc::now().to_rfc3339();
+            let _ = conn.execute(
+                "INSERT INTO autonomy_watermarks (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![key, value, now],
+            );
+        }
+    }
+
+    pub fn feedback_group_status_snapshot(&self) -> Value {
+        let policy = self.autonomy_policy();
+        let effective_gid = policy.effective_feedback_group_id().unwrap_or_default();
+        let last_seen_seq = if effective_gid.is_empty() {
+            0
+        } else {
+            self.read_feedback_watermark(&format!("feedback_group_watcher_seq:{effective_gid}"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        let last_poll_at = self.read_feedback_watermark("feedback_group_last_poll_at");
+        json!({
+            "evolution_mode": self.evolution_mode().as_str(),
+            "enabled": policy.feedback_group_enabled,
+            "group_id": policy.feedback_group_id,
+            "effective_group_id": effective_gid,
+            "poll_mins": policy.feedback_group_poll_mins,
+            "last_seen_seq": last_seen_seq,
+            "last_poll_at": last_poll_at,
+        })
+    }
+
+    /// Maintainer-only watcher: incrementally reads new messages from the configured cross-device
+    /// Feedback Group (0-Token when idle), turns structured client `[Astmora异常上报]` reports
+    /// directly into deduplicated `/tasks` bugfix cards, and dispatches substantive human feedback
+    /// messages to `intelligence-hub/brain-ops` to triage & create tasks.
+    pub async fn poll_feedback_group_once(&self, force: bool) -> Result<Value, String> {
+        if !self.evolution_mode().is_maintainer() {
+            return Err("仅官方研发机（maintainer 模式）支持巡检反馈群自动建工单".to_owned());
+        }
+        let policy = self.autonomy_policy();
+        if !force && !policy.feedback_group_enabled {
+            return Ok(json!({
+                "ok": true,
+                "skipped": true,
+                "reason": "feedback_group_disabled",
+            }));
+        }
+        let Some(group_id) = policy.effective_feedback_group_id() else {
+            return Err("尚未配置反馈群 ID（请在智能中枢面板选择反馈群或设置 ASTMORA_OFFICIAL_FEEDBACK_GROUP_ID）".to_owned());
+        };
+        let Some(groups) = self.attached_groups() else {
+            return Err("群聊服务尚未挂载".to_owned());
+        };
+        if self
+            .0
+            .feedback_group_poll_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(json!({
+                "ok": true,
+                "skipped": true,
+                "reason": "already_polling",
+            }));
+        }
+        struct PollGuard<'a>(&'a AtomicBool);
+        impl Drop for PollGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = PollGuard(&self.0.feedback_group_poll_in_flight);
+        if let Ok(mut g) = self.0.last_feedback_group_poll_at.lock() {
+            *g = Some(Instant::now());
+        }
+
+        let wm_key = format!("feedback_group_watcher_seq:{group_id}");
+        let cursor_before = self
+            .read_feedback_watermark(&wm_key)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        let page = groups.list_events_readonly(&group_id, cursor_before, 60).await?;
+        let now_str = Utc::now().to_rfc3339();
+        self.write_feedback_watermark("feedback_group_last_poll_at", &now_str);
+
+        let mut new_events: Vec<_> = page
+            .events
+            .into_iter()
+            .filter(|ev| ev.seq > cursor_before && ev.kind == astmora_mesh::proto::EVENT_MESSAGE)
+            .collect();
+        let max_seq = new_events
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(cursor_before)
+            .max(page.latest_seq);
+
+        // On first attach to an older busy group, avoid flooding `/tasks` with ancient backlog:
+        // inspect only the most recent 10 messages.
+        if cursor_before == 0 && !force && new_events.len() > 10 {
+            let split_at = new_events.len() - 10;
+            new_events = new_events.split_off(split_at);
+        }
+
+        let mut anomaly_tickets_created: usize = 0;
+        let mut anomaly_deduplicated: usize = 0;
+        let mut human_messages: Vec<Value> = Vec::new();
+        let scanned = new_events.len();
+
+        for ev in new_events {
+            if ev
+                .payload
+                .get("maintainer_ack")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(anom) = ev.payload.get("astmora_anomaly").and_then(Value::as_object) {
+                let title = anom
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.body.lines().next().unwrap_or("客户端异常上报"))
+                    .to_owned();
+                let detail = anom
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ev.body.trim())
+                    .to_owned();
+                let category = anom
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let severity = anom
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let fingerprint = anom
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let evidence = json!({
+                    "source": "feedback_group_anomaly",
+                    "group_id": group_id,
+                    "group_seq": ev.seq,
+                    "sender_node_id": ev.sender_node_id,
+                    "sender_name": ev.sender_name,
+                    "app_version": anom.get("app_version").cloned().unwrap_or(Value::Null),
+                    "os": anom.get("os").cloned().unwrap_or(Value::Null),
+                    "arch": anom.get("arch").cloned().unwrap_or(Value::Null),
+                });
+                match self
+                    .submit_feedback(SubmitFeedbackInput {
+                        title,
+                        detail,
+                        category,
+                        severity,
+                        fingerprint,
+                        project: Some("astmora".to_owned()),
+                        evidence: Some(evidence),
+                        reporter_agent_id: format!("client:{}", ev.sender_node_id),
+                        reporter_name: if ev.sender_name.trim().is_empty() {
+                            "外部客户端".to_owned()
+                        } else {
+                            format!("客户端 · {}", ev.sender_name.trim())
+                        },
+                        existing_group_seq: Some(ev.seq),
+                    })
+                    .await
+                {
+                    Ok(FeedbackSubmitOutcome::Accepted { .. }) => {
+                        anomaly_tickets_created += 1;
+                    }
+                    Ok(FeedbackSubmitOutcome::Deduplicated { .. }) => {
+                        anomaly_deduplicated += 1;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Skip generic agent messages without `astmora_anomaly` to avoid feedback loops.
+            let is_agent = ev
+                .payload
+                .get("sender_type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "agent");
+            if is_agent || is_trivial_feedback_group_chatter(&ev.body) {
+                continue;
+            }
+            human_messages.push(json!({
+                "seq": ev.seq,
+                "sender_name": ev.sender_name,
+                "created_at": ev.created_at,
+                "body": ev.body.chars().take(600).collect::<String>(),
+            }));
+        }
+
+        let mut watcher_directive_id: Option<String> = None;
+        if !human_messages.is_empty() {
+            let msgs_json =
+                serde_json::to_string_pretty(&human_messages).unwrap_or_else(|_| "[]".to_owned());
+            let goal = format!(
+                "【反馈群定时巡检 · 用户反馈转工单】\n\
+                 你在官方研发机模式定时巡检跨端反馈群 `{group_id}`，新收到 {} 条用户反馈消息：\n\
+                 ```json\n{msgs_json}\n```\n\n\
+                 请执行以下精简分诊（<= 5 轮工具调用）：\n\
+                 1. 先调 `work_task(action=\"list\", kind=\"bugfix\", limit=20)` 查看已有工单，严禁重复建单；\n\
+                 2. 忽略纯闲聊/寒暄；对明确的产品 Bug、体验痛点或优化诉求，调用 `work_task(action=\"create\", title=..., goal=..., kind=\"bugfix\"|\"feature\", source=\"feedback_group_watcher\", priority=\"p1\"|\"p2\", steps=[...])` 在研发机任务中心创建工单卡（在 goal/metadata 标明来源群 `{group_id}` 与对应 `seq`）；\n\
+                 3. 如已有同类活跃工单，改用 `work_task(action=\"add_retrospective\", ...)` 补充用户复现线索；\n\
+                 4. 完成后调用 `directive_report(status=\"done\", summary=...)` 收口。",
+                human_messages.len()
+            );
+            if let Ok(dir) = self.dispatch_directive(CreateDirectiveInput {
+                agent_id: Some(HUB_AGENT_ID.to_owned()),
+                target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
+                title: format!(
+                    "反馈群巡检：{} 条用户反馈待分诊建单",
+                    human_messages.len()
+                ),
+                goal,
+                context: Some(json!({
+                    "group_id": group_id,
+                    "cursor_before": cursor_before,
+                    "cursor_after": max_seq,
+                    "human_feedback_count": human_messages.len(),
+                })),
+                priority: Some(50),
+                source: Some("feedback_group_watcher".to_owned()),
+            }) {
+                watcher_directive_id = Some(dir.id);
+            }
+        }
+
+        if max_seq > cursor_before {
+            self.write_feedback_watermark(&wm_key, &max_seq.to_string());
+        }
+        if anomaly_tickets_created > 0 || watcher_directive_id.is_some() {
+            self.0.bus.emit_gatekeeper_updated();
+        }
+
+        Ok(json!({
+            "ok": true,
+            "group_id": group_id,
+            "scanned": scanned,
+            "anomaly_tickets_created": anomaly_tickets_created,
+            "anomaly_deduplicated": anomaly_deduplicated,
+            "human_feedback_count": human_messages.len(),
+            "watcher_directive_id": watcher_directive_id,
+            "cursor_before": cursor_before,
+            "cursor_after": max_seq,
+        }))
+    }
+
+    pub fn attach_task_center(&self, task_center: crate::tasks::TaskCenterService) {
+        if let Ok(mut guard) = self.0.task_center.write() {
+            *guard = Some(task_center);
+        }
+    }
+
+    pub(super) fn attached_task_center(&self) -> Option<crate::tasks::TaskCenterService> {
+        self.0.task_center.read().ok().and_then(|g| g.clone())
+    }
+
     /// Cycle-safe (`Weak`) callback used by `AutonomyKernel` to deliver newly filed back-brain
-    /// construction/improvement proposals into Hub's `MainEventInbox` so front-brain `main`
-    /// can present them naturally for owner approval.
+    /// construction/improvement proposals into Hub's `MainEventInbox` AND mirror them as unified
+    /// `evolution` task cards (low-risk proposals auto-execute in isolated worktrees to reach `review`).
     pub fn proposal_notifier(&self) -> crate::autonomy::pump::ProposalNotifier {
         let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
         Arc::new(move |proposal| {
@@ -596,11 +951,35 @@ impl HubControlService {
                 severity: MainEventSeverity::Silent,
             });
             inner.bus.emit_gatekeeper_updated();
+
+            if let Some(tc) = inner.task_center.read().ok().and_then(|g| g.clone()) {
+                let prop = proposal.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = tc
+                            .create_from_evolution_proposal(
+                                &prop.title,
+                                &prop.summary,
+                                &prop.evidence_markdown,
+                                &prop.action_plan,
+                                &prop.category,
+                                &prop.target_agent_id,
+                                &prop.work_dir,
+                                &prop.expected_benefit,
+                                &prop.risk_level,
+                                prop.supersedes_gene_id.as_deref(),
+                                Some(&prop.id),
+                                true,
+                            )
+                            .await;
+                    });
+                }
+            }
         })
     }
 
     /// Cycle-safe (`Weak`) callback used by `AutonomyKernel` to escalate exhausted suspended jobs
-    /// into the built-in feedback triage group through the 0-Token deduplication gateway.
+    /// into the Unified Task Center through the 0-Token deduplication gateway.
     pub fn feedback_escalator(&self) -> crate::autonomy::pump::FeedbackEscalator {
         let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
         Arc::new(move |input| {
@@ -614,20 +993,6 @@ impl HubControlService {
                 });
             }
         })
-    }
-
-    async fn post_to_feedback_group(&self, body: &str, payload: Value, suppress_toast: bool) -> Option<i64> {
-        let groups = self.attached_groups()?;
-        match groups
-            .post_feedback_group_event(body, payload, suppress_toast)
-            .await
-        {
-            Ok(ev) => Some(ev.seq),
-            Err(err) => {
-                tracing::warn!(%err, "failed posting to builtin feedback triage group");
-                None
-            }
-        }
     }
 
     fn build_feedback_triage_goal(&self, rec: &FeedbackRecord) -> String {
@@ -659,7 +1024,7 @@ impl HubControlService {
         let roster_str =
             serde_json::to_string_pretty(&agents_roster).unwrap_or_else(|_| "[]".into());
         format!(
-            "【问题与优化反馈群 · 新反馈受理】\n\
+            "【统一任务中心 · 故障/优化工单分诊】\n\
              - feedback_id: `{}`\n\
              - 上报人: {} (`{}`)\n\
              - 严重级别: `{}` | 分类: `{}` | 关联项目: {}\n\
@@ -696,51 +1061,181 @@ impl HubControlService {
     }
 
     /// Unified feedback intake entry point: runs 0-Token noise/dedup/rate-limit guardrails,
-    /// mirrors accepted items into 「问题与优化反馈群」 (`lgrp_feedback_triage`), and dispatches
+    /// creates a unified `bugfix` task card in the Task Center (replacing the retired feedback
+    /// group), auto-links to any active parent task in the reporter's session, and dispatches
     /// a non-blocking triage directive to `intelligence-hub/brain-ops`.
     pub async fn submit_feedback(
         &self,
         input: SubmitFeedbackInput,
     ) -> Result<FeedbackSubmitOutcome, String> {
         let outcome = self.0.feedback.submit_with_guards(input)?;
-        match outcome {
-            FeedbackSubmitOutcome::Accepted { mut record } => {
-                if record.group_seq == 0 {
-                    let sev_badge = record.severity.to_ascii_uppercase();
-                    let proj_tag = if record.project.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 项目 `{}`", record.project)
+
+        // Regular clients / SaaS nodes NEVER create local platform bugfix tickets or wake
+        // local back-brain to edit Astmora source code. Instead, if the user opted into the
+        // cross-device Feedback Group toggle, post a sanitized structured anomaly message there
+        // for the official maintainer Hub to watch and turn into a `/tasks` ticket.
+        if !self.evolution_mode().is_maintainer() {
+            return match outcome {
+                FeedbackSubmitOutcome::Accepted { record } => {
+                    let policy = self.autonomy_policy();
+                    if !policy.feedback_group_enabled {
+                        return Ok(FeedbackSubmitOutcome::SuppressedClientLocal {
+                            record,
+                            reason: "客户端未开启反馈群异常上报开关（可在智能中枢面板随时开启），已静默记录且不建本地工单".to_owned(),
+                        });
+                    }
+                    let Some(group_id) = policy.effective_feedback_group_id() else {
+                        return Ok(FeedbackSubmitOutcome::SuppressedClientLocal {
+                            record,
+                            reason: "客户端尚未选择反馈群，已静默记录且不建本地工单".to_owned(),
+                        });
                     };
+                    let Some(groups) = self.attached_groups() else {
+                        return Ok(FeedbackSubmitOutcome::SuppressedClientLocal {
+                            record,
+                            reason: "群聊服务尚未就绪，暂无法发送异常至反馈群".to_owned(),
+                        });
+                    };
+
+                    let safe_title = sanitize_anomaly_text(&record.title, 120);
+                    let safe_detail = sanitize_anomaly_text(&record.detail, 600);
                     let body = format!(
-                        "**[{sev_badge} · {}]** {} (`{}`){proj_tag}\n\n{}\n\n> 上报来源：{} (`{}`) · 指纹 `{}`",
+                        "[Astmora异常上报] [{} / {}] {}\n{}",
+                        record.severity.to_uppercase(),
                         record.category,
-                        record.title,
-                        record.id,
-                        record.detail,
-                        record.reporter_name,
-                        record.reporter_agent_id,
-                        record.fingerprint,
+                        safe_title,
+                        safe_detail,
                     );
-                    if let Some(seq) = self
-                        .post_to_feedback_group(
-                            &body,
-                            json!({
-                                "sender_type": "agent",
-                                "sender_agent_id": record.reporter_agent_id,
-                                "sender_agent_name": record.reporter_name,
-                                "feedback_id": record.id,
-                                "feedback_event": "reported",
-                                "severity": record.severity,
-                                "category": record.category,
+                    let req = astmora_mesh::proto::PostGroupEventRequest {
+                        kind: astmora_mesh::proto::EVENT_MESSAGE.to_owned(),
+                        task_id: None,
+                        body,
+                        payload: json!({
+                            "sender_type": "agent",
+                            "sender_agent_id": HUB_AGENT_ID,
+                            "sender_agent_name": "Astmora 异常上报",
+                            "astmora_anomaly": {
+                                "schema": "v1",
                                 "fingerprint": record.fingerprint,
-                            }),
-                            false,
-                        )
-                        .await
-                    {
-                        let _ = self.0.feedback.attach_group_seq(&record.id, seq);
-                        record.group_seq = seq;
+                                "category": record.category,
+                                "severity": record.severity,
+                                "title": safe_title,
+                                "detail": safe_detail,
+                                "app_version": env!("CARGO_PKG_VERSION"),
+                                "os": std::env::consts::OS,
+                                "arch": std::env::consts::ARCH,
+                            }
+                        }),
+                        mentions: Vec::new(),
+                        artifact: None,
+                    };
+                    match groups.post_event(&group_id, &req).await {
+                        Ok(ev) => Ok(FeedbackSubmitOutcome::ReportedToFeedbackGroup {
+                            record,
+                            group_id,
+                            seq: Some(ev.seq),
+                        }),
+                        Err(err) => {
+                            tracing::warn!(
+                                group_id = %group_id,
+                                error = %err,
+                                "client failed to report sanitized anomaly to feedback group"
+                            );
+                            Ok(FeedbackSubmitOutcome::SuppressedClientLocal {
+                                record,
+                                reason: format!("上报至反馈群失败（{err}），已仅保留本地记录且不建工单"),
+                            })
+                        }
+                    }
+                }
+                other => Ok(other),
+            };
+        }
+
+        match outcome {
+            FeedbackSubmitOutcome::Accepted { record } => {
+                let mut linked_task_id: Option<String> = None;
+                if let Some(tc) = self.attached_task_center() {
+                    let reporter_session = record
+                        .evidence
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let parent_link = if !reporter_session.is_empty() {
+                        tc.store()
+                            .find_active_task_for_session(&record.reporter_agent_id, reporter_session)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let (parent_task_id, parent_step_id) = match parent_link {
+                        Some((pt, ps)) => (Some(pt.id), ps.map(|s| s.id)),
+                        None => (None, None),
+                    };
+                    if let Ok(detail) = tc.create_task(crate::tasks::CreateWorkTaskInput {
+                        title: record.title.clone(),
+                        goal: Some(record.detail.clone()),
+                        kind: Some("bugfix".to_owned()),
+                        source: Some("agent_report".to_owned()),
+                        priority: Some(record.severity.clone()),
+                        risk_level: Some("low".to_owned()),
+                        owner_agent_id: Some(HUB_AGENT_ID.to_owned()),
+                        origin_agent_id: Some(record.reporter_agent_id.clone()),
+                        origin_session_id: Some(reporter_session.to_owned()),
+                        work_dir: Some(record.project.clone()),
+                        parent_task_id: parent_task_id.clone(),
+                        parent_step_id: parent_step_id.clone(),
+                        blocks_parent: Some(false),
+                        fingerprint: Some(record.fingerprint.clone()),
+                        legacy_ref: Some(format!("fb:{}", record.id)),
+                        metadata: Some(json!({
+                            "feedback_id": record.id,
+                            "category": record.category,
+                            "severity": record.severity,
+                            "reporter_name": record.reporter_name,
+                            "evidence": record.evidence,
+                        })),
+                        steps: vec![crate::tasks::CreateWorkTaskStepInput {
+                            title: "中枢分诊与根因排查".to_owned(),
+                            detail: Some(record.detail.clone()),
+                            executor_kind: Some("delegate_agent".to_owned()),
+                            target_agent_id: Some(HUB_AGENT_ID.to_owned()),
+                            executor_role: Some("brain_ops".to_owned()),
+                            use_worktree: Some(false),
+                            ..Default::default()
+                        }],
+                        actor_kind: Some(if record.reporter_agent_id == "owner" {
+                            "user".to_owned()
+                        } else {
+                            "agent".to_owned()
+                        }),
+                        actor_id: Some(record.reporter_agent_id.clone()),
+                        actor_label: Some(record.reporter_name.clone()),
+                        ..Default::default()
+                    }) {
+                        linked_task_id = Some(detail.task.id.clone());
+                        if let Some(ref pid) = parent_task_id {
+                            let _ = tc.store().add_retrospective(
+                                pid,
+                                crate::tasks::AddRetrospectiveInput {
+                                    step_id: parent_step_id.clone(),
+                                    kind: Some("error".to_owned()),
+                                    severity: Some("medium".to_owned()),
+                                    title: format!("派生故障单 {}：{}", detail.task.code, record.title),
+                                    detail: Some(record.detail.clone()),
+                                    evidence: Some(json!({
+                                        "feedback_id": record.id,
+                                        "child_task_id": detail.task.id,
+                                    })),
+                                    auto_captured: true,
+                                },
+                                "agent",
+                                &record.reporter_agent_id,
+                                &record.reporter_name,
+                            );
+                        }
                     }
                 }
                 let is_owner = record.reporter_agent_id == "owner";
@@ -748,12 +1243,11 @@ impl HubControlService {
                 let _ = self.dispatch_directive(CreateDirectiveInput {
                     agent_id: Some(HUB_AGENT_ID.to_owned()),
                     target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
-                    title: format!("反馈分诊：{}", record.title),
+                    title: format!("故障分诊：{}", record.title),
                     goal,
                     context: Some(json!({
                         "feedback_id": record.id,
-                        "feedback_group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
-                        "group_seq": record.group_seq,
+                        "work_task_id": linked_task_id,
                         "fingerprint": record.fingerprint,
                         "category": record.category,
                         "severity": record.severity,
@@ -795,12 +1289,10 @@ impl HubControlService {
                     let _ = self.dispatch_directive(CreateDirectiveInput {
                         agent_id: Some(HUB_AGENT_ID.to_owned()),
                         target_brain: BRAIN_OPS_SESSION_ID.to_owned(),
-                        title: format!("反馈分诊自愈重试：{}", record.title),
+                        title: format!("故障分诊自愈重试：{}", record.title),
                         goal,
                         context: Some(json!({
                             "feedback_id": record.id,
-                            "feedback_group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
-                            "group_seq": record.group_seq,
                             "fingerprint": record.fingerprint,
                             "category": record.category,
                             "severity": record.severity,
@@ -812,32 +1304,26 @@ impl HubControlService {
                         source: Some("feedback_group".to_owned()),
                     });
                 }
-                // Only drop a quiet aggregated note into the group at key milestones (2/5/10);
-                // NEVER re-wake the hub LLM on normal duplicate hits.
-                if matches!(record.hit_count, 2 | 5 | 10) {
-                    let retry_suffix = if should_retry_triage {
-                        "上次分诊超时失败，已自动重新派发中枢后台分诊。"
-                    } else {
-                        "已自动聚合去重。"
-                    };
-                    let note = format!(
-                        "🔁 同类反馈 `{}`（{}）在 24h 内已累计复发 **{} 次**（当前状态：`{}`），{retry_suffix}",
-                        record.id, record.title, record.hit_count, record.status
-                    );
-                    let _ = self
-                        .post_to_feedback_group(
-                            &note,
-                            json!({
-                                "sender_type": "system",
-                                "sender_agent_name": "0-Token 去重守卫",
-                                "feedback_id": record.id,
-                                "feedback_event": "deduplicated",
-                                "hit_count": record.hit_count,
-                                "triage_retried": should_retry_triage,
-                            }),
-                            true,
-                        )
-                        .await;
+                if let Some(tc) = self.attached_task_center() {
+                    if let Ok(Some(wt_task)) =
+                        tc.store().get_task_by_legacy_ref(&format!("fb:{}", record.id))
+                    {
+                        let note = if matches!(record.hit_count, 2 | 5 | 10) {
+                            Some(format!(
+                                "24h 内同类问题累计复发 {} 次（{}）",
+                                record.hit_count,
+                                if should_retry_triage {
+                                    "已自动重试分诊"
+                                } else {
+                                    "0-Token 自动聚合去重"
+                                }
+                            ))
+                        } else {
+                            None
+                        };
+                        let _ = tc.store().bump_fingerprint_hit(&wt_task.id, note.as_deref());
+                        tc.emit_updated("deduplicated", Some(&wt_task.id));
+                    }
                 }
                 Ok(FeedbackSubmitOutcome::Deduplicated { record })
             }
@@ -932,57 +1418,72 @@ impl HubControlService {
             None
         };
 
-        let assignee_note = if let Some(aid) = clean_assignee {
-            let aname = self
-                .0
-                .runtime
-                .agents()
-                .get(aid)
-                .map(|a| a.display_name().to_owned())
-                .unwrap_or_else(|_| aid.to_owned());
-            if let Some(ref d) = dispatched_dir {
-                format!("\n- **直派后脑**：`{aname}` (`{aid}/brain-ops`，指令 `{}`)", d.id)
-            } else {
-                format!("\n- **责任专家**：`{aname}` (`{aid}`)")
+        if let Some(tc) = self.attached_task_center() {
+            if let Ok(Some(wt_task)) = tc
+                .store()
+                .get_task_by_legacy_ref(&format!("fb:{}", rec.id))
+            {
+                let _ = tc.store().update_task(
+                    &wt_task.id,
+                    crate::tasks::UpdateWorkTaskInput {
+                        owner_agent_id: clean_assignee.map(ToOwned::to_owned),
+                        status: Some(if dispatched_dir.is_some() {
+                            "running".to_owned()
+                        } else {
+                            "queued".to_owned()
+                        }),
+                        summary: Some(summary.trim().to_owned()),
+                        ..Default::default()
+                    },
+                    "agent",
+                    HUB_AGENT_ID,
+                    "智能中枢 · 后台",
+                );
+                if let Some(ref d) = dispatched_dir {
+                    let assignee = clean_assignee.unwrap_or(HUB_AGENT_ID);
+                    if let Ok(steps) = tc.store().plan_steps(
+                        &wt_task.id,
+                        vec![crate::tasks::CreateWorkTaskStepInput {
+                            title: format!("专家修复：{}", rec.title),
+                            detail: clean_goal.map(ToOwned::to_owned),
+                            executor_kind: Some("delegate_agent".to_owned()),
+                            target_agent_id: Some(assignee.to_owned()),
+                            executor_role: Some("forge".to_owned()),
+                            use_worktree: Some(true),
+                            ..Default::default()
+                        }],
+                        false,
+                        "agent",
+                        HUB_AGENT_ID,
+                        "智能中枢 · 后台",
+                    ) {
+                        if let Some(last_step) = steps.last() {
+                            let ready_wt = tc.ready_worktree_ids();
+                            let _ = tc.store().update_step(
+                                &last_step.id,
+                                crate::tasks::UpdateWorkTaskStepInput {
+                                    status: Some("running".to_owned()),
+                                    bound_session_id: Some(BRAIN_OPS_SESSION_ID.to_owned()),
+                                    bound_directive_id: Some(d.id.clone()),
+                                    ..Default::default()
+                                },
+                                &ready_wt,
+                                "agent",
+                                HUB_AGENT_ID,
+                                "智能中枢 · 后台",
+                                Some(&format!("已分诊直派 `{assignee}` 后脑执行（指令 `{}`）", d.id)),
+                            );
+                        }
+                    }
+                }
+                tc.emit_updated("triaged", Some(&wt_task.id));
             }
-        } else {
-            String::new()
-        };
-        let ticket_note = if rec.ticket_ref.is_empty() {
-            String::new()
-        } else {
-            format!("\n- **关联工单**：`{}`", rec.ticket_ref)
-        };
-        let reply_body = format!(
-            "🧭 **中枢后台已分诊** `{}`（级别：`{}` · 状态：`{}`）\n{}{}{}",
-            rec.id,
-            rec.triage_level,
-            rec.status,
-            summary.trim(),
-            ticket_note,
-            assignee_note
-        );
-        let _ = self
-            .post_to_feedback_group(
-                &reply_body,
-                json!({
-                    "sender_type": "agent",
-                    "sender_agent_id": HUB_AGENT_ID,
-                    "sender_agent_name": "智能中枢 · 后台",
-                    "feedback_id": rec.id,
-                    "feedback_event": "triaged",
-                    "triage_level": rec.triage_level,
-                    "assigned_agent_id": rec.assigned_agent_id,
-                    "directive_id": dispatched_dir.as_ref().map(|d| d.id.as_str()),
-                }),
-                false,
-            )
-            .await;
+        }
         Ok((rec, dispatched_dir))
     }
 
-    /// Closes a feedback record (`resolved` or `dismissed`) and broadcasts the closure summary
-    /// back into 「问题与优化反馈群」.
+    /// Closes a feedback record (`resolved` or `dismissed`) and syncs closure onto the unified
+    /// Task Center card (`legacy_ref = fb:<id>`).
     pub async fn resolve_feedback(
         &self,
         feedback_id: &str,
@@ -1000,37 +1501,43 @@ impl HubControlService {
             None,
             Some(resolution_summary),
         )?;
-        let icon = if rec.status == "dismissed" { "⚪" } else { "✅" };
-        let art_line = if artifacts.is_empty() {
-            String::new()
-        } else {
-            format!("\n- **产物/变更**：{}", artifacts.join(", "))
-        };
         let who = resolver_label
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("智能中枢 · 后台");
-        let body = format!(
-            "{icon} **反馈已结案** `{}`（{}）\n- **处理结论**：{}{art_line}",
-            rec.id,
-            rec.title,
-            resolution_summary.trim()
-        );
-        let _ = self
-            .post_to_feedback_group(
-                &body,
-                json!({
-                    "sender_type": "agent",
-                    "sender_agent_id": HUB_AGENT_ID,
-                    "sender_agent_name": who,
-                    "feedback_id": rec.id,
-                    "feedback_event": "resolved",
-                    "status": rec.status,
-                    "artifacts": artifacts,
-                }),
-                false,
-            )
-            .await;
+        if let Some(tc) = self.attached_task_center() {
+            if let Ok(Some(wt_task)) = tc
+                .store()
+                .get_task_by_legacy_ref(&format!("fb:{}", rec.id))
+            {
+                let next_st = if rec.status == "dismissed" {
+                    "cancelled"
+                } else {
+                    "done"
+                };
+                let full_summary = if artifacts.is_empty() {
+                    resolution_summary.trim().to_owned()
+                } else {
+                    format!(
+                        "{}\n产物：{}",
+                        resolution_summary.trim(),
+                        artifacts.join(", ")
+                    )
+                };
+                let _ = tc.store().update_task(
+                    &wt_task.id,
+                    crate::tasks::UpdateWorkTaskInput {
+                        status: Some(next_st.to_owned()),
+                        summary: Some(full_summary),
+                        ..Default::default()
+                    },
+                    "agent",
+                    HUB_AGENT_ID,
+                    who,
+                );
+                tc.emit_updated("resolved", Some(&wt_task.id));
+            }
+        }
         Ok(rec)
     }
 
@@ -1214,7 +1721,7 @@ impl HubControlService {
     }
 
     /// Returns a cycle-safe (`Weak`) callback used by subsystems such as `AutonomyKernel` to route
-    /// background wakeups onto the unified 0-Token Directive Bus.
+    /// background wakeups onto the unified 0-Token Directive Bus (skips if target brain is busy).
     pub fn directive_dispatcher(
         &self,
     ) -> Arc<dyn Fn(CreateDirectiveInput) -> Result<Option<HubDirectiveRecord>, String> + Send + Sync>
@@ -1228,30 +1735,189 @@ impl HubControlService {
         })
     }
 
-    /// Pure 0-Token anomaly scan: inspects unreachable gateways and repeated
-    /// incident timeouts, dispatching a deduplicated `brain-ops` directive when real faults appear.
-    pub fn scan_and_dispatch_anomalies_now(&self) -> Option<HubDirectiveRecord> {
-        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
-            return None;
+    /// Returns a cycle-safe (`Weak`) callback that ALWAYS enqueues explicit task/review directives
+    /// onto the target brain's directive queue (never silently dropping when the brain is busy).
+    pub fn queued_directive_dispatcher(
+        &self,
+    ) -> Arc<dyn Fn(CreateDirectiveInput) -> Result<Option<HubDirectiveRecord>, String> + Send + Sync>
+    {
+        let weak: Weak<HubControlInner> = Arc::downgrade(&self.0);
+        Arc::new(move |input| {
+            let Some(inner) = weak.upgrade() else {
+                return Err("hub control service dropped".to_owned());
+            };
+            HubControlService(inner).dispatch_directive(input).map(Some)
+        })
+    }
+
+    fn sensor_anomaly_db_cooldown_active(&self, heal_cooldown: Duration) -> bool {
+        let Ok(Some(latest)) = self.0.directives.latest_directive_for_source(
+            HUB_AGENT_ID,
+            BRAIN_OPS_SESSION_ID,
+            "sensor_anomaly",
+        ) else {
+            return false;
+        };
+        if matches!(
+            latest.status,
+            DirectiveStatus::Queued | DirectiveStatus::Running
+        ) {
+            return true;
         }
-        let policy = self.autonomy_policy();
-        if !policy.enabled {
-            return None;
+        let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&latest.created_at)
+            .map(|dt| dt.with_timezone(&Utc))
+        else {
+            return false;
+        };
+        let elapsed_secs = (Utc::now() - ts).num_seconds().max(0) as u64;
+        elapsed_secs < heal_cooldown.as_secs()
+    }
+
+    /// Returns `true` when the latest `sensor_anomaly` directive is already `WaitingDecision`
+    /// for the exact same canonical anomaly fingerprint — preventing the 15-minute sensor loop
+    /// from re-waking `brain-ops`, burning tokens, and spamming the user with identical alerts.
+    fn sensor_anomaly_waiting_same_fingerprint(&self, current_fingerprint: &str) -> bool {
+        if current_fingerprint.trim().is_empty() {
+            return false;
         }
-        let sensor = self.sense_system_with_alerts();
-        let mut anomalies: Vec<String> = Vec::new();
-        for alert in &sensor.health_alerts {
-            if alert.contains("LLM 网关不可达") {
-                anomalies.push(alert.clone());
+        let Ok(Some(latest)) = self.0.directives.latest_directive_for_source(
+            HUB_AGENT_ID,
+            BRAIN_OPS_SESSION_ID,
+            "sensor_anomaly",
+        ) else {
+            return false;
+        };
+        if latest.status != DirectiveStatus::WaitingDecision {
+            return false;
+        }
+        directive_anomaly_fingerprint(&latest).as_deref() == Some(current_fingerprint)
+    }
+
+    /// Silently archives a stale `WaitingDecision` `sensor_anomaly` directive once the 0-Token
+    /// sensor confirms all tracked anomalies have cleared, so a future recurrence alerts fresh.
+    fn resolve_waiting_sensor_anomaly_if_recovered(&self) {
+        let Ok(Some(latest)) = self.0.directives.latest_directive_for_source(
+            HUB_AGENT_ID,
+            BRAIN_OPS_SESSION_ID,
+            "sensor_anomaly",
+        ) else {
+            return;
+        };
+        if latest.status == DirectiveStatus::WaitingDecision {
+            let _ = self.0.directives.mark_directive_reported(
+                &latest.id,
+                DirectiveStatus::Done,
+                "0-Token 传感器确认此前异常已恢复，自动静默归档。",
+                Vec::new(),
+                None,
+            );
+        }
+    }
+
+    async fn check_brain_ops_execution_readiness(
+        &self,
+        policy: &HubAutonomyPolicy,
+        all_gateways_unreachable: bool,
+    ) -> Result<(), String> {
+        let agent = self
+            .0
+            .runtime
+            .agents()
+            .get(HUB_AGENT_ID)
+            .map_err(|e| format!("intelligence-hub agent missing: {e}"))?;
+        let sess = self
+            .0
+            .runtime
+            .sessions()
+            .get(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID)
+            .await
+            .unwrap_or_else(|_| HotSession::new_hub_mind(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID));
+        let model_override = if sess.model.is_some() {
+            None
+        } else {
+            policy.model_for_brain(BRAIN_OPS_SESSION_ID)
+        };
+        let (effective_engine, effective_model_override) = self
+            .0
+            .runtime
+            .resolve_effective_turn_engine(&agent, &sess, model_override)
+            .await;
+        match effective_engine {
+            SessionEngine::Api => {
+                let mut candidate = self.0.runtime.candidate_api_model_for_session(
+                    &agent,
+                    &sess,
+                    effective_model_override,
+                );
+                if candidate.is_empty() {
+                    if let Ok(main_sess) = self
+                        .0
+                        .runtime
+                        .sessions()
+                        .get(HUB_AGENT_ID, MAIN_SESSION_ID)
+                        .await
+                    {
+                        if let Some(m) = main_sess
+                            .model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            candidate = m.to_owned();
+                        }
+                    }
+                }
+                if !self.0.runtime.can_resolve_api_model(&candidate).await {
+                    let missing = if candidate.is_empty() {
+                        "<default>"
+                    } else {
+                        candidate.as_str()
+                    };
+                    return Err(format!(
+                        "后台执行脑（brain-ops）缺少可用模型配置（model not found: {missing}）"
+                    ));
+                }
+                if all_gateways_unreachable {
+                    return Err(
+                        "所有已配置 API LLM 网关均不可达，跳过依赖 API 通道的后台自愈巡检"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            SessionEngine::Acp { ref agent_id } => {
+                if !self
+                    .0
+                    .runtime
+                    .is_acp_engine_available_for_session(&agent, &sess, agent_id)
+                {
+                    return Err(format!(
+                        "后台执行脑（brain-ops）ACP 引擎 `acp:{agent_id}` 当前不可用"
+                    ));
+                }
+                Ok(())
             }
         }
-        if sensor.recent_incident_timeouts >= 3 {
-            anomalies.push(format!(
-                "近 24h 后台异常分诊超时 {} 次",
-                sensor.recent_incident_timeouts
-            ));
-        }
+    }
+
+    fn dispatch_anomalies_from_sensor(
+        &self,
+        sensor: &super::sensor::HubSensorReport,
+    ) -> Option<HubDirectiveRecord> {
+        let anomalies = collect_sensor_anomalies(sensor);
         if anomalies.is_empty() {
+            self.resolve_waiting_sensor_anomaly_if_recovered();
+            return None;
+        }
+        let fingerprint = compute_sensor_anomaly_fingerprint(&anomalies);
+        if self.sensor_anomaly_waiting_same_fingerprint(&fingerprint) {
+            if let Ok(mut guard) = self.0.last_anomaly_dispatch_at.lock() {
+                *guard = Some(Instant::now());
+            }
+            tracing::debug!(
+                %fingerprint,
+                "skipping duplicate sensor_anomaly dispatch (same fingerprint already waiting_decision)"
+            );
             return None;
         }
 
@@ -1274,6 +1940,7 @@ impl HubControlService {
             goal,
             context: Some(json!({
                 "anomalies": anomalies,
+                "anomaly_fingerprint": fingerprint,
                 "recent_incident_timeouts": sensor.recent_incident_timeouts,
             })),
             priority: Some(85),
@@ -1295,6 +1962,98 @@ impl HubControlService {
                 None
             }
         }
+    }
+
+    /// Pure 0-Token anomaly scan (async): inspects unreachable gateways and repeated
+    /// incident timeouts, verifies persistent cooldown and `brain-ops` execution readiness,
+    /// and dispatches a deduplicated `brain-ops` directive when real faults appear.
+    pub async fn scan_and_dispatch_anomalies_async(&self) -> Option<HubDirectiveRecord> {
+        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
+            return None;
+        }
+        let policy = self.autonomy_policy();
+        if !policy.enabled {
+            return None;
+        }
+        let heal_cooldown = Duration::from_secs(policy.self_heal_cooldown_secs.max(60));
+        if self.sensor_anomaly_db_cooldown_active(heal_cooldown) {
+            return None;
+        }
+        let svc_scan = self.clone();
+        let sensor = tokio::task::spawn_blocking(move || svc_scan.sense_system_with_alerts())
+            .await
+            .ok()?;
+        let anomalies = collect_sensor_anomalies(&sensor);
+        if anomalies.is_empty() {
+            self.resolve_waiting_sensor_anomaly_if_recovered();
+            return None;
+        }
+        let fingerprint = compute_sensor_anomaly_fingerprint(&anomalies);
+        if self.sensor_anomaly_waiting_same_fingerprint(&fingerprint) {
+            if let Ok(mut guard) = self.0.last_anomaly_dispatch_at.lock() {
+                *guard = Some(Instant::now());
+            }
+            tracing::debug!(
+                %fingerprint,
+                "skipping duplicate sensor_anomaly self-heal (already waiting_decision)"
+            );
+            return None;
+        }
+        if let Err(reason) = self
+            .check_brain_ops_execution_readiness(&policy, sensor.all_gateways_unreachable)
+            .await
+        {
+            if let Ok(mut guard) = self.0.last_anomaly_dispatch_at.lock() {
+                *guard = Some(Instant::now());
+            }
+            tracing::warn!(
+                %reason,
+                "skipping sensor_anomaly self-heal dispatch because brain-ops execution channel is unavailable"
+            );
+            let _ = self.0.bus.publish_notice(NewNotice {
+                level: ServiceNoticeLevel::Warning,
+                attention_level: AttentionLevel::L2,
+                category: "brain_ops_unavailable".to_owned(),
+                title: "已跳过后台自愈巡检（执行脑模型不可用）".to_owned(),
+                detail: reason,
+                agent_id: HUB_AGENT_ID.to_owned(),
+                agent_name: "intelligence-hub".to_owned(),
+                session_id: BRAIN_OPS_SESSION_ID.to_owned(),
+                deduplicate: true,
+            });
+            return None;
+        }
+        self.dispatch_anomalies_from_sensor(&sensor)
+    }
+
+    /// Pure 0-Token anomaly scan: inspects unreachable gateways and repeated
+    /// incident timeouts, dispatching a deduplicated `brain-ops` directive when real faults appear.
+    pub fn scan_and_dispatch_anomalies_now(&self) -> Option<HubDirectiveRecord> {
+        if self.0.runtime.is_draining() || self.0.runtime.is_shadow_mode() {
+            return None;
+        }
+        let policy = self.autonomy_policy();
+        if !policy.enabled {
+            return None;
+        }
+        let heal_cooldown = Duration::from_secs(policy.self_heal_cooldown_secs.max(60));
+        if self.sensor_anomaly_db_cooldown_active(heal_cooldown) {
+            return None;
+        }
+        let sensor = self.sense_system_with_alerts();
+        if sensor.all_gateways_unreachable {
+            let hub_on_api = self
+                .0
+                .runtime
+                .agents()
+                .get(HUB_AGENT_ID)
+                .map(|a| a.engine == SessionEngine::Api)
+                .unwrap_or(true);
+            if hub_on_api {
+                return None;
+            }
+        }
+        self.dispatch_anomalies_from_sensor(&sensor)
     }
 
     fn maybe_scan_and_dispatch_system_anomalies(&self) {
@@ -1327,7 +2086,7 @@ impl HubControlService {
             .ok()
             .and_then(|g| *g)
             .is_some_and(|t| t.elapsed() < heal_cooldown);
-        if in_cooldown {
+        if in_cooldown || self.sensor_anomaly_db_cooldown_active(heal_cooldown) {
             return;
         }
         if self
@@ -1340,9 +2099,7 @@ impl HubControlService {
         }
         let svc = self.clone();
         tokio::spawn(async move {
-            let svc_scan = svc.clone();
-            let _ = tokio::task::spawn_blocking(move || svc_scan.scan_and_dispatch_anomalies_now())
-                .await;
+            let _ = svc.scan_and_dispatch_anomalies_async().await;
             svc.0.anomaly_scan_in_flight.store(false, Ordering::SeqCst);
         });
     }
@@ -1604,13 +2361,11 @@ impl HubControlService {
             self.emit_brains_updated();
         }
 
-        // Automatic feedback-group closure loop:
-        // 1. Specialist finished a direct-to-back-brain fix linked to `feedback_id` -> auto-resolve
-        //    (or post failure progress) in the feedback triage group!
-        // 2. Hub finished a `feedback_group` triage directive without explicitly calling
-        //    `report_feedback(action="triage"|"resolve")` -> mirror summary into the group so no
-        //    feedback ever disappears without a visible reply.
+        // Automatic Task Center & feedback closure loop when any directive settles:
         if let Some(ref dir_rec) = updated_dir {
+            if let Some(tc) = self.attached_task_center() {
+                tc.on_directive_settled(&dir_rec.id, status == DirectiveStatus::Done, summary.trim());
+            }
             if let Some(fb_id) = dir_rec
                 .context
                 .get("feedback_id")
@@ -1646,28 +2401,24 @@ impl HubControlService {
                                         Some(&label),
                                     )
                                     .await;
-                            } else {
-                                let note = format!(
-                                    "⚠️ **责任专家后脑回报异常/待拍板** `{}`（{} · 状态：`{}`）\n{}",
-                                    fb_id_owned,
-                                    label,
-                                    status.as_str(),
-                                    summary_owned
-                                );
-                                let _ = svc_fb
-                                    .post_to_feedback_group(
-                                        &note,
-                                        json!({
-                                            "sender_type": "agent",
-                                            "sender_agent_id": owner_aid_owned,
-                                            "sender_agent_name": label,
-                                            "feedback_id": fb_id_owned,
-                                            "feedback_event": "specialist_blocked",
-                                            "status": status.as_str(),
-                                        }),
-                                        false,
-                                    )
-                                    .await;
+                            } else if let Some(tc) = svc_fb.attached_task_center() {
+                                if let Ok(Some(wt_task)) = tc
+                                    .store()
+                                    .get_task_by_legacy_ref(&format!("fb:{fb_id_owned}"))
+                                {
+                                    let _ = tc.store().update_task(
+                                        &wt_task.id,
+                                        crate::tasks::UpdateWorkTaskInput {
+                                            status: Some("blocked".to_owned()),
+                                            summary: Some(summary_owned.clone()),
+                                            ..Default::default()
+                                        },
+                                        "agent",
+                                        &owner_aid_owned,
+                                        &label,
+                                    );
+                                    tc.emit_updated("specialist_blocked", Some(&wt_task.id));
+                                }
                             }
                         } else if owner_aid_owned == HUB_AGENT_ID
                             && dir_source_owned == "feedback_group"
@@ -1687,23 +2438,24 @@ impl HubControlService {
                                         None,
                                         Some(&summary_owned),
                                     );
-                                    let note = format!(
-                                        "🧭 **中枢后台分诊回复** `{}`\n{}",
-                                        fb_id_owned, summary_owned
-                                    );
-                                    let _ = svc_fb
-                                        .post_to_feedback_group(
-                                            &note,
-                                            json!({
-                                                "sender_type": "agent",
-                                                "sender_agent_id": HUB_AGENT_ID,
-                                                "sender_agent_name": "智能中枢 · 后台",
-                                                "feedback_id": fb_id_owned,
-                                                "feedback_event": "triage_fallback_reply",
-                                            }),
-                                            false,
-                                        )
-                                        .await;
+                                    if let Some(tc) = svc_fb.attached_task_center() {
+                                        if let Ok(Some(wt_task)) = tc
+                                            .store()
+                                            .get_task_by_legacy_ref(&format!("fb:{fb_id_owned}"))
+                                        {
+                                            let _ = tc.store().append_event(
+                                                &wt_task.id,
+                                                None,
+                                                "triage_reply",
+                                                "agent",
+                                                HUB_AGENT_ID,
+                                                "智能中枢 · 后台",
+                                                &summary_owned,
+                                                json!({ "feedback_id": fb_id_owned }),
+                                            );
+                                            tc.emit_updated("triage_reply", Some(&wt_task.id));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3242,6 +3994,9 @@ pub fn is_non_triageable_incident(category: &str, title: &str, detail: &str) -> 
         return Some("upstream_llm_outage_or_quota");
     }
     let combined = format!("{title}\n{detail}").to_ascii_lowercase();
+    if is_deterministic_model_config_error(&combined) {
+        return Some("model_config_missing");
+    }
     if [
         "request cancelled",
         "cancelled mid-stream",
@@ -3503,6 +4258,27 @@ impl BusGatekeeperBridge for HubControlService {
             );
             let incident_timeout = svc.policy().incident_timeout_secs.max(30);
             let auto_policy = svc.autonomy_policy();
+            if let Err(reason) = svc
+                .check_brain_ops_execution_readiness(&auto_policy, false)
+                .await
+            {
+                let record = HubDecisionRecord::new(
+                    HubDecisionKind::Incident,
+                    if session_id.is_empty() {
+                        category.clone()
+                    } else {
+                        session_id
+                    },
+                    &agent_id,
+                    &title,
+                    HubDecisionStatus::Escalated,
+                    json!({ "category": category, "skipped_reason": reason }),
+                    format!("跳过后台分诊：{reason}"),
+                    false,
+                );
+                svc.record_decision(&record);
+                return;
+            }
             let effective_ops_model =
                 svc.resolve_effective_brain_model(&auto_policy, BRAIN_OPS_SESSION_ID);
             if !effective_ops_model.is_empty() && svc.is_model_quota_exhausted(&effective_ops_model)
@@ -3859,6 +4635,396 @@ mod tests {
             900
         );
     }
+
+    #[test]
+    fn sensor_anomaly_failures_stay_silent_and_model_config_errors_skip_incident_triage() {
+        use super::{
+            is_deterministic_model_config_error, resolve_directive_event_severity, DirectiveStatus,
+            MainEventSeverity,
+        };
+
+        // `sensor_anomaly` failures stay Silent so unconfigured models/broken infra never spam
+        // the owner's main chat window, while explicit `waiting_decision` / `urgent` still alert.
+        assert_eq!(
+            resolve_directive_event_severity("sensor_anomaly", DirectiveStatus::Failed, false),
+            MainEventSeverity::Silent
+        );
+        assert_eq!(
+            resolve_directive_event_severity(
+                "sensor_anomaly",
+                DirectiveStatus::WaitingDecision,
+                false
+            ),
+            MainEventSeverity::Urgent
+        );
+        assert_eq!(
+            resolve_directive_event_severity("sensor_anomaly", DirectiveStatus::Failed, true),
+            MainEventSeverity::Urgent
+        );
+        // Non-sensor failures retain their existing Normal alerting semantics.
+        assert_eq!(
+            resolve_directive_event_severity("autonomy_ops_heal", DirectiveStatus::Failed, false),
+            MainEventSeverity::Normal
+        );
+        assert_eq!(
+            resolve_directive_event_severity("main", DirectiveStatus::Failed, false),
+            MainEventSeverity::Normal
+        );
+
+        assert!(is_deterministic_model_config_error("model not found: <default>"));
+        assert_eq!(
+            is_non_triageable_incident(
+                "directive_failed",
+                "后台指令失败",
+                "执行失败：model not found: <default>"
+            ),
+            Some("model_config_missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_and_dispatch_anomalies_async_skips_when_brain_ops_model_unconfigured() {
+        use crate::bus::AttentionBus;
+        use crate::config::ConfigStore;
+        use crate::devices::DeviceHub;
+        use crate::hub_control::store::{
+            HubAutonomyPolicy, HubDecisionKind, HubDecisionRecord, HubDecisionStatus,
+        };
+        use crate::hub_control::HubControlService;
+        use crate::plugins::PluginRegistry;
+        use crate::wecom::WeComBridge;
+        use astmora_core::capability::CapabilityRegistry;
+        use astmora_core::domain::{
+            open_shared_in_memory, AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore,
+        };
+        use astmora_core::llm::{
+            AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError,
+        };
+        use astmora_core::memory::MemoryStore;
+        use astmora_core::runtime::{CompactPolicy, Runtime};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        struct MissingModelLlm;
+        #[async_trait::async_trait]
+        impl LlmClient for MissingModelLlm {
+            async fn complete(
+                &self,
+                _req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                Err(LlmError::ModelNotFound("<default>".into()))
+            }
+
+            fn configured_default_model(&self) -> Option<String> {
+                Some(String::new())
+            }
+
+            async fn can_resolve_model(&self, _model: &str) -> bool {
+                false
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = open_shared_in_memory().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::from_shared(db.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), db.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), db.clone()).unwrap();
+        let runtime = Runtime::with_custom_client(
+            Arc::new(MissingModelLlm),
+            AcpRuntime::default(),
+            "",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            CapabilityRegistry::discover(dir.path()),
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let bus = AttentionBus::from_shared(db.clone()).unwrap();
+        let config = ConfigStore::from_shared(db.clone()).unwrap();
+        let wecom = WeComBridge::new(runtime.clone(), config.clone(), runtime.credentials().clone());
+        let plugins = PluginRegistry::new(
+            runtime.credentials().clone(),
+            config.clone(),
+            runtime.clone(),
+            wecom,
+        );
+        let svc = HubControlService::new(
+            db,
+            runtime,
+            bus.clone(),
+            config,
+            plugins,
+            dir.path().to_path_buf(),
+            DeviceHub::in_memory().unwrap(),
+        )
+        .unwrap();
+        svc.update_autonomy_policy(HubAutonomyPolicy::autonomous_default())
+            .unwrap();
+
+        // Seed 3 fresh incident timeouts so the 0-token anomaly sensor wants to dispatch self-heal.
+        for idx in 0..3 {
+            let rec = HubDecisionRecord::new(
+                HubDecisionKind::Incident,
+                format!("inc-{idx}"),
+                "intelligence-hub",
+                format!("timeout {idx}"),
+                HubDecisionStatus::TimedOut,
+                serde_json::json!({}),
+                "timed out",
+                false,
+            );
+            svc.record_decision(&rec);
+        }
+
+        // Preflight detects missing `brain-ops` model -> skips dispatching doomed directive!
+        let dispatched = svc.scan_and_dispatch_anomalies_async().await;
+        assert!(
+            dispatched.is_none(),
+            "must NOT dispatch sensor_anomaly self-heal when brain-ops has no resolvable model"
+        );
+        assert!(
+            svc.directives().list_active_directives().unwrap().is_empty(),
+            "no doomed self-heal directive should be queued"
+        );
+        let notices = bus.list_notices(20).unwrap();
+        assert!(
+            notices
+                .items
+                .iter()
+                .any(|n| n.category == "brain_ops_unavailable"),
+            "expected deduplicated brain_ops_unavailable notice, got {notices:?}"
+        );
+    }
+
+    #[test]
+    fn sensor_anomaly_suppresses_repeated_waiting_decision_with_same_fingerprint() {
+        use super::{
+            compute_sensor_anomaly_fingerprint, DirectiveStatus, HubControlService,
+        };
+        use crate::bus::AttentionBus;
+        use crate::config::ConfigStore;
+        use crate::devices::DeviceHub;
+        use crate::hub_control::sensor::HubSensorReport;
+        use crate::plugins::PluginRegistry;
+        use crate::wecom::WeComBridge;
+        use astmora_core::capability::CapabilityRegistry;
+        use astmora_core::domain::{
+            open_shared_in_memory, AgentStore, ArchiveStore, DataPaths, HubTaskStore, SessionStore,
+        };
+        use astmora_core::llm::{
+            AcpRuntime, CompletionRequest, CompletionResponse, EventSink, LlmClient, LlmError,
+        };
+        use astmora_core::memory::MemoryStore;
+        use astmora_core::runtime::{CompactPolicy, Runtime};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // 1. Canonical fingerprint normalizes transient probe error phrasing for the same gateway.
+        let fp1 = compute_sensor_anomaly_fingerprint(&[
+            "LLM 网关不可达（TCP 探测失败）：http://127.0.0.1:15721: connection timed out".into(),
+        ]);
+        let fp2 = compute_sensor_anomaly_fingerprint(&[
+            "LLM 网关不可达（TCP 探测失败）：http://127.0.0.1:15721: connection refused".into(),
+        ]);
+        let fp_other = compute_sensor_anomaly_fingerprint(&[
+            "LLM 网关不可达（TCP 探测失败）：http://127.0.0.1:15721: timeout；http://127.0.0.1:18080: refused".into(),
+        ]);
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1, "gateway_unreachable:http://127.0.0.1:15721");
+        assert_ne!(fp1, fp_other);
+
+        struct DummyLlm;
+        #[async_trait::async_trait]
+        impl LlmClient for DummyLlm {
+            async fn complete(
+                &self,
+                _req: CompletionRequest,
+                _events: Option<EventSink>,
+                _cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+            ) -> Result<CompletionResponse, LlmError> {
+                Err(LlmError::ModelNotFound("unused".into()))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = open_shared_in_memory().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::from_shared(db.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), db.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), db.clone()).unwrap();
+        let runtime = Runtime::with_custom_client(
+            Arc::new(DummyLlm),
+            AcpRuntime::default(),
+            "",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            CapabilityRegistry::discover(dir.path()),
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        let bus = AttentionBus::from_shared(db.clone()).unwrap();
+        let config = ConfigStore::from_shared(db.clone()).unwrap();
+        let wecom = WeComBridge::new(runtime.clone(), config.clone(), runtime.credentials().clone());
+        let plugins = PluginRegistry::new(
+            runtime.credentials().clone(),
+            config.clone(),
+            runtime.clone(),
+            wecom,
+        );
+        let svc = HubControlService::new(
+            db,
+            runtime,
+            bus,
+            config,
+            plugins,
+            dir.path().to_path_buf(),
+            DeviceHub::in_memory().unwrap(),
+        )
+        .unwrap();
+
+        let report_same_1 = HubSensorReport {
+            health_alerts: vec![
+                "LLM 网关不可达（TCP 探测失败）：http://127.0.0.1:15721: connection timed out"
+                    .into(),
+            ],
+            ..Default::default()
+        };
+        let first = svc
+            .dispatch_anomalies_from_sensor(&report_same_1)
+            .expect("initial anomaly should dispatch");
+        svc.directives()
+            .mark_directive_reported(
+                &first.id,
+                DirectiveStatus::WaitingDecision,
+                "gateway 15721 unreachable",
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+
+        // 2. Same gateway failing (even with different error detail) must be suppressed.
+        let report_same_2 = HubSensorReport {
+            health_alerts: vec![
+                "LLM 网关不可达（TCP 探测失败）：http://127.0.0.1:15721: connection refused".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            svc.dispatch_anomalies_from_sensor(&report_same_2).is_none(),
+            "same-fingerprint WaitingDecision anomaly must NOT re-dispatch"
+        );
+
+        // 3. Once anomaly clears, stale WaitingDecision is silently archived -> future recurrence dispatches fresh.
+        let report_clear = HubSensorReport::default();
+        assert!(svc.dispatch_anomalies_from_sensor(&report_clear).is_none());
+        let archived = svc.directives().get_directive(&first.id).unwrap().unwrap();
+        assert_eq!(archived.status, DirectiveStatus::Done);
+
+        let second = svc
+            .dispatch_anomalies_from_sensor(&report_same_1)
+            .expect("recurrence after recovery must dispatch fresh");
+        assert_ne!(second.id, first.id);
+    }
+}
+
+fn collect_sensor_anomalies(sensor: &super::sensor::HubSensorReport) -> Vec<String> {
+    let mut anomalies: Vec<String> = Vec::new();
+    for alert in &sensor.health_alerts {
+        if alert.contains("LLM 网关不可达") {
+            anomalies.push(alert.clone());
+        }
+    }
+    if sensor.recent_incident_timeouts >= 3 {
+        anomalies.push(format!(
+            "近 24h 后台异常分诊超时 {} 次",
+            sensor.recent_incident_timeouts
+        ));
+    }
+    anomalies
+}
+
+fn compute_sensor_anomaly_fingerprint(anomalies: &[String]) -> String {
+    let mut keys: Vec<String> = Vec::new();
+    for raw in anomalies {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("LLM 网关不可达") {
+            let detail = trimmed
+                .split_once('：')
+                .or_else(|| trimmed.split_once(':'))
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(trimmed);
+            let mut added = false;
+            for part in detail.split('；') {
+                let entry = part.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let url = entry
+                    .split_once(": ")
+                    .map(|(u, _)| u.trim())
+                    .unwrap_or(entry);
+                if !url.is_empty() {
+                    keys.push(format!(
+                        "gateway_unreachable:{}",
+                        url.trim_end_matches('/').to_ascii_lowercase()
+                    ));
+                    added = true;
+                }
+            }
+            if !added {
+                keys.push("gateway_unreachable".to_owned());
+            }
+        } else if trimmed.contains("后台异常分诊超时") {
+            keys.push("incident_timeouts".to_owned());
+        } else {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys.join("\n")
+}
+
+fn directive_anomaly_fingerprint(rec: &HubDirectiveRecord) -> Option<String> {
+    if let Some(fp) = rec
+        .context
+        .get("anomaly_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(fp.to_owned());
+    }
+    let items: Vec<String> = rec
+        .context
+        .get("anomalies")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(compute_sensor_anomaly_fingerprint(&items))
 }
 
 /// Computes the execution timeout budget for a claimed back-brain directive:

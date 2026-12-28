@@ -806,7 +806,9 @@ async fn desktop_read_clipboard_image(
     use base64::Engine as _;
 
     let caller = webview.url().map_err(|error| error.to_string())?;
-    if !panel_browser::workbench_caller(webview.label(), &caller) {
+    if !panel_browser::workbench_caller(webview.label(), &caller)
+        && !pet::is_trusted_pet_caller(webview.label(), &caller)
+    {
         return Err("剪贴板图片命令来源不匹配".into());
     }
     let img = tauri::async_runtime::spawn_blocking(platform::read_clipboard_image_bytes)

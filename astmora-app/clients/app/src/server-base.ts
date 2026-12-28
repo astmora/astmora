@@ -1222,6 +1222,7 @@ export type MeshStatusView = {
   status: string
   relay_url?: string | null
   mesh_ip?: string | null
+  web_remote_url?: string | null
   tun?: MeshTunStatusView | null
   last_error?: string | null
   active_tunnels: Array<{
@@ -3789,6 +3790,21 @@ export interface EntitlementSnapshotView {
   expires_at: number
 }
 
+export interface BillingGatewaySummaryView {
+  enabled: boolean
+  provider_id: string
+  public_base_url: string
+  key_prefix: string
+  default_model: string
+  models: string[]
+  credits_balance: number
+  monthly_credits: number
+  credits_used_30d: number
+  depleted: boolean
+  web_search_supported: boolean
+  updated_at: string
+}
+
 export interface BillingStatusView {
   hub_url: string
   hub_reachable: boolean
@@ -3796,6 +3812,7 @@ export interface BillingStatusView {
   billing: BillingPublicInfo
   plans: BillingPlanView[]
   entitlement?: EntitlementSnapshotView | null
+  gateway?: BillingGatewaySummaryView | null
   signature_verified: boolean
   offline_grace_active: boolean
   cached_at?: string | null

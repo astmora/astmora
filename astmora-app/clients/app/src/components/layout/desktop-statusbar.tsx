@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowUpCircle,
   BookOpen,
+  BrainCircuit,
   Command,
   Cpu,
   Folder,
@@ -29,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   fetchRuntimeOverview,
+  getAutonomyOverview,
   getComputeShare,
   listChoices,
   listCredentialRequests,
@@ -43,6 +45,7 @@ import { AppTileIcon } from '@/components/apps/app-icon'
 import { openCommandMenu } from '@/components/command-menu'
 import { openCredentialPromptModal } from '@/components/credential-prompt-modal'
 import { openDecisionModal } from '@/components/decision-modal'
+import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
 import { HostSpaceSwitcher } from '@/components/host-space-switcher'
 import { fetchPlugins } from '@/components/plugins/api'
 import {
@@ -382,6 +385,28 @@ export function DesktopStatusBar() {
     staleTime: 4_000,
     retry: false,
   })
+  const autonomyOverviewQuery = useQuery({
+    queryKey: ['autonomy-overview'],
+    queryFn: () => getAutonomyOverview().catch(() => null),
+    enabled: visible,
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const evolutionAttentionCount = useMemo(() => {
+    const ov = autonomyOverviewQuery.data
+    if (!ov) return 0
+    return (
+      (ov.pending_proposals?.length ?? 0) +
+      (ov.recently_executed_proposals?.length ?? 0)
+    )
+  }, [autonomyOverviewQuery.data])
+
+  const evolutionActiveGenesCount = autonomyOverviewQuery.data?.active_genes?.length ?? 0
+  const evolutionPatrolSummary = autonomyOverviewQuery.data?.patrol
+    ? `今日巡检 ${autonomyOverviewQuery.data.patrol.today_count}/${autonomyOverviewQuery.data.patrol.daily_cap}`
+    : ''
 
   const decisionCount = useMemo(() => {
     const approvals = (approvalsQuery.data?.items ?? []).filter(
@@ -681,8 +706,10 @@ export function DesktopStatusBar() {
     virtualScreen.displayId > 0
       ? `#${virtualScreen.displayId}`
       : virtualScreen.display && virtualScreen.display !== 'auto'
-        ? virtualScreen.display === '@virtual'
-          ? '@virtual'
+        ? virtualScreen.display === '@virtual' ||
+          virtualScreen.display.toUpperCase() === 'ISO-X11' ||
+          virtualScreen.display.toUpperCase() === 'ISO-WIN'
+          ? '隔离屏'
           : virtualScreen.display.replace(/^\\\\\.\\/, '')
         : '主屏'
 
@@ -1053,6 +1080,29 @@ export function DesktopStatusBar() {
             <span className="tabular-nums">待决策 {decisionCount}</span>
           </button>
         ) : null}
+
+        <button
+          type="button"
+          title={
+            evolutionAttentionCount > 0
+              ? `打开中枢控制台 · 后脑进化（${evolutionAttentionCount} 条建议待处理 · ${evolutionActiveGenesCount} 条活跃基因${evolutionPatrolSummary ? ` · ${evolutionPatrolSummary}` : ''}）`
+              : `打开中枢控制台 · 后脑进化（${evolutionActiveGenesCount} 条活跃基因${evolutionPatrolSummary ? ` · ${evolutionPatrolSummary}` : ''}）`
+          }
+          onClick={() => openHubConsole('evolution')}
+          className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors ${
+            evolutionAttentionCount > 0
+              ? 'bg-brand/14 font-medium text-brand hover:bg-brand/22 dark:text-brand-bright'
+              : 'text-muted-foreground hover:bg-sidebar-accent hover:text-foreground'
+          }`}
+        >
+          <BrainCircuit size={11} strokeWidth={1.7} className="shrink-0" />
+          <span className="shrink-0">后脑进化</span>
+          {evolutionAttentionCount > 0 ? (
+            <span className="rounded bg-brand/20 px-1 py-0.5 font-mono text-[9.5px] tabular-nums text-brand dark:text-brand-bright">
+              {evolutionAttentionCount}
+            </span>
+          ) : null}
+        </button>
 
         {showDockedPip ? (
           <div

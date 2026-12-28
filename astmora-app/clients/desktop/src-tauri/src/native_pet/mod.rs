@@ -272,7 +272,7 @@ use robot_sfx::{RobotSfxKind, RobotSfxPlayer};
 use robot_draw::{
     build_robot_input_region_ex, draw_astmora_robot, RobotHit, RobotLayout, RobotMood,
     RobotRenderState, CAPSULE_BOTTOM_CLEARANCE, INPUT_BAR_EDGE_PAD, INPUT_BAR_W, ROBOT_CANVAS_H,
-    ROBOT_CANVAS_W, ROBOT_COL_W, WING_SHIFT_X, WING_W,
+    ROBOT_CANVAS_W, ROBOT_COL_W, WING_EDGE_PAD, WING_SHIFT_X, WING_W,
 };
 use smart_intent::{
     is_emergency_stop_voice_command, is_end_dialogue_voice_command, is_noise_or_dismissive_filler,
@@ -281,66 +281,134 @@ use smart_intent::{
 };
 use sys_metrics::SystemMetricsSampler;
 use voice_engine::{
-    spawn_voice_engine, VoiceCmd, VoiceEvent, VoiceHandle, VoiceMode, VoicePhase,
+    spawn_voice_engine, VoiceCmd, VoiceEvent, VoiceHandle, VoiceImageInput, VoiceMode, VoicePhase,
 };
 
 const PET_W: i32 = ROBOT_CANVAS_W;
 const PET_H: i32 = ROBOT_CANVAS_H;
+
+fn detect_linux_dark_theme() -> bool {
+    if let Ok(raw) = std::env::var("ASTMORA_PET_THEME") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "light" {
+            return false;
+        }
+        if lower == "dark" {
+            return true;
+        }
+    }
+    if let Ok(out) = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if s.contains("prefer-dark") {
+                return true;
+            }
+            if s.contains("prefer-light") || s.contains("default") {
+                if let Ok(th) = Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
+                    .output()
+                {
+                    if th.status.success()
+                        && String::from_utf8_lossy(&th.stdout)
+                            .to_ascii_lowercase()
+                            .contains("dark")
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    if let Some(settings) = gtk::Settings::default() {
+        if settings.is_gtk_application_prefer_dark_theme() {
+            return true;
+        }
+        if let Some(theme) = settings.gtk_theme_name() {
+            return theme.to_ascii_lowercase().contains("dark");
+        }
+    }
+    true
+}
 
 const APP_CSS: &str = r#"
 window.astmora-transparent {
     background-color: transparent;
 }
 .astmora-whisper-card {
-    background-color: rgba(7, 11, 22, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background-color: rgba(24, 24, 27, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 18px;
     padding: 12px 15px;
 }
-.astmora-wing-left {
-    border-right: 2px solid rgba(56, 189, 248, 0.50);
-}
-.astmora-wing-right {
-    border-left: 2px solid rgba(56, 189, 248, 0.50);
+window.astmora-light .astmora-whisper-card {
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(15, 23, 42, 0.09);
 }
 .astmora-whisper-card-alert {
     background-color: rgba(34, 22, 10, 0.94);
-    border: 1px solid rgba(251, 191, 36, 0.70);
+    border: 1px solid rgba(251, 191, 36, 0.55);
     border-radius: 18px;
     padding: 12px 15px;
+}
+window.astmora-light .astmora-whisper-card-alert {
+    background-color: rgba(255, 251, 235, 0.96);
+    border: 1px solid rgba(245, 158, 11, 0.40);
 }
 .astmora-whisper-card-action {
-    background-color: rgba(8, 28, 26, 0.94);
-    border: 1px solid rgba(45, 212, 191, 0.62);
+    background-color: rgba(24, 24, 27, 0.94);
+    border: 1px solid rgba(45, 212, 191, 0.45);
     border-radius: 18px;
     padding: 12px 15px;
 }
+window.astmora-light .astmora-whisper-card-action {
+    background-color: rgba(255, 255, 255, 0.95);
+    border: 1px solid rgba(13, 148, 136, 0.32);
+}
 .astmora-whisper-user {
-    color: rgba(203, 213, 225, 0.80);
+    color: rgba(161, 161, 170, 0.90);
     font-size: 12px;
     font-weight: 400;
     margin-bottom: 3px;
 }
+window.astmora-light .astmora-whisper-user {
+    color: rgba(113, 113, 122, 0.92);
+}
 .astmora-whisper {
-    color: #f8fafc;
-    font-size: 14px;
+    color: #fafafa;
+    font-size: 13.5px;
     font-weight: 500;
+}
+window.astmora-light .astmora-whisper {
+    color: #18181b;
 }
 .astmora-whisper-alert {
     color: #fef3c7;
     font-size: 13.5px;
     font-weight: 600;
 }
+window.astmora-light .astmora-whisper-alert {
+    color: #92400e;
+}
 .astmora-whisper-action {
     color: #d1fae5;
     font-size: 13.5px;
     font-weight: 600;
 }
+window.astmora-light .astmora-whisper-action {
+    color: #0f766e;
+}
 .astmora-whisper-hint {
-    color: #7dd3fc;
+    color: #a1a1aa;
     font-size: 10.5px;
-    font-weight: 600;
-    margin-top: 5px;
+    font-weight: 500;
+    margin-top: 4px;
+}
+window.astmora-light .astmora-whisper-hint {
+    color: #71717a;
 }
 .astmora-input-bar {
     background-color: transparent;
@@ -349,14 +417,18 @@ window.astmora-transparent {
 .astmora-input-entry {
     background-color: transparent;
     background-image: none;
-    color: #ffffff;
+    color: #fafafa;
     border: none;
     box-shadow: none;
     padding: 2px 6px;
-    font-size: 12.5px;
-    caret-color: #7dd3fc;
+    font-size: 13px;
+    caret-color: #fafafa;
     min-height: 28px;
     min-width: 0;
+}
+window.astmora-light .astmora-input-entry {
+    color: #18181b;
+    caret-color: #18181b;
 }
 .astmora-input-entry:focus {
     outline: none;
@@ -364,32 +436,42 @@ window.astmora-transparent {
     border: none;
 }
 .astmora-input-entry placeholder {
-    color: rgba(203, 213, 225, 0.56);
+    color: rgba(161, 161, 170, 0.72);
+}
+window.astmora-light .astmora-input-entry placeholder {
+    color: rgba(161, 161, 170, 0.92);
 }
 .astmora-input-mic-btn {
-    min-width: 28px;
-    min-height: 28px;
+    min-width: 26px;
+    min-height: 26px;
     padding: 0;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: transparent;
     background-image: none;
-    color: #f8fafc;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #a1a1aa;
+    border: none;
     font-size: 11.5px;
     box-shadow: none;
 }
 .astmora-input-mic-btn:hover {
-    background-color: rgba(255, 255, 255, 0.22);
-    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #fafafa;
+}
+window.astmora-light .astmora-input-mic-btn {
+    color: #71717a;
+}
+window.astmora-light .astmora-input-mic-btn:hover {
+    background-color: rgba(24, 24, 27, 0.06);
+    color: #18181b;
 }
 .astmora-input-send-btn {
     min-width: 28px;
     min-height: 28px;
     padding: 0;
     border-radius: 999px;
-    background-color: #f8fafc;
+    background-color: #fafafa;
     background-image: none;
-    color: #090e1b;
+    color: #18181b;
     border: none;
     font-size: 13px;
     font-weight: 700;
@@ -398,36 +480,62 @@ window.astmora-transparent {
 .astmora-input-send-btn:hover {
     background-color: #ffffff;
 }
+window.astmora-light .astmora-input-send-btn {
+    background-color: #18181b;
+    color: #ffffff;
+}
+window.astmora-light .astmora-input-send-btn:hover {
+    background-color: #27272a;
+}
 .astmora-chat-drawer {
-    background-color: rgba(7, 11, 22, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 22px;
-    color: #f1f5f9;
+    background-color: rgba(24, 24, 27, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 20px;
+    color: #f4f4f5;
+}
+window.astmora-light .astmora-chat-drawer {
+    background-color: rgba(255, 255, 255, 0.95);
+    border: 1px solid rgba(15, 23, 42, 0.09);
+    color: #18181b;
 }
 .astmora-chat-header {
-    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     padding: 8px 14px;
 }
+window.astmora-light .astmora-chat-header {
+    border-bottom: 1px solid rgba(24, 24, 27, 0.07);
+}
 .astmora-chat-title {
-    color: #cbd5e1;
+    color: #a1a1aa;
     font-size: 11.5px;
     font-weight: 600;
+}
+window.astmora-light .astmora-chat-title {
+    color: #71717a;
 }
 .astmora-chat-hdr-btn {
     min-width: 28px;
     min-height: 22px;
     padding: 0 8px;
     border-radius: 11px;
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.07);
     background-image: none;
-    color: #cbd5e1;
+    color: #a1a1aa;
     border: none;
     font-size: 10.5px;
     box-shadow: none;
 }
 .astmora-chat-hdr-btn:hover {
-    background-color: rgba(255, 255, 255, 0.18);
+    background-color: rgba(255, 255, 255, 0.14);
     color: #ffffff;
+}
+window.astmora-light .astmora-chat-hdr-btn {
+    background-color: rgba(24, 24, 27, 0.05);
+    color: #52525b;
+}
+window.astmora-light .astmora-chat-hdr-btn:hover {
+    background-color: rgba(24, 24, 27, 0.10);
+    color: #18181b;
 }
 .astmora-chat-scroll {
     background-color: transparent;
@@ -436,25 +544,81 @@ window.astmora-transparent {
     background-color: transparent;
 }
 .astmora-chat-user {
-    background-color: rgba(56, 189, 248, 0.22);
-    border: 1px solid rgba(56, 189, 248, 0.42);
+    background-color: #f4f4f5;
+    border: none;
     border-radius: 14px;
     padding: 8px 12px;
-    color: #f8fafc;
+    color: #18181b;
     font-size: 13px;
+}
+window.astmora-light .astmora-chat-user {
+    background-color: #18181b;
+    color: #ffffff;
 }
 .astmora-chat-assistant {
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.07);
+    border: none;
     border-radius: 14px;
     padding: 8px 12px;
-    color: #f8fafc;
+    color: #f4f4f5;
     font-size: 13px;
 }
+window.astmora-light .astmora-chat-assistant {
+    background-color: #f4f4f5;
+    color: #18181b;
+}
 .astmora-chat-empty {
-    color: #94a3b8;
+    color: #71717a;
     font-size: 12px;
     padding: 24px 12px;
+}
+.astmora-attachment-card {
+    background-color: rgba(22, 22, 26, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 16px;
+    padding: 8px 10px;
+}
+window.astmora-light .astmora-attachment-card {
+    background-color: rgba(255, 255, 255, 0.97);
+    border: 1px solid rgba(15, 23, 42, 0.09);
+}
+.astmora-attachment-title {
+    color: #fafafa;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+window.astmora-light .astmora-attachment-title {
+    color: #18181b;
+}
+.astmora-attachment-sub {
+    color: #a1a1aa;
+    font-size: 10.5px;
+}
+window.astmora-light .astmora-attachment-sub {
+    color: #71717a;
+}
+.astmora-attachment-btn {
+    min-height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    color: #e4e4e7;
+    border: none;
+    font-size: 10.5px;
+    box-shadow: none;
+}
+.astmora-attachment-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+}
+window.astmora-light .astmora-attachment-btn {
+    background-color: rgba(24, 24, 27, 0.06);
+    color: #3f3f46;
+}
+window.astmora-light .astmora-attachment-btn:hover {
+    background-color: rgba(24, 24, 27, 0.12);
+    color: #18181b;
 }
 "#;
 
@@ -778,13 +942,16 @@ struct PetUiState {
     last_drag_step: Instant,
     devices: Vec<DeviceOption>,
     current_device: String,
-    // Unified ceramic robot hover pill + Obsidian command card + host telemetry state
+    // Unified ceramic robot hover pill + capability card + host telemetry state
+    dark_theme: bool,
     metrics_sampler: SystemMetricsSampler,
     telemetry_mode: u8,
     hovered: bool,
     hovered_hit: RobotHit,
     hover_t: f64,
     dock_open: f64,
+    input_t: f64,
+    menu_t: f64,
     dock_on_left: bool,
     leave_at: Option<Instant>,
     click_t: f64,
@@ -800,7 +967,7 @@ struct PetUiState {
     keyboard_mode: bool,
     layer_kb_on_demand: bool,
     chat_expanded: bool,
-    chat_turns: Vec<(bool, String)>,
+    chat_turns: Vec<(bool, String, Option<PathBuf>)>,
     streaming_reply: String,
     last_user_subtitle: String,
     last_input_shape: (bool, bool, bool, bool, bool, bool),
@@ -851,6 +1018,9 @@ struct UiRefs {
     whisper_user_lbl: Label,
     whisper_lbl: Label,
     whisper_hint: Label,
+    attachment_bar: GtkBox,
+    attachment_thumb: gtk::Image,
+    attachment_sub_lbl: Label,
     input_bar: GtkBox,
     input_entry: Entry,
     chat_drawer: GtkBox,
@@ -861,18 +1031,20 @@ struct UiRefs {
 
 fn sync_input_shape_if_needed(state: &mut PetUiState, refs: &UiRefs) {
     let voice_active = !matches!(state.voice_phase, VoicePhase::Idle | VoicePhase::Standby);
+    let has_attachment = state.pending_screenshot_path.is_some();
     let dock_active = state.hovered
         || state.dock_open > 0.05
         || state.menu_open
         || state.keyboard_mode
         || state.chat_expanded
+        || has_attachment
         || voice_active;
     let next = (
         state.dock_on_left,
         dock_active,
         state.menu_open,
-        state.bubble_visible && !state.chat_expanded,
-        state.keyboard_mode,
+        (state.bubble_visible || has_attachment) && !state.chat_expanded,
+        state.keyboard_mode || has_attachment,
         state.chat_expanded,
     );
     if next != state.last_input_shape {
@@ -885,16 +1057,27 @@ fn sync_input_shape_if_needed(state: &mut PetUiState, refs: &UiRefs) {
 }
 
 fn push_chat_turn(state: &mut PetUiState, is_user: bool, text: &str) {
+    push_chat_turn_with_image(state, is_user, text, None);
+}
+
+fn push_chat_turn_with_image(
+    state: &mut PetUiState,
+    is_user: bool,
+    text: &str,
+    image_path: Option<PathBuf>,
+) {
     let clean = text.trim();
-    if clean.is_empty() {
+    if clean.is_empty() && image_path.is_none() {
         return;
     }
-    if let Some((last_user, last_text)) = state.chat_turns.last() {
-        if *last_user == is_user && last_text == clean {
-            return;
+    if image_path.is_none() {
+        if let Some((last_user, last_text, _)) = state.chat_turns.last() {
+            if *last_user == is_user && last_text == clean {
+                return;
+            }
         }
     }
-    state.chat_turns.push((is_user, clean.to_owned()));
+    state.chat_turns.push((is_user, clean.to_owned(), image_path));
     if state.chat_turns.len() > 30 {
         let excess = state.chat_turns.len() - 30;
         state.chat_turns.drain(0..excess);
@@ -911,27 +1094,41 @@ fn rebuild_chat_drawer(state: &PetUiState, refs: &UiRefs) {
     }
 
     if count == 0 {
-        let empty = Label::new(Some("输入文字或点击语音，即可与小墨/小柠连续对话"));
+        let empty = Label::new(Some("输入文字、截图或点击语音，即可与小墨/小柠对话"));
         empty.style_context().add_class("astmora-chat-empty");
         empty.set_line_wrap(true);
         empty.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
         empty.set_xalign(0.5);
         refs.chat_list_box.pack_start(&empty, false, false, 0);
     } else {
-        for (is_user, text) in &state.chat_turns {
+        for (is_user, text, img_path) in &state.chat_turns {
             let row = GtkBox::new(Orientation::Horizontal, 0);
-            let lbl = Label::new(Some(text));
-            lbl.set_line_wrap(true);
-            lbl.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
-            lbl.set_max_width_chars(30);
-            lbl.set_xalign(0.0);
-            lbl.set_selectable(true);
+            let bubble = GtkBox::new(Orientation::Vertical, 6);
             if *is_user {
-                lbl.style_context().add_class("astmora-chat-user");
-                row.pack_end(&lbl, false, false, 0);
+                bubble.style_context().add_class("astmora-chat-user");
             } else {
-                lbl.style_context().add_class("astmora-chat-assistant");
-                row.pack_start(&lbl, false, false, 0);
+                bubble.style_context().add_class("astmora-chat-assistant");
+            }
+            if let Some(p) = img_path {
+                if let Ok(pb) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(p, 240, 136, true) {
+                    let img = gtk::Image::from_pixbuf(Some(&pb));
+                    img.set_halign(Align::Start);
+                    bubble.pack_start(&img, false, false, 0);
+                }
+            }
+            if !text.is_empty() {
+                let lbl = Label::new(Some(text));
+                lbl.set_line_wrap(true);
+                lbl.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+                lbl.set_max_width_chars(30);
+                lbl.set_xalign(0.0);
+                lbl.set_selectable(true);
+                bubble.pack_start(&lbl, false, false, 0);
+            }
+            if *is_user {
+                row.pack_end(&bubble, false, false, 0);
+            } else {
+                row.pack_start(&bubble, false, false, 0);
             }
             refs.chat_list_box.pack_start(&row, false, false, 0);
         }
@@ -983,7 +1180,7 @@ fn is_point_in_wing_gtk(state: &PetUiState, layout: &RobotLayout, x: f64, y: f64
     if state.menu_open {
         return false;
     }
-    if state.chat_expanded && layout.wing_rect.contains(x, y) {
+    if (state.chat_expanded || state.pending_screenshot_path.is_some()) && layout.wing_rect.contains(x, y) {
         return true;
     }
     if state.keyboard_mode && layout.wing_input_pill.contains(x, y) {
@@ -1060,15 +1257,69 @@ fn set_chat_expanded(state: &mut PetUiState, refs: &UiRefs, expanded: bool) {
     refs.drawing.queue_draw();
 }
 
+fn show_pending_screenshot_preview(state: &mut PetUiState, refs: &UiRefs, path: PathBuf) {
+    if let Ok(pb) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 96, 54, true) {
+        refs.attachment_thumb.set_from_pixbuf(Some(&pb));
+    }
+    let name = if state.persona_girl { "小柠" } else { "小墨" };
+    refs.attachment_sub_lbl
+        .set_text(&format!("输入说明或回车直接发给{name}"));
+    state.pending_screenshot_path = Some(path);
+    refs.whisper_box.hide();
+    state.bubble_visible = false;
+    state.whisper_until = None;
+    sync_whisper_alignment(state, refs);
+    refs.attachment_bar.show_all();
+    set_keyboard_mode_active(state, refs, true);
+}
+
+fn clear_pending_screenshot_preview(state: &mut PetUiState, refs: &UiRefs) {
+    state.pending_screenshot_path = None;
+    refs.attachment_bar.hide();
+    sync_whisper_alignment(state, refs);
+    sync_input_shape_if_needed(state, refs);
+}
+
 fn submit_inline_text(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
     let raw = refs.input_entry.text().to_string();
-    let clean = raw.trim().to_owned();
-    if clean.is_empty() {
+    let clean_raw = raw.trim().to_owned();
+    let mut s = state.borrow_mut();
+    let attached_path = s.pending_screenshot_path.take();
+    if clean_raw.is_empty() && attached_path.is_none() {
         return;
     }
     refs.input_entry.set_text("");
+    if attached_path.is_some() {
+        refs.attachment_bar.hide();
+        sync_whisper_alignment(&s, refs);
+    }
+    let clean = if clean_raw.is_empty() {
+        "请看看这张截图".to_owned()
+    } else {
+        clean_raw
+    };
 
-    let mut s = state.borrow_mut();
+    let mut images = Vec::new();
+    if let Some(ref path) = attached_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            use base64::Engine as _;
+            let mime = match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                _ => "image/png",
+            };
+            images.push(VoiceImageInput {
+                mime_type: mime.to_owned(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            });
+        }
+    }
+
     s.last_interaction_at = Instant::now();
     s.proactive_unanswered_streak = 0;
     s.streaming_reply.clear();
@@ -1076,7 +1327,7 @@ fn submit_inline_text(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
         s.human_takeover = false;
         s.client.send(LiveOutbound::ResumeAgent);
     }
-    push_chat_turn(&mut s, true, &clean);
+    push_chat_turn_with_image(&mut s, true, &clean, attached_path);
     s.last_user_subtitle = clean.clone();
     s.click_t = 0.7;
     s.sfx.play(RobotSfxKind::Thinking, s.persona_girl, s.sfx_enabled);
@@ -1087,12 +1338,21 @@ fn submit_inline_text(state: &Rc<RefCell<PetUiState>>, refs: &Rc<UiRefs>) {
     }
     s.voice.send(VoiceCmd::SetTtsEnabled(s.tts_reply_enabled));
     s.voice.send(VoiceCmd::SetContinuousMode(s.continuous_mode));
-    s.voice.send(VoiceCmd::SendTextInput { text: clean });
+    s.voice.send(VoiceCmd::SendTextInput { text: clean, images });
+    sync_input_shape_if_needed(&mut s, refs);
     refs.drawing.queue_draw();
 }
 
 fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
-    refs.whisper_box.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
+    let has_attachment = state.pending_screenshot_path.is_some();
+    let card_bottom = if has_attachment {
+        CAPSULE_BOTTOM_CLEARANCE + 74
+    } else {
+        CAPSULE_BOTTOM_CLEARANCE
+    };
+    refs.whisper_box.set_margin_bottom(card_bottom);
+    refs.chat_drawer.set_margin_bottom(card_bottom);
+    refs.attachment_bar.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
 
     // Floating cards stack cleanly ABOVE the single-row capsule flush with the anchor edge;
     // Inline input_bar sits on the inward half of the unified single-row capsule.
@@ -1101,7 +1361,7 @@ fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
             (
                 Align::End,
                 0,
-                8,
+                WING_EDGE_PAD,
                 Align::Start,
                 INPUT_BAR_EDGE_PAD,
                 0,
@@ -1111,7 +1371,7 @@ fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
         } else {
             (
                 Align::Start,
-                8,
+                WING_EDGE_PAD,
                 0,
                 Align::End,
                 0,
@@ -1128,6 +1388,10 @@ fn sync_whisper_alignment(state: &PetUiState, refs: &UiRefs) {
     refs.chat_drawer.set_halign(card_align);
     refs.chat_drawer.set_margin_start(card_start);
     refs.chat_drawer.set_margin_end(card_end);
+
+    refs.attachment_bar.set_halign(card_align);
+    refs.attachment_bar.set_margin_start(card_start);
+    refs.attachment_bar.set_margin_end(card_end);
 
     refs.input_bar.set_halign(inp_align);
     refs.input_bar.set_margin_start(inp_start);
@@ -1206,7 +1470,7 @@ fn open_or_close_isolated_pip(s: &PetUiState, show: bool) {
     let display = if is_phone {
         None
     } else if s.mode == ControlMode::Background {
-        Some("ISO-X11".to_owned())
+        Some("@virtual".to_owned())
     } else {
         Some("main".to_owned())
     };
@@ -1895,7 +2159,7 @@ fn build_controller_inner(
     whisper_box.set_valign(Align::End);
     whisper_box.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
     whisper_box.set_margin_start(0);
-    whisper_box.set_margin_end(8);
+    whisper_box.set_margin_end(WING_EDGE_PAD);
     whisper_box.set_size_request(WING_W, -1);
 
     let whisper_card = GtkBox::new(Orientation::Vertical, 3);
@@ -1937,7 +2201,7 @@ fn build_controller_inner(
     chat_drawer.set_valign(Align::End);
     chat_drawer.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
     chat_drawer.set_margin_start(0);
-    chat_drawer.set_margin_end(8);
+    chat_drawer.set_margin_end(WING_EDGE_PAD);
     chat_drawer.set_size_request(WING_W, 292);
 
     let chat_header = GtkBox::new(Orientation::Horizontal, 6);
@@ -1969,25 +2233,25 @@ fn build_controller_inner(
     chat_drawer.pack_start(&chat_scroll, true, true, 0);
     chat_drawer.hide();
 
-    // Seamless Inline Composer nested inside the single-row 46px Obsidian Liquid-Glass Capsule
+    // Seamless Inline Composer nested inside the morphed 44px Raycast Command Pill
     let input_bar = GtkBox::new(Orientation::Horizontal, 6);
     input_bar.style_context().add_class("astmora-input-bar");
     input_bar.set_halign(Align::Start);
     input_bar.set_valign(Align::End);
-    input_bar.set_margin_bottom(12);
+    input_bar.set_margin_bottom(WING_EDGE_PAD + 4);
     input_bar.set_margin_start(INPUT_BAR_EDGE_PAD);
-    input_bar.set_size_request(INPUT_BAR_W, 38);
+    input_bar.set_size_request(INPUT_BAR_W, 36);
 
     let input_mic_btn = Button::with_label("✕");
     input_mic_btn.style_context().add_class("astmora-input-mic-btn");
-    input_mic_btn.set_tooltip_text(Some("收起对话侧翼 (Esc)"));
+    input_mic_btn.set_tooltip_text(Some("收起文字输入 (Esc)"));
     input_mic_btn.set_can_focus(false);
 
     let input_entry = Entry::new();
     input_entry.style_context().add_class("astmora-input-entry");
-    input_entry.set_placeholder_text(Some("和 小墨 对话，或下达控屏指令…"));
+    input_entry.set_placeholder_text(Some("问小墨任何事…"));
     input_entry.set_has_frame(false);
-    input_entry.set_width_chars(10);
+    input_entry.set_width_chars(12);
     input_entry.set_hexpand(true);
 
     let input_send_btn = Button::with_label("↑");
@@ -2000,8 +2264,47 @@ fn build_controller_inner(
     input_bar.pack_end(&input_send_btn, false, false, 0);
     input_bar.hide();
 
+    let attachment_bar = GtkBox::new(Orientation::Horizontal, 10);
+    attachment_bar.style_context().add_class("astmora-attachment-card");
+    attachment_bar.set_halign(Align::End);
+    attachment_bar.set_valign(Align::End);
+    attachment_bar.set_margin_bottom(CAPSULE_BOTTOM_CLEARANCE);
+    attachment_bar.set_margin_start(0);
+    attachment_bar.set_margin_end(WING_EDGE_PAD);
+    attachment_bar.set_size_request(WING_W, 64);
+
+    let attachment_thumb = gtk::Image::new();
+    attachment_thumb.set_size_request(84, 48);
+    let attachment_meta = GtkBox::new(Orientation::Vertical, 2);
+    attachment_meta.set_valign(Align::Center);
+    let attachment_title = Label::new(Some("已附带截图"));
+    attachment_title.style_context().add_class("astmora-attachment-title");
+    attachment_title.set_xalign(0.0);
+    let attachment_sub_lbl = Label::new(Some("输入说明或回车直接发给小墨"));
+    attachment_sub_lbl.style_context().add_class("astmora-attachment-sub");
+    attachment_sub_lbl.set_xalign(0.0);
+    attachment_meta.pack_start(&attachment_title, false, false, 0);
+    attachment_meta.pack_start(&attachment_sub_lbl, false, false, 0);
+
+    let attachment_wb_btn = Button::with_label("工作台");
+    attachment_wb_btn.style_context().add_class("astmora-attachment-btn");
+    attachment_wb_btn.set_valign(Align::Center);
+    attachment_wb_btn.set_can_focus(false);
+
+    let attachment_clear_btn = Button::with_label("✕");
+    attachment_clear_btn.style_context().add_class("astmora-attachment-btn");
+    attachment_clear_btn.set_valign(Align::Center);
+    attachment_clear_btn.set_can_focus(false);
+
+    attachment_bar.pack_start(&attachment_thumb, false, false, 0);
+    attachment_bar.pack_start(&attachment_meta, true, true, 0);
+    attachment_bar.pack_end(&attachment_clear_btn, false, false, 0);
+    attachment_bar.pack_end(&attachment_wb_btn, false, false, 0);
+    attachment_bar.hide();
+
     pet_overlay.add_overlay(&whisper_box);
     pet_overlay.add_overlay(&chat_drawer);
+    pet_overlay.add_overlay(&attachment_bar);
     pet_overlay.add_overlay(&input_bar);
     pet_win.add(&pet_overlay);
 
@@ -2072,6 +2375,11 @@ fn build_controller_inner(
         .map(|s| s.clamp(60, 7200))
         .unwrap_or(900);
 
+    let initial_dark = detect_linux_dark_theme();
+    if !initial_dark {
+        pet_win.style_context().add_class("astmora-light");
+    }
+
     let state = Rc::new(RefCell::new(PetUiState {
         host,
         pet_visible: false,
@@ -2125,12 +2433,15 @@ fn build_controller_inner(
             is_local: true,
         }],
         current_device: init_dev,
+        dark_theme: initial_dark,
         metrics_sampler: SystemMetricsSampler::new(),
         telemetry_mode: 0,
         hovered: false,
         hovered_hit: RobotHit::None,
         hover_t: 0.0,
         dock_open: 0.0,
+        input_t: 0.0,
+        menu_t: 0.0,
         dock_on_left: true,
         leave_at: None,
         click_t: 0.0,
@@ -2162,6 +2473,9 @@ fn build_controller_inner(
         whisper_user_lbl: whisper_user_lbl.clone(),
         whisper_lbl: whisper_lbl.clone(),
         whisper_hint: whisper_hint.clone(),
+        attachment_bar: attachment_bar.clone(),
+        attachment_thumb: attachment_thumb.clone(),
+        attachment_sub_lbl: attachment_sub_lbl.clone(),
         input_bar: input_bar.clone(),
         input_entry: input_entry.clone(),
         chat_drawer: chat_drawer.clone(),
@@ -2169,6 +2483,26 @@ fn build_controller_inner(
         chat_scroll: chat_scroll.clone(),
         chat_list_box: chat_list_box.clone(),
     });
+
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        attachment_wb_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            rf.attachment_bar.hide();
+            send_pending_screenshot_to_workbench(&mut s, &rf);
+            sync_whisper_alignment(&s, &rf);
+            sync_input_shape_if_needed(&mut s, &rf);
+        });
+    }
+    {
+        let st = state.clone();
+        let rf = refs.clone();
+        attachment_clear_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            clear_pending_screenshot_preview(&mut s, &rf);
+        });
+    }
 
     // Inline text composer signals (Enter -> send, Esc -> exit keyboard mode, Mic/Send buttons)
     {
@@ -2275,6 +2609,7 @@ fn build_controller_inner(
             let pip_open = has_open_isolated_pip(&s);
             let sleeping = matches!(s.reaction, Some((ReactionKind::Sleep, _)));
             let rstate = RobotRenderState {
+                dark_theme: s.dark_theme,
                 mood: s.current_mood(),
                 mode: s.mode,
                 ws_connected: s.ws_connected,
@@ -2286,6 +2621,8 @@ fn build_controller_inner(
                 voice_level: s.voice_level,
                 hover_t: s.hover_t,
                 dock_open: s.dock_open,
+                input_t: s.input_t,
+                menu_t: s.menu_t,
                 dock_on_left: s.dock_on_left,
                 hovered_hit: s.hovered_hit,
                 click_t: s.click_t,
@@ -2331,7 +2668,13 @@ fn build_controller_inner(
                 s.dock_on_left,
                 has_confirm,
             );
-            let hit = layout.hit_test(x, y, s.dock_open.max(0.5), s.menu_open);
+            let hit = layout.hit_test_ex(
+                x,
+                y,
+                s.dock_open.max(0.5),
+                s.menu_open,
+                s.keyboard_mode || s.chat_expanded,
+            );
             if hit != RobotHit::None {
                 s.hovered = true;
                 s.leave_at = None;
@@ -2386,7 +2729,13 @@ fn build_controller_inner(
                     s.drag_moved = false;
                     return Propagation::Proceed;
                 }
-                let hit = layout.hit_test(x, y, s.dock_open, s.menu_open);
+                let hit = layout.hit_test_ex(
+                    x,
+                    y,
+                    s.dock_open,
+                    s.menu_open,
+                    s.keyboard_mode || s.chat_expanded,
+                );
                 if hit == RobotHit::Robot {
                     s.drag_down = Some((x, y));
                     s.drag_moved = false;
@@ -2535,7 +2884,13 @@ fn build_controller_inner(
                     let hit = if is_point_in_wing_gtk(&s, &layout, x, y) {
                         RobotHit::None
                     } else {
-                        layout.hit_test(x, y, s.dock_open, s.menu_open)
+                        layout.hit_test_ex(
+                            x,
+                            y,
+                            s.dock_open,
+                            s.menu_open,
+                            s.keyboard_mode || s.chat_expanded,
+                        )
                     };
                     if hit != RobotHit::None {
                         if !s.hovered {
@@ -2617,7 +2972,13 @@ fn build_controller_inner(
                     let raw_hit = if is_point_in_wing_gtk(&s, &layout, x, y) {
                         RobotHit::None
                     } else {
-                        layout.hit_test(x, y, s.dock_open, s.menu_open)
+                        layout.hit_test_ex(
+                            x,
+                            y,
+                            s.dock_open,
+                            s.menu_open,
+                            s.keyboard_mode || s.chat_expanded,
+                        )
                     };
                     (moved, raw_hit)
                 };
@@ -2795,30 +3156,11 @@ fn build_controller_inner(
                 match outcome {
                     ScreenshotOutcome::Captured {
                         path,
-                        send_to_ai,
-                        saved_path,
+                        send_to_ai: _,
+                        saved_path: _,
                     } => {
                         s.click_t = 0.85;
-                        if send_to_ai {
-                            s.pending_screenshot_path = None;
-                            let host = s.host.clone();
-                            set_whisper_text(&mut s, &rf, "已发送截图到工作台", 2400);
-                            host.attach_screenshot(path);
-                        } else {
-                            s.pending_screenshot_path = Some(path);
-                            let label = if saved_path.is_some() {
-                                "已保存并复制 · 点此发给 AI"
-                            } else {
-                                "截图已复制 · 点此发给 AI"
-                            };
-                            set_whisper_styled(
-                                &mut s,
-                                &rf,
-                                label,
-                                8000,
-                                "astmora-whisper-action",
-                            );
-                        }
+                        show_pending_screenshot_preview(&mut s, &rf, path);
                     }
                     ScreenshotOutcome::ColorPicked(hex) => {
                         s.click_t = 0.7;
@@ -2900,6 +3242,26 @@ fn build_controller_inner(
                     s.dock_open += (dock_target - s.dock_open) * 0.26;
                     if (s.dock_open - dock_target).abs() <= 0.01 {
                         s.dock_open = dock_target;
+                    }
+                    redraw_pet = true;
+                }
+                let input_target = if s.keyboard_mode || s.chat_expanded {
+                    1.0
+                } else {
+                    0.0
+                };
+                if (s.input_t - input_target).abs() > 0.005 {
+                    s.input_t += (input_target - s.input_t) * 0.28;
+                    if (s.input_t - input_target).abs() <= 0.01 {
+                        s.input_t = input_target;
+                    }
+                    redraw_pet = true;
+                }
+                let menu_target = if s.menu_open { 1.0 } else { 0.0 };
+                if (s.menu_t - menu_target).abs() > 0.005 {
+                    s.menu_t += (menu_target - s.menu_t) * 0.30;
+                    if (s.menu_t - menu_target).abs() <= 0.01 {
+                        s.menu_t = menu_target;
                     }
                     redraw_pet = true;
                 }

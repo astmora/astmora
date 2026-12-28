@@ -39,6 +39,7 @@ const emptyShare: ComputeShareState = {
 }
 
 function providerDisplayName(id: string, vendor: string): string {
+  if (id === 'astmora-official') return '官方渠道'
   if (id === 'env-default') return '默认环境变量渠道'
   if (id === 'responses-direct') return 'Responses 直连渠道'
   return vendor || id

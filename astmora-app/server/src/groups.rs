@@ -1508,9 +1508,8 @@ impl GroupManager {
 
     pub fn attach_local_db(&self, db: SharedSqlite) -> Result<(), String> {
         let store = LocalGroupStore::open(db.clone())?;
-        if let Err(err) = store.ensure_builtin_feedback_group() {
-            tracing::warn!(%err, "failed seeding builtin feedback triage group");
-        }
+        // Retired built-in `lgrp_feedback_triage` group is no longer seeded; feedback & tickets
+        // live natively in the Unified Task Center (`work_tasks`).
         let enhanced = GroupEnhancedStore::open(db)?;
         let legacy_seen = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -7952,6 +7951,7 @@ impl GroupManager {
                                             | HubBellEvent::MeshGroupChanged { .. }
                                             | HubBellEvent::ControlInviteRotated { .. }
                                             | HubBellEvent::ControlSessionRevoked { .. }
+                                            | HubBellEvent::WebRtcSignal { .. }
                                             | HubBellEvent::RelaysChanged { .. }
                                             | HubBellEvent::EntitlementChanged { .. }) => {
                                                 mgr.mesh.handle_hub_bell_event(ev).await;

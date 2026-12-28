@@ -3973,6 +3973,7 @@ async fn cmd_worktree(runtime: &Runtime, screen: &mut Screen, rest_args: Option<
                 let st = match wt.status {
                     WorktreeStatus::Active => "运行中",
                     WorktreeStatus::ReadyForReview => "待审阅",
+                    WorktreeStatus::MergedToDev => "已合入开发分支",
                     WorktreeStatus::Merged => "已合并",
                     WorktreeStatus::Discarded => "已丢弃",
                 };

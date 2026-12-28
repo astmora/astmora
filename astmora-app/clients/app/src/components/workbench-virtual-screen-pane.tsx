@@ -655,15 +655,22 @@ export function WorkbenchVirtualScreenPane({
           }
         } else {
           const msg =
-            typeof res.message === 'string' && res.message.trim()
-              ? res.message.trim()
-              : '当前设备缺少虚拟显示器权限，已降级为独立后台浏览器隔离'
+            (typeof res.fallback_reason === 'string' && res.fallback_reason.trim()) ||
+            (typeof res.message === 'string' && res.message.trim()) ||
+            '当前设备未能启动隔离屏，请检查驱动或权限'
           setActionNotice(msg)
         }
       } else {
-        await invokeScreenAssetAction(activeAsset, 'display.virtual.apply', { mode: 'off' })
-        setVirtualScreenTarget({ display: 'auto' })
+        const curUpper = state.display.toUpperCase()
+        const isOsHiddenIso = curUpper === 'ISO-WIN' || curUpper === 'ISO-X11'
+        if (!isOsHiddenIso) {
+          await invokeScreenAssetAction(activeAsset, 'display.virtual.apply', { mode: 'off' }).catch(
+            () => undefined,
+          )
+        }
+        setVirtualScreenTarget({ display: 'main' })
         if (state.streamEnabled) {
+          stageRef.current?.sendControl('select_display', 'auto')
           stageRef.current?.refresh()
         }
       }
@@ -765,8 +772,12 @@ export function WorkbenchVirtualScreenPane({
   }
 
   const isHumanTakeover = Boolean(controlState?.human_takeover) || controlState?.owner === 'human'
+  const curDisplayUpper = state.display.toUpperCase()
   const hasVirtualDisplay =
     displays.some((d) => d.is_virtual) ||
+    curDisplayUpper === 'ISO-WIN' ||
+    curDisplayUpper === 'ISO-X11' ||
+    state.display === '@virtual' ||
     (Array.isArray(controlState?.virtual_displays) && controlState.virtual_displays.length > 0)
 
   return (

@@ -28,6 +28,8 @@ use super::git::{
 };
 
 const WORKTREE_SUBDIR: &str = ".astmora/worktrees";
+const EVOLVE_DEV_WORKTREE_DIR: &str = "evolve-dev";
+pub const EVOLVE_DEV_BRANCH: &str = "astmora/evolve-dev";
 const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -36,6 +38,7 @@ const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
 pub enum WorktreeStatus {
     Active,
     ReadyForReview,
+    MergedToDev,
     Merged,
     Discarded,
 }
@@ -45,10 +48,41 @@ impl WorktreeStatus {
         match self {
             Self::Active => "active",
             Self::ReadyForReview => "ready_for_review",
+            Self::MergedToDev => "merged_to_dev",
             Self::Merged => "merged",
             Self::Discarded => "discarded",
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevBranchCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevBranchStatus {
+    pub repo_root: PathBuf,
+    pub dev_branch: String,
+    pub base_branch: String,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_worktree_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    pub ahead_count: usize,
+    pub behind_count: usize,
+    pub commits: Vec<DevBranchCommit>,
+    pub changed_files: Vec<String>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub main_dirty_files: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,13 +163,27 @@ impl WorktreeManager {
         let _ = atomic_write_json(&self.index_path(), &records);
     }
 
-    /// Create an isolated Git worktree for a Fork sub-session.
+    /// Create an isolated Git worktree for a Fork sub-session branching from current `HEAD`.
     pub fn create(
         &self,
         cwd: &Path,
         agent_id: &str,
         session_id: &str,
         goal: &str,
+    ) -> Result<WorktreeRecord, String> {
+        self.create_from_ref(cwd, agent_id, session_id, goal, None)
+    }
+
+    /// Create an isolated Git worktree for a Fork sub-session, optionally branching from a
+    /// preferred ref (e.g. `astmora/evolve-dev`) when that branch exists in the repository so
+    /// consecutive autonomous evolution tasks build cleanly on top of each other.
+    pub fn create_from_ref(
+        &self,
+        cwd: &Path,
+        agent_id: &str,
+        session_id: &str,
+        goal: &str,
+        preferred_base_ref: Option<&str>,
     ) -> Result<WorktreeRecord, String> {
         let repo_root = detect_repo_root(cwd).ok_or_else(|| {
             format!(
@@ -151,8 +199,24 @@ impl WorktreeManager {
         }
 
         let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
-        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "HEAD".to_owned());
-        let base_commit = rev_parse_head(&repo_root)?;
+        let (base_branch, base_commit) = if let Some(pref) = preferred_base_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(sha) = rev_parse_ref(&repo_root, pref) {
+                (pref.to_owned(), sha)
+            } else {
+                (
+                    current_branch(&repo_root).unwrap_or_else(|| "HEAD".to_owned()),
+                    rev_parse_head(&repo_root)?,
+                )
+            }
+        } else {
+            (
+                current_branch(&repo_root).unwrap_or_else(|| "HEAD".to_owned()),
+                rev_parse_head(&repo_root)?,
+            )
+        };
         ensure_worktree_local_excludes(&repo_root);
 
         let safe_id = sanitize_branch_token(session_id);
@@ -253,9 +317,19 @@ impl WorktreeManager {
                     rec.updated_at = Utc::now();
                     mutated = true;
                 } else if let Ok(diffs) = diff_worktree_vs_base(rec) {
-                    rec.changed_files = diffs.iter().map(|f| f.path.clone()).collect();
-                    rec.additions = diffs.iter().map(|f| f.additions).sum();
-                    rec.deletions = diffs.iter().map(|f| f.deletions).sum();
+                    let next_files: Vec<String> = diffs.iter().map(|f| f.path.clone()).collect();
+                    let next_add: usize = diffs.iter().map(|f| f.additions).sum();
+                    let next_del: usize = diffs.iter().map(|f| f.deletions).sum();
+                    if rec.changed_files != next_files
+                        || rec.additions != next_add
+                        || rec.deletions != next_del
+                    {
+                        rec.changed_files = next_files;
+                        rec.additions = next_add;
+                        rec.deletions = next_del;
+                        rec.updated_at = Utc::now();
+                        mutated = true;
+                    }
                 }
             }
         }
@@ -516,6 +590,350 @@ impl WorktreeManager {
         })
     }
 
+    fn ensure_dev_branch_worktree_locked(
+        &self,
+        repo_root: &Path,
+        dev_branch: &str,
+    ) -> Result<PathBuf, String> {
+        ensure_worktree_local_excludes(repo_root);
+        let wt_root = repo_root.join(WORKTREE_SUBDIR);
+        fs::create_dir_all(&wt_root).map_err(|e| format!("创建 worktree 目录失败：{e}"))?;
+        let dev_wt = wt_root.join(EVOLVE_DEV_WORKTREE_DIR);
+        let branch_exists = git_branch_exists(repo_root, dev_branch);
+
+        if dev_wt.is_dir() {
+            if current_branch(&dev_wt).as_deref() == Some(dev_branch) {
+                return Ok(fs::canonicalize(&dev_wt).unwrap_or(dev_wt));
+            }
+            // Stale directory or wrong branch: remove worktree cleanly before re-attaching.
+            let _ = Command::new("git")
+                .args(["worktree", "remove", "--force", &dev_wt.display().to_string()])
+                .current_dir(repo_root)
+                .output();
+            if dev_wt.exists() {
+                let _ = fs::remove_dir_all(&dev_wt);
+            }
+        }
+        let _ = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(repo_root)
+            .output();
+
+        let out = if branch_exists {
+            Command::new("git")
+                .args(["worktree", "add", &dev_wt.display().to_string(), dev_branch])
+                .current_dir(repo_root)
+                .output()
+        } else {
+            let head = rev_parse_head(repo_root)?;
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    dev_branch,
+                    &dev_wt.display().to_string(),
+                    &head,
+                ])
+                .current_dir(repo_root)
+                .output()
+        }
+        .map_err(|e| format!("git worktree add (evolve-dev): {e}"))?;
+
+        if !out.status.success() {
+            return Err(format!(
+                "准备开发分支 `{dev_branch}` worktree 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let canon = fs::canonicalize(&dev_wt).unwrap_or(dev_wt);
+        copy_worktree_env_includes(repo_root, &canon);
+        Ok(canon)
+    }
+
+    /// Merge a completed fork worktree into the isolated local evolution development branch
+    /// (`astmora/evolve-dev`) inside its dedicated `.astmora/worktrees/evolve-dev` worktree.
+    ///
+    /// Guarantees:
+    /// - NEVER modifies `main` (even when `main` has dirty human WIP files).
+    /// - NEVER runs `git push`.
+    /// - Auto-aborts cleanly on conflict and cleans up the temporary fork branch on success.
+    pub fn merge_into_dev_branch(
+        &self,
+        id_or_session: &str,
+        dev_branch: &str,
+        review_note: Option<&str>,
+    ) -> Result<WorktreeMergeResult, String> {
+        let dev_branch = if dev_branch.trim().is_empty() {
+            EVOLVE_DEV_BRANCH
+        } else {
+            dev_branch.trim()
+        };
+        let rec = self
+            .get(id_or_session)
+            .ok_or_else(|| format!("未找到 worktree `{id_or_session}`"))?;
+        if !rec.path.is_dir() {
+            return Err(format!("worktree 目录已不存在：{}", rec.path.display()));
+        }
+
+        let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
+        auto_commit_worktree_checkpoint(&rec)?;
+
+        let diffs = diff_worktree_vs_base(&rec)?;
+        let changed_files: Vec<String> = diffs.iter().map(|d| d.path.clone()).collect();
+        let commits_ahead = count_commits_ahead(&rec.path, &rec.base_commit);
+        if changed_files.is_empty() && commits_ahead == 0 {
+            let _ = remove_git_worktree_and_branch(&rec.repo_root, &rec.path, &rec.branch, true);
+            self.update_status(&rec.id, WorktreeStatus::MergedToDev);
+            return Ok(WorktreeMergeResult {
+                worktree_id: rec.id,
+                branch: dev_branch.to_owned(),
+                changed_files: Vec::new(),
+                summary: format!("`{}` 无实质改动，已清理临时分支。", rec.branch),
+            });
+        }
+
+        let dev_wt = self.ensure_dev_branch_worktree_locked(&rec.repo_root, dev_branch)?;
+        if is_worktree_dirty(&dev_wt) {
+            return Err(format!(
+                "开发分支工作区 `{}` 存在未提交改动，已中止合入以防覆盖",
+                dev_wt.display()
+            ));
+        }
+
+        let headline = rec.goal.lines().next().unwrap_or(&rec.id).trim();
+        let merge_msg = match review_note.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!("astmora(evolve-dev): {headline}\n\nHub review: {note}"),
+            None => format!("astmora(evolve-dev): {headline}"),
+        };
+        let merge_out = Command::new("git")
+            .args(["merge", "--no-ff", &rec.branch, "-m", &merge_msg])
+            .current_dir(&dev_wt)
+            .output()
+            .map_err(|e| format!("git merge into {dev_branch}: {e}"))?;
+        if !merge_out.status.success() {
+            let aborted = Command::new("git")
+                .args(["merge", "--abort"])
+                .current_dir(&dev_wt)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !aborted {
+                let _ = Command::new("git")
+                    .args(["reset", "--merge"])
+                    .current_dir(&dev_wt)
+                    .output();
+            }
+            let err_txt = String::from_utf8_lossy(&merge_out.stderr).trim().to_owned();
+            let out_txt = String::from_utf8_lossy(&merge_out.stdout).trim().to_owned();
+            return Err(format!(
+                "合入开发分支 `{dev_branch}` 出现冲突，已自动中止（main 未受影响）：{}",
+                if !err_txt.is_empty() { err_txt } else { out_txt }
+            ));
+        }
+
+        let new_head = rev_parse_head(&dev_wt).unwrap_or_default();
+        let short_head: String = new_head.chars().take(8).collect();
+        let _ = remove_git_worktree_and_branch(&rec.repo_root, &rec.path, &rec.branch, true);
+        self.update_status(&rec.id, WorktreeStatus::MergedToDev);
+
+        Ok(WorktreeMergeResult {
+            worktree_id: rec.id,
+            branch: dev_branch.to_owned(),
+            changed_files: changed_files.clone(),
+            summary: format!(
+                "已合入本地开发分支 `{dev_branch}`（commit `{short_head}`，{} 个文件，未改动 main），并清理临时 worktree。",
+                changed_files.len()
+            ),
+        })
+    }
+
+    /// Inspect the local evolution development branch (`astmora/evolve-dev`) relative to `main`
+    /// using three-dot merge-base diffs so unrelated commits on `main` never pollute the view.
+    pub fn dev_branch_status(
+        &self,
+        repo_dir: &Path,
+        dev_branch: &str,
+    ) -> Result<DevBranchStatus, String> {
+        let dev_branch = if dev_branch.trim().is_empty() {
+            EVOLVE_DEV_BRANCH
+        } else {
+            dev_branch.trim()
+        };
+        let repo_root = detect_repo_root(repo_dir).ok_or_else(|| {
+            format!("目录 `{}` 不在 Git 仓库内", repo_dir.display())
+        })?;
+        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        let base_commit = rev_parse_head(&repo_root).ok();
+        let main_dirty_files = count_dirty_files(&repo_root);
+        let dev_wt = repo_root.join(WORKTREE_SUBDIR).join(EVOLVE_DEV_WORKTREE_DIR);
+
+        if !git_branch_exists(&repo_root, dev_branch) {
+            return Ok(DevBranchStatus {
+                repo_root,
+                dev_branch: dev_branch.to_owned(),
+                base_branch,
+                exists: false,
+                dev_worktree_path: None,
+                head_commit: None,
+                base_commit,
+                ahead_count: 0,
+                behind_count: 0,
+                commits: Vec::new(),
+                changed_files: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                main_dirty_files,
+            });
+        }
+
+        let head_commit = rev_parse_ref(&repo_root, dev_branch).ok();
+        let ahead_count = count_commits_between(&repo_root, &base_branch, dev_branch);
+        let behind_count = count_commits_between(&repo_root, dev_branch, &base_branch);
+        let commits = list_commits_between(&repo_root, &base_branch, dev_branch, 50);
+        let diffs = diff_three_dot(&repo_root, &base_branch, dev_branch).unwrap_or_default();
+        let changed_files = diffs.iter().map(|d| d.path.clone()).collect();
+        let additions = diffs.iter().map(|d| d.additions).sum();
+        let deletions = diffs.iter().map(|d| d.deletions).sum();
+
+        Ok(DevBranchStatus {
+            repo_root,
+            dev_branch: dev_branch.to_owned(),
+            base_branch,
+            exists: true,
+            dev_worktree_path: dev_wt.is_dir().then_some(dev_wt),
+            head_commit,
+            base_commit,
+            ahead_count,
+            behind_count,
+            commits,
+            changed_files,
+            additions,
+            deletions,
+            main_dirty_files,
+        })
+    }
+
+    /// Return the full three-dot unified diff (`main...astmora/evolve-dev`) for human review
+    /// before approving merge into `main`.
+    pub fn dev_branch_diff(
+        &self,
+        repo_dir: &Path,
+        dev_branch: &str,
+    ) -> Result<Vec<DiffFile>, String> {
+        let dev_branch = if dev_branch.trim().is_empty() {
+            EVOLVE_DEV_BRANCH
+        } else {
+            dev_branch.trim()
+        };
+        let repo_root = detect_repo_root(repo_dir).ok_or_else(|| {
+            format!("目录 `{}` 不在 Git 仓库内", repo_dir.display())
+        })?;
+        if !git_branch_exists(&repo_root, dev_branch) {
+            return Ok(Vec::new());
+        }
+        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        diff_three_dot(&repo_root, &base_branch, dev_branch)
+    }
+
+    /// Human-approved merge of `astmora/evolve-dev` into the repository's active `main` branch.
+    /// Never runs `git push`, and aborts cleanly on conflict.
+    pub fn merge_dev_branch_to_main(
+        &self,
+        repo_dir: &Path,
+        dev_branch: &str,
+        squash: bool,
+    ) -> Result<WorktreeMergeResult, String> {
+        let dev_branch = if dev_branch.trim().is_empty() {
+            EVOLVE_DEV_BRANCH
+        } else {
+            dev_branch.trim()
+        };
+        let repo_root = detect_repo_root(repo_dir).ok_or_else(|| {
+            format!("目录 `{}` 不在 Git 仓库内", repo_dir.display())
+        })?;
+        if !git_branch_exists(&repo_root, dev_branch) {
+            return Err(format!("开发分支 `{dev_branch}` 尚未创建，无可合入改动"));
+        }
+        let base_branch = current_branch(&repo_root).unwrap_or_else(|| "main".to_owned());
+        let ahead_count = count_commits_between(&repo_root, &base_branch, dev_branch);
+        if ahead_count == 0 {
+            return Err(format!("开发分支 `{dev_branch}` 相对 `{base_branch}` 暂无新增提交"));
+        }
+
+        let _git_guard = self.git_op_lock.lock().expect("worktree git_op_lock poisoned");
+        let diffs = diff_three_dot(&repo_root, &base_branch, dev_branch)?;
+        let changed_files: Vec<String> = diffs.iter().map(|d| d.path.clone()).collect();
+        let merge_msg = format!(
+            "astmora(promote-evolve-dev): merge {ahead_count} commit(s) from {dev_branch} into {base_branch}"
+        );
+        let merge_args: Vec<&str> = if squash {
+            vec!["merge", "--squash", dev_branch]
+        } else {
+            vec!["merge", "--no-ff", dev_branch, "-m", &merge_msg]
+        };
+        let merge_out = Command::new("git")
+            .args(&merge_args)
+            .current_dir(&repo_root)
+            .output()
+            .map_err(|e| format!("git merge {dev_branch} -> {base_branch}: {e}"))?;
+        if !merge_out.status.success() {
+            if squash {
+                let _ = Command::new("git")
+                    .args(["reset", "--merge"])
+                    .current_dir(&repo_root)
+                    .output();
+            } else {
+                let aborted = Command::new("git")
+                    .args(["merge", "--abort"])
+                    .current_dir(&repo_root)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !aborted {
+                    let _ = Command::new("git")
+                        .args(["reset", "--merge"])
+                        .current_dir(&repo_root)
+                        .output();
+                }
+            }
+            let err_txt = String::from_utf8_lossy(&merge_out.stderr).trim().to_owned();
+            let out_txt = String::from_utf8_lossy(&merge_out.stdout).trim().to_owned();
+            return Err(format!(
+                "合入 `{base_branch}` 出现冲突（常见原因：主工作区存在同文件未提交改动），已自动中止：{}",
+                if !err_txt.is_empty() { err_txt } else { out_txt }
+            ));
+        }
+
+        // Keep `evolve-dev` aligned with the new `main` HEAD when performing a regular `--no-ff`
+        // merge so subsequent evolution tasks start cleanly from the promoted state.
+        if !squash {
+            let dev_wt = repo_root.join(WORKTREE_SUBDIR).join(EVOLVE_DEV_WORKTREE_DIR);
+            if dev_wt.is_dir() && !is_worktree_dirty(&dev_wt) {
+                let _ = Command::new("git")
+                    .args(["merge", "--ff-only", &base_branch])
+                    .current_dir(&dev_wt)
+                    .output();
+            }
+        }
+
+        let summary = if squash {
+            format!(
+                "主人已拍板：将 `{dev_branch}` 的 {ahead_count} 个提交（{} 个文件）Squash 合入 `{base_branch}` 暂存区，请审阅后提交/发布。",
+                changed_files.len()
+            )
+        } else {
+            format!(
+                "主人已拍板：已将 `{dev_branch}` 的 {ahead_count} 个提交（{} 个文件）合入 `{base_branch}`（未执行 git push）。",
+                changed_files.len()
+            )
+        };
+        Ok(WorktreeMergeResult {
+            worktree_id: EVOLVE_DEV_WORKTREE_DIR.to_owned(),
+            branch: dev_branch.to_owned(),
+            changed_files,
+            summary,
+        })
+    }
+
     /// Discard a worktree with dirty-tree protection:
     /// - If dirty or has unmerged commits and `!force`, refuses safely;
     /// - If `force`, dumps a full recovery `.patch` snapshot into `<data_dir>/worktree-snapshots/`
@@ -681,15 +1099,127 @@ fn current_branch(repo_root: &Path) -> Option<String> {
 }
 
 fn rev_parse_head(repo_root: &Path) -> Result<String, String> {
+    rev_parse_ref(repo_root, "HEAD")
+}
+
+fn rev_parse_ref(repo_root: &Path, reference: &str) -> Result<String, String> {
     let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", "--verify", reference])
         .current_dir(repo_root)
         .output()
-        .map_err(|e| format!("git rev-parse HEAD: {e}"))?;
+        .map_err(|e| format!("git rev-parse {reference}: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &full])
+        .current_dir(repo_root)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn count_commits_between(repo_root: &Path, from_ref: &str, to_ref: &str) -> usize {
+    let range = format!("{from_ref}..{to_ref}");
+    Command::new("git")
+        .args(["rev-list", "--count", &range])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn list_commits_between(
+    repo_root: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    limit: usize,
+) -> Vec<DevBranchCommit> {
+    let range = format!("{from_ref}..{to_ref}");
+    let lim = limit.clamp(1, 200).to_string();
+    let Ok(out) = Command::new("git")
+        .args([
+            "log",
+            &range,
+            "-n",
+            &lim,
+            "--no-merges",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cI",
+        ])
+        .current_dir(repo_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let sha = parts.next()?.trim().to_owned();
+            let short_sha = parts.next()?.trim().to_owned();
+            let subject = parts.next()?.trim().to_owned();
+            let author = parts.next().unwrap_or("").trim().to_owned();
+            let date = parts.next().unwrap_or("").trim().to_owned();
+            if sha.is_empty() {
+                None
+            } else {
+                Some(DevBranchCommit {
+                    sha,
+                    short_sha,
+                    subject,
+                    author,
+                    date,
+                })
+            }
+        })
+        .collect()
+}
+
+fn diff_three_dot(repo_root: &Path, base_ref: &str, head_ref: &str) -> Result<Vec<DiffFile>, String> {
+    let range = format!("{base_ref}...{head_ref}");
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            &range,
+            "--no-color",
+            "--unified=3",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git diff {range}: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let mut files = parse_unified_diff(&String::from_utf8_lossy(&out.stdout), false);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn count_dirty_files(repo_root: &Path) -> usize {
+    Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 fn count_commits_ahead(wt_path: &Path, base_commit: &str) -> usize {
@@ -1140,5 +1670,115 @@ mod tests {
             "unknown session has no repo anchor, returns empty"
         );
         assert!(mgr.scan_sibling_worktree_drafts("").is_empty());
+    }
+
+    #[test]
+    fn evolve_dev_branch_isolates_from_dirty_main_stacks_fixes_and_promotes_cleanly() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let mgr = WorktreeManager::new(&data);
+
+        // Simulate realistic human dirty WIP sitting in the main checkout!
+        fs::write(repo.join("wip_untracked.txt"), "human wip draft\n").unwrap();
+        fs::write(repo.join("main.rs"), "fn main() { /* dirty wip */ }\n").unwrap();
+
+        // 1. Evolution fix #1 branches off EVOLVE_DEV_BRANCH (falls back to HEAD when not yet created)
+        //    and merges into `astmora/evolve-dev` without touching dirty `main`.
+        let wt1 = mgr
+            .create_from_ref(
+                &repo,
+                "intelligence-hub",
+                "fork-evolve-1",
+                "fix alpha bug",
+                Some(EVOLVE_DEV_BRANCH),
+            )
+            .unwrap();
+        fs::write(wt1.path.join("alpha.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        match mgr.finalize_after_fork("fork-evolve-1").unwrap() {
+            WorktreeFinalizeOutcome::PreservedForReview(rec) => {
+                assert_eq!(rec.status, WorktreeStatus::ReadyForReview);
+            }
+            other => panic!("expected PreservedForReview, got {other:?}"),
+        }
+        let m1 = mgr
+            .merge_into_dev_branch("fork-evolve-1", EVOLVE_DEV_BRANCH, Some("Hub LGTM #1"))
+            .unwrap();
+        assert_eq!(m1.branch, EVOLVE_DEV_BRANCH);
+        assert_eq!(m1.changed_files, vec!["alpha.rs"]);
+        assert!(!wt1.path.exists());
+        assert_eq!(
+            mgr.get("fork-evolve-1").unwrap().status,
+            WorktreeStatus::MergedToDev
+        );
+
+        // Crucial invariant: `main` still does NOT have `alpha.rs`, and human dirty WIP is completely untouched!
+        assert!(!repo.join("alpha.rs").exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("wip_untracked.txt")).unwrap(),
+            "human wip draft\n"
+        );
+        assert!(
+            fs::read_to_string(repo.join("main.rs"))
+                .unwrap()
+                .contains("dirty wip")
+        );
+
+        // 2. Evolution fix #2 branches off `astmora/evolve-dev` and AUTOMATICALLY inherits `alpha.rs`!
+        let wt2 = mgr
+            .create_from_ref(
+                &repo,
+                "intelligence-hub",
+                "fork-evolve-2",
+                "build beta on alpha",
+                Some(EVOLVE_DEV_BRANCH),
+            )
+            .unwrap();
+        assert_eq!(wt2.base_branch, EVOLVE_DEV_BRANCH);
+        assert!(
+            wt2.path.join("alpha.rs").is_file(),
+            "second evolution worktree must start from latest astmora/evolve-dev"
+        );
+        fs::write(wt2.path.join("beta.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+        let m2 = mgr
+            .merge_into_dev_branch("fork-evolve-2", EVOLVE_DEV_BRANCH, Some("Hub LGTM #2"))
+            .unwrap();
+        assert_eq!(m2.changed_files, vec!["beta.rs"]);
+
+        // 3. `dev_branch_status` & `dev_branch_diff` report both fixes cleanly plus `main_dirty_files`.
+        let st = mgr.dev_branch_status(&repo, EVOLVE_DEV_BRANCH).unwrap();
+        assert!(st.exists);
+        assert_eq!(st.dev_branch, EVOLVE_DEV_BRANCH);
+        assert_eq!(st.base_branch, "main");
+        assert!(st.ahead_count >= 2, "ahead_count={}", st.ahead_count);
+        assert_eq!(st.main_dirty_files, 2);
+        assert!(st.changed_files.contains(&"alpha.rs".to_owned()));
+        assert!(st.changed_files.contains(&"beta.rs".to_owned()));
+        let diffs = mgr.dev_branch_diff(&repo, EVOLVE_DEV_BRANCH).unwrap();
+        assert_eq!(diffs.len(), 2);
+
+        // 4. Human cleans up main WIP and promotes `astmora/evolve-dev` into `main`!
+        let _ = fs::remove_file(repo.join("wip_untracked.txt"));
+        let checkout_ok = Command::new("git")
+            .args(["checkout", "--", "main.rs"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(checkout_ok.success());
+
+        let promoted = mgr
+            .merge_dev_branch_to_main(&repo, EVOLVE_DEV_BRANCH, false)
+            .unwrap();
+        assert!(promoted.changed_files.contains(&"alpha.rs".to_owned()));
+        assert!(promoted.changed_files.contains(&"beta.rs".to_owned()));
+        assert!(repo.join("alpha.rs").is_file());
+        assert!(repo.join("beta.rs").is_file());
+
+        // After promotion, `astmora/evolve-dev` is aligned with `main` (ahead_count == 0).
+        let st_after = mgr.dev_branch_status(&repo, EVOLVE_DEV_BRANCH).unwrap();
+        assert_eq!(st_after.ahead_count, 0);
     }
 }

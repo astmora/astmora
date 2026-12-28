@@ -699,6 +699,108 @@ impl Runtime {
         self.context.tool_surface()
     }
 
+    /// Returns the live default API model ID (reflecting runtime updates on `ApiLlmClient`,
+    /// falling back to the startup snapshot for lightweight mock clients).
+    pub fn live_default_model(&self) -> String {
+        self.llm_client
+            .configured_default_model()
+            .unwrap_or_else(|| self.default_model.clone())
+    }
+
+    /// Compute the candidate API model ID that `run_session_loop` will request for this turn.
+    pub fn candidate_api_model_for_session(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        model_override: Option<&str>,
+    ) -> String {
+        model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                session
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                (agent.engine == crate::domain::SessionEngine::Api
+                    || crate::domain::is_hub_mind_session_id(&session.id))
+                .then_some(agent.model.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            })
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.live_default_model())
+    }
+
+    /// Check whether the given ACP agent ID is runnable for this `(agent, session)` either via
+    /// a configured remote ACP host device or local ACP CLI detection.
+    pub fn is_acp_engine_available_for_session(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        acp_id: &str,
+    ) -> bool {
+        let has_remote_host = crate::domain::agent::resolve_acp_host_device(
+            agent.device_id.as_deref(),
+            session.target_device.as_deref(),
+            session.acp_device.as_deref(),
+        )
+        .is_some();
+        if has_remote_host {
+            return self.extensions.remote_acp_executor().is_some();
+        }
+        self.acp.get_agent(acp_id).is_some_and(|info| info.available)
+    }
+
+    /// Check whether the runtime's API LLM client can currently resolve `model`
+    /// (or the configured default API model when `model` is empty).
+    pub async fn can_resolve_api_model(&self, model: &str) -> bool {
+        self.llm_client.can_resolve_model(model).await
+    }
+
+    /// Resolve the effective turn engine + optional model override, automatically falling back
+    /// background/hub-mind/fork sessions from `Api` to `agent.engine` (`Acp`) when the agent's
+    /// primary engine is ACP and no routable API model exists for the turn (preventing
+    /// `model not found: <default>` on ACP-only setups while keeping hybrid ACP-main + API-ops
+    /// setups unchanged).
+    pub async fn resolve_effective_turn_engine<'a>(
+        &self,
+        agent: &AgentConfig,
+        session: &HotSession,
+        model_override: Option<&'a str>,
+    ) -> (crate::domain::SessionEngine, Option<&'a str>) {
+        let explicit_api_prefix = model_override
+            .map(str::trim)
+            .is_some_and(|raw| raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("api:"));
+        let (engine, effective_model) = resolve_turn_engine(agent, session, model_override);
+        if engine != crate::domain::SessionEngine::Api || explicit_api_prefix {
+            return (engine, effective_model);
+        }
+        if matches!(session.kind, SessionKind::Background | SessionKind::Fork) {
+            if let crate::domain::SessionEngine::Acp { ref agent_id } = agent.engine {
+                let candidate_api_model =
+                    self.candidate_api_model_for_session(agent, session, effective_model);
+                if !self.llm_client.can_resolve_model(&candidate_api_model).await
+                    && self.is_acp_engine_available_for_session(agent, session, agent_id)
+                {
+                    tracing::info!(
+                        agent_id = %agent.id,
+                        session_id = %session.id,
+                        acp_agent = %agent_id,
+                        missing_api_model = %candidate_api_model,
+                        "falling back background/fork session from unconfigured API model to agent ACP engine"
+                    );
+                    return (agent.engine.clone(), None);
+                }
+            }
+        }
+        (engine, effective_model)
+    }
+
     pub fn set_tool_surface(&self, mode: crate::runtime::tool_defs::ToolSurfaceMode) {
         self.context.set_tool_surface(mode);
     }

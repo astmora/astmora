@@ -14,7 +14,7 @@ import {
   Sparkles,
   Square,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   approveEvolutionProposal,
@@ -23,7 +23,9 @@ import {
   getHubAutonomy,
   getHubBrains,
   getHubGatekeeper,
+  listGroups,
   listHubDecisions,
+  pollFeedbackGroup,
   pulseHubAutonomy,
   rollbackAutonomyGene,
   stopHubBrain,
@@ -121,15 +123,70 @@ function kindLabel(kind: string): string {
   }
 }
 
+export type HubConsoleSection = 'overview' | 'evolution'
+
+const OPEN_HUB_CONSOLE_EVENT = 'astmora:open-hub-console'
+
+export function openHubConsole(section: HubConsoleSection = 'overview') {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent<{ section: HubConsoleSection }>(OPEN_HUB_CONSOLE_EVENT, {
+      detail: { section },
+    }),
+  )
+}
+
+const PROPOSAL_CATEGORY_LABELS: Record<string, string> = {
+  new_plugin: '新建插件',
+  new_skill: '沉淀技能',
+  code_refactor: '源码优化',
+  workflow_automation: '流程自动化',
+  architecture: '架构建议',
+  guide_tuning: '准则调优',
+  experience_cleanup: '经验整理',
+  improvement: '综合建议',
+}
+
+function proposalCategoryLabel(category: string): string {
+  return PROPOSAL_CATEGORY_LABELS[category] || category || '建议'
+}
+
+export function GlobalHubConsoleController() {
+  const [open, setOpen] = useState(false)
+  const [section, setSection] = useState<HubConsoleSection>('overview')
+
+  useEffect(() => {
+    const onOpen = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ section?: HubConsoleSection }>).detail
+      setSection(detail?.section === 'evolution' ? 'evolution' : 'overview')
+      setOpen(true)
+    }
+    window.addEventListener(OPEN_HUB_CONSOLE_EVENT, onOpen)
+    return () => window.removeEventListener(OPEN_HUB_CONSOLE_EVENT, onOpen)
+  }, [])
+
+  return (
+    <HubGatekeeperDialog
+      open={open}
+      onOpenChange={setOpen}
+      initialFocusSection={section}
+    />
+  )
+}
+
 export function HubGatekeeperDialog({
   open,
   onOpenChange,
+  initialFocusSection = 'overview',
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  initialFocusSection?: HubConsoleSection
 }) {
   const queryClient = useQueryClient()
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
+  const evolutionSectionRef = useRef<HTMLDivElement | null>(null)
+  const scrolledSectionRef = useRef(false)
 
   const gkQuery = useQuery({
     queryKey: ['hub-gatekeeper'],
@@ -166,7 +223,15 @@ export function HubGatekeeperDialog({
     staleTime: 5_000,
   })
 
+  const groupsQuery = useQuery({
+    queryKey: ['groups-list', 'mine'],
+    queryFn: () => listGroups('mine'),
+    enabled: open,
+    staleTime: 15_000,
+  })
+
   const [evolutionMessage, setEvolutionMessage] = useState('')
+  const [feedbackGroupMessage, setFeedbackGroupMessage] = useState('')
 
   useEffect(() => {
     const onGatekeeper = () => {
@@ -307,9 +372,33 @@ export function HubGatekeeperDialog({
     },
   })
 
+  const pollFeedbackGroupMutation = useMutation({
+    mutationFn: () => pollFeedbackGroup(true),
+    onSuccess: (res) => {
+      if (res.skipped) {
+        setFeedbackGroupMessage(`本轮未执行：${res.reason || '已跳过'}`)
+      } else {
+        setFeedbackGroupMessage(
+          `巡检完成：扫描 ${res.scanned ?? 0} 条，异常建单 ${res.anomaly_tickets_created ?? 0} 条（去重 ${res.anomaly_deduplicated ?? 0}），用户反馈 ${res.human_feedback_count ?? 0} 条`,
+        )
+      }
+      void queryClient.invalidateQueries({ queryKey: ['hub-autonomy'] })
+      void queryClient.invalidateQueries({ queryKey: ['hub-brains'] })
+    },
+    onError: (err) => {
+      setFeedbackGroupMessage(err instanceof Error ? err.message : '巡检反馈群失败')
+    },
+  })
+
   const policy = gkQuery.data?.policy
   const autonomy = autonomyQuery.data
   const evolution = evolutionQuery.data
+  const evolutionMode = autonomy?.evolution_mode ?? evolution?.evolution_mode ?? 'client'
+  const isMaintainerMode = evolutionMode === 'maintainer'
+  const feedbackGroupStatus = autonomy?.feedback_group
+  const availableCloudGroups = (groupsQuery.data?.groups ?? []).filter(
+    (g) => !g.id.startsWith('lgrp_'),
+  )
   const decisions = decisionsQuery.data?.items ?? []
   const brains = brainsQuery.data?.brains ?? autonomy?.brains ?? FALLBACK_BRAINS
   const forks = brainsQuery.data?.forks ?? []
@@ -341,6 +430,19 @@ export function HubGatekeeperDialog({
     autonomy?.policy?.forge_model,
     autonomy?.policy?.ops_model,
   ])
+
+  useEffect(() => {
+    if (!open) {
+      scrolledSectionRef.current = false
+      return
+    }
+    if (initialFocusSection !== 'evolution' || scrolledSectionRef.current || !evolution) return
+    scrolledSectionRef.current = true
+    const raf = window.requestAnimationFrame(() => {
+      evolutionSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [open, initialFocusSection, evolution])
 
   const commitModelField = (field: HubModelOverrideField) => {
     if (!autonomy?.policy) return
@@ -743,13 +845,30 @@ export function HubGatekeeperDialog({
           ) : null}
 
           {evolution ? (
-            <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
+            <div
+              ref={evolutionSectionRef}
+              id="hub-evolution-section"
+              className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-start gap-2">
                   <Sparkles size={15} className="mt-0.5 shrink-0 text-link" />
                   <div>
-                    <div className="flex items-center gap-1.5 font-medium text-foreground">
-                      <span>中枢自进化引擎（Autonomy v3）</span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                      <span>
+                        {isMaintainerMode
+                          ? '中枢自进化引擎（官方研发模式）'
+                          : '记忆与经验进化（客户端模式）'}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          isMaintainerMode
+                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                            : 'bg-muted text-muted-foreground'
+                        }`}
+                      >
+                        {isMaintainerMode ? 'maintainer · 全量超集' : 'client · 仅记忆/经验'}
+                      </span>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${
                           evolution.sensor.energy === 'green'
@@ -761,9 +880,16 @@ export function HubGatekeeperDialog({
                       >
                         {evolution.sensor.energy}
                       </span>
+                      {evolution.patrol ? (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal tabular-nums text-muted-foreground">
+                          今日巡检 {evolution.patrol.today_count}/{evolution.patrol.daily_cap}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="text-[11px] text-muted-foreground">
-                      {evolution.sensor.energy_reason}
+                      {isMaintainerMode
+                        ? evolution.sensor.energy_reason
+                        : '通过整理个人记忆、偏好条款与可复用 SOP 经验持续变聪明；不修改平台源码，平台异常通过下方反馈群上报。'}
                     </div>
                   </div>
                 </div>
@@ -864,7 +990,126 @@ export function HubGatekeeperDialog({
                 </div>
               ) : null}
 
-              {evolution.pending_proposals && evolution.pending_proposals.length > 0 ? (
+              {autonomy ? (
+                <div className="space-y-2.5 rounded-lg border border-border/75 bg-background/75 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-foreground">
+                        {isMaintainerMode
+                          ? '跨端问题反馈群 · 定时巡检自动建工单'
+                          : '跨端问题反馈群 · 异常上报开关'}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {isMaintainerMode
+                          ? '官方研发中枢按间隔自动读取反馈群新增异常与用户反馈，在「任务」中心去重创建 bugfix 工单。'
+                          : '开启后，遇到平台工具异常时自动脱敏上报至反馈群（不建本地工单、不改源码）；可随时关闭。'}
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(autonomy.policy.feedback_group_enabled)}
+                        disabled={autonomyPatchMutation.isPending}
+                        onChange={(e) =>
+                          autonomyPatchMutation.mutate({
+                            feedback_group_enabled: e.target.checked,
+                          })
+                        }
+                        className="size-4 accent-foreground"
+                      />
+                      <span>{autonomy.policy.feedback_group_enabled ? '已开启' : '已关闭'}</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[10.5px] text-muted-foreground">目标反馈群（跨端云群）</span>
+                      <Select
+                        value={autonomy.policy.feedback_group_id ?? ''}
+                        disabled={autonomyPatchMutation.isPending}
+                        onChange={(e) =>
+                          autonomyPatchMutation.mutate({
+                            feedback_group_id: e.target.value,
+                          })
+                        }
+                        className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
+                      >
+                        <option value="">
+                          {feedbackGroupStatus?.effective_group_id
+                            ? `默认官方群（${feedbackGroupStatus.effective_group_id}）`
+                            : '未选择反馈群'}
+                        </option>
+                        {availableCloudGroups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name} ({g.id})
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+
+                    {isMaintainerMode ? (
+                      <div className="flex items-end justify-between gap-2">
+                        <label className="flex flex-1 flex-col gap-1">
+                          <span className="text-[10.5px] text-muted-foreground">定时巡检间隔</span>
+                          <Select
+                            value={autonomy.policy.feedback_group_poll_mins ?? 10}
+                            disabled={autonomyPatchMutation.isPending}
+                            onChange={(e) =>
+                              autonomyPatchMutation.mutate({
+                                feedback_group_poll_mins: Number(e.target.value),
+                              })
+                            }
+                            className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
+                          >
+                            <option value={5}>每 5 分钟</option>
+                            <option value={10}>每 10 分钟</option>
+                            <option value={30}>每 30 分钟</option>
+                            <option value={60}>每 60 分钟</option>
+                          </Select>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={
+                            pollFeedbackGroupMutation.isPending ||
+                            !(
+                              autonomy.policy.feedback_group_id ||
+                              feedbackGroupStatus?.effective_group_id
+                            )
+                          }
+                          onClick={() => pollFeedbackGroupMutation.mutate()}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50"
+                        >
+                          {pollFeedbackGroupMutation.isPending ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Play size={11} />
+                          )}
+                          <span>立即巡检建单</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {isMaintainerMode && feedbackGroupStatus ? (
+                    <div className="text-[10.5px] text-muted-foreground">
+                      当前巡检游标：#{feedbackGroupStatus.last_seen_seq}
+                      {feedbackGroupStatus.last_poll_at
+                        ? ` · 上次巡检：${new Date(feedbackGroupStatus.last_poll_at).toLocaleString('zh-CN', { hour12: false })}`
+                        : ' · 尚未巡检'}
+                    </div>
+                  ) : null}
+
+                  {feedbackGroupMessage ? (
+                    <div className="rounded-md border border-border/70 bg-muted/35 px-2 py-1 text-[11px] text-foreground">
+                      {feedbackGroupMessage}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {isMaintainerMode &&
+              evolution.pending_proposals &&
+              evolution.pending_proposals.length > 0 ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
                     <span>后脑待拍板建设建议</span>
@@ -878,8 +1123,8 @@ export function HubGatekeeperDialog({
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                              {prop.category}
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {proposalCategoryLabel(prop.category)}
                             </span>
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
@@ -892,7 +1137,7 @@ export function HubGatekeeperDialog({
                             >
                               {prop.risk_level}
                             </span>
-                            <span className="truncate font-medium text-foreground">
+                            <span className="truncate font-medium text-foreground" title={prop.title}>
                               {prop.title}
                             </span>
                           </div>
@@ -932,13 +1177,32 @@ export function HubGatekeeperDialog({
                             收益：{prop.expected_benefit} · 目标：{prop.target_agent_id}
                           </div>
                         ) : null}
+                        {prop.evidence_markdown || prop.action_plan ? (
+                          <details className="mt-1.5 rounded-md border border-border/60 bg-muted/25 px-2 py-1 text-[11px]">
+                            <summary className="cursor-pointer select-none text-[10.5px] font-medium text-muted-foreground hover:text-foreground">
+                              查看证据与行动方案
+                            </summary>
+                            {prop.evidence_markdown ? (
+                              <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-mono text-[10.5px] leading-relaxed text-muted-foreground">
+                                {prop.evidence_markdown}
+                              </pre>
+                            ) : null}
+                            {prop.action_plan ? (
+                              <div className="mt-1.5 border-t border-border/50 pt-1.5 text-[10.5px] leading-relaxed text-foreground/90">
+                                <span className="font-medium text-muted-foreground">方案：</span>
+                                {prop.action_plan}
+                              </div>
+                            ) : null}
+                          </details>
+                        ) : null}
                       </div>
                     ))}
                   </div>
                 </div>
               ) : null}
 
-              {evolution.recently_executed_proposals &&
+              {isMaintainerMode &&
+              evolution.recently_executed_proposals &&
               evolution.recently_executed_proposals.length > 0 ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
@@ -958,8 +1222,8 @@ export function HubGatekeeperDialog({
                             <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
                               待验收
                             </span>
-                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                              {prop.category}
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {proposalCategoryLabel(prop.category)}
                             </span>
                             <span className="truncate font-medium text-foreground">
                               {prop.title}

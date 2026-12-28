@@ -8,10 +8,10 @@ use tauri::{
 };
 
 const PET_PAGE: &str = "pet.html";
-const WIDTH_COMPACT: f64 = 276.0;
-const HEIGHT_COMPACT: f64 = 88.0;
-const WIDTH_EXPANDED: f64 = 540.0;
-const HEIGHT_EXPANDED: f64 = 440.0;
+const WIDTH_COMPACT: f64 = 240.0;
+const HEIGHT_COMPACT: f64 = 112.0;
+const WIDTH_EXPANDED: f64 = 436.0;
+const HEIGHT_EXPANDED: f64 = 496.0;
 const WING_SHIFT_X: f64 = WIDTH_EXPANDED - WIDTH_COMPACT;
 const WING_SHIFT_Y: f64 = HEIGHT_EXPANDED - HEIGHT_COMPACT;
 
@@ -364,19 +364,8 @@ fn toggle_pip_webview(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
-    let is_remote = app
-        .try_state::<crate::node_bridge::DesktopNodeBridge>()
-        .is_some_and(|b| b.is_remote_server_mode());
-    let display = if is_remote {
-        Some("ISO-X11".to_owned())
-    } else {
-        Some("auto".to_owned())
-    };
-    let title = if is_remote {
-        "隔离屏".to_owned()
-    } else {
-        "本机屏幕".to_owned()
-    };
+    let display = Some("@virtual".to_owned());
+    let title = "隔离屏".to_owned();
     tauri::async_runtime::spawn(async move {
         let _ = crate::remote_window::open_remote_control_window(
             handle,

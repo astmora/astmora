@@ -117,6 +117,8 @@ fn default_desktop_actions() -> Vec<Value> {
         "desktop.control",
         "display.virtual.status",
         "display.virtual.apply",
+        "display.virtual.install",
+        "display.virtual.uninstall",
         "desktop.windows",
         "desktop.window.shuttle",
         "virtual.ensure",
@@ -1423,13 +1425,28 @@ pub async fn screen_stream_ws(
                 .await;
             } else if is_local {
                 let req_disp = query.display.as_deref().map(str::trim);
-                let want_isolated_x11 = astmora_control::isolated_x11::is_isolated_display_alias(req_disp)
-                    || (req_disp.is_some_and(|d| {
-                        d.eq_ignore_ascii_case("@virtual") || d.eq_ignore_ascii_case("virtual")
-                    }) && (astmora_control::isolated_x11::is_active()
-                        || astmora_control::isolated_x11::is_background_isolated_preferred()));
-                if want_isolated_x11 {
-                    bridge_ws_and_isolated_x11(
+                let has_hw_virtual_display = astmora_control::active_virtual_display_rect()
+                    .is_some_and(|(name, ..)| {
+                        !astmora_control::isolated_x11::is_isolated_display_alias(Some(&name))
+                            && !astmora_control::isolated_win::is_isolated_win_alias(Some(&name))
+                    });
+                let explicit_virtual_req = req_disp.is_some_and(|d| {
+                    d.eq_ignore_ascii_case("@virtual") || d.eq_ignore_ascii_case("virtual")
+                });
+                let want_isolated_desktop =
+                    !astmora_control::isolated_x11::is_main_screen_alias(req_disp)
+                        && ((cfg!(target_os = "linux")
+                            && (astmora_control::isolated_x11::is_isolated_display_alias(req_disp)
+                                || (explicit_virtual_req
+                                    && !has_hw_virtual_display
+                                    && (astmora_control::isolated_x11::is_active()
+                                        || astmora_control::isolated_x11::is_background_isolated_preferred()))))
+                            || (cfg!(windows)
+                                && (astmora_control::isolated_x11::is_isolated_display_alias(req_disp)
+                                    || astmora_control::isolated_win::is_isolated_win_alias(req_disp)
+                                    || (explicit_virtual_req && !has_hw_virtual_display))));
+                if want_isolated_desktop {
+                    bridge_ws_and_isolated_desktop(
                         socket,
                         label,
                         query,
@@ -1508,18 +1525,27 @@ async fn send_ws_fatal_error(mut socket: WebSocket, message: String) {
     let _ = socket.close().await;
 }
 
-/// Streams the local zero-mouse-hijack Linux isolated X11 desktop (`ISO-X11` / `Xvfb :99`) over
-/// the standard `VirtualScreenStage` WebSocket protocol (JPEG binary frames + isolated `xdotool`
-/// input + live `DeviceTakeoverArbiter` sync).
-async fn bridge_ws_and_isolated_x11(
+/// Streams the local zero-mouse-hijack isolated virtual desktop (`ISO-X11` on Linux / `ISO-WIN` on
+/// Windows) over the standard `VirtualScreenStage` WebSocket protocol (JPEG binary frames +
+/// isolated zero-hijack input + live `DeviceTakeoverArbiter` sync).
+async fn bridge_ws_and_isolated_desktop(
     socket: WebSocket,
     label: DeviceStreamLabel,
     query: ControlStreamQuery,
     bus: Option<AttentionBus>,
     devices: Option<DeviceHub>,
 ) {
-    let (disp_name, init_w, init_h) = match tokio::task::spawn_blocking(|| {
-        astmora_control::isolated_x11::ensure_started(None, None)
+    let target_w = query.target_width;
+    let target_h = query.target_height;
+    let (disp_name, init_w, init_h) = match tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            astmora_control::isolated_win::ensure_started(target_w, target_h)
+        }
+        #[cfg(not(windows))]
+        {
+            astmora_control::isolated_x11::ensure_started(target_w, target_h)
+        }
     })
     .await
     {
@@ -1533,12 +1559,18 @@ async fn bridge_ws_and_isolated_x11(
             return;
         }
     };
+    let source_tag = if cfg!(windows) {
+        "isolated_win"
+    } else {
+        "isolated_x11"
+    };
     tracing::info!(
         device_id = %label.id,
         display = %disp_name,
         width = init_w,
         height = init_h,
-        "connected small-window stream to isolated X11 virtual desktop"
+        source = source_tag,
+        "connected small-window stream to isolated virtual desktop"
     );
 
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -1586,7 +1618,7 @@ async fn bridge_ws_and_isolated_x11(
                 "imageHeight": init_h,
                 "display": disp_name,
                 "displayId": 0,
-                "source": "isolated_x11",
+                "source": source_tag,
             })
             .to_string()
             .into(),
@@ -1631,7 +1663,14 @@ async fn bridge_ws_and_isolated_x11(
             };
             let base_ms = (1000 / u64::from(fps.clamp(1, 20))).max(50);
 
-            let next_delay_ms = match astmora_control::isolated_x11::capture_jpeg(quality as u8).await {
+            let next_delay_ms = {
+                #[cfg(windows)]
+                let cap_res = astmora_control::isolated_win::capture_jpeg(1600, quality as u8)
+                    .await
+                    .map(|(bytes, w, h, _, _)| (bytes, w, h));
+                #[cfg(not(windows))]
+                let cap_res = astmora_control::isolated_x11::capture_jpeg(quality as u8).await;
+                match cap_res {
                 Ok((bytes, _, _)) => {
                     let fp = mobile_frame_fingerprint(&bytes);
                     if force || last_fp != Some(fp) {
@@ -1652,6 +1691,7 @@ async fn bridge_ws_and_isolated_x11(
                     }
                 }
                 Err(_) => 500,
+            }
             };
 
             tokio::select! {
@@ -1759,7 +1799,7 @@ async fn bridge_ws_and_isolated_x11(
                                             &label.name,
                                             &label.kind,
                                             &label.platform,
-                                            Some(astmora_control::isolated_x11::ISOLATED_DISPLAY_NAME),
+                                            Some(disp_name.as_str()),
                                             0,
                                             "human_takeover",
                                             &auto_snap,
@@ -1769,6 +1809,9 @@ async fn bridge_ws_and_isolated_x11(
                                     let payload = cmd.get("payload").cloned().unwrap_or(cmd);
                                     let wake_c = Arc::clone(&wake);
                                     tokio::spawn(async move {
+                                        #[cfg(windows)]
+                                        let _ = astmora_control::isolated_win::dispatch_input(&payload).await;
+                                        #[cfg(not(windows))]
                                         let _ = astmora_control::isolated_x11::dispatch_input(&payload).await;
                                         wake_c.notify_one();
                                     });

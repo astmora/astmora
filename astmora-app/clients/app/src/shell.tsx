@@ -9,6 +9,7 @@ import { GlobalDecisionCenter } from '@/components/decision-modal'
 import { GlobalGroupNotifier } from '@/components/group-notifier'
 import { GlobalGroupVoiceController } from '@/components/group-voice-call-overlay'
 import { GlobalHubIncomingCallController } from '@/components/hub-incoming-call-overlay'
+import { GlobalHubConsoleController } from '@/components/home/hub-gatekeeper-dialog'
 import { GlobalVirtualScreenPip } from '@/components/global-virtual-screen-pip'
 import { HomeConversationRail } from '@/components/home/conversation-rail'
 import { AppSidebar } from '@/components/layout/app-sidebar'
@@ -277,6 +278,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <MobileTabBar />
         </SidebarInset>
         <CommandMenu />
+        <GlobalHubConsoleController />
         <GlobalCredentialPromptModal />
         <GlobalDecisionCenter />
         <GlobalGroupNotifier />

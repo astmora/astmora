@@ -244,7 +244,30 @@ function extractSystemMessagePreview(trimmed: string, matchedPrefix: string): st
     .split(/\r?\n/)
     .map((line) => line.replace(/^#{1,6}\s*/, '').replace(/^[-*]\s*/, '').trim())
     .filter((line) => line.length > 0 && !line.startsWith(']'))
-  const candidate = lines.find((line) => !line.startsWith('原任务：') && !line.startsWith('目标：')) ?? lines[0] ?? body
+  let digestBatchCount: number | null = null
+  if (matchedPrefix === '[事件 · 执行脑回报汇总]') {
+    const countMatch = lines[0]?.match(/^以下\s*(\d+)\s*项后台执行脑结果待你向主人消化汇报/)
+    if (countMatch) {
+      const parsed = Number.parseInt(countMatch[1], 10)
+      if (Number.isFinite(parsed) && parsed > 1) digestBatchCount = parsed
+    }
+  }
+  const rawCandidate =
+    lines.find(
+      (line) =>
+        !line.startsWith('原任务：') &&
+        !line.startsWith('目标：') &&
+        !/^以下\s*\d+\s*项后台执行脑结果待你向主人消化汇报/.test(line),
+    ) ??
+    lines[0] ??
+    body
+  let candidate = rawCandidate
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/\s*\(`(?:dir|fb|sched)_[a-zA-Z0-9_-]+`\)/g, '')
+    .trim()
+  if (digestBatchCount !== null && candidate) {
+    candidate = `${candidate} 等 ${digestBatchCount} 项`
+  }
   return candidate.length > 90 ? `${candidate.slice(0, 89)}…` : candidate
 }
 

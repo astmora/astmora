@@ -73,7 +73,8 @@ test('ProcessBoardSplit stays fixed open with inline context strip and manual-on
   }
 
   assert.match(boardPaneSource, /manualRefreshing/)
-  assert.match(boardPaneSource, /已完成计划 \(/)
+  assert.match(boardPaneSource, /已完成任务 \(/)
+  assert.doesNotMatch(boardPaneSource, /DagGraphCard/)
   assert.match(boardPaneSource, /aria-label="会话状态面板"/)
   assert.match(boardPaneSource, /opacity-0 transition-opacity/)
 })

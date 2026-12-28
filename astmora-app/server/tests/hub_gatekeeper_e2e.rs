@@ -26,7 +26,7 @@ use astmora_server::{
         SessionEngine, SessionStore, TriggerMode, AUDIT_OFFICER_ID, BRAIN_OPS_SESSION_ID,
         BUILD_OFFICER_ID, GATE_OFFICER_ID, HUB_AGENT_ID, HUB_MIND_SESSION_IDS, MAIN_SESSION_ID,
     },
-    http::{router, AppState},
+    http::{router, router_with_evolution_mode, AppState},
     llm::{
         AcpRuntime, ApiLlmClient, CompletionRequest, CompletionResponse, EventSink, LlmClient,
         LlmError, LlmHub, LlmStore, MessageRole, ToolCall,
@@ -217,6 +217,13 @@ impl LlmClient for GatekeeperScriptLlm {
 fn setup_app(
     client: Arc<dyn LlmClient>,
 ) -> (tempfile::TempDir, Runtime, AttentionBus, axum::Router) {
+    setup_app_with_mode(client, None)
+}
+
+fn setup_app_with_mode(
+    client: Arc<dyn LlmClient>,
+    mode: Option<astmora_server::autonomy::EvolutionMode>,
+) -> (tempfile::TempDir, Runtime, AttentionBus, axum::Router) {
     let dir = tempdir().unwrap();
     let paths = DataPaths::from_data_dir(dir.path().join(".data"));
     let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
@@ -257,7 +264,7 @@ fn setup_app(
     );
     runtime.register_tool_provider(bus.tool_provider());
 
-    let app = router(AppState {
+    let state = AppState {
         llm,
         runtime: runtime.clone(),
         workspace_root: dir.path().to_path_buf(),
@@ -265,7 +272,11 @@ fn setup_app(
         devices: DeviceHub::in_memory().unwrap(),
         shared_db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
         config: ConfigStore::in_memory().unwrap(),
-    });
+    };
+    let app = match mode {
+        Some(m) => router_with_evolution_mode(state, m),
+        None => router(state),
+    };
     (dir, runtime, bus, app)
 }
 
@@ -2341,7 +2352,7 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
             }
 
             // 2. Hub back brain (`brain-ops`) triages the feedback and dispatches directly to specialist back brain.
-            if agent_id == HUB_AGENT_ID && last_user.contains("问题与优化反馈群 · 新反馈受理") {
+            if agent_id == HUB_AGENT_ID && last_user.contains("统一任务中心 · 故障/优化工单分诊") {
                 if !has_tool_result {
                     self.hub_triage_wakes.fetch_add(1, Ordering::SeqCst);
                     let fb_id = extract_backtick_id(last_user, "feedback_id: ").unwrap_or_default();
@@ -2431,13 +2442,17 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
 
     let hub_triage_wakes = Arc::new(AtomicUsize::new(0));
     let specialist_fix_done = Arc::new(tokio::sync::Notify::new());
-    let (_dir, runtime, _bus, app) = setup_app(Arc::new(FeedbackLoopMockLlm {
-        hub_triage_wakes: hub_triage_wakes.clone(),
-        specialist_fix_done: specialist_fix_done.clone(),
-    }));
+    let (_dir, runtime, _bus, app) = setup_app_with_mode(
+        Arc::new(FeedbackLoopMockLlm {
+            hub_triage_wakes: hub_triage_wakes.clone(),
+            specialist_fix_done: specialist_fix_done.clone(),
+        }),
+        Some(astmora_server::autonomy::EvolutionMode::Maintainer),
+    );
     runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
 
-    // 1. Built-in 「问题与优化反馈群」 is auto-bootstrapped on startup.
+    // 1. Retired 「问题与优化反馈群」 (`lgrp_feedback_triage`) must NOT be auto-seeded;
+    //    feedback tickets now live natively in the Unified Task Center (`/api/tasks`).
     let groups_json = read_json(
         app.clone()
             .oneshot(
@@ -2455,10 +2470,10 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
         .or_else(|| groups_json.as_array())
         .expect("groups array");
     assert!(
-        groups_arr
+        !groups_arr
             .iter()
-            .any(|g| g["id"] == "lgrp_feedback_triage" && g["name"] == "问题与优化反馈群"),
-        "builtin feedback triage group must be seeded automatically: {groups_json}"
+            .any(|g| g["id"] == "lgrp_feedback_triage"),
+        "retired feedback triage group must NOT be auto-seeded: {groups_json}"
     );
 
     // 2. Specialist reports real bug + duplicate + 429 noise.
@@ -2525,11 +2540,35 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
         "0-Token dedup + noise filter must ensure hub brain-ops woke up ONLY ONCE"
     );
 
-    // 4. Verify full transparent timeline in 「问题与优化反馈群」 (report + dedup note + triage + closure).
-    let events_json = read_json(
+    // 4. Verify the feedback ticket landed in the Unified Task Center (`/api/tasks`) with dedup
+    //    hit_count, triage handoff step, and automatic closure timeline.
+    let tasks_json = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tasks?kind=bugfix")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let bug_task = tasks_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"].as_str().is_some_and(|s| s.contains("导出 CSV 中文乱码")))
+        .expect("reported feedback must create a bugfix work_task card");
+    assert_eq!(bug_task["hit_count"], 2, "duplicate report must coalesce into task hit_count=2");
+    assert_eq!(bug_task["status"], "done", "bugfix task must auto-close once specialist finishes");
+    assert_eq!(bug_task["owner_agent_id"], "specialist-alpha");
+
+    let task_id = bug_task["id"].as_str().unwrap();
+    let detail_json = read_json(
         app.oneshot(
             Request::builder()
-                .uri("/api/groups/lgrp_feedback_triage/events?limit=20")
+                .uri(format!("/api/tasks/{task_id}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2537,34 +2576,33 @@ async fn feedback_group_closed_loop_reports_dedups_triages_dispatches_back_brain
         .unwrap(),
     )
     .await;
-    let bodies: Vec<String> = events_json["events"]
+    let events: Vec<String> = detail_json["detail"]["events"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|e| e["body"].as_str().map(ToOwned::to_owned))
+        .filter_map(|e| e["message"].as_str().map(ToOwned::to_owned))
         .collect();
     assert!(
-        bodies.iter().any(|b| b.contains("导出 CSV 中文乱码")),
-        "missing reported card in group timeline: {bodies:?}"
+        events.iter().any(|m| m.contains("累计复发 2 次")),
+        "missing dedup count event in task trail: {events:?}"
     );
     assert!(
-        bodies.iter().any(|b| b.contains("累计复发 **2 次**")),
-        "missing dedup count note in group timeline: {bodies:?}"
+        events.iter().any(|m| m.contains("直派") && m.contains("specialist-alpha")),
+        "missing specialist handoff event in task trail: {events:?}"
     );
     assert!(
-        bodies.iter().any(|b| b.contains("中枢后台已分诊") && b.contains("PM-401")),
-        "missing hub triage reply in group timeline: {bodies:?}"
-    );
-    assert!(
-        bodies.iter().any(|b| b.contains("反馈已结案") && b.contains("src/export/csv.rs")),
-        "missing automatic closure reply in group timeline: {bodies:?}"
+        detail_json["detail"]["task"]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("src/export/csv.rs"),
+        "missing closure summary on task card: {detail_json}"
     );
 }
 
 #[tokio::test]
-async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e() {
+async fn backbrain_evolution_native_patrol_proposals_inbox_and_gene_commit_e2e() {
     struct BackbrainEvolutionPatrolLlm {
-        saw_backbrain_skill: Arc<std::sync::atomic::AtomicBool>,
+        saw_native_playbook: Arc<std::sync::atomic::AtomicBool>,
         patrol_step: Arc<std::sync::atomic::AtomicUsize>,
         committed_gene_id: Arc<Mutex<Option<String>>>,
     }
@@ -2577,12 +2615,6 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
             _events: Option<EventSink>,
             _cancel: Option<&mut watch::Receiver<bool>>,
         ) -> Result<CompletionResponse, LlmError> {
-            let sys = req
-                .messages
-                .iter()
-                .find(|m| m.role == MessageRole::System)
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
             let is_hub_patrol = req.tools.iter().any(|t| t.name == "hub_evolve");
 
             if !is_hub_patrol {
@@ -2593,8 +2625,11 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
                 });
             }
 
-            if sys.contains("Back-Brain Evolution Playbook") {
-                self.saw_backbrain_skill
+            if req.messages.iter().any(|m| {
+                m.content.contains("原生后脑动态自进化与巡检")
+                    && m.content.contains("减法优先于加法")
+            }) {
+                self.saw_native_playbook
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
 
@@ -2682,9 +2717,9 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
         }
     }
 
-    let saw_skill = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_playbook = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let llm = Arc::new(BackbrainEvolutionPatrolLlm {
-        saw_backbrain_skill: saw_skill.clone(),
+        saw_native_playbook: saw_playbook.clone(),
         patrol_step: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         committed_gene_id: Arc::new(Mutex::new(None)),
     });
@@ -2731,15 +2766,18 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
     );
     runtime.register_tool_provider(bus.tool_provider());
 
-    let app = router(AppState {
-        llm: llm_hub,
-        runtime: runtime.clone(),
-        workspace_root: dir.path().to_path_buf(),
-        bus: bus.clone(),
-        devices: DeviceHub::in_memory().unwrap(),
-        shared_db: shared_db.clone(),
-        config: ConfigStore::in_memory().unwrap(),
-    });
+    let app = router_with_evolution_mode(
+        AppState {
+            llm: llm_hub,
+            runtime: runtime.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            bus: bus.clone(),
+            devices: DeviceHub::in_memory().unwrap(),
+            shared_db: shared_db.clone(),
+            config: ConfigStore::in_memory().unwrap(),
+        },
+        astmora_server::autonomy::EvolutionMode::Maintainer,
+    );
 
     // Seed a real user correction on `intelligence-hub/main` to verify:
     // (a) Hub's own `main` conversation is NO LONGER blinded from evolution perception;
@@ -2835,6 +2873,10 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
     assert!(done, "back-brain evolution patrol directive must finish");
+    assert!(
+        saw_playbook.load(std::sync::atomic::Ordering::SeqCst),
+        "native back-brain patrol prompt must include folded evolution playbook rules"
+    );
 
     // 2b. Verify deterministic kernel watermark advancement happened WITHOUT LLM calling `advance_watermarks`!
     let wm_chat_seq: i64 = {
@@ -3070,4 +3112,979 @@ async fn backbrain_evolution_plugin_patrol_proposals_inbox_and_gene_commit_e2e()
             .is_empty(),
         "verified proposal must leave unverified queue: {final_ov:?}"
     );
+}
+
+#[tokio::test]
+async fn unified_work_task_multi_step_subtask_retrospective_and_api_e2e() {
+    let dir = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+
+    // Seed a legacy `lgrp_feedback_triage` group before boot to verify startup cleanup removes it.
+    {
+        let lg = astmora_server::local_groups::LocalGroupStore::open(shared_db.clone()).unwrap();
+        lg.ensure_builtin_feedback_group().unwrap();
+    }
+
+    let agents = AgentStore::new(paths.clone());
+    agents.ensure_hub_bootstrapped().unwrap();
+    let sessions = SessionStore::new(paths.clone());
+    let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+    let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+    let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+    let caps = CapabilityRegistry::discover(dir.path());
+    let api_llm = Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap());
+    let llm_hub = LlmHub::new(api_llm.clone(), AcpRuntime::default());
+    let runtime = Runtime::with_custom_client(
+        api_llm,
+        AcpRuntime::default(),
+        "mock",
+        agents,
+        sessions,
+        archive,
+        memory,
+        tasks,
+        caps,
+        CompactPolicy::default(),
+        dir.path(),
+    );
+    let app = router(AppState {
+        llm: llm_hub,
+        runtime,
+        workspace_root: dir.path().to_path_buf(),
+        bus,
+        devices: DeviceHub::in_memory().unwrap(),
+        shared_db: shared_db.clone(),
+        config: ConfigStore::in_memory().unwrap(),
+    });
+
+    // 1. Legacy feedback group must be cleaned up on Task Center startup.
+    let groups_json = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/groups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let groups_arr = groups_json["groups"]
+        .as_array()
+        .or_else(|| groups_json.as_array())
+        .unwrap();
+    assert!(
+        !groups_arr.iter().any(|g| g["id"] == "lgrp_feedback_triage"),
+        "startup migration must delete legacy lgrp_feedback_triage group: {groups_json}"
+    );
+
+    // 2. Create a multi-step delivery task ("做一个手机商城") with distinct execution carriers.
+    let created = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "做一个手机商城",
+                            "goal": "完成商品页、购物车与下单演示",
+                            "kind": "delivery",
+                            "steps": [
+                                { "title": "需求确认", "executor_kind": "current_window" },
+                                { "title": "开发商品与订单", "executor_kind": "ephemeral_window", "use_worktree": true },
+                                { "title": "联调验收", "executor_kind": "delegate_agent", "target_agent_id": "intelligence-hub" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(created["ok"], true);
+    let task_id = created["detail"]["task"]["id"].as_str().unwrap().to_owned();
+    let step1_id = created["detail"]["steps"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["detail"]["steps"].as_array().unwrap().len(), 3);
+
+    // 3. Complete step 1 -> task moves to running.
+    let patched = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/tasks/{task_id}/steps/{step1_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "status": "done", "output_summary": "已明确技术方案" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(patched["task"]["status"], "running");
+
+    // 4. Add retrospective issue and spawn a follow-up improvement subtask from it.
+    let retro = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tasks/{task_id}/retrospectives"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "optimization",
+                            "title": "沉淀商城脚手架模板",
+                            "detail": "减少重复搭建路由与状态管理"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ret_id = retro["retrospective"]["id"].as_str().unwrap().to_owned();
+
+    let spawned = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tasks/{task_id}/retrospectives/{ret_id}/spawn-task"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(spawned["ok"], true);
+    assert_eq!(spawned["detail"]["task"]["parent_task_id"], task_id);
+
+    // 5. Detail endpoint returns steps, children, events trail, and retrospectives together.
+    let detail = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri(format!("/api/tasks/{task_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(detail["detail"]["children"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["detail"]["retrospectives"].as_array().unwrap().len(), 1);
+    assert!(!detail["detail"]["events"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn client_mode_memory_evolution_and_feedback_group_watcher_e2e() {
+    use astmora_server::autonomy::EvolutionMode;
+
+    struct SimpleOkLlm;
+    #[async_trait]
+    impl LlmClient for SimpleOkLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                id: "simple-ok".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    // Build shared temp dir & SQLite so client and maintainer routers can share the same local
+    // test Feedback Group (`lgrp_...`) cleanly offline while keeping isolated HubControl instances.
+    let dir = tempdir().unwrap();
+    let paths = DataPaths::from_data_dir(dir.path().join(".data"));
+    let shared_db = open_shared_sqlite(paths.db_path()).unwrap();
+
+    let make_router = |mode: EvolutionMode| {
+        let agents = AgentStore::new(paths.clone());
+        agents.ensure_hub_bootstrapped().unwrap();
+        let sessions = SessionStore::new(paths.clone());
+        let archive = ArchiveStore::from_shared(shared_db.clone()).unwrap();
+        let memory = MemoryStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let tasks = HubTaskStore::from_shared(paths.clone(), shared_db.clone()).unwrap();
+        let bus = AttentionBus::from_shared(shared_db.clone()).unwrap();
+        let caps =
+            CapabilityRegistry::discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let llm_hub = LlmHub::new(
+            Arc::new(ApiLlmClient::new(Some(LlmStore::open_in_memory().unwrap()), "mock").unwrap()),
+            AcpRuntime::default(),
+        );
+        let runtime = Runtime::with_custom_client(
+            Arc::new(SimpleOkLlm),
+            AcpRuntime::default(),
+            "mock",
+            agents,
+            sessions,
+            archive,
+            memory,
+            tasks,
+            caps,
+            CompactPolicy::default(),
+            dir.path(),
+        );
+        router_with_evolution_mode(
+            AppState {
+                llm: llm_hub,
+                runtime,
+                workspace_root: dir.path().to_path_buf(),
+                bus,
+                devices: DeviceHub::in_memory().unwrap(),
+                shared_db: shared_db.clone(),
+                config: ConfigStore::in_memory().unwrap(),
+            },
+            mode,
+        )
+    };
+
+    // 1. Client mode: verify default mode, L1 memory_rule allowed, code_job blocked.
+    let client_app = make_router(EvolutionMode::Client);
+    let aut = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hub/autonomy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(aut["evolution_mode"], "client");
+    assert_eq!(aut["feedback_group"]["enabled"], false);
+
+    let mem_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/autonomy/evolution/apply-gene")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "action": "memory_rule",
+                        "target_scope": "global",
+                        "title": "默认优先用 pnpm",
+                        "summary": "前端项目默认使用 pnpm",
+                        "content_markdown": "前端依赖安装与构建优先使用 pnpm。"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mem_resp.status(), StatusCode::OK);
+
+    let code_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/autonomy/evolution/apply-gene")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "action": "code_job",
+                        "title": "客户端尝试修改平台源码",
+                        "content_markdown": "尝试直接修改 astmora-server 内核"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(code_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Client mode with feedback_group_enabled = false: suppresses anomaly, creates 0 local bugfix tasks.
+    let suppressed = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hub/feedback")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "关闭反馈群时的异常",
+                            "detail": "不应创建本地工单",
+                            "category": "bug",
+                            "severity": "p2",
+                            "reporter_agent_id": "intelligence-hub",
+                            "reporter_name": "中枢"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(suppressed["result"]["outcome"], "suppressed_client_local");
+
+    // 3. Create a feedback group and enable the client toggle -> reports sanitized anomaly to group, STILL 0 local tasks!
+    let created_grp = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/groups")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "测试反馈群",
+                            "description": "跨端异常与体验反馈",
+                            "group_kind": "local_chat"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let feedback_gid = created_grp["id"]
+        .as_str()
+        .or_else(|| created_grp["group"]["id"].as_str())
+        .unwrap_or_else(|| panic!("missing feedback group id in {created_grp}"))
+        .to_owned();
+
+    let patch_client = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/hub/autonomy")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "feedback_group_enabled": true,
+                        "feedback_group_id": feedback_gid
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_client.status(), StatusCode::OK);
+
+    let reported = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hub/feedback")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "插件面板加载白屏",
+                            "detail": "读取 /home/alice/secret.txt 时携带 sk-secret1234567890abcd 导致渲染崩溃",
+                            "category": "bug",
+                            "severity": "p1",
+                            "fingerprint": "fp-client-white-screen-01",
+                            "reporter_agent_id": "intelligence-hub",
+                            "reporter_name": "中枢"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reported["result"]["outcome"], "reported_to_feedback_group");
+    assert_eq!(reported["result"]["group_id"], feedback_gid);
+
+    // Client must have 0 local bugfix tasks in `/api/tasks`.
+    let client_tasks = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tasks?kind=bugfix")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(client_tasks["items"].as_array().unwrap().len(), 0);
+
+    // Verify posted message in group was sanitized (secret key & username redacted).
+    let grp_msgs = read_json(
+        client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/groups/{feedback_gid}/events?limit=20"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let anomaly_event = grp_msgs["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .find(|e| e["body"].as_str().unwrap_or("").contains("[Astmora异常上报]"))
+        .unwrap_or_else(|| panic!("expected sanitized anomaly event in group: {grp_msgs}"));
+    let first_body = anomaly_event["body"].as_str().unwrap_or("");
+    assert!(first_body.contains("[Astmora异常上报]"));
+    assert!(!first_body.contains("sk-secret1234567890abcd"));
+    assert!(!first_body.contains("/home/alice/"));
+    assert!(first_body.contains("[REDACTED_KEY]"));
+    assert!(first_body.contains("/home/<user>/"));
+
+    // Client cannot invoke maintainer poll endpoint.
+    let client_poll = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/hub/feedback-group/poll")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client_poll.status(), StatusCode::BAD_REQUEST);
+
+    // Also post one real human feedback message + one trivial chatter message into the Feedback Group.
+    for msg in ["好的", "导出 CSV 报表时中文表头在 Excel 下乱码，希望尽快修一下"] {
+        let r = client_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/groups/{feedback_gid}/events"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                    json!({ "kind": "message", "body": msg }).to_string(),
+                ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // 4. Maintainer mode (superset): configure the same Feedback Group and run poll -> creates `/tasks` bugfix card!
+    // Clear the client's local feedback dedup row on the shared test DB so maintainer sees it as fresh.
+    {
+        let conn = shared_db.lock().unwrap();
+        let _ = conn.execute("DELETE FROM feedback_triage_records", []);
+    }
+    let maintainer_app = make_router(EvolutionMode::Maintainer);
+    let patch_maint = maintainer_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/hub/autonomy")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "feedback_group_enabled": true,
+                        "feedback_group_id": feedback_gid,
+                        "feedback_group_poll_mins": 5
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_maint.status(), StatusCode::OK);
+
+    let poll_res = read_json(
+        maintainer_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hub/feedback-group/poll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "force": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(poll_res["ok"], true);
+    assert_eq!(poll_res["anomaly_tickets_created"], 1);
+    assert_eq!(poll_res["human_feedback_count"], 1);
+    assert!(poll_res["watcher_directive_id"].as_str().is_some());
+
+    // Verify `/api/tasks?kind=bugfix` now contains the ticket created from the client's Feedback Group anomaly!
+    let maint_tasks = read_json(
+        maintainer_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tasks?kind=bugfix")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let items = maint_tasks["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "插件面板加载白屏");
+
+    // Second poll scans 0 new messages thanks to cursor watermark!
+    let poll_again = read_json(
+        maintainer_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hub/feedback-group/poll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "force": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(poll_again["scanned"], 0);
+    assert_eq!(poll_again["anomaly_tickets_created"], 0);
+}
+
+#[tokio::test]
+async fn evolve_dev_hub_guardian_review_and_human_main_gate_e2e() {
+    use astmora_core::runtime::EVOLVE_DEV_BRANCH;
+    use std::process::Command;
+
+    struct HubDevReviewMockLlm {
+        target_task_id: Arc<Mutex<String>>,
+        target_wt_id: Arc<Mutex<String>>,
+        hub_saw_diff: Arc<AtomicUsize>,
+        specialist_merge_rejected: Arc<Mutex<Option<String>>>,
+        hub_merge_done: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for HubDevReviewMockLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+            _events: Option<EventSink>,
+            _cancel: Option<&mut watch::Receiver<bool>>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            let last_tool = req
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != MessageRole::User)
+                .find(|m| m.role == MessageRole::Tool)
+                .map(|m| m.content.clone());
+            let agent_id = req.agent_id.as_deref().unwrap_or("");
+
+            // Non-hub specialist attempts unauthorized `work_task(action="merge_to_dev")` -> must fail!
+            if agent_id == "specialist-alpha" && last_user.contains("尝试越权合入开发分支") {
+                if let Some(tool_out) = last_tool {
+                    *self.specialist_merge_rejected.lock().unwrap() = Some(tool_out);
+                    return Ok(CompletionResponse {
+                        id: "spec-reject-done".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        content: "合入被权限护栏拒绝".into(),
+                        ..Default::default()
+                    });
+                }
+                let tid = self.target_task_id.lock().unwrap().clone();
+                let wid = self.target_wt_id.lock().unwrap().clone();
+                return Ok(CompletionResponse {
+                    id: "spec-try-merge-dev".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_spec_illegal_merge".into(),
+                        name: "work_task".into(),
+                        arguments: json!({
+                            "action": "merge_to_dev",
+                            "task_id": tid,
+                            "worktree_id": wid,
+                            "summary": "试图越权合入"
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+
+            // Hub back brain (`brain-ops`) receives `evolve_dev_review` directive, inspects diff, and approves `merge_to_dev`!
+            if agent_id == HUB_AGENT_ID && last_user.contains("智能中枢拍板审查") {
+                if last_user.contains("fix_closed_loop.rs") {
+                    self.hub_saw_diff.fetch_add(1, Ordering::SeqCst);
+                }
+                if last_tool.is_none() {
+                    let tid = self.target_task_id.lock().unwrap().clone();
+                    let wid = self.target_wt_id.lock().unwrap().clone();
+                    let dir_id = extract_backtick_id(last_user, "[主脑调度指令 · ")
+                        .or_else(|| extract_backtick_id(last_user, "[后脑行动指令 · "))
+                        .unwrap_or_default();
+                    let mut calls = vec![ToolCall {
+                        id: "call_hub_merge_dev".into(),
+                        name: "work_task".into(),
+                        arguments: json!({
+                            "action": "merge_to_dev",
+                            "task_id": tid,
+                            "worktree_id": wid,
+                            "summary": "Diff 干净、紧扣任务目标，批准合入 astmora/evolve-dev"
+                        }),
+                    }];
+                    if !dir_id.is_empty() {
+                        calls.push(ToolCall {
+                            id: "call_hub_review_report".into(),
+                            name: "directive_report".into(),
+                            arguments: json!({
+                                "directive_id": dir_id,
+                                "status": "done",
+                                "summary": "已完成代码审查并合入本地开发分支 astmora/evolve-dev"
+                            }),
+                        });
+                    }
+                    return Ok(CompletionResponse {
+                        id: "hub-review-approve".into(),
+                        model: req.model,
+                        provider_id: "mock".into(),
+                        tool_calls: calls,
+                        ..Default::default()
+                    });
+                }
+                self.hub_merge_done.notify_one();
+                return Ok(CompletionResponse {
+                    id: "hub-review-done".into(),
+                    model: req.model,
+                    provider_id: "mock".into(),
+                    content: "已拍板合入本地开发分支。".into(),
+                    ..Default::default()
+                });
+            }
+
+            Ok(CompletionResponse {
+                id: "dev-loop-fallback".into(),
+                model: req.model,
+                provider_id: "mock".into(),
+                content: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let target_task_id = Arc::new(Mutex::new(String::new()));
+    let target_wt_id = Arc::new(Mutex::new(String::new()));
+    let hub_saw_diff = Arc::new(AtomicUsize::new(0));
+    let specialist_merge_rejected = Arc::new(Mutex::new(None));
+    let hub_merge_done = Arc::new(tokio::sync::Notify::new());
+
+    let (dir, runtime, _bus, app) = setup_app_with_mode(
+        Arc::new(HubDevReviewMockLlm {
+            target_task_id: target_task_id.clone(),
+            target_wt_id: target_wt_id.clone(),
+            hub_saw_diff: hub_saw_diff.clone(),
+            specialist_merge_rejected: specialist_merge_rejected.clone(),
+            hub_merge_done: hub_merge_done.clone(),
+        }),
+        Some(astmora_server::autonomy::EvolutionMode::Maintainer),
+    );
+    runtime.set_runtime_mode(astmora_core::runtime::RuntimeMode::ConsumerApp);
+
+    // 1. Initialize a real Git repo in a subdirectory with dirty WIP on `main`!
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "dev@astmora.local"]);
+    run_git(&["config", "user.name", "Astmora Dev"]);
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "lib.rs"]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+    // Simulate realistic dirty human WIP sitting on `main`!
+    std::fs::write(repo_dir.join("dirty_human_wip.txt"), "do not touch\n").unwrap();
+
+    // 2. Create an evolution task card + isolated fork worktree targeting `astmora/evolve-dev`.
+    let created = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "补全本地开发分支自进化闭环",
+                            "goal": "在独立分支实现 fix_closed_loop.rs 并由中枢拍板合入 evolve-dev",
+                            "kind": "evolution",
+                            "work_dir": repo_dir.to_string_lossy(),
+                            "steps": [{
+                                "title": "编写 fix_closed_loop.rs",
+                                "executor_kind": "ephemeral_window",
+                                "target_agent_id": HUB_AGENT_ID,
+                                "use_worktree": true
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let task_id = created["detail"]["task"]["id"].as_str().unwrap().to_owned();
+    let step_id = created["detail"]["steps"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wt = runtime
+        .worktrees()
+        .create_from_ref(
+            &repo_dir,
+            HUB_AGENT_ID,
+            "fork-evo-e2e",
+            "补全本地开发分支自进化闭环",
+            Some(EVOLVE_DEV_BRANCH),
+        )
+        .unwrap();
+    std::fs::write(
+        wt.path.join("fix_closed_loop.rs"),
+        "pub fn closed_loop() -> bool { true }\n",
+    )
+    .unwrap();
+    runtime.worktrees().finalize_after_fork("fork-evo-e2e").unwrap();
+
+    let patch_step = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/tasks/{task_id}/steps/{step_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "status": "review",
+                        "bound_worktree_id": wt.id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_step.status(), StatusCode::OK);
+
+    *target_task_id.lock().unwrap() = task_id.clone();
+    *target_wt_id.lock().unwrap() = wt.id.clone();
+
+    // 3. Guard test: non-hub specialist calling `work_task(action="merge_to_dev")` MUST be rejected!
+    let _ = runtime
+        .run_turn(
+            TurnRequest {
+                agent_id: "specialist-alpha".into(),
+                session_id: MAIN_SESSION_ID.into(),
+                message: "尝试越权合入开发分支".into(),
+                images: Vec::new(),
+                model_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rej = specialist_merge_rejected
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("specialist tool output must be captured");
+    assert!(
+        rej.contains("仅智能中枢") || rej.contains("\"ok\":false") || rej.contains("仅官方研发机"),
+        "non-hub specialist must be blocked from merge_to_dev: {rej}"
+    );
+
+    // 4. Trigger Hub Guardian Review -> Hub `brain-ops` inspects diff and calls `work_task(action="merge_to_dev")`!
+    let req_rev = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/tasks/{task_id}/worktrees/{}/request-hub-review",
+                        wt.id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(req_rev["ok"], true);
+    assert_eq!(req_rev["dev_branch"], EVOLVE_DEV_BRANCH);
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), hub_merge_done.notified())
+        .await
+        .expect("hub brain-ops must review and execute merge_to_dev automatically");
+
+    // Wait briefly for task status to settle to `done`.
+    let mut final_status = String::new();
+    for _ in 0..40 {
+        let d = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/tasks/{task_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        final_status = d["detail"]["task"]["status"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if final_status == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status, "done", "task must auto-close after Hub merge_to_dev");
+    assert!(
+        hub_saw_diff.load(Ordering::SeqCst) >= 1,
+        "Hub review prompt must include diff of fix_closed_loop.rs"
+    );
+
+    // 5. Critical safety invariant: `main` was NEVER modified and dirty human WIP is intact!
+    assert!(!repo_dir.join("fix_closed_loop.rs").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("dirty_human_wip.txt")).unwrap(),
+        "do not touch\n"
+    );
+
+    // 6. Inspect `/api/tasks/dev-branch/status` and `/api/tasks/dev-branch/diff`.
+    let repo_q = repo_dir.to_string_lossy().to_string();
+    let dev_st = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tasks/dev-branch/status?repo_dir={repo_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev_st["ok"], true);
+    assert_eq!(dev_st["evolution_mode"], "maintainer");
+    assert_eq!(dev_st["status"]["dev_branch"], EVOLVE_DEV_BRANCH);
+    assert!(dev_st["status"]["ahead_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(dev_st["status"]["main_dirty_files"].as_u64().unwrap_or(0) >= 1);
+    let dev_diff = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tasks/dev-branch/diff?repo_dir={repo_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev_diff["ok"], true);
+    assert!(dev_diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["path"] == "fix_closed_loop.rs"));
+
+    // 7. Human-only gate: clean up WIP and approve promoting `astmora/evolve-dev` into `main`!
+    let _ = std::fs::remove_file(repo_dir.join("dirty_human_wip.txt"));
+    let promote = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/dev-branch/merge-main")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "repo_dir": repo_q, "squash": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(promote["ok"], true);
+    assert!(repo_dir.join("fix_closed_loop.rs").is_file());
+
+    let dev_st_after = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri(format!("/api/tasks/dev-branch/status?repo_dir={repo_q}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(dev_st_after["status"]["ahead_count"], 0);
 }

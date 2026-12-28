@@ -1052,9 +1052,21 @@ fn build_script_command(cfg: &ScriptActionConfig, cwd: &Path) -> Result<Command,
                 c
             }
             "" | "bash" => {
-                let mut c = Command::new("bash");
-                c.arg("-lc").arg(&cfg.script);
-                c
+                let (mut c, shell) =
+                    astmora_core::runtime::tools::build_tokio_shell_command(&cfg.script)
+                        .map_err(|e| format!("resolve trigger shell: {e}"))?;
+                if !cfg.args.is_empty() {
+                    if shell.kind == astmora_core::runtime::tools::HostShellKind::PowerShell {
+                        c.env(
+                            "ASTMORA_TRIGGER_ARGS",
+                            serde_json::to_string(&cfg.args).unwrap_or_default(),
+                        );
+                    } else {
+                        c.arg("trigger-script");
+                        c.args(&cfg.args);
+                    }
+                }
+                return Ok(c);
             }
             other => {
                 let mut c = Command::new(other);

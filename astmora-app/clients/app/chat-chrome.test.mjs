@@ -146,14 +146,23 @@ test('classifies group, system-created, and archived windows into separate bucke
 })
 
 test('HubGatekeeperDialog exposes back-brain evolution patrol, proposals, and rollback', () => {
+  assert.match(gatekeeperDialogSource, /export function openHubConsole/)
+  assert.match(gatekeeperDialogSource, /export function GlobalHubConsoleController/)
   assert.match(gatekeeperDialogSource, /getAutonomyOverview/)
   assert.match(gatekeeperDialogSource, /triggerBackbrainPatrol/)
   assert.match(gatekeeperDialogSource, /approveEvolutionProposal/)
   assert.match(gatekeeperDialogSource, /dismissEvolutionProposal/)
   assert.match(gatekeeperDialogSource, /triggerAutonomyEvolution/)
   assert.match(gatekeeperDialogSource, /rollbackAutonomyGene/)
+  assert.match(gatekeeperDialogSource, /pollFeedbackGroup/)
+  assert.match(gatekeeperDialogSource, /feedback_group_enabled/)
+  assert.match(gatekeeperDialogSource, /feedback_group_id/)
+  assert.match(gatekeeperDialogSource, /记忆与经验进化（客户端模式）/)
+  assert.match(gatekeeperDialogSource, /跨端问题反馈群/)
+  assert.match(gatekeeperDialogSource, /立即巡检建单/)
   assert.match(gatekeeperDialogSource, /后脑巡检/)
   assert.match(gatekeeperDialogSource, /后脑待拍板建设建议/)
+  assert.match(gatekeeperDialogSource, /查看证据与行动方案/)
 })
 
 test('messages screen tiles open top-level windows flat and folds children under their parent tab', () => {
@@ -223,6 +232,16 @@ test('hub fixed back brain window stays pinned and hides close X button', () => 
     classifySystemInjectedMessage('[事件 · 执行脑回报汇总]\n以下 1 项待汇报')?.badge,
     '执行脑汇报',
   )
+  const digestSingle = classifySystemInjectedMessage(
+    '[事件 · 执行脑回报汇总]\n以下 1 项后台执行脑结果待你向主人消化汇报：\n- [后台 · failed] **系统异常自动自愈巡检** (`dir_abc123`)\n  执行失败：model not found: <default>',
+  )
+  assert.equal(digestSingle?.badge, '执行脑汇报')
+  assert.equal(digestSingle?.preview, '[后台 · failed] 系统异常自动自愈巡检')
+  const digestBatch = classifySystemInjectedMessage(
+    '[事件 · 执行脑回报汇总]\n以下 5 项后台执行脑结果待你向主人消化汇报：\n- [后台 · done] **添加项目负责人** (`dir_xyz789`)\n- [后台 · done] **巡检完成** (`dir_xyz790`)',
+  )
+  assert.equal(digestBatch?.badge, '执行脑汇报')
+  assert.equal(digestBatch?.preview, '[后台 · done] 添加项目负责人 等 5 项')
   const wakeMeta = classifySystemInjectedMessage(
     '[Scheduled Wake · 一次性定时唤醒 · 2026-12-15 22:22:19 +08:00 · id=sched_729fd7fb78]\n兜底检查任务状态。',
   )

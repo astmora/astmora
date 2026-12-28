@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
   ArrowUp,
+  BrainCircuit,
   Check,
   ChevronDown,
   GitBranch,
@@ -14,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Users,
   X,
 } from 'lucide-react'
@@ -35,6 +37,7 @@ import {
   type UploadedChatFile,
   composeAttachmentMessage,
   effectiveGroupKind,
+  getAutonomyOverview,
   getHubGatekeeper,
   getSecurityPolicy,
   listAgents,
@@ -54,7 +57,7 @@ import { AstmoraRobotAvatar } from '@/components/astmora-robot-avatar'
 import { openCommandMenu } from '@/components/command-menu'
 import { AppErrorBoundary } from '@/components/error-boundary'
 import { GroupChatPane } from '@/components/group-chat-pane'
-import { HubGatekeeperDialog } from '@/components/home/hub-gatekeeper-dialog'
+import { openHubConsole } from '@/components/home/hub-gatekeeper-dialog'
 import { LlmSetupBanner } from '@/components/llm-setup-banner'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
@@ -179,7 +182,6 @@ function HomeLauncher() {
   const [robotPoked, setRobotPoked] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
   const voiceEnabled = useVoiceCapabilityEnabled()
-  const [gatekeeperOpen, setGatekeeperOpen] = useState(false)
   const [draggingFile, setDraggingFile] = useState(false)
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -287,6 +289,12 @@ function HomeLauncher() {
     staleTime: 10_000,
     retry: false,
   })
+  const autonomyOverviewQuery = useQuery({
+    queryKey: ['autonomy-overview'],
+    queryFn: () => getAutonomyOverview().catch(() => null),
+    staleTime: 30_000,
+    retry: false,
+  })
 
   useEffect(() => {
     const onSignal = () => {
@@ -389,6 +397,9 @@ function HomeLauncher() {
   const gatekeeperNeedsAttention =
     (gatekeeperQuery.data?.pending_choices_count ?? 0) +
     (gatekeeperQuery.data?.pending_approvals_count ?? 0)
+  const pendingEvolutionCount =
+    (autonomyOverviewQuery.data?.pending_proposals?.length ?? 0) +
+    (autonomyOverviewQuery.data?.recently_executed_proposals?.length ?? 0)
 
   const activeEffort = activeAgent?.reasoningEffort || 'low'
   const activeModel = activeAgent?.model || modelCatalogQuery.data?.defaultModel || ''
@@ -611,27 +622,54 @@ function HomeLauncher() {
           <SidebarTrigger className="size-8 text-muted-foreground hover:text-foreground" />
           <span className="text-sm font-semibold tracking-tight text-foreground">Astmora</span>
         </div>
-        <button
-          type="button"
-          onClick={openCommandMenu}
-          aria-label="全局搜索"
-          className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <Search size={15} strokeWidth={1.7} />
-        </button>
-      </header>
-
-      {/* Actionable Gatekeeper Alert (ONLY shown when decisions/approvals are pending) */}
-      {gatekeeperNeedsAttention > 0 && (
-        <div className="hidden h-12 shrink-0 items-center justify-end gap-2 px-5 pt-2 md:flex">
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setGatekeeperOpen(true)}
-            className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+            onClick={() =>
+              openHubConsole(pendingEvolutionCount > 0 ? 'evolution' : 'overview')
+            }
+            aria-label="中枢控制台与后脑进化"
+            className="relative inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
           >
-            <span className="size-1.5 rounded-full bg-amber-500" />
-            <span>{gatekeeperNeedsAttention} 项待确认</span>
+            <BrainCircuit size={15} strokeWidth={1.7} />
+            {gatekeeperNeedsAttention + pendingEvolutionCount > 0 ? (
+              <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-brand" />
+            ) : null}
           </button>
+          <button
+            type="button"
+            onClick={openCommandMenu}
+            aria-label="全局搜索"
+            className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Search size={15} strokeWidth={1.7} />
+          </button>
+        </div>
+      </header>
+
+      {/* Actionable Gatekeeper & Back-Brain Evolution Pills */}
+      {(gatekeeperNeedsAttention > 0 || pendingEvolutionCount > 0) && (
+        <div className="hidden h-12 shrink-0 items-center justify-end gap-2 px-5 pt-2 md:flex">
+          {pendingEvolutionCount > 0 && (
+            <button
+              type="button"
+              onClick={() => openHubConsole('evolution')}
+              className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-brand/30 bg-brand/10 px-2.5 text-[12px] font-medium text-brand transition-colors hover:bg-brand/15 dark:text-brand-bright"
+            >
+              <Sparkles size={12} />
+              <span className="tabular-nums">{pendingEvolutionCount} 条进化建议</span>
+            </button>
+          )}
+          {gatekeeperNeedsAttention > 0 && (
+            <button
+              type="button"
+              onClick={() => openHubConsole('overview')}
+              className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+            >
+              <span className="size-1.5 rounded-full bg-amber-500" />
+              <span>{gatekeeperNeedsAttention} 项待确认</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -1300,8 +1338,6 @@ function HomeLauncher() {
           </div>
         </div>
       </section>
-
-      <HubGatekeeperDialog open={gatekeeperOpen} onOpenChange={setGatekeeperOpen} />
 
       {activeAgent && (
         <VoiceCallDialog

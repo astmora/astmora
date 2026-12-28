@@ -653,7 +653,7 @@ export function EnhancedCapabilitiesCard() {
                             })),
                         ])
                       }
-                      className="inline-flex h-7 items-center gap-1 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand px-3 text-xs font-medium text-on-brand shadow-xs transition-colors hover:bg-brand/90 disabled:opacity-50"
                     >
                       <Check size={12} />
                       <span>保存并生效</span>

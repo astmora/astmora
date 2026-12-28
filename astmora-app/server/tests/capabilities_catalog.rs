@@ -16,8 +16,8 @@ async fn loads_and_verifies_app_blueprints_and_plugins() {
 
     let plugins = reg.list_plugins().unwrap();
     assert!(
-        plugins.iter().any(|p| p.id == "backbrain-evolution"),
-        "discover_app_capabilities must load server-owned backbrain-evolution plugin"
+        !plugins.iter().any(|p| p.id == "backbrain-evolution"),
+        "backbrain-evolution is native autonomy functionality and must not ship as a builtin plugin/app"
     );
     for p in &plugins {
         assert!(reg.load_plugin(&p.id).unwrap().is_some());

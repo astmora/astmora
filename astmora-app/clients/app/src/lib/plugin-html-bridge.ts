@@ -46,8 +46,8 @@ export const PLUGIN_BRIDGE_SCOPES: ReadonlyArray<{
   },
   {
     id: 'board:read',
-    label: '读取全局看板',
-    description: '查看工作台当前 Attention 焦点与 DAG 执行图',
+    label: '读取会话状态',
+    description: '查看工作台当前 Attention 焦点与待办提醒',
     defaultEnabled: false,
   },
   {

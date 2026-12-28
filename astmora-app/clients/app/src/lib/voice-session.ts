@@ -61,10 +61,18 @@ export type AudioServiceStatus = {
   }
 }
 
+export type VoiceImageAttachment = {
+  id: string
+  mimeType: string
+  dataBase64: string
+  fileName?: string
+}
+
 export type VoiceTranscriptEntry = {
   id: string
   role: 'user' | 'assistant'
   text: string
+  images?: VoiceImageAttachment[]
   streaming?: boolean
   turnId: number
   timestamp: number
@@ -359,7 +367,7 @@ export class HubVoiceSessionClient {
   private levelRaf = 0
   private pingTimer: number | null = null
   private playbackEndTimer: number | null = null
-  private pendingTextQueue: string[] = []
+  private pendingTextQueue: Array<{ text: string; images?: VoiceImageAttachment[] }> = []
   private wsReady = false
 
   constructor(opts: VoiceSessionOptions) {
@@ -606,8 +614,9 @@ export class HubVoiceSessionClient {
     this.emit()
   }
 
-  public sendText(text: string): void {
-    const trimmed = text.trim()
+  public sendText(text: string, images?: VoiceImageAttachment[]): void {
+    const cleanImages = (images ?? []).filter((img) => img.dataBase64.trim().length > 0).slice(0, 4)
+    const trimmed = text.trim() || (cleanImages.length > 0 ? '请看看这张截图' : '')
     if (!trimmed) return
     this.ensurePlaybackContext()
     this.stopPlayback()
@@ -619,19 +628,34 @@ export class HubVoiceSessionClient {
         id: `u-txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'user',
         text: trimmed,
+        images: cleanImages.length > 0 ? cleanImages : undefined,
         turnId: this.activeTurnId + 1,
         timestamp: Date.now(),
       },
     ]
+    const wireImages =
+      cleanImages.length > 0
+        ? cleanImages.map((img) => ({
+            mime_type: img.mimeType || 'image/png',
+            data_base64: img.dataBase64,
+          }))
+        : undefined
     if (!this.wsReady || this.ws?.readyState !== WebSocket.OPEN) {
-      this.pendingTextQueue.push(trimmed)
+      this.pendingTextQueue.push({
+        text: trimmed,
+        images: cleanImages.length > 0 ? cleanImages : undefined,
+      })
       this.state = 'thinking'
       this.emit()
       return
     }
     this.state = 'thinking'
     this.emit()
-    this.sendJson({ type: 'text_input', text: trimmed })
+    this.sendJson({
+      type: 'text_input',
+      text: trimmed,
+      ...(wireImages ? { images: wireImages } : {}),
+    })
   }
 
   private connectWebSocket(): void {
@@ -758,7 +782,18 @@ export class HubVoiceSessionClient {
           const queued = this.pendingTextQueue.splice(0, this.pendingTextQueue.length)
           this.state = 'thinking'
           for (const item of queued) {
-            this.sendJson({ type: 'text_input', text: item })
+            const wireImages =
+              item.images && item.images.length > 0
+                ? item.images.map((img) => ({
+                    mime_type: img.mimeType || 'image/png',
+                    data_base64: img.dataBase64,
+                  }))
+                : undefined
+            this.sendJson({
+              type: 'text_input',
+              text: item.text,
+              ...(wireImages ? { images: wireImages } : {}),
+            })
           }
         } else {
           this.state = 'idle'
@@ -866,16 +901,30 @@ export class HubVoiceSessionClient {
         this.manualRecording = false
         if (text) {
           this.activeTurnId = turnId
-          this.transcript = [
-            ...this.transcript.slice(-24),
-            {
-              id: `u-${turnId}-${Date.now()}`,
-              role: 'user',
-              text,
-              turnId,
-              timestamp: Date.now(),
-            },
-          ]
+          const last = this.transcript[this.transcript.length - 1]
+          const isEchoOfLocalText =
+            Boolean(last) &&
+            last.role === 'user' &&
+            last.id.startsWith('u-txt-') &&
+            last.text === text &&
+            Date.now() - last.timestamp < 15_000
+          if (isEchoOfLocalText && last) {
+            this.transcript = [
+              ...this.transcript.slice(0, -1),
+              { ...last, turnId },
+            ]
+          } else {
+            this.transcript = [
+              ...this.transcript.slice(-24),
+              {
+                id: `u-${turnId}-${Date.now()}`,
+                role: 'user',
+                text,
+                turnId,
+                timestamp: Date.now(),
+              },
+            ]
+          }
         }
         this.emit()
         break

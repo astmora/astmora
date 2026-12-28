@@ -368,7 +368,6 @@ pub fn append_optional_tool_group(
             push_if_missing_name(defs, def_window_attention());
             match p.kind {
                 SessionKind::Main => {
-                    push_if_missing_name(defs, def_dag_board());
                     push_if_missing_name(defs, def_plan_mode());
                     push_if_missing_name(defs, def_schedule());
                     if p.allow_fork {
@@ -382,9 +381,6 @@ pub fn append_optional_tool_group(
                 }
                 SessionKind::Background => {
                     push_if_missing_name(defs, def_schedule());
-                    if p.is_hub {
-                        push_if_missing_name(defs, def_dag_board());
-                    }
                     if p.allow_fork {
                         push_if_missing_name(defs, def_session_open());
                         push_if_missing_name(defs, def_session_status());
@@ -828,53 +824,6 @@ fn def_plan_mode() -> ToolDefinition {
     }
 }
 
-fn def_dag_board() -> ToolDefinition {
-    ToolDefinition {
-        name: "dag_board".into(),
-        description: "Main-session-only DAG execution graph manager. Create multi-step dependency DAGs (optionally with `exec_mode` and disjoint `write_scope` for Wave concurrency), bind nodes to execution windows (`main` / `fork-xxx` / specialist windows), dispatch ready waves (`dispatch_wave`), track start & completion times, auto-unlock downstream nodes, and auto-archive the DAG once all nodes complete.".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "create", "add_node", "start_node", "complete_node", "fail_node", "cancel_node", "dispatch_wave", "archive", "delete"]
-                },
-                "dag_id": { "type": "string", "description": "Target DAG ID." },
-                "node_id": { "type": "string", "description": "Target node ID within the DAG." },
-                "title": { "type": "string", "description": "DAG or node title." },
-                "detail": { "type": "string", "description": "Optional DAG or node detail." },
-                "max_parallel_windows": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Optional concurrency cap for `dispatch_wave` (default 5)." },
-                "nodes": {
-                    "type": "array",
-                    "description": "Initial nodes when creating a DAG.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string", "description": "Optional short node ID (e.g. 'plan', 'impl', 'qa')." },
-                            "title": { "type": "string" },
-                            "detail": { "type": "string" },
-                            "depends_on": { "type": "array", "items": { "type": "string" } },
-                            "exec_mode": { "type": "string", "enum": ["worktree_write", "main_write", "read_only", "qa_verify"] },
-                            "write_scope": { "type": "array", "items": { "type": "string" } },
-                            "capability": { "type": "string" },
-                            "target_model": { "type": "string" },
-                            "verify_cmd": { "type": "string" },
-                            "max_retries": { "type": "integer", "minimum": 0, "maximum": 3 }
-                        },
-                        "required": ["title"]
-                    }
-                },
-                "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Upstream node IDs for `add_node`." },
-                "window_agent_id": { "type": "string", "description": "Agent ID executing this node (defaults to current agent)." },
-                "window_session_id": { "type": "string", "description": "Window/session ID executing this node (defaults to current session)." },
-                "result_summary": { "type": "string", "description": "Completion or failure summary for `complete_node`/`fail_node`." },
-                "all_agents": { "type": "boolean", "description": "Include all agents in `list` snapshot (default true for Hub)." }
-            },
-            "required": ["action"]
-        }),
-    }
-}
-
 fn def_write() -> ToolDefinition {
     ToolDefinition {
         name: "write".into(),
@@ -945,11 +894,32 @@ fn def_bash() -> ToolDefinition {
     def_bash_with_credentials(true)
 }
 
+fn bash_shell_description_prefix() -> &'static str {
+    #[cfg(windows)]
+    {
+        match super::tools::resolve_host_shell().map(|s| s.kind) {
+            Ok(super::tools::HostShellKind::PowerShell) => {
+                "Run a shell command in Windows PowerShell (`-NoProfile -Command`, UTF-8 output). Use PowerShell syntax (`;` to chain statements; native tools like `git`/`mvn`/`rg` work directly)."
+            }
+            _ => {
+                "Run a shell command in Windows Git Bash/MSYS2 (`bash --noprofile --norc -c`). Combine sequential checks/tests into one compound command (`cmd1 && cmd2`); native Windows commands (`powershell -NoProfile -Command ...`, `cmd //c ...`) also work directly."
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "Run a shell command (`bash -lc`). Combine sequential checks/tests into one compound command (`cmd1 && cmd2`)."
+    }
+}
+
 fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
+    let prefix = bash_shell_description_prefix();
     if include_credentials {
         return ToolDefinition {
             name: "bash".into(),
-            description: "Run a shell command (`bash -lc`). Combine sequential checks/tests into one compound command (`cmd1 && cmd2`). Pass `credentials: [\"<cred_id>\"]` to inject saved vault secrets as child-only env vars with automatic redaction. Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated).".into(),
+            description: format!(
+                "{prefix} Pass `credentials: [\"<cred_id>\"]` to inject saved vault secrets as child-only env vars with automatic redaction. Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -969,7 +939,9 @@ fn def_bash_with_credentials(include_credentials: bool) -> ToolDefinition {
 
     ToolDefinition {
         name: "bash".into(),
-        description: "Run a shell command (`bash -lc`). Combine sequential checks/tests into one compound command (`cmd1 && cmd2`). Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated).".into(),
+        description: format!(
+            "{prefix} Output keeps 4KB head + 8KB tail (full log spilled to disk if truncated)."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1897,7 +1869,6 @@ mod kv_prefix_invariance_tests {
         let tool_names = names(&defs);
         for expected in [
             "schedule",
-            "dag_board",
             "session_open",
             "hub_orchestrate",
             "capability_forge",
@@ -1910,5 +1881,9 @@ mod kv_prefix_invariance_tests {
                 "hub background profile missing `{expected}`: {tool_names:?}"
             );
         }
+        assert!(
+            !tool_names.contains(&"dag_board"),
+            "retired `dag_board` must no longer be exposed in orchestration tools: {tool_names:?}"
+        );
     }
 }

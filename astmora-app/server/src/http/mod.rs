@@ -295,6 +295,42 @@ pub fn router_with_all_extensions_daemon_mesh_groups_and_wecom(
     )
 }
 
+pub fn router_with_evolution_mode(
+    state: AppState,
+    mode: crate::autonomy::EvolutionMode,
+) -> Router {
+    let data_dir = state.runtime.agents().paths().data_dir().to_path_buf();
+    let browser_mgr = BrowserManager::new(data_dir.clone());
+    let web_access = ServerWebAccess::new(state.config.clone(), &state.workspace_root);
+    let daemon = DaemonManager::new(
+        state.config.clone(),
+        state.workspace_root.clone(),
+        8000,
+        "127.0.0.1:8000".to_owned(),
+    );
+    let home = default_home_for_tests(&state.workspace_root);
+    let mesh = MeshManager::new(state.config.clone(), home);
+    let groups = GroupManager::new(state.config.clone(), mesh.clone(), state.bus.clone());
+    let wecom = WeComBridge::new(
+        state.runtime.clone(),
+        state.config.clone(),
+        state.runtime.credentials().clone(),
+    );
+    let channels = ChannelManager::new(data_dir, state.runtime.clone(), state.bus.clone())
+        .expect("initialize unified channel manager");
+    build_router_with_evolution_mode(
+        state,
+        browser_mgr,
+        web_access,
+        daemon,
+        mesh,
+        groups,
+        wecom,
+        channels,
+        Some(mode),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     state: AppState,
@@ -305,6 +341,31 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
     groups: GroupManager,
     wecom: WeComBridge,
     channels: ChannelManager,
+) -> Router {
+    build_router_with_evolution_mode(
+        state,
+        browser_mgr,
+        web_access,
+        daemon,
+        mesh,
+        groups,
+        wecom,
+        channels,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router_with_evolution_mode(
+    state: AppState,
+    browser_mgr: BrowserManager,
+    web_access: ServerWebAccess,
+    daemon: DaemonManager,
+    mesh: MeshManager,
+    groups: GroupManager,
+    wecom: WeComBridge,
+    channels: ChannelManager,
+    evolution_mode_override: Option<crate::autonomy::EvolutionMode>,
 ) -> Router {
     let replay_hub = ws::RunReplayHub::new(state.runtime.clone());
     state.runtime.set_capability_plugin_enabled(false);
@@ -430,10 +491,24 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         state.devices.clone(),
     )
     .expect("initialize intelligence-hub control service");
+    if let Some(mode) = evolution_mode_override {
+        hub_control.set_evolution_mode(mode);
+    }
     hub_control.attach_groups(groups.clone());
     hub_control.attach_autonomy_kernel(autonomy_kernel.clone());
-    // Start the autonomy pump only AFTER policy flags, directive dispatcher, and router quota
-    // probe have all been wired by `attach_autonomy_kernel`.
+    let task_center = crate::tasks::TaskCenterService::open(
+        state.shared_db.clone(),
+        state.runtime.clone(),
+        state.bus.clone(),
+    )
+    .expect("initialize unified task center");
+    task_center.attach_directive_dispatcher(hub_control.queued_directive_dispatcher());
+    task_center.attach_autonomy(autonomy_kernel.clone());
+    hub_control.attach_task_center(task_center.clone());
+    state.runtime.register_tool_provider(task_center.tool_provider());
+    state.runtime.register_hook(task_center.runtime_hook());
+    // Start the autonomy pump only AFTER policy flags, directive dispatcher, router quota
+    // probe, and task center have all been wired.
     autonomy_kernel.spawn_pump();
     hub_control.spawn_background_hooks();
     let trigger_engine = crate::triggers::TriggerEngine::open(
@@ -485,6 +560,8 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .merge(llm_and_agent_routes())
         .merge(files_schedules_and_ops_routes())
         .with_state(state.clone())
+        // Unified Task & Work-Order Center (/api/tasks/*)
+        .nest("/api/tasks", task_center.router())
         // Native Embedded Astmora Library (Knowledge Base + Visual Memory Vault + Media Vault)
         .nest("/api/library", library_engine.router())
         // Sun-Panel / KodCloud-inspired Apps Launchpad + Independent Workbench Apps & App Store (/api/apps/*)
@@ -514,6 +591,7 @@ pub fn router_with_all_extensions_daemon_mesh_groups_wecom_and_channels(
         .layer(Extension(file_workbench))
         .layer(Extension(library_state))
         .layer(Extension(hub_control))
+        .layer(Extension(task_center))
         .layer(Extension(autonomy_kernel))
         .layer(Extension(trigger_engine))
         .layer(Extension(entitlement))
@@ -1120,6 +1198,10 @@ fn credentials_and_autonomy_routes() -> Router<AppState> {
             "/api/hub/feedback",
             get(crate::hub_control::http::list_feedback)
                 .post(crate::hub_control::http::submit_feedback),
+        )
+        .route(
+            "/api/hub/feedback-group/poll",
+            post(crate::hub_control::http::poll_feedback_group),
         )
         // Unified Plugin Control Plane & Marketplace (APP/1.0)
         .route("/api/plugins", get(plugins::list_plugins))
@@ -1728,6 +1810,10 @@ fn llm_and_agent_routes() -> Router<AppState> {
         )
         .route("/api/llm/providers/{id}", delete(llm::delete_provider))
         .route(
+            "/api/llm/providers/{id}/enabled",
+            patch(llm::set_provider_enabled),
+        )
+        .route(
             "/api/llm/providers/{id}/oauth/logout",
             post(llm::logout_provider_oauth),
         )
@@ -2066,21 +2152,9 @@ fn files_schedules_and_ops_routes() -> Router<AppState> {
         .route("/api/hub/tasks/{task_id}", get(hub_get_task))
         .route("/api/hub/patrol", post(hub_patrol))
         .route("/api/hub/direct-links", get(hub_list_direct_links))
-        // Window Attention + Main-Session DAG + Schedule Timeline Board
+        // Window Attention + Schedule Timeline Board (DAG routes retired in favor of /api/tasks)
         .route("/api/board", get(board::get_board))
         .route("/api/board/attention", post(board::mutate_attention))
-        .route("/api/board/dags", post(board::create_dag))
-        .route("/api/board/dags/{dag_id}", delete(board::delete_dag))
-        .route("/api/board/dags/{dag_id}/archive", post(board::archive_dag))
-        .route("/api/board/dags/{dag_id}/nodes", post(board::add_dag_node))
-        .route(
-            "/api/board/dags/{dag_id}/nodes/{node_id}/start",
-            post(board::start_dag_node),
-        )
-        .route(
-            "/api/board/dags/{dag_id}/nodes/{node_id}/complete",
-            post(board::complete_dag_node),
-        )
         // Local Capabilities (Blueprints & MCP)
         .route(
             "/api/capabilities/blueprints",
@@ -3016,6 +3090,8 @@ async fn list_agent_models(
                 "默认".to_owned()
             } else if id == "env-default" {
                 "默认渠道".to_owned()
+            } else if id == crate::entitlement::OFFICIAL_GATEWAY_PROVIDER_ID {
+                "官方渠道".to_owned()
             } else if !vendor.is_empty() && !vendor.eq_ignore_ascii_case(&id) {
                 format!("{id} ({vendor})")
             } else {
@@ -5080,10 +5156,21 @@ async fn get_worktree_diff(
 
 async fn merge_worktree(
     State(state): State<AppState>,
+    Extension(task_center): Extension<crate::tasks::TaskCenterService>,
     Path(id): Path<String>,
     body: Option<Json<WorktreeMergeBody>>,
 ) -> Result<Json<Value>, ApiError> {
     let squash = body.and_then(|Json(b)| b.squash).unwrap_or(true);
+    if let Ok(Some(step)) = task_center.store().find_step_by_worktree(&id) {
+        let merged = task_center
+            .merge_task_worktree(&step.task_id, &id, squash)
+            .map_err(map_git_op_error)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "result": merged.get("merge").cloned().unwrap_or_else(|| json!({})),
+            "task": merged.get("task").cloned(),
+        })));
+    }
     let result = state
         .runtime
         .worktrees()
@@ -5097,10 +5184,21 @@ async fn merge_worktree(
 
 async fn discard_worktree(
     State(state): State<AppState>,
+    Extension(task_center): Extension<crate::tasks::TaskCenterService>,
     Path(id): Path<String>,
     body: Option<Json<WorktreeDiscardBody>>,
 ) -> Result<Json<Value>, ApiError> {
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    if let Ok(Some(step)) = task_center.store().find_step_by_worktree(&id) {
+        let discarded = task_center
+            .discard_task_worktree(&step.task_id, &id, force, None)
+            .map_err(map_git_op_error)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "result": discarded.get("discard").cloned().unwrap_or_else(|| json!({})),
+            "task": discarded.get("task").cloned(),
+        })));
+    }
     let result = state
         .runtime
         .worktrees()

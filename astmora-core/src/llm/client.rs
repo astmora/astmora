@@ -112,6 +112,18 @@ pub trait LlmClient: Send + Sync {
     fn routable_gateway_urls(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Current default API model ID configured on the client (dynamic, reflects live updates).
+    fn configured_default_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns whether this client can currently resolve `model` (or the configured default model
+    /// when `model` is empty) without failing with `ModelNotFound`.
+    /// Defaults to `true` so lightweight mock clients in tests keep working unchanged.
+    async fn can_resolve_model(&self, _model: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1494,14 +1506,59 @@ impl ApiLlmClient {
         }
     }
 
+    fn first_enabled_route_sync(&self) -> Option<ModelRoute> {
+        if let Some(ref store) = self.store {
+            if let Ok(routes) = store.list_enabled_routes() {
+                if let Some(route) = routes.into_iter().next() {
+                    return Some(route);
+                }
+            }
+        }
+        if let Some(route) = self
+            .memory_routes
+            .load()
+            .iter()
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone())
+        {
+            return Some(route);
+        }
+        self.discovered_routes
+            .load()
+            .iter()
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone())
+    }
+
     pub async fn resolve(&self, requested_model: &str) -> Result<ModelRoute, LlmError> {
         let default = self.default_model();
-        let model_id = if requested_model.trim().is_empty() {
-            default.as_str()
+        let default_trimmed = default.trim();
+        let req_trimmed = requested_model.trim();
+        let is_default_lookup = req_trimmed.is_empty();
+        let model_id = if is_default_lookup {
+            default_trimmed
         } else {
-            requested_model.trim()
+            req_trimmed
         };
         if model_id.is_empty() {
+            if let Some(route) = self.first_enabled_route_sync() {
+                return Ok(route);
+            }
+            let never_scanned = self
+                .discovered_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none();
+            if never_scanned {
+                let scanned = self.scan_upstream_models(false).await;
+                if let Some(route) = scanned
+                    .iter()
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(_, r)| r.clone())
+                {
+                    return Ok(route);
+                }
+            }
             return Err(LlmError::ModelNotFound("<default>".into()));
         }
 
@@ -1525,6 +1582,15 @@ impl ApiLlmClient {
         if never_scanned {
             let scanned = self.scan_upstream_models(false).await;
             if let Some(route) = scanned.get(model_id).cloned() {
+                return Ok(route);
+            }
+        }
+
+        // If the caller asked for the default model (empty or equal to a stale configured default)
+        // and another enabled API route exists, self-heal to the first enabled route instead of
+        // failing background tasks with `model not found`.
+        if is_default_lookup || (!default_trimmed.is_empty() && model_id == default_trimmed) {
+            if let Some(route) = self.first_enabled_route_sync() {
                 return Ok(route);
             }
         }
@@ -1981,6 +2047,14 @@ impl ApiLlmClient {
 impl LlmClient for ApiLlmClient {
     fn routable_gateway_urls(&self) -> Vec<String> {
         self.gateway_url_snapshot()
+    }
+
+    fn configured_default_model(&self) -> Option<String> {
+        Some(self.default_model())
+    }
+
+    async fn can_resolve_model(&self, model: &str) -> bool {
+        self.resolve(model).await.is_ok()
     }
 
     async fn catalog_models(&self, force_refresh: bool) -> Vec<ModelConfig> {
@@ -5465,5 +5539,68 @@ mod tests {
         assert_eq!(glm.context_tokens, 200_000);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_default_falls_back_to_enabled_route_and_rejects_when_empty() {
+        let empty_client = ApiLlmClient::new(None, "").unwrap();
+        let err = empty_client.resolve("").await.unwrap_err();
+        assert!(matches!(err, LlmError::ModelNotFound(ref id) if id == "<default>"));
+        assert!(!empty_client.can_resolve_model("").await);
+
+        let store = LlmStore::open_in_memory().unwrap();
+        store
+            .upsert_provider(&ProviderConfig {
+                id: "p1".into(),
+                vendor: "openai".into(),
+                base_url: "http://127.0.0.1:8317/v1".into(),
+                api_key: "sk-test".into(),
+                default_protocol: Protocol::OpenAiChat,
+                extra_headers: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_model(&ModelConfig {
+                id: "my-ui-model".into(),
+                provider_id: "p1".into(),
+                upstream_model: "my-ui-model".into(),
+                protocol: Protocol::OpenAiChat,
+                endpoint_path: None,
+                context_tokens: 128_000,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Empty default_model self-heals to the first enabled store route.
+        let client_empty_default = ApiLlmClient::new(Some(store.clone()), "").unwrap();
+        let route = client_empty_default.resolve("").await.unwrap();
+        assert_eq!(route.model_id, "my-ui-model");
+        assert!(client_empty_default.can_resolve_model("").await);
+
+        // Stale default_model also self-heals when caller asks for default,
+        // while an explicit unknown model ID still returns ModelNotFound.
+        let client_stale_default =
+            ApiLlmClient::new(Some(store), "deleted-old-default").unwrap();
+        assert_eq!(
+            client_stale_default.resolve("").await.unwrap().model_id,
+            "my-ui-model"
+        );
+        assert_eq!(
+            client_stale_default
+                .resolve("deleted-old-default")
+                .await
+                .unwrap()
+                .model_id,
+            "my-ui-model"
+        );
+        let explicit_err = client_stale_default
+            .resolve("explicitly-nonexistent")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            explicit_err,
+            LlmError::ModelNotFound(ref id) if id == "explicitly-nonexistent"
+        ));
     }
 }

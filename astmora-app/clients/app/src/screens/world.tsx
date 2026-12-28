@@ -1,12 +1,16 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Bell,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Compass,
+  Copy,
   Crosshair,
   Crown,
   Eye,
   EyeOff,
+  Footprints,
   Globe,
   HelpCircle,
   MessageSquare,
@@ -14,8 +18,12 @@ import {
   Monitor,
   Plus,
   Send,
+  Server,
   Sparkles,
+  Sprout,
   Terminal,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -27,19 +35,30 @@ import {
   sendChat,
   steerChat,
   stopChat,
+  watchEvents,
   type Agent,
   type RunEvent,
   type SecurityApprovalDecision,
 } from '@/api'
+import type { BossNearbyTarget } from '@/components/world/world-behavior'
 import { WorldChatDrawer } from '@/components/world/world-chat-drawer'
 import {
   AstmoraWorldEngine,
   type ProjectedRoomOverlay,
   type ProjectedWorkerOverlay,
+  type SavedWorldCameraState,
 } from '@/components/world/world-engine'
+import { WorldSoundscape } from '@/components/world/world-sound'
+import { WorldTaskPanel } from '@/components/world/world-task-panel'
 import { listDevices } from '@/device'
 import { classifyCommandRisks } from '@/lib/process-step'
 import { useIsTabActive } from '@/lib/tab-route-context'
+import {
+  approveWorkTask,
+  listWorkTasks,
+  updateWorkTask,
+  WORK_TASKS_UPDATED_EVENT,
+} from '@/lib/tasks-api'
 import {
   applyWorldRunEvent,
   buildDemoAssistantReply,
@@ -56,11 +75,14 @@ import {
   buildLiveWorldSnapshot,
   type WorldApprovalLike,
   type WorldFeedItem,
+  type WorldRack,
   type WorldSnapshot,
+  type WorldTaskBrief,
   type WorldWorker,
 } from '@/lib/world-scene-model'
 import {
   getWorldTheme,
+  resolveAutoWorldTheme,
   WORLD_THEME_LIST,
   type WorldThemeId,
 } from '@/lib/world-themes'
@@ -68,6 +90,7 @@ import {
 type FeedTab = 'all' | 'chat' | 'tool' | 'approval'
 
 const THEME_STORAGE_KEY = 'astmora.world.theme.v2'
+const THEME_AUTO_STORAGE_KEY = 'astmora.world.theme.auto.v1'
 
 function shortClock(ts: string): string {
   if (!ts) return ''
@@ -97,21 +120,95 @@ export function WorldScreen() {
   const isTabActive = useIsTabActive()
   const queryClient = useQueryClient()
 
+  const [autoTheme, setAutoTheme] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false
+    return window.localStorage.getItem(THEME_AUTO_STORAGE_KEY) === '1'
+  })
   const [themeId, setThemeId] = useState<WorldThemeId>(() => {
     if (typeof window === 'undefined') return 'studio'
+    if (window.localStorage.getItem(THEME_AUTO_STORAGE_KEY) === '1') {
+      return resolveAutoWorldTheme()
+    }
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
     return getWorldTheme(saved).id
   })
-  const initialThemeRef = useRef<WorldThemeId>(themeId)
+  const themeIdRef = useRef<WorldThemeId>(themeId)
+  themeIdRef.current = themeId
   const theme = getWorldTheme(themeId)
   const isLight = theme.isLight
 
+  // Auto local time-of-day atmosphere sync when user enables "自动"
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(THEME_AUTO_STORAGE_KEY, autoTheme ? '1' : '0')
+    }
+    if (!autoTheme) return
+    const syncNow = () => setThemeId(resolveAutoWorldTheme())
+    syncNow()
+    const timer = window.setInterval(syncNow, 60_000)
+    return () => window.clearInterval(timer)
+  }, [autoTheme])
+
   const [mode, setMode] = useState<'live' | 'demo'>('live')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [selectionSeq, setSelectionSeq] = useState(0)
   const [hoveredKey, setHoveredKey] = useState<string | null>(null)
+  const [roamingMoods, setRoamingMoods] = useState<
+    Record<string, { emoji: string; label: string }>
+  >({})
+  const roamingSigRef = useRef('')
+  const [petToast, setPetToast] = useState<string | null>(null)
+  const petToastTimerRef = useRef<number | null>(null)
+  const [bossMode, setBossMode] = useState(false)
+  const bossModeRef = useRef(bossMode)
+  bossModeRef.current = bossMode
+  const [bossNearby, setBossNearby] = useState<BossNearbyTarget | null>(null)
+  const [huddleActive, setHuddleActive] = useState(false)
+  const [taskPanelOpen, setTaskPanelOpen] = useState(false)
+  const [selectedRack, setSelectedRack] = useState<WorldRack | null>(null)
+  const [bonsaiOpen, setBonsaiOpen] = useState(false)
+  const [draggingTask, setDraggingTask] = useState<WorldTaskBrief | null>(null)
+  const [dropHoverWorker, setDropHoverWorker] = useState<WorldWorker | null>(null)
+  const [approvingTaskId, setApprovingTaskId] = useState<string | null>(null)
+  const [demoTaskOverrides, setDemoTaskOverrides] = useState<
+    Record<string, Partial<WorldTaskBrief>>
+  >({})
+  const [soundEnabled, setSoundEnabled] = useState(false)
+  const soundRef = useRef<WorldSoundscape | null>(null)
   const [feedTab, setFeedTab] = useState<FeedTab>('all')
+
+  const showToast = useCallback((message: string, durationMs = 3400) => {
+    setPetToast(message)
+    if (petToastTimerRef.current !== null) {
+      window.clearTimeout(petToastTimerRef.current)
+    }
+    petToastTimerRef.current = window.setTimeout(() => {
+      setPetToast(null)
+      petToastTimerRef.current = null
+    }, durationMs)
+  }, [])
+
+  // Sync opt-in Web Audio soundscape & rainy-night ambient bed cleanly
+  useEffect(() => {
+    if (!soundRef.current) {
+      soundRef.current = new WorldSoundscape()
+    }
+    soundRef.current.setEnabled(soundEnabled && isTabActive, theme.hasRain)
+  }, [isTabActive, soundEnabled, theme.hasRain])
+
+  useEffect(() => {
+    return () => {
+      queueMicrotask(() => {
+        if (rootContainerRef.current?.isConnected) return
+        soundRef.current?.dispose()
+        soundRef.current = null
+      })
+    }
+  }, [])
   const [feedOpen, setFeedOpen] = useState(false)
   const [autoCruise, setAutoCruise] = useState(false)
+  const autoCruiseRef = useRef(autoCruise)
+  autoCruiseRef.current = autoCruise
   const [cinemaMode, setCinemaMode] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
   const [quickDraft, setQuickDraft] = useState('')
@@ -141,24 +238,31 @@ export function WorldScreen() {
   const [demoFeedExtras, setDemoFeedExtras] = useState<WorldFeedItem[]>([])
   const [liveFeedExtras, setLiveFeedExtras] = useState<WorldFeedItem[]>([])
 
+  const rootContainerRef = useRef<HTMLDivElement | null>(null)
   const canvasContainerRef = useRef<HTMLDivElement | null>(null)
   const engineRef = useRef<AstmoraWorldEngine | null>(null)
+  const savedCameraRef = useRef<SavedWorldCameraState | null>(null)
+  const selectedKeyRef = useRef<string | null>(selectedKey)
+  selectedKeyRef.current = selectedKey
   const overlayRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const roomOverlayRefs = useRef<Map<string, HTMLDivElement>>(new Map())
 
-  // Abort active streams and clear demo timers on unmount
+  // Abort active streams and clear demo timers ONLY on true unmount (not React 19 <Activity> hide)
   useEffect(() => {
     const aborts = liveAbortRefs.current
     const timers = demoTimersRef.current
     return () => {
-      for (const controller of aborts.values()) {
-        controller.abort()
-      }
-      aborts.clear()
-      for (const id of timers) {
-        window.clearTimeout(id)
-      }
-      timers.length = 0
+      queueMicrotask(() => {
+        if (rootContainerRef.current?.isConnected) return
+        for (const controller of aborts.values()) {
+          controller.abort()
+        }
+        aborts.clear()
+        for (const id of timers) {
+          window.clearTimeout(id)
+        }
+        timers.length = 0
+      })
     }
   }, [])
 
@@ -190,6 +294,58 @@ export function WorldScreen() {
     staleTime: 10_000,
     refetchInterval: isTabActive && mode === 'live' ? 15_000 : false,
   })
+  const tasksQuery = useQuery({
+    queryKey: ['world-work-tasks'],
+    queryFn: () => listWorkTasks({ limit: 80 }).catch(() => null),
+    enabled: isTabActive && mode === 'live',
+    staleTime: 6_000,
+    refetchInterval: isTabActive && mode === 'live' ? 12_000 : false,
+    retry: false,
+  })
+
+  // Real-time WebSocket & Task Center event bridge for instant approval/choice/task/run updates
+  useEffect(() => {
+    if (!isTabActive || mode !== 'live') return
+    const onTasksUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ['world-work-tasks'] })
+    }
+    window.addEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+    const stopWs = watchEvents(
+      (frame) => {
+        if (!frame) {
+          void queryClient.invalidateQueries({ queryKey: ['devices'] })
+          return
+        }
+        if (
+          !frame.replay &&
+          (frame.event.event === 'started' ||
+            frame.event.event === 'finished' ||
+            frame.event.event === 'done' ||
+            frame.event.event === 'error' ||
+            frame.event.event === 'stopped')
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] })
+        }
+      },
+      {
+        onApproval: () => {
+          void queryClient.invalidateQueries({ queryKey: ['world-pending-approvals'] })
+          void queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] })
+        },
+        onChoice: () => {
+          void queryClient.invalidateQueries({ queryKey: ['world-pending-choices'] })
+        },
+        onBoard: () => {
+          void queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] })
+          void queryClient.invalidateQueries({ queryKey: ['agents'] })
+        },
+      },
+    )
+    return () => {
+      window.removeEventListener(WORK_TASKS_UPDATED_EVENT, onTasksUpdated)
+      stopWs()
+    }
+  }, [isTabActive, mode, queryClient])
 
   const agentsById = useMemo(() => {
     const map = new Map<string, Agent>()
@@ -198,6 +354,38 @@ export function WorldScreen() {
     }
     return map
   }, [agentsQuery.data])
+
+  const baseLiveSnapshot = useMemo(
+    () =>
+      buildLiveWorldSnapshot({
+        overview: overviewQuery.data,
+        agents: agentsQuery.data,
+        approvals: approvalsQuery.data?.items,
+        devices: devicesQuery.data,
+        tasks: tasksQuery.data,
+      }),
+    [
+      agentsQuery.data,
+      approvalsQuery.data?.items,
+      devicesQuery.data,
+      overviewQuery.data,
+      tasksQuery.data,
+    ],
+  )
+
+  // Compact signature of streaming turns so high-frequency answer_delta tokens do NOT trigger
+  // full 3D snapshot recomputation or Wall Screen redraws on every single token.
+  const activeTurnOverlaySig = useMemo(() => {
+    const parts: string[] = []
+    for (const turn of Object.values(liveTurns)) {
+      if (!turn.streaming) continue
+      parts.push(
+        `${turn.turnKey}|${turn.agentId}|${turn.userText.slice(0, 48)}|${latestLiveToolLabel(turn) ?? ''}`,
+      )
+    }
+    parts.sort()
+    return parts.join('\n')
+  }, [liveTurns])
 
   const snapshot: WorldSnapshot = useMemo(() => {
     if (mode === 'demo') {
@@ -235,10 +423,14 @@ export function WorldScreen() {
           approvalCount: roomWorkers.filter((w) => w.status === 'approval').length,
         }
       })
+      const demoTasks = (demo.tasks ?? []).map((t) =>
+        demoTaskOverrides[t.id] ? { ...t, ...demoTaskOverrides[t.id] } : t,
+      )
       return {
         ...demo,
         rooms,
         workers,
+        tasks: demoTasks,
         feed: [...demoFeedExtras, ...demo.feed].slice(0, 40),
         telemetry: {
           ...demo.telemetry,
@@ -249,21 +441,18 @@ export function WorldScreen() {
       }
     }
 
-    const live = buildLiveWorldSnapshot({
-      overview: overviewQuery.data,
-      agents: agentsQuery.data,
-      approvals: approvalsQuery.data?.items,
-      devices: devicesQuery.data,
-    })
+    const live = baseLiveSnapshot
 
     // Reflect active in-world direct chat streams immediately on the 3D avatars & telemetry
     const activeByAgent = new Map<string, WorldLiveTurn>()
     const activeByKey = new Map<string, WorldLiveTurn>()
-    for (const turn of Object.values(liveTurns)) {
-      if (!turn.streaming) continue
-      activeByKey.set(turn.turnKey, turn)
-      if (!activeByAgent.has(turn.agentId)) {
-        activeByAgent.set(turn.agentId, turn)
+    if (activeTurnOverlaySig) {
+      for (const turn of Object.values(liveTurnsRef.current)) {
+        if (!turn.streaming) continue
+        activeByKey.set(turn.turnKey, turn)
+        if (!activeByAgent.has(turn.agentId)) {
+          activeByAgent.set(turn.agentId, turn)
+        }
       }
     }
 
@@ -313,22 +502,28 @@ export function WorldScreen() {
       },
     }
   }, [
-    agentsQuery.data,
-    approvalsQuery.data?.items,
+    activeTurnOverlaySig,
+    baseLiveSnapshot,
     demoFeedExtras,
     demoResolvedMap,
+    demoTaskOverrides,
     demoWorkingKeys,
-    devicesQuery.data,
     liveFeedExtras,
-    liveTurns,
     mode,
-    overviewQuery.data,
   ])
 
-  const selectedWorker = useMemo(
-    () => snapshot.workers.find((w) => w.key === selectedKey) ?? null,
-    [selectedKey, snapshot.workers],
-  )
+  const selectedWorker = useMemo(() => {
+    if (!selectedKey) return null
+    const exact = snapshot.workers.find((w) => w.key === selectedKey)
+    if (exact) return exact
+    // Keep the drawer anchored to the same agent if its backing worker key transitions between
+    // `agent:main` and an active session key (`agent:win-xxx`) during a live conversation.
+    const colonIdx = selectedKey.indexOf(':')
+    const agentId = colonIdx > 0 ? selectedKey.slice(0, colonIdx) : selectedKey
+    return snapshot.workers.find((w) => w.agentId === agentId) ?? null
+  }, [selectedKey, snapshot.workers])
+  const selectedWorkerKey = selectedWorker?.key ?? null
+  selectedKeyRef.current = selectedWorkerKey
   const hubCommander = useMemo(
     () =>
       snapshot.workers.find((w) => w.isHubCommander) ??
@@ -344,7 +539,7 @@ export function WorldScreen() {
     const map = new Map<string, number>()
     for (const w of snapshot.workers) {
       let score = 0
-      if (w.key === selectedKey) score += 100
+      if (w.key === selectedWorkerKey) score += 100
       if (w.key === hoveredKey) score += 80
       if (w.status === 'approval') score += 50
       if (w.isHubCommander) score += 40
@@ -353,10 +548,27 @@ export function WorldScreen() {
       map.set(w.key, score)
     }
     labelPriorityRef.current = map
-  }, [hoveredKey, selectedKey, snapshot.workers])
+  }, [hoveredKey, selectedWorkerKey, snapshot.workers])
 
   const handleProject = useCallback((items: ProjectedWorkerOverlay[]) => {
-    const placed: Array<{ left: number; top: number; right: number; bottom: number }> = []
+    // Sync ambient roaming moods to React state ONLY when a worker starts/stops strolling
+    let moodSig = ''
+    for (const item of items) {
+      if (item.roaming && item.moodEmoji) {
+        moodSig += `${item.key}:${item.moodEmoji}:${item.moodLabel ?? ''}|`
+      }
+    }
+    if (moodSig !== roamingSigRef.current) {
+      roamingSigRef.current = moodSig
+      const next: Record<string, { emoji: string; label: string }> = {}
+      for (const item of items) {
+        if (item.roaming && item.moodEmoji) {
+          next[item.key] = { emoji: item.moodEmoji, label: item.moodLabel ?? '' }
+        }
+      }
+      setRoamingMoods(next)
+    }
+
     const prioritized = [...items].sort((a, b) => {
       const pa = labelPriorityRef.current.get(a.key) ?? 0
       const pb = labelPriorityRef.current.get(b.key) ?? 0
@@ -364,23 +576,42 @@ export function WorldScreen() {
       return a.distance - b.distance
     })
 
+    // Phase 1: Batch DOM reads before any style writes to avoid per-frame layout thrashing
+    const hiddenEls: HTMLDivElement[] = []
+    const visibleMeasured: Array<{
+      item: ProjectedWorkerOverlay
+      el: HTMLDivElement
+      w: number
+      h: number
+    }> = []
     for (const item of prioritized) {
       const el = overlayRefs.current.get(item.key)
       if (!el) continue
       if (!item.visible || el.childElementCount === 0) {
-        el.style.opacity = '0'
-        el.style.pointerEvents = 'none'
+        hiddenEls.push(el)
         continue
       }
+      visibleMeasured.push({
+        item,
+        el,
+        w: el.offsetWidth || 124,
+        h: el.offsetHeight || 28,
+      })
+    }
 
-      const w = el.offsetWidth || 124
-      const h = el.offsetHeight || 28
-      let x = Math.round(item.x)
+    // Phase 2: Resolve 2D label collisions in memory and batch DOM style writes
+    for (const el of hiddenEls) {
+      el.style.opacity = '0'
+      el.style.pointerEvents = 'none'
+    }
+
+    const placed: Array<{ left: number; top: number; right: number; bottom: number }> = []
+    const padX = 6
+    const padY = 5
+    for (const { item, el, w, h } of visibleMeasured) {
+      const x = Math.round(item.x)
       let y = Math.round(item.y)
 
-      // Resolve 2D label collisions cleanly by lifting lower-priority neighbors
-      const padX = 6
-      const padY = 5
       for (let attempt = 0; attempt < 5; attempt++) {
         const left = x - w / 2 - padX
         const right = x + w / 2 + padX
@@ -412,32 +643,88 @@ export function WorldScreen() {
         el.style.pointerEvents = 'none'
         continue
       }
-      el.style.transform = `translate3d(${Math.round(item.x)}px, ${Math.round(item.y)}px, 0) translate(-50%, 0)`
+      el.style.transform = `translate3d(${Math.round(item.x)}px, ${Math.round(item.y)}px, 0) translate(-50%, -100%)`
       el.style.opacity = '1'
       el.style.pointerEvents = 'auto'
     }
   }, [])
 
-  // Mount Three.js scene once
+  // Mount Three.js scene and cleanly preserve camera/theme/autoCruise across React 19 <Activity> toggles
   useEffect(() => {
     const container = canvasContainerRef.current
     if (!container) return
     const engine = new AstmoraWorldEngine(
       container,
       {
-        onSelectWorker: (key) => setSelectedKey(key),
+        onSelectWorker: (key) => {
+          setSelectedKey(key)
+          if (key) {
+            setSelectionSeq((s) => s + 1)
+            setTaskPanelOpen(false)
+            setSelectedRack(null)
+            setBonsaiOpen(false)
+          }
+        },
         onHoverWorker: (key) => setHoveredKey(key),
         onProject: handleProject,
         onProjectRooms: handleProjectRooms,
+        onDirectorChange: (enabled) => setAutoCruise(enabled),
+        onPetInteract: (_kind, message) => {
+          soundRef.current?.playSparkle()
+          showToast(message)
+        },
+        onBellRing: (active, gathered) => {
+          setHuddleActive(active)
+          if (active) {
+            soundRef.current?.playBell()
+            showToast(
+              gathered > 0
+                ? `🔔 全员早会集结！${gathered} 位待命智能体正向中枢台靠拢`
+                : '🔔 指挥铜铃已敲响！当前所有智能体都在专注执勤中',
+            )
+          } else {
+            showToast('散会回座，各位智能体正在返回各自工位')
+          }
+        },
+        onSelectRack: (rack) => {
+          setSelectedRack(rack)
+          setTaskPanelOpen(false)
+          setBonsaiOpen(false)
+        },
+        onSelectBonsai: () => {
+          soundRef.current?.playSparkle()
+          setBonsaiOpen(true)
+          setSelectedRack(null)
+          setTaskPanelOpen(false)
+        },
+        onSelectWallScreen: () => {
+          setTaskPanelOpen(true)
+          setSelectedRack(null)
+          setBonsaiOpen(false)
+        },
+        onBossNearbyChange: (target) => setBossNearby(target),
       },
-      initialThemeRef.current,
+      themeIdRef.current,
     )
     engineRef.current = engine
+    if (savedCameraRef.current) {
+      engine.restoreCameraState(savedCameraRef.current)
+    }
+    if (autoCruiseRef.current) {
+      engine.setAutoCruise(true)
+    }
+    if (bossModeRef.current) {
+      engine.setBossMode(true)
+    }
+    if (selectedKeyRef.current) {
+      engine.setSelectedWorker(selectedKeyRef.current)
+    }
     return () => {
+      savedCameraRef.current = engine.getCameraState()
       engine.dispose()
       engineRef.current = null
     }
-  }, [handleProject, handleProjectRooms])
+  }, [handleProject, handleProjectRooms, showToast])
 
   // Sync theme changes cleanly
   useEffect(() => {
@@ -459,8 +746,8 @@ export function WorldScreen() {
 
   // Sync selected ring
   useEffect(() => {
-    engineRef.current?.setSelectedWorker(selectedKey)
-  }, [selectedKey])
+    engineRef.current?.setSelectedWorker(selectedWorkerKey)
+  }, [selectedWorkerKey])
 
   const filteredFeed = useMemo(() => {
     if (feedTab === 'all') return snapshot.feed
@@ -469,14 +756,63 @@ export function WorldScreen() {
 
   function selectAndFocusWorker(key: string) {
     setSelectedKey(key)
+    setSelectionSeq((s) => s + 1)
+    setTaskPanelOpen(false)
+    setSelectedRack(null)
+    setBonsaiOpen(false)
     engineRef.current?.setSelectedWorker(key)
     engineRef.current?.focusWorker(key)
   }
 
+  const handleBossInteract = useCallback(
+    (target: BossNearbyTarget) => {
+      if (target.kind === 'worker') {
+        selectAndFocusWorker(target.key)
+      } else if (target.kind === 'bonsai') {
+        engineRef.current?.focusBonsai()
+        soundRef.current?.playSparkle()
+        setBonsaiOpen(true)
+        setSelectedRack(null)
+        setTaskPanelOpen(false)
+        setSelectedKey(null)
+      } else if (target.kind === 'wallscreen') {
+        engineRef.current?.focusWallScreen()
+        setTaskPanelOpen(true)
+        setSelectedRack(null)
+        setBonsaiOpen(false)
+        setSelectedKey(null)
+      } else if (target.kind === 'coffee') {
+        engineRef.current?.focusCoffeeBar()
+        soundRef.current?.playSparkle()
+        showToast('☕ 给老板端上一杯热手冲！待命智能体会轮流来这里充电')
+      }
+    },
+    [showToast],
+  )
+
+  // Press Enter while Boss Avatar is beside an agent or landmark to interact immediately
+  useEffect(() => {
+    if (!bossMode || !bossNearby) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter') return
+      const active = document.activeElement
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)
+      ) {
+        return
+      }
+      e.preventDefault()
+      handleBossInteract(bossNearby)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [bossMode, bossNearby, handleBossInteract])
+
   function focusNextApproval() {
     const waiting = snapshot.workers.filter((w) => w.status === 'approval')
     if (waiting.length === 0) return
-    const curIdx = waiting.findIndex((w) => w.key === selectedKey)
+    const curIdx = waiting.findIndex((w) => w.key === selectedWorkerKey)
     const next = waiting[(curIdx + 1) % waiting.length]
     selectAndFocusWorker(next.key)
   }
@@ -602,6 +938,91 @@ export function WorldScreen() {
     }, 520)
     demoTimersRef.current.push(timerId)
   }, [])
+
+  const handleApprovePanelTask = useCallback(
+    async (task: WorldTaskBrief) => {
+      setApprovingTaskId(task.id)
+      try {
+        if (mode === 'demo') {
+          setDemoTaskOverrides((prev) => ({
+            ...prev,
+            [task.id]: { approvalState: 'approved', status: 'running' },
+          }))
+          const ownerWorker = snapshot.workers.find((w) => w.agentId === task.ownerAgentId)
+          if (ownerWorker) {
+            engineRef.current?.celebrateWorker(ownerWorker.key, 0x10b981)
+          }
+          soundRef.current?.playSparkle()
+          showToast(`✨ 已批准 ${task.code}，${task.ownerName} 开始推进`)
+          return
+        }
+        await approveWorkTask(task.id, { auto_dispatch: true })
+        const ownerWorker = snapshot.workers.find((w) => w.agentId === task.ownerAgentId)
+        if (ownerWorker) {
+          engineRef.current?.celebrateWorker(ownerWorker.key, 0x10b981)
+        }
+        soundRef.current?.playSparkle()
+        showToast(`✨ 已批准 ${task.code} 并自动派发`)
+        void queryClient.invalidateQueries({ queryKey: ['world-work-tasks'] })
+        void queryClient.invalidateQueries({ queryKey: ['world-runtime-overview'] })
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '批准任务失败')
+      } finally {
+        setApprovingTaskId(null)
+      }
+    },
+    [mode, queryClient, showToast, snapshot.workers],
+  )
+
+  const handleDropTaskOnWorker = useCallback(
+    async (task: WorldTaskBrief, target: WorldWorker) => {
+      engineRef.current?.clearDropPreview()
+      setDraggingTask(null)
+      setDropHoverWorker(null)
+      engineRef.current?.celebrateWorker(target.key, 0xfbbf24)
+      soundRef.current?.playSparkle()
+
+      if (mode === 'demo') {
+        setDemoTaskOverrides((prev) => ({
+          ...prev,
+          [task.id]: {
+            ownerAgentId: target.agentId,
+            ownerName: target.name,
+            projectSlug: target.projectSlug,
+            status: 'running',
+            approvalState: 'approved',
+          },
+        }))
+        selectAndFocusWorker(target.key)
+        handleDemoSend(target, `请接手并推进任务 ${task.code}：${task.title}`)
+        showToast(`✨ 已将 ${task.code} 拖拽指派给 ${target.name}`)
+        return
+      }
+
+      try {
+        await updateWorkTask(task.id, { owner_agent_id: target.agentId })
+        void queryClient.invalidateQueries({ queryKey: ['world-work-tasks'] })
+        selectAndFocusWorker(target.key)
+        setLiveFeedExtras((prev) => [
+          {
+            id: `live-assign-${Date.now()}`,
+            ts: new Date().toISOString(),
+            category: 'system',
+            actor: target.name,
+            agentId: target.agentId,
+            sessionId: target.sessionId,
+            text: `已接手任务 ${task.code} · ${task.title}`,
+            tone: 'ok',
+          },
+          ...prev,
+        ])
+        showToast(`✨ 已将 ${task.code} 指派给 ${target.name}（可在右侧对话直接同步指令）`, 4200)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '任务指派失败')
+      }
+    },
+    [handleDemoSend, mode, queryClient, showToast],
+  )
 
   const handleSendLiveMessage = useCallback(
     async ({
@@ -798,8 +1219,22 @@ export function WorldScreen() {
     if (liveTurnsRef.current[tKey]?.streaming) {
       try {
         await steerChat(target.agentId, text, sessionId)
-      } catch {
-        // Error surfaces if user retries directly inside drawer
+      } catch (err) {
+        setQuickDraft(text)
+        const errMsg = err instanceof Error ? err.message : '插队纠偏发送失败'
+        setLiveFeedExtras((prev) => [
+          {
+            id: `live-steer-err-${Date.now()}`,
+            ts: new Date().toISOString(),
+            category: 'system',
+            actor: target.name,
+            agentId: target.agentId,
+            sessionId,
+            text: errMsg,
+            tone: 'danger',
+          },
+          ...prev,
+        ])
       }
       return
     }
@@ -828,6 +1263,8 @@ export function WorldScreen() {
 
   const rootBgClass = isLight ? 'bg-[#e4ddd2] text-slate-900' : 'bg-[#090d14] text-slate-100'
   const showChatDrawer = Boolean(selectedWorker && !cinemaMode)
+  const showTaskPanel = Boolean(taskPanelOpen && !showChatDrawer && !cinemaMode)
+  const showRightPanel = showChatDrawer || showTaskPanel
 
   const activityFeedPanel = feedOpen ? (
     <div className={`flex flex-col overflow-hidden rounded-2xl border ${hudPanelClass}`}>
@@ -951,13 +1388,37 @@ export function WorldScreen() {
   ) : null
 
   return (
-    <div className={`relative h-full w-full overflow-hidden select-none ${rootBgClass}`}>
+    <div
+      ref={rootContainerRef}
+      style={{ backgroundColor: theme.fogColor }}
+      onDragOver={(e) => {
+        if (!draggingTask) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+        const target = engineRef.current?.previewDropWorkerAtClientPoint(e.clientX, e.clientY) ?? null
+        setDropHoverWorker((prev) => (prev?.key === target?.key ? prev : target))
+      }}
+      onDrop={(e) => {
+        if (!draggingTask) return
+        e.preventDefault()
+        const target =
+          engineRef.current?.previewDropWorkerAtClientPoint(e.clientX, e.clientY) ?? dropHoverWorker
+        if (target) {
+          void handleDropTaskOnWorker(draggingTask, target)
+        } else {
+          engineRef.current?.clearDropPreview()
+          setDraggingTask(null)
+          setDropHoverWorker(null)
+        }
+      }}
+      className={`relative h-full w-full overflow-hidden select-none ${rootBgClass}`}
+    >
       {/* 3D WebGL Canvas */}
       <div ref={canvasContainerRef} className="absolute inset-0" />
 
       {/* Native Retina Projected Room Captions */}
       {!cinemaMode && (
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="pointer-events-none absolute inset-0 z-[5] overflow-hidden">
           {snapshot.rooms
             .filter((r) => !r.isHub && r.id !== 'hub-core')
             .map((room) => (
@@ -968,7 +1429,7 @@ export function WorldScreen() {
                   else roomOverlayRefs.current.delete(room.id)
                 }}
                 style={{ opacity: 0, left: 0, top: 0 }}
-                className="absolute z-[5] will-change-transform"
+                className="absolute origin-bottom will-change-transform"
               >
                 <button
                   type="button"
@@ -993,15 +1454,21 @@ export function WorldScreen() {
         </div>
       )}
 
-      {/* On-Demand Projected 2D Overlays (Shaniu, active/approval/error, hovered, or selected) */}
-      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+      {/* On-Demand Projected 2D Overlays (isolated inside z-10 stacking context, hidden in cinema mode) */}
+      {!cinemaMode && (
+      <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
         {snapshot.workers.map((worker) => {
-          const isSelected = worker.key === selectedKey
+          const isSelected = worker.key === selectedWorkerKey
           const isHovered = worker.key === hoveredKey
+          const roamingMood = roamingMoods[worker.key]
           const hasApproval = worker.status === 'approval' && Boolean(worker.approval)
           const hasTool = worker.status === 'working' && Boolean(worker.liveTool)
           const showLabel = Boolean(
-            worker.isHubCommander || worker.status !== 'idle' || isSelected || isHovered,
+            worker.isHubCommander ||
+              worker.status !== 'idle' ||
+              isSelected ||
+              isHovered ||
+              roamingMood,
           )
 
           return (
@@ -1020,6 +1487,19 @@ export function WorldScreen() {
                   onClick={() => selectAndFocusWorker(worker.key)}
                   className="group flex flex-col items-center gap-1 text-left focus:outline-none"
                 >
+                  {!hasApproval && !hasTool && roamingMood && (
+                    <div
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md ${
+                        isLight
+                          ? 'border-stone-300/90 bg-[#fffdf8]/92 text-slate-700'
+                          : 'border-slate-700/80 bg-slate-950/88 text-slate-200'
+                      }`}
+                    >
+                      <span>{roamingMood.emoji}</span>
+                      <span className="font-medium">{roamingMood.label}</span>
+                    </div>
+                  )}
+
                   {hasApproval && worker.approval && (
                     <div
                       className={`max-w-[164px] rounded-lg border px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-md transition-transform group-hover:scale-[1.03] ${
@@ -1097,8 +1577,10 @@ export function WorldScreen() {
           )
         })}
       </div>
+      )}
 
-      {/* Single-Row Streamlined Top Floating HUD */}
+      {/* Single-Row Streamlined Top Floating HUD (hidden in cinema mode) */}
+      {!cinemaMode && (
       <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
         <div
           className={`pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border px-3 py-1.5 text-xs ${hudPanelClass}`}
@@ -1132,6 +1614,35 @@ export function WorldScreen() {
           >
             <span>{snapshot.telemetry.approvalCount} 待审批</span>
           </button>
+          {snapshot.telemetry.openIssues > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedKey(null)
+                setSelectedRack(null)
+                setBonsaiOpen(false)
+                setTaskPanelOpen((prev) => !prev)
+                engineRef.current?.setSelectedWorker(null)
+                engineRef.current?.focusWallScreen()
+              }}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 tabular-nums transition-colors ${
+                taskPanelOpen
+                  ? isLight
+                    ? 'bg-slate-800 font-medium text-white'
+                    : 'bg-sky-500 font-medium text-slate-950'
+                  : (snapshot.telemetry.taskSummary?.needsAttention ?? 0) > 0
+                    ? isLight
+                      ? 'bg-sky-100 font-medium text-sky-800 hover:bg-sky-200'
+                      : 'bg-sky-500/20 font-medium text-sky-200 hover:bg-sky-500/30'
+                    : isLight
+                      ? 'text-slate-600 hover:bg-stone-200/70'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+              }`}
+            >
+              <ClipboardList size={11} />
+              <span>{snapshot.telemetry.openIssues} 在途任务</span>
+            </button>
+          )}
         </div>
 
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
@@ -1149,17 +1660,20 @@ export function WorldScreen() {
             </button>
           )}
 
-          {/* 2-Style Switcher: 白昼沙盘 / 静谧暗夜 */}
-          <div className={`inline-flex rounded-xl border p-0.5 text-[11px] ${hudPanelClass}`}>
+          {/* 4-Atmosphere Switcher: 晨光 / 白昼 / 日落 / 雨夜 + 自动时段 */}
+          <div className={`inline-flex items-center rounded-xl border p-0.5 text-[11px] ${hudPanelClass}`}>
             {WORLD_THEME_LIST.map((item) => {
-              const active = item.id === themeId
+              const active = !autoTheme && item.id === themeId
               return (
                 <button
                   key={item.id}
                   type="button"
-                  title={item.subtitle}
-                  onClick={() => setThemeId(item.id)}
-                  className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                  title={`${item.label} · ${item.subtitle}`}
+                  onClick={() => {
+                    setAutoTheme(false)
+                    setThemeId(item.id)
+                  }}
+                  className={`rounded-lg px-2 py-1 font-medium transition-colors ${
                     active
                       ? isLight
                         ? 'bg-slate-800 text-white'
@@ -1169,10 +1683,32 @@ export function WorldScreen() {
                         : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  {item.label}
+                  {item.shortLabel}
                 </button>
               )
             })}
+            <button
+              type="button"
+              title="根据本机时间自动切换晨光 / 白昼 / 日落 / 雨夜"
+              onClick={() => {
+                setAutoTheme((prev) => {
+                  const next = !prev
+                  if (next) setThemeId(resolveAutoWorldTheme())
+                  return next
+                })
+              }}
+              className={`rounded-lg px-2 py-1 font-medium transition-colors ${
+                autoTheme
+                  ? isLight
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-amber-500 text-slate-950'
+                  : isLight
+                    ? 'text-slate-500 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              自动
+            </button>
           </div>
 
           {/* Live / Demo Toggle */}
@@ -1215,10 +1751,55 @@ export function WorldScreen() {
 
           <button
             type="button"
+            title={bossMode ? '退出老板巡场模式' : '召唤老板化身自由巡场（点击地板或 WASD 走动）'}
+            onClick={() => {
+              const next = !bossMode
+              setBossMode(next)
+              engineRef.current?.setBossMode(next)
+              if (next) {
+                showToast('🚶 已进入老板巡场模式：点击地板或按 WASD 自由漫步，走近员工按 Enter 开聊', 4200)
+              }
+            }}
+            className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
+              bossMode
+                ? isLight
+                  ? 'border-amber-500 bg-amber-600 text-white shadow-md'
+                  : 'border-amber-400 bg-amber-500 text-slate-950 shadow-md'
+                : pillButtonClass
+            }`}
+          >
+            <Footprints size={12} />
+            <span>{bossMode ? '巡场中' : '老板巡场'}</span>
+          </button>
+
+          <button
+            type="button"
+            title={huddleActive ? '散会，让智能体返回各自工位' : '敲响中枢铜铃，召集待命智能体开全员早会'}
+            onClick={() => {
+              engineRef.current?.toggleHuddle()
+            }}
+            className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
+              huddleActive
+                ? isLight
+                  ? 'border-amber-500 bg-amber-100 text-amber-900'
+                  : 'border-amber-400/60 bg-amber-500/25 text-amber-200'
+                : pillButtonClass
+            }`}
+          >
+            <Bell size={12} className={huddleActive ? 'animate-bounce' : undefined} />
+            <span>{huddleActive ? '散会回座' : '摇铃集结'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               engineRef.current?.focusHub()
               if (hubCommander) {
                 setSelectedKey(hubCommander.key)
+                setSelectionSeq((s) => s + 1)
+                setTaskPanelOpen(false)
+                setSelectedRack(null)
+                setBonsaiOpen(false)
                 engineRef.current?.setSelectedWorker(hubCommander.key)
               }
             }}
@@ -1232,6 +1813,9 @@ export function WorldScreen() {
             type="button"
             onClick={() => {
               setSelectedKey(null)
+              setSelectedRack(null)
+              setBonsaiOpen(false)
+              setTaskPanelOpen(true)
               engineRef.current?.setSelectedWorker(null)
               engineRef.current?.focusWallScreen()
             }}
@@ -1251,11 +1835,13 @@ export function WorldScreen() {
           </button>
         </div>
       </div>
+      )}
 
       {/* Direct In-World Worker Conversation Drawer (replaces navigating away to '/') */}
       {showChatDrawer && selectedWorker && (
         <WorldChatDrawer
           worker={selectedWorker}
+          selectionSeq={selectionSeq}
           agent={agentsById.get(selectedWorker.agentId) ?? null}
           mode={mode}
           isLight={isLight}
@@ -1278,9 +1864,158 @@ export function WorldScreen() {
         />
       )}
 
-      {/* Bottom Controls: Spotlight Command Bar (overview) OR Compact Activity Dock (while chatting) */}
+      {/* Draggable Task Center Dispatch Panel (opens from Wall Screen or Task Count pill) */}
+      {showTaskPanel && (
+        <WorldTaskPanel
+          tasks={snapshot.tasks ?? []}
+          mode={mode}
+          isLight={isLight}
+          approvingId={approvingTaskId}
+          draggingTaskId={draggingTask?.id ?? null}
+          onDragStartTask={(task) => setDraggingTask(task)}
+          onDragEndTask={() => {
+            engineRef.current?.clearDropPreview()
+            setDraggingTask(null)
+            setDropHoverWorker(null)
+          }}
+          onFocusOwner={(ownerAgentId) => {
+            const target = snapshot.workers.find((w) => w.agentId === ownerAgentId)
+            if (target) {
+              engineRef.current?.focusWorker(target.key)
+              engineRef.current?.celebrateWorker(target.key, 0x38bdf8)
+            }
+          }}
+          onApproveTask={(task) => void handleApprovePanelTask(task)}
+          onClose={() => setTaskPanelOpen(false)}
+        />
+      )}
+
+      {/* 3D Server Rack Device Inspector Card (in-place, no navigation away) */}
+      {!cinemaMode && selectedRack && !showRightPanel && (
+        <div
+          className={`pointer-events-auto absolute top-14 right-3 z-30 w-80 rounded-2xl border p-3.5 text-xs ${hudPanelClass}`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Server size={14} className={selectedRack.online ? 'text-emerald-500' : 'text-slate-400'} />
+              <div>
+                <div className="font-semibold">{selectedRack.name}</div>
+                <div className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                  {selectedRack.kind.toUpperCase()} · {selectedRack.online ? '在线运行中' : '当前离线'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭机柜信息"
+              onClick={() => setSelectedRack(null)}
+              className={isLight ? 'text-slate-400 hover:text-slate-700' : 'text-slate-400 hover:text-white'}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div
+            className={`mt-2.5 flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] ${
+              isLight ? 'border-stone-200 bg-white/80 text-slate-600' : 'border-slate-800 bg-slate-900/80 text-slate-300'
+            }`}
+          >
+            <span className="truncate">{selectedRack.id}</span>
+            <button
+              type="button"
+              title="复制设备 ID"
+              onClick={() => {
+                void navigator.clipboard?.writeText(selectedRack.id)
+                showToast(`已复制节点 ID：${selectedRack.name}`)
+              }}
+              className="shrink-0 opacity-70 hover:opacity-100"
+            >
+              <Copy size={11} />
+            </button>
+          </div>
+          <div className="mt-2.5 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setQuickDraft(`帮我巡检节点 ${selectedRack.name}（${selectedRack.id}）的在线健康度与负载状态`)
+                setSelectedRack(null)
+                engineRef.current?.focusHub()
+                showToast('已在下方指令栏填好节点巡检指令，回车即可发给中枢')
+              }}
+              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500"
+            >
+              <MessageSquare size={11} />
+              <span>让中枢巡检该节点</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Evolution Bonsai Greenhouse Popover */}
+      {!cinemaMode && bonsaiOpen && !showRightPanel && (
+        <div
+          className={`pointer-events-auto absolute top-14 right-3 z-30 w-80 rounded-2xl border p-3.5 text-xs ${hudPanelClass}`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sprout size={14} className={isLight ? 'text-amber-600' : 'text-amber-400'} />
+              <div>
+                <div className="font-semibold">后脑进化温室</div>
+                <div className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                  金色光叶随系统自进化规则晋升实时生长
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭进化温室"
+              onClick={() => setBonsaiOpen(false)}
+              className={isLight ? 'text-slate-400 hover:text-slate-700' : 'text-slate-400 hover:text-white'}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="mt-2.5 grid grid-cols-2 gap-2">
+            <div
+              className={`rounded-xl border p-2 ${
+                isLight ? 'border-stone-200 bg-white/85' : 'border-slate-800 bg-slate-900/75'
+              }`}
+            >
+              <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>24h 晋升规则</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-amber-500">
+                {snapshot.telemetry.evolutionCommitted24h}
+              </div>
+            </div>
+            <div
+              className={`rounded-xl border p-2 ${
+                isLight ? 'border-stone-200 bg-white/85' : 'border-slate-800 bg-slate-900/75'
+              }`}
+            >
+              <div className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>活跃进化基因</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-emerald-500">
+                {mode === 'live' ? (overviewQuery.data?.evolution?.active_genes ?? 0) : 12}
+              </div>
+            </div>
+          </div>
+          {mode === 'live' && (overviewQuery.data?.evolution?.recent_runs?.length ?? 0) > 0 && (
+            <div className="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto">
+              {overviewQuery.data!.evolution!.recent_runs.slice(0, 4).map((run) => (
+                <div
+                  key={run.id}
+                  className={`rounded-lg border px-2 py-1.5 text-[11px] ${
+                    isLight ? 'border-stone-200/90 bg-white/75' : 'border-slate-800 bg-slate-900/70'
+                  }`}
+                >
+                  <div className="line-clamp-2 font-medium">{run.proposal_title}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Bottom Controls: Spotlight Command Bar (overview) OR Compact Activity Dock (while side panel open) */}
       {!cinemaMode &&
-        (showChatDrawer ? (
+        (showRightPanel ? (
           <div className="pointer-events-auto absolute bottom-3 left-3 z-20 flex w-[min(420px,calc(100vw-24px))] flex-col items-start gap-2">
             {activityFeedPanel && <div className="w-full">{activityFeedPanel}</div>}
             <button
@@ -1376,10 +2111,73 @@ export function WorldScreen() {
           </div>
         ))}
 
-      {/* Minimal Bottom-Right Control Dock */}
+      {/* Live Drag-to-3D-Desk Drop Banner */}
+      {draggingTask && (
+        <div className="pointer-events-none absolute top-16 left-1/2 z-40 -translate-x-1/2">
+          <div
+            className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-medium shadow-xl backdrop-blur-xl ${
+              dropHoverWorker
+                ? 'border-emerald-400 bg-emerald-600 text-white'
+                : hudPanelClass
+            }`}
+          >
+            <Sparkles size={13} />
+            <span>
+              {dropHoverWorker
+                ? `松手将 ${draggingTask.code} 指派给 ${dropHoverWorker.name}`
+                : `拖动 ${draggingTask.code} 到任意 3D 工位上松手即可指派`}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Boss Patrol Proximity Prompt Chip */}
+      {bossMode && bossNearby && !showRightPanel && !cinemaMode && (
+        <div className="pointer-events-auto absolute bottom-16 left-1/2 z-30 -translate-x-1/2">
+          <button
+            type="button"
+            onClick={() => handleBossInteract(bossNearby)}
+            className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-lg backdrop-blur-xl transition-transform hover:scale-[1.03] ${
+              isLight
+                ? 'border-amber-400 bg-[#fffdf8]/95 text-slate-900'
+                : 'border-amber-400/60 bg-slate-950/92 text-amber-50'
+            }`}
+          >
+            <kbd
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                isLight ? 'border-stone-300 bg-stone-100 text-slate-700' : 'border-slate-700 bg-slate-800 text-slate-200'
+              }`}
+            >
+              Enter
+            </kbd>
+            <span>
+              {bossNearby.kind === 'worker'
+                ? `和 ${bossNearby.name} 原地交谈`
+                : bossNearby.kind === 'bonsai'
+                  ? '查看后脑进化温室'
+                  : bossNearby.kind === 'wallscreen'
+                    ? '打开任务派单台'
+                    : '在手冲咖啡角小憩'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Playful Robo-Cat / Bell / Dispatch Toast */}
+      {petToast && !draggingTask && (
+        <div className="pointer-events-none absolute top-16 left-1/2 z-30 -translate-x-1/2">
+          <div
+            className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-lg backdrop-blur-xl ${hudPanelClass}`}
+          >
+            <span>{petToast}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Minimal Bottom-Right Control Dock (z-40 so help popover stays above chat drawer) */}
       <div
-        className={`pointer-events-auto absolute right-3 z-20 flex flex-col items-end gap-2 ${
-          cinemaMode || showChatDrawer ? 'bottom-3' : 'bottom-16 lg:bottom-3'
+        className={`pointer-events-auto absolute right-3 z-40 flex flex-col items-end gap-2 ${
+          cinemaMode || showRightPanel ? 'bottom-3' : 'bottom-16 lg:bottom-3'
         }`}
       >
         {!cinemaMode && helpOpen && (
@@ -1463,8 +2261,8 @@ export function WorldScreen() {
           </button>
           <button
             type="button"
-            title={autoCruise ? '停止巡航' : '自动巡航'}
-            aria-label="自动巡航"
+            title={autoCruise ? '停止智能导播' : '智能导播镜头'}
+            aria-label="智能导播"
             onClick={() => {
               const next = !autoCruise
               setAutoCruise(next)
@@ -1481,6 +2279,23 @@ export function WorldScreen() {
             }`}
           >
             <Compass size={13} />
+          </button>
+          <button
+            type="button"
+            title={soundEnabled ? '关闭环境与交互音效' : '开启轻音效与雨夜白噪音'}
+            aria-label="氛围音效"
+            onClick={() => setSoundEnabled((prev) => !prev)}
+            className={`inline-flex size-7 items-center justify-center rounded-lg transition-colors ${
+              soundEnabled
+                ? isLight
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-amber-500 text-slate-950'
+                : isLight
+                  ? 'text-slate-600 hover:bg-stone-200 hover:text-slate-900'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+          >
+            {soundEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
           </button>
           <button
             type="button"

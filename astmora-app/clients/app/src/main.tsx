@@ -89,6 +89,10 @@ const Settings = withLazyScreen(
   () => import('./screens/settings').then((m) => ({ default: m.Settings })),
   '正在加载设置…',
 )
+const TasksScreen = withLazyScreen(
+  () => import('./screens/tasks').then((m) => ({ default: m.TasksScreen })),
+  '正在加载任务中心…',
+)
 const TriggersScreen = withLazyScreen(
   () => import('./screens/triggers').then((m) => ({ default: m.TriggersScreen })),
   '正在加载触发器…',
@@ -102,6 +106,7 @@ import {
   validateMessagesSearch,
   validatePluginsSearch,
   validateSettingsSearch,
+  validateTasksSearch,
 } from './lib/route-search'
 import {
   resetWorkspaceTabs,
@@ -171,6 +176,13 @@ const triggersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/triggers',
   component: TriggersScreen,
+})
+
+const tasksRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/tasks',
+  validateSearch: validateTasksSearch,
+  component: TasksScreen,
 })
 
 const pluginsRoute = createRoute({
@@ -269,6 +281,7 @@ const KEEP_ALIVE_SCREENS: KeepAliveScreenRegistry = {
   '/ext': EmbeddedAppScreen,
   '/contacts': Contacts,
   '/credentials': Credentials,
+  '/tasks': TasksScreen,
   '/triggers': TriggersScreen,
   '/plugins': Plugins,
   '/library': LibraryScreen,
@@ -299,7 +312,7 @@ if (
 }
 
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, homeRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, capabilitiesRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, homeRoute, tasksRoute, appsRoute, extRoute, contactsRoute, credentialsRoute, triggersRoute, pluginsRoute, capabilitiesRoute, libraryRoute, worldRoute, remoteControlRoute, devicesRoute, settingsRoute, filesRoute]),
   defaultErrorComponent: RootRouterErrorFallback,
 })
 

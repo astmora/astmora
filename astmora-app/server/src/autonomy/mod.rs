@@ -21,5 +21,6 @@ pub mod sensor;
 pub mod tools;
 pub mod verifier;
 
+pub use evolution::EvolutionMode;
 pub use pump::AutonomyKernel;
 pub use tools::{AutonomyRuntimeHook, AutonomyToolProvider};

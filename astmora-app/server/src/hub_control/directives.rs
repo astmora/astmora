@@ -536,6 +536,33 @@ impl DirectiveStore {
         self.count_queued_for_agent_brain(HUB_AGENT_ID, brain_sid)
     }
 
+    pub fn latest_directive_for_source(
+        &self,
+        agent_id: &str,
+        target_brain: &str,
+        source: &str,
+    ) -> Result<Option<HubDirectiveRecord>, String> {
+        let Some(role) = HubBrainRole::from_session_id(target_brain) else {
+            return Ok(None);
+        };
+        let aid = normalize_agent_id(Some(agent_id));
+        let src = source.trim();
+        let conn = self.db.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
+        conn.query_row(
+            "SELECT id, agent_id, target_brain, title, goal, context_json, priority, source,
+                    status, result_summary, artifacts_json, last_error, created_at, started_at,
+                    finished_at, updated_at
+             FROM hub_directives
+             WHERE agent_id = ?1 AND target_brain = ?2 AND source = ?3
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![aid, role.session_id(), src],
+            row_to_directive,
+        )
+        .optional()
+        .map_err(|e| format!("query latest directive for source `{src}`: {e}"))
+    }
+
     pub fn count_queued_for_agent_brain(&self, agent_id: &str, brain_sid: &str) -> usize {
         let Some(role) = HubBrainRole::from_session_id(brain_sid) else {
             return 0;
@@ -816,12 +843,33 @@ impl DirectiveStore {
                         "source": source,
                     })
                     .to_string();
+                    let is_silent_patrol_source = matches!(
+                        source.trim(),
+                        "autonomy_evolution_patrol"
+                            | "specialist_local_reflect"
+                            | "sensor_anomaly"
+                    );
+                    let severity = if is_silent_patrol_source {
+                        "silent"
+                    } else {
+                        "normal"
+                    };
                     conn.execute(
                         "INSERT INTO hub_main_events (
                             id, agent_id, kind, source_brain, directive_id, title, summary,
                             payload_json, severity, status, created_at, digested_at
-                        ) VALUES (?1, ?2, 'directive_failed', ?3, ?4, ?5, ?6, ?7, 'normal', 'pending', ?8, NULL)",
-                        params![evt_id, agent_id, target_brain, id, title, summary, payload_json, now],
+                        ) VALUES (?1, ?2, 'directive_failed', ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL)",
+                        params![
+                            evt_id,
+                            agent_id,
+                            target_brain,
+                            id,
+                            title,
+                            summary,
+                            payload_json,
+                            severity,
+                            now
+                        ],
                     )
                     .map_err(|e| format!("enqueue main event for interrupted directive {id}: {e}"))?;
                 }
@@ -1308,6 +1356,38 @@ mod tests {
         let requeued = store.get_directive(&replay_dir.id).unwrap().unwrap();
         assert_eq!(requeued.status, DirectiveStatus::Queued);
         assert!(requeued.started_at.is_none());
+
+        // Interrupted `sensor_anomaly` patrol emits a Silent event on restart so it does not spam
+        // the owner's main chat window.
+        let sensor_dir = store
+            .enqueue_directive(CreateDirectiveInput {
+                target_brain: BRAIN_OPS_SESSION_ID.into(),
+                title: "系统异常自动自愈巡检".into(),
+                goal: "self heal".into(),
+                priority: Some(85),
+                source: Some("sensor_anomaly".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let claimed_sensor = store
+            .claim_next_for_brain(BRAIN_OPS_SESSION_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_sensor.id, sensor_dir.id);
+        assert_eq!(store.recover_interrupted_on_startup().unwrap(), 1);
+        let all_events = store.list_main_events(Some("pending"), true, 20).unwrap();
+        let sensor_ev = all_events
+            .iter()
+            .find(|e| e.directive_id == sensor_dir.id)
+            .expect("expected silent event for interrupted sensor_anomaly");
+        assert_eq!(sensor_ev.severity, MainEventSeverity::Silent);
+        assert_eq!(
+            store
+                .latest_directive_for_source(HUB_AGENT_ID, BRAIN_OPS_SESSION_ID, "sensor_anomaly")
+                .unwrap()
+                .map(|d| d.id),
+            Some(sensor_dir.id)
+        );
     }
 
     #[test]

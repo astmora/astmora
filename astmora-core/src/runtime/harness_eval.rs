@@ -448,8 +448,8 @@ async fn run_single_tier2_case(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| runtime.default_model.as_str())
-        .to_owned();
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| runtime.live_default_model());
 
     let mut prompts = Vec::with_capacity(1 + followups.len());
     prompts.push(initial_prompt);

@@ -30,6 +30,7 @@ pub mod openilink;
 pub mod plugins;
 pub mod sync;
 pub mod system_proxy;
+pub mod tasks;
 pub mod triggers;
 pub mod updater;
 pub mod web_access;

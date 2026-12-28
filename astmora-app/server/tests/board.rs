@@ -173,8 +173,8 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         0
     );
 
-    // 3. Create a Main-Session DAG with 2 dependent nodes.
-    let create_dag = app
+    // 3. Retired `/api/board/dags` route returns 404 (replaced by Unified Task Center `/api/tasks`).
+    let retired_dag = app
         .clone()
         .oneshot(
             Request::builder()
@@ -184,13 +184,8 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
                 .body(Body::from(
                     json!({
                         "id": "dag-deploy",
-                        "title": "新版发布流水线",
-                        "owner_agent_id": HUB_AGENT_ID,
-                        "session_id": MAIN_SESSION_ID,
-                        "nodes": [
-                            { "id": "build", "title": "编译后端与前端", "depends_on": [] },
-                            { "id": "restart", "title": "重启常驻服务并验收", "depends_on": ["build"] }
-                        ]
+                        "title": "retired dag",
+                        "nodes": []
                     })
                     .to_string(),
                 ))
@@ -198,41 +193,10 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
         )
         .await
         .unwrap();
-    assert_eq!(create_dag.status(), StatusCode::OK);
-    let dag_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(create_dag.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(dag_json["dag"]["status"], "active");
-    assert_eq!(dag_json["dag"]["nodes"][0]["status"], "ready");
-    assert_eq!(dag_json["dag"]["nodes"][1]["status"], "pending");
+    assert_eq!(retired_dag.status(), StatusCode::NOT_FOUND);
 
-    // 4. Start node `build` bound to window `fork-bld1`.
-    let start_n1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/board/dags/dag-deploy/nodes/build/start")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "window_agent_id": HUB_AGENT_ID,
-                        "window_session_id": "fork-bld1"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(start_n1.status(), StatusCode::OK);
-
-    // 5. GET /api/board returns clean Attention + Active DAG + Schedules snapshot.
+    // 4. GET /api/board returns clean Attention + Schedules snapshot.
     let snap_resp = app
-        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/board")
@@ -248,96 +212,9 @@ async fn board_http_attention_lifo_and_dag_auto_archive_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(snap["counts"]["active_dags"], 1);
-    assert_eq!(snap["counts"]["running_nodes"], 1);
-    assert_eq!(
-        snap["active_dags"][0]["nodes"][0]["window_session_id"],
-        "fork-bld1"
-    );
     assert!(snap["windows"].is_array());
     assert!(snap["schedules"].is_array());
+    assert!(snap.get("active_dags").is_none());
+    assert!(snap.get("archived_dags").is_none());
     assert!(snap.get("llm_telemetry").is_none());
-
-    // 6. Complete `build` -> unlocks `restart`; complete `restart` -> auto-archives DAG!
-    let done_n1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/board/dags/dag-deploy/nodes/build/complete")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "result_summary": "build green" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(done_n1.status(), StatusCode::OK);
-    let done_n1_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(done_n1.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(done_n1_json["unlocked_node_ids"][0], "restart");
-    assert_eq!(done_n1_json["dag_auto_archived"], false);
-
-    let done_n2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/board/dags/dag-deploy/nodes/restart/complete")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "result_summary": "live ok" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(done_n2.status(), StatusCode::OK);
-    let done_n2_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(done_n2.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(done_n2_json["dag_auto_archived"], true);
-    assert_eq!(done_n2_json["dag"]["status"], "archived");
-
-    // 7. GET /api/board now shows DAG moved into archived_dags.
-    let snap2_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/board")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let snap2: Value = serde_json::from_slice(
-        &axum::body::to_bytes(snap2_resp.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(snap2["counts"]["active_dags"], 0);
-    assert_eq!(snap2["counts"]["archived_dags"], 1);
-
-    // 8. DELETE archived DAG.
-    let del_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/board/dags/dag-deploy")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(del_resp.status(), StatusCode::OK);
 }

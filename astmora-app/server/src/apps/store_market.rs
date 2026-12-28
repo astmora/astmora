@@ -24,7 +24,7 @@ use crate::{
     domain::{atomic_write_bytes, atomic_write_json, validate_id},
     plugins::{
         market::{
-            apply_source_error, compare_version_keys, copy_dir_filtered,
+            apply_source_error, compare_version_keys, copy_dir_filtered, ensure_cached_repo_lf,
             is_writable_local_market_dir, read_bounded_file_to_string, read_bounded_http_bytes,
             remove_dir_transactionally, run_git_sync, safe_rel_path,
             validate_git_branch, validate_market_location, validate_publish_version,
@@ -973,10 +973,16 @@ impl AppStoreManager {
             {
                 // Staged cleanly from the pinned git_tag snapshot.
             } else {
+                if repo_root.starts_with(self.cache_root()) {
+                    ensure_cached_repo_lf(&repo_root).await;
+                }
                 let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
                 copy_dir_filtered(&src_dir, stage.path())?;
             }
         } else {
+            if repo_root.starts_with(self.cache_root()) {
+                ensure_cached_repo_lf(&repo_root).await;
+            }
             let src_dir = safe_rel_path(&repo_root, &ver_entry.path)?;
             copy_dir_filtered(&src_dir, stage.path())?;
         }
@@ -1634,6 +1640,60 @@ permissions:
             "tampered digest must fail"
         );
     }
+
+    #[test]
+    fn try_stage_from_git_tag_preserves_lf_even_when_autocrlf_is_true() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("store");
+        let app_dir = repo.join("apps/demo-app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("APP.yaml"),
+            "schema_version: 1\nid: demo-app\nname: Demo\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("README.md"), "line1\nline2\n").unwrap();
+        let expected_sha = compute_tree_sha256(&app_dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@astmora.ai"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "v1.0.0"]);
+        run(&["tag", "apps/demo-app/v1.0.0"]);
+
+        // Simulate Windows Git for Windows global/local `core.autocrlf=true`.
+        run(&["config", "core.autocrlf", "true"]);
+
+        let stage = tempfile::tempdir().unwrap();
+        let staged =
+            try_stage_from_git_tag(&repo, "apps/demo-app/v1.0.0", "apps/demo-app", stage.path())
+                .expect("stage from tag");
+        assert!(staged, "tag should be staged");
+
+        let raw_yaml = std::fs::read(stage.path().join("APP.yaml")).unwrap();
+        assert!(
+            !raw_yaml.windows(2).any(|w| w == b"\r\n"),
+            "staged APP.yaml must keep LF endings, got CRLF"
+        );
+        let actual_sha = compute_tree_sha256(stage.path()).unwrap();
+        assert_eq!(actual_sha, expected_sha);
+    }
 }
 
 /// Parses a `major.minor.patch` SemVer prefix (ignoring optional leading `v` or prerelease suffix)
@@ -1700,9 +1760,15 @@ pub(crate) fn try_stage_from_git_tag(
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
+                "core.symlinks=false",
+                "-c",
                 "credential.helper=",
                 "-c",
                 "core.askPass=",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
                 "fetch",
                 "--depth",
                 "1",
@@ -1725,7 +1791,23 @@ pub(crate) fn try_stage_from_git_tag(
     let archive = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["archive", "--format=tar", "-o"])
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "archive",
+            "--format=tar",
+            "-o",
+        ])
         .arg(&tmp_tar)
         .arg(trimmed_tag)
         .arg("--")

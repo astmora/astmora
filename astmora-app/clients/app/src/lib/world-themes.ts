@@ -1,10 +1,17 @@
-export type WorldThemeId = 'studio' | 'obsidian'
+export type WorldThemeId = 'morning' | 'studio' | 'sunset' | 'obsidian'
+
+export type WorldSkyStyle = 'morning' | 'day' | 'sunset' | 'night'
 
 export interface WorldThemeSpec {
   id: WorldThemeId
   label: string
+  shortLabel: string
   subtitle: string
   isLight: boolean
+  skyStyle: WorldSkyStyle
+  hasRain: boolean
+  hasSunMotes: boolean
+  lampGlowOpacity: number
 
   // Sky & horizon fog (zero haze over campus)
   skyTop: string
@@ -88,11 +95,101 @@ export interface WorldThemeSpec {
 }
 
 export const WORLD_THEMES: Record<WorldThemeId, WorldThemeSpec> = {
+  morning: {
+    id: 'morning',
+    label: '晨光画室',
+    shortLabel: '晨光',
+    subtitle: '清透晨雾 · 柔和东向天光 · 微尘光束',
+    isLight: true,
+    skyStyle: 'morning',
+    hasRain: false,
+    hasSunMotes: true,
+    lampGlowOpacity: 0.08,
+
+    skyTop: '#d7e4ef',
+    skyMid: '#e5edf3',
+    skyHorizon: '#eef1f0',
+    skyBottom: '#e3e6e4',
+    fogColor: '#e6eaec',
+    fogNear: 74,
+    fogFar: 170,
+
+    toneMappingExposure: 1.06,
+    envIntensity: 0.62,
+    bloomStrength: 0,
+    bloomRadius: 0,
+    bloomThreshold: 1.0,
+
+    hemiSky: '#f7fbff',
+    hemiGround: '#9aa4ad',
+    hemiIntensity: 0.72,
+    keyColor: '#fff8ea',
+    keyIntensity: 2.15,
+    keyPosition: [-22, 22, 15],
+    fillColor: '#cfe5fa',
+    fillIntensity: 0.56,
+    fillPosition: [16, 16, 12],
+    rimColor: '#e4f0ff',
+    rimIntensity: 0.34,
+    rimPosition: [10, 14, -18],
+    deskLampEmissive: '#f8d79c',
+
+    floorBase: '#dde2e5',
+    floorGrainA: 'rgba(92, 108, 124, 0.045)',
+    floorGrainB: 'rgba(255, 255, 255, 0.28)',
+    floorRoughness: 0.88,
+    floorMetalness: 0.02,
+    promenadeSlab: '#eef1f2',
+    roomPlinth: '#f5f7f8',
+    islandOutline: '#bac4cc',
+    roomRugBase: '#ebeef0',
+    roomParapet: '#e7ebee',
+    hubRiser: '#4a5562',
+    shaniuGold: '#c99b4a',
+    shaniuBronze: '#967032',
+    roomAccents: ['#c99b4a', '#4a6b7c', '#4f7a6d', '#746c8a', '#856c58', '#567387'],
+
+    rackBody: '#283340',
+    rackTrim: '#48596b',
+
+    deskTop: '#cca177',
+    deskMat: '#28303b',
+    deskLeg: '#2d3642',
+    chairFabric: '#36414f',
+    chairFrame: '#84909e',
+    monitorFrame: '#171d26',
+    monitorStand: '#6f7c8a',
+    mugColor: '#f7f8fa',
+    potColor: '#d0d5da',
+    plantFoliage: '#3a7459',
+    plantFoliageAlt: '#538f70',
+    lampMetal: '#a68246',
+
+    signBg: '#f9fbfc',
+    plaqueSubtleBg: '#f3f6f8',
+    signBorder: '#b8c3cc',
+    signTitle: '#1c2430',
+    signSub: '#556270',
+    idleScreenBg: '#1c2633',
+    idleScreenAccent: '#829bb8',
+    idleScreenSub: '#4c5f75',
+    workingScreenBg: '#0d1622',
+    workingScreenHeader: '#18273a',
+    workingScreenAccent: '#10b981',
+    workingScreenBarA: '#64748b',
+    workingScreenBarB: '#34d399',
+  },
+
   studio: {
     id: 'studio',
     label: '白昼沙盘',
+    shortLabel: '白昼',
     subtitle: '暖橡木展厅 · 自然天光幕墙 · 建筑微缩质感',
     isLight: true,
+    skyStyle: 'day',
+    hasRain: false,
+    hasSunMotes: false,
+    lampGlowOpacity: 0.06,
 
     skyTop: '#e8e2d8',
     skyMid: '#ebe6de',
@@ -168,11 +265,101 @@ export const WORLD_THEMES: Record<WorldThemeId, WorldThemeSpec> = {
     workingScreenBarB: '#34d399',
   },
 
+  sunset: {
+    id: 'sunset',
+    label: '黄金日落',
+    shortLabel: '日落',
+    subtitle: '橘金斜阳长影 · 晚霞天际线 · 暖灯初上',
+    isLight: true,
+    skyStyle: 'sunset',
+    hasRain: false,
+    hasSunMotes: true,
+    lampGlowOpacity: 0.24,
+
+    skyTop: '#d7a89a',
+    skyMid: '#e8bfa3',
+    skyHorizon: '#f0cdb0',
+    skyBottom: '#dfc0aa',
+    fogColor: '#e3c4ad',
+    fogNear: 68,
+    fogFar: 162,
+
+    toneMappingExposure: 1.05,
+    envIntensity: 0.5,
+    bloomStrength: 0,
+    bloomRadius: 0,
+    bloomThreshold: 1.0,
+
+    hemiSky: '#ffe3c4',
+    hemiGround: '#7a5948',
+    hemiIntensity: 0.58,
+    keyColor: '#ffc889',
+    keyIntensity: 2.55,
+    keyPosition: [28, 13, 10],
+    fillColor: '#b7b9df',
+    fillIntensity: 0.42,
+    fillPosition: [-18, 14, 12],
+    rimColor: '#ffad72',
+    rimIntensity: 0.48,
+    rimPosition: [16, 10, -18],
+    deskLampEmissive: '#ffd186',
+
+    floorBase: '#d8beaa',
+    floorGrainA: 'rgba(110, 74, 52, 0.06)',
+    floorGrainB: 'rgba(255, 232, 206, 0.22)',
+    floorRoughness: 0.86,
+    floorMetalness: 0.03,
+    promenadeSlab: '#e8d4c2',
+    roomPlinth: '#efe0d2',
+    islandOutline: '#ba9a82',
+    roomRugBase: '#e4d1c0',
+    roomParapet: '#dfcbb8',
+    hubRiser: '#52382c',
+    shaniuGold: '#d19843',
+    shaniuBronze: '#9e6828',
+    roomAccents: ['#d19843', '#5c6678', '#5c7566', '#8a5d54', '#725d7a', '#966b4c'],
+
+    rackBody: '#292e3a',
+    rackTrim: '#4c4e5e',
+
+    deskTop: '#b07647',
+    deskMat: '#24252d',
+    deskLeg: '#2b2c35',
+    chairFabric: '#353744',
+    chairFrame: '#7d7a84',
+    monitorFrame: '#161820',
+    monitorStand: '#6b6c78',
+    mugColor: '#f6ede4',
+    potColor: '#c7b09e',
+    plantFoliage: '#3d664a',
+    plantFoliageAlt: '#597f5c',
+    lampMetal: '#b5843d',
+
+    signBg: '#faf0e6',
+    plaqueSubtleBg: '#f4e6d8',
+    signBorder: '#c4a48a',
+    signTitle: '#241e1c',
+    signSub: '#6b5344',
+    idleScreenBg: '#1b202e',
+    idleScreenAccent: '#9aa0ba',
+    idleScreenSub: '#515870',
+    workingScreenBg: '#111624',
+    workingScreenHeader: '#1e2438',
+    workingScreenAccent: '#34d399',
+    workingScreenBarA: '#707890',
+    workingScreenBarB: '#fbbf24',
+  },
+
   obsidian: {
     id: 'obsidian',
-    label: '静谧暗夜',
-    subtitle: '夜景天际线幕墙 · 暗胡桃木 · 暖光建筑氛围',
+    label: '雨夜港湾',
+    shortLabel: '雨夜',
+    subtitle: '细雨天际线幕墙 · 暗胡桃木 · 暖灯治愈氛围',
     isLight: false,
+    skyStyle: 'night',
+    hasRain: true,
+    hasSunMotes: false,
+    lampGlowOpacity: 0.34,
 
     skyTop: '#060a12',
     skyMid: '#0b1220',
@@ -250,17 +437,26 @@ export const WORLD_THEMES: Record<WorldThemeId, WorldThemeSpec> = {
 }
 
 export const WORLD_THEME_LIST: WorldThemeSpec[] = [
+  WORLD_THEMES.morning,
   WORLD_THEMES.studio,
+  WORLD_THEMES.sunset,
   WORLD_THEMES.obsidian,
 ]
 
 export function isWorldThemeId(value: unknown): value is WorldThemeId {
-  return value === 'studio' || value === 'obsidian'
+  return value === 'morning' || value === 'studio' || value === 'sunset' || value === 'obsidian'
+}
+
+export function resolveAutoWorldTheme(hour: number = new Date().getHours()): WorldThemeId {
+  if (hour >= 6 && hour < 10) return 'morning'
+  if (hour >= 10 && hour < 17) return 'studio'
+  if (hour >= 17 && hour < 20) return 'sunset'
+  return 'obsidian'
 }
 
 export function getWorldTheme(id?: string | null): WorldThemeSpec {
-  if (id === 'obsidian' || id === 'cyber') {
-    return WORLD_THEMES.obsidian
-  }
+  if (id === 'morning') return WORLD_THEMES.morning
+  if (id === 'sunset') return WORLD_THEMES.sunset
+  if (id === 'obsidian' || id === 'cyber') return WORLD_THEMES.obsidian
   return WORLD_THEMES.studio
 }

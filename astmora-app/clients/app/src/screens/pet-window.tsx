@@ -3,6 +3,7 @@ import {
   ArrowUp,
   ChevronDown,
   Crop,
+  Ellipsis,
   Infinity as InfinityIcon,
   LayoutGrid,
   MessageSquare,
@@ -15,7 +16,6 @@ import {
   Volume2,
   VolumeX,
   X,
-  Zap,
 } from 'lucide-react'
 
 import { AstmoraRobotAvatar, type RobotMood } from '@/components/astmora-robot-avatar'
@@ -42,6 +42,7 @@ import { playRobotSfx } from '@/lib/robot-sfx'
 import {
   HubVoiceSessionClient,
   type VoiceCallState,
+  type VoiceImageAttachment,
   type VoiceSessionSnapshot,
   type VoiceTranscriptEntry,
 } from '@/lib/voice-session'
@@ -71,6 +72,34 @@ const DUAL_SCREEN_MODES: Array<{ id: ControlMode; label: string; shortLabel: str
 
 const PET_TTS_ENABLED_KEY = 'astmora.pet.tts-enabled.v1'
 const PET_CONTINUOUS_KEY = 'astmora.pet.continuous-mode.v1'
+const PET_APPEARANCE_KEY = 'astmora.pet.appearance.v1'
+
+type PetAppearance = 'auto' | 'light' | 'dark'
+
+function readStoredAppearance(): PetAppearance {
+  if (typeof window === 'undefined') return 'auto'
+  try {
+    const raw = window.localStorage.getItem(PET_APPEARANCE_KEY)
+    if (raw === 'light' || raw === 'dark' || raw === 'auto') return raw
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto'
+}
+
+function writeStoredAppearance(val: PetAppearance): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(PET_APPEARANCE_KEY, val)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readSystemPrefersDark(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(prefers-color-scheme: dark)').matches
+}
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   if (typeof window === 'undefined') return fallback
@@ -146,7 +175,33 @@ export function PetWindowScreen() {
   const [gaze, setGaze] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [menuOpen, setMenuOpen] = useState(false)
   const [screenshotBusy, setScreenshotBusy] = useState(false)
+  const [pendingImages, setPendingImages] = useState<VoiceImageAttachment[]>([])
   const [browserOffset, setBrowserOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [appearance, setAppearance] = useState<PetAppearance>(() => readStoredAppearance())
+  const [systemDark, setSystemDark] = useState<boolean>(() => readSystemPrefersDark())
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (ev: MediaQueryListEvent) => setSystemDark(ev.matches)
+    setSystemDark(mq.matches)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    mq.addListener(onChange)
+    return () => mq.removeListener(onChange)
+  }, [])
+
+  const isDark = appearance === 'auto' ? systemDark : appearance === 'dark'
+
+  const handleCycleAppearance = useCallback(() => {
+    setAppearance((prev) => {
+      const next: PetAppearance = prev === 'auto' ? 'light' : prev === 'light' ? 'dark' : 'auto'
+      writeStoredAppearance(next)
+      return next
+    })
+  }, [])
 
   const ttsEnabledRef = useRef(ttsEnabled)
   ttsEnabledRef.current = ttsEnabled
@@ -366,15 +421,76 @@ export function PetWindowScreen() {
 
   const handleSubmitText = useCallback(() => {
     const clean = textDraft.trim()
-    if (!clean) return
+    const imgs = pendingImages
+    if (!clean && imgs.length === 0) return
     setTextDraft('')
+    setPendingImages([])
+    setWhisper('')
     const prof = getRobotProfileSnapshot()
     if (prof.sfx_enabled && ttsEnabledRef.current) {
       playRobotSfx('thinking', prof.persona, true)
     }
     const client = ensureSession({ startMic: micActiveRef.current })
-    client?.sendText(clean)
-  }, [ensureSession, textDraft])
+    client?.sendText(clean, imgs)
+  }, [ensureSession, pendingImages, textDraft])
+
+  const attachDesktopImagePayload = useCallback(
+    (payload: DesktopImagePayload | null | undefined) => {
+      const b64 = (payload?.data_base64 ?? '').trim()
+      if (!b64) return false
+      const item: VoiceImageAttachment = {
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        mimeType: (payload?.mime_type || 'image/png').trim() || 'image/png',
+        dataBase64: b64,
+        fileName: (payload?.file_name || '屏幕截图.png').trim() || '屏幕截图.png',
+      }
+      setPendingImages((prev) => [...prev.slice(-3), item])
+      setMenuOpen(false)
+      setWhisper('')
+      setKeyboardMode(true)
+      window.setTimeout(() => textInputRef.current?.focus(), 60)
+      return true
+    },
+    [],
+  )
+
+  const handlePasteInInput = useCallback(
+    (e: React.ClipboardEvent<HTMLInputElement>) => {
+      const items = Array.from(e.clipboardData?.items ?? [])
+      const imgItem = items.find((it) => it.type.startsWith('image/'))
+      if (imgItem) {
+        const file = imgItem.getAsFile()
+        if (file) {
+          e.preventDefault()
+          const reader = new FileReader()
+          reader.onload = () => {
+            const raw = typeof reader.result === 'string' ? reader.result : ''
+            const comma = raw.indexOf(',')
+            const b64 = comma >= 0 ? raw.slice(comma + 1) : raw
+            if (b64) {
+              attachDesktopImagePayload({
+                mime_type: file.type || 'image/png',
+                file_name: file.name || '剪贴板图片.png',
+                data_base64: b64,
+              })
+            }
+          }
+          reader.readAsDataURL(file)
+          return
+        }
+      }
+      if (inTauri && !e.clipboardData?.getData('text/plain')) {
+        void invokePetTauri<DesktopImagePayload | null>('desktop_read_clipboard_image')
+          .then((payload) => {
+            if (payload?.data_base64) {
+              attachDesktopImagePayload(payload)
+            }
+          })
+          .catch(() => {})
+      }
+    },
+    [attachDesktopImagePayload, inTauri],
+  )
 
   const handleScreenshot = useCallback(async () => {
     if (screenshotBusy) return
@@ -386,8 +502,7 @@ export function PetWindowScreen() {
         const payload = await invokePetTauri<DesktopImagePayload | null>(
           'desktop_capture_screenshot_region',
         )
-        if (payload?.data_base64) {
-          showWhisper('截图已复制', 2400)
+        if (attachDesktopImagePayload(payload)) {
           const prof = getRobotProfileSnapshot()
           if (prof.sfx_enabled && ttsEnabledRef.current) {
             playRobotSfx('done', prof.persona, true)
@@ -404,7 +519,7 @@ export function PetWindowScreen() {
     } finally {
       setScreenshotBusy(false)
     }
-  }, [inTauri, screenshotBusy, showWhisper])
+  }, [attachDesktopImagePayload, inTauri, screenshotBusy, showWhisper])
 
   const handleTogglePersona = useCallback(async () => {
     const nextPersona = isGirl ? 'boy' : 'girl'
@@ -783,13 +898,13 @@ export function PetWindowScreen() {
   })()
 
   const statusDotClass = (() => {
-    if (controlState.human_takeover || reaction === 'stop') return 'bg-rose-400'
-    if (topConfirm) return 'bg-amber-400 animate-pulse'
-    if (isSpeaking) return 'bg-teal-400 animate-pulse'
-    if (isThinking) return 'bg-indigo-400 animate-pulse'
-    if (isListening) return isGirl ? 'bg-rose-400 animate-pulse' : 'bg-sky-400 animate-pulse'
-    if (wsConnected) return isGirl ? 'bg-rose-400' : 'bg-sky-400'
-    return 'bg-slate-500'
+    if (controlState.human_takeover || reaction === 'stop') return 'bg-rose-500'
+    if (topConfirm) return 'bg-amber-500 animate-pulse'
+    if (isSpeaking) return 'bg-teal-500 animate-pulse'
+    if (isThinking) return 'bg-indigo-500 animate-pulse'
+    if (isListening) return isGirl ? 'bg-rose-500 animate-pulse' : 'bg-sky-500 animate-pulse'
+    if (!wsConnected) return 'bg-zinc-400'
+    return activeMode === 'drive' ? 'bg-emerald-500' : 'bg-sky-500'
   })()
 
   const lastUserTurn = [...transcript].reverse().find((t) => t.role === 'user')
@@ -802,43 +917,72 @@ export function PetWindowScreen() {
     Boolean(activeToolLabel || subtitleUser || subtitleReply || whisper || isThinking)
 
   const wingExpanded =
-    menuOpen || chatExpanded || keyboardMode || showSubtitleCard || Boolean(topConfirm)
+    menuOpen ||
+    chatExpanded ||
+    keyboardMode ||
+    showSubtitleCard ||
+    Boolean(topConfirm) ||
+    pendingImages.length > 0
 
   useEffect(() => {
     if (!inTauri) return
     void invokePetAction(wingExpanded ? 'expand_wing' : 'collapse_wing')
   }, [inTauri, wingExpanded])
 
+  const isInputMode = keyboardMode || chatExpanded || pendingImages.length > 0
   const dockVisible =
     hovered ||
-    keyboardMode ||
+    isInputMode ||
     menuOpen ||
-    chatExpanded ||
     isVoiceBusy ||
     Boolean(topConfirm) ||
     Boolean(whisper)
 
-  const accentBorder = isGirl ? 'border-rose-400/35' : 'border-sky-400/35'
-  const wingEdgeAccent =
-    wingSide === 'left'
-      ? isGirl
-        ? 'border-r-2 border-r-rose-400/55'
-        : 'border-r-2 border-r-sky-400/55'
-      : isGirl
-        ? 'border-l-2 border-l-rose-400/55'
-        : 'border-l-2 border-l-sky-400/55'
-  const accentText = isGirl ? 'text-rose-200' : 'text-sky-200'
-  const accentSoftBg = isGirl ? 'bg-rose-500/20' : 'bg-sky-500/20'
+  // Apple / Raycast Neutral Frosted Glass Tokens (rich solid-frosted opacity prevents unblurred OS bleed-through!)
+  const surfaceClass = isDark
+    ? 'border border-white/[0.13] bg-[#16161A]/[0.96] text-zinc-100 shadow-[0_6px_18px_rgba(0,0,0,0.42),0_1px_3px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.09)] backdrop-blur-2xl backdrop-saturate-150'
+    : 'border border-slate-900/[0.09] bg-white/[0.97] text-zinc-900 shadow-[0_4px_16px_rgba(15,23,42,0.11),0_1px_3px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.98)] backdrop-blur-2xl backdrop-saturate-150'
+  const cardSurfaceClass = isDark
+    ? 'border border-white/[0.13] bg-[#16161A]/[0.96] text-zinc-100 shadow-[0_10px_24px_rgba(0,0,0,0.46),0_2px_6px_rgba(0,0,0,0.26),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-2xl backdrop-saturate-150'
+    : 'border border-slate-900/[0.09] bg-white/[0.97] text-zinc-900 shadow-[0_8px_22px_rgba(15,23,42,0.12),0_2px_5px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.98)] backdrop-blur-2xl backdrop-saturate-150'
+  const sheetOriginClass = wingSide === 'left' ? 'origin-bottom-right' : 'origin-bottom-left'
+  const canSubmit = Boolean(textDraft.trim()) || pendingImages.length > 0
+  const dividerClass = isDark ? 'bg-white/[0.10]' : 'bg-zinc-900/[0.09]'
+  const mutedTextClass = isDark ? 'text-zinc-400' : 'text-zinc-500'
+  const subtleTileClass = isDark
+    ? 'border border-white/[0.07] bg-white/[0.045] text-zinc-200 hover:bg-white/[0.09] hover:text-white'
+    : 'border border-zinc-900/[0.06] bg-zinc-900/[0.03] text-zinc-700 hover:bg-zinc-900/[0.065] hover:text-zinc-950'
+  const ghostIconClass = isDark
+    ? 'text-zinc-400 hover:bg-white/[0.09] hover:text-zinc-50'
+    : 'text-zinc-500 hover:bg-zinc-900/[0.06] hover:text-zinc-900'
+  const ghostIconActiveClass = isDark
+    ? 'bg-white/[0.12] text-white'
+    : 'bg-zinc-900/[0.08] text-zinc-950'
+  const tooltipClass = isDark
+    ? 'border border-white/[0.12] bg-zinc-800/95 text-zinc-100 shadow-[0_4px_12px_rgba(0,0,0,0.36)]'
+    : 'border border-zinc-900/[0.08] bg-zinc-900/92 text-zinc-50 shadow-[0_4px_12px_rgba(15,23,42,0.16)]'
+  const medallionDiscClass = isDark
+    ? 'border border-white/[0.12] bg-gradient-to-b from-zinc-700/90 to-zinc-800/95'
+    : 'border border-zinc-900/[0.08] bg-gradient-to-b from-zinc-100 to-zinc-200/90'
+  const dotRingClass = isDark ? 'ring-zinc-900' : 'ring-white'
 
-  const voiceOrbBg = (() => {
-    if (isSpeaking) return 'bg-gradient-to-br from-teal-400 to-sky-500 text-white'
-    if (isThinking) return 'bg-gradient-to-br from-indigo-500 to-violet-500 text-white'
-    if (micActive) {
-      return isGirl
-        ? 'bg-gradient-to-br from-rose-500 to-pink-500 text-white'
-        : 'bg-gradient-to-br from-sky-400 to-cyan-500 text-slate-950'
+  const voiceIconBtnClass = (() => {
+    if (isSpeaking) {
+      return isDark
+        ? 'bg-teal-500/20 text-teal-300 hover:bg-teal-500/30'
+        : 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/20'
     }
-    return 'bg-gradient-to-br from-slate-50 to-sky-100 text-slate-950'
+    if (isThinking) {
+      return isDark
+        ? 'bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30'
+        : 'bg-indigo-500/12 text-indigo-700 hover:bg-indigo-500/20'
+    }
+    if (micActive) {
+      return isDark
+        ? 'bg-rose-500/22 text-rose-300 hover:bg-rose-500/32'
+        : 'bg-rose-500/12 text-rose-600 hover:bg-rose-500/20'
+    }
+    return ghostIconClass
   })()
 
   return (
@@ -869,15 +1013,45 @@ export function PetWindowScreen() {
         browserDragOriginRef.current = null
       }}
     >
-      {!inTauri && (
-        <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_72%_74%,rgba(56,189,248,0.11),transparent_48%)]" />
-      )}
+      {/* Apple / Dynamic Island Spring Motion Keyframes */}
+      <style>{`
+        @keyframes astmoraPetSheetIn {
+          0% { opacity: 0; transform: translateY(10px) scale(0.96); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes astmoraPetMsgIn {
+          0% { opacity: 0; transform: translateY(6px) scale(0.97); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes astmoraPetThumbIn {
+          0% { opacity: 0; transform: scale(0.86); }
+          100% { opacity: 1; transform: scale(1); }
+        }
+        @keyframes astmoraPetTooltipIn {
+          0% { opacity: 0; transform: translateY(4px) scale(0.96); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes astmoraPetBarReveal {
+          0% { opacity: 0; transform: translateX(6px); }
+          100% { opacity: 1; transform: translateX(0); }
+        }
+        .pet-sheet-in { animation: astmoraPetSheetIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .pet-msg-in { animation: astmoraPetMsgIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .pet-thumb-in { animation: astmoraPetThumbIn 220ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
+        .pet-tooltip-in { animation: astmoraPetTooltipIn 150ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .pet-bar-reveal { animation: astmoraPetBarReveal 210ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        @media (prefers-reduced-motion: reduce) {
+          .pet-sheet-in, .pet-msg-in, .pet-thumb-in, .pet-tooltip-in, .pet-bar-reveal {
+            animation: none !important;
+          }
+        }
+      `}</style>
 
-      {/* Ultra-Compact Floating Ceramic Head + Single-Row Unified Obsidian Liquid-Glass Capsule */}
+      {/* Generous 24px shadow-safe perimeter guarantees ZERO clipped gray rectangles on white wallpapers */}
       <div
-        className={`flex flex-col gap-2.5 ${
+        className={`flex flex-col gap-2 ${
           wingSide === 'left' ? 'items-end' : 'items-start'
-        } ${inTauri ? 'relative px-2 pb-2 pt-1.5' : 'fixed right-5 bottom-4 z-20 px-2 pb-2'}`}
+        } ${inTauri ? 'relative px-6 pb-6 pt-5' : 'fixed right-6 bottom-6 z-20 p-4'}`}
         style={
           inTauri
             ? undefined
@@ -895,28 +1069,28 @@ export function PetWindowScreen() {
           if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
           leaveTimerRef.current = window.setTimeout(() => {
             setHovered(false)
-          }, 380)
+          }, 360)
         }}
       >
-        {/* Above-Capsule Floating Sheets (Capability Panel / Confirm / Chat Drawer / Speech Card) */}
-        {(menuOpen || chatExpanded || showSubtitleCard || Boolean(topConfirm)) && (
-          <div className="flex w-[344px] flex-col gap-2">
+        {/* Above-Capsule Floating Sheets — exact 380px width matches the 380px Command Pill flush! */}
+        {(menuOpen || chatExpanded || showSubtitleCard || Boolean(topConfirm) || pendingImages.length > 0) && (
+          <div className="flex w-[380px] flex-col gap-2">
             {menuOpen ? (
               <div
                 onClick={(e) => e.stopPropagation()}
                 onContextMenu={(e) => e.preventDefault()}
-                className={`flex w-[304px] flex-col gap-2 rounded-[22px] border border-white/[0.14] bg-[#0A101E]/95 p-3 text-slate-100 shadow-[0_20px_48px_rgba(2,6,18,0.74),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-2xl ${
+                className={`pet-sheet-in flex w-[304px] flex-col gap-2.5 rounded-[20px] p-3 ${sheetOriginClass} ${cardSurfaceClass} ${
                   wingSide === 'left' ? 'self-end' : 'self-start'
-                } ${wingEdgeAccent}`}
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <span className={`size-2 shrink-0 rounded-full ${statusDotClass}`} />
                     <div className="min-w-0">
-                      <div className="truncate text-[12px] font-semibold text-slate-50">
+                      <div className="truncate text-[12.5px] font-semibold">
                         {robotProfile.label}
                       </div>
-                      <div className="truncate text-[10px] text-slate-400">
+                      <div className={`truncate text-[10.5px] ${mutedTextClass}`}>
                         {modeMeta.label} · 音色 {robotProfile.tts_voice}
                       </div>
                     </div>
@@ -925,14 +1099,18 @@ export function PetWindowScreen() {
                     type="button"
                     aria-label="关闭面板"
                     onClick={() => setMenuOpen(false)}
-                    className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-white/5 text-slate-400 transition-colors hover:bg-white/12 hover:text-white"
+                    className={`flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${ghostIconClass}`}
                   >
                     <X className="size-3.5" />
                   </button>
                 </div>
 
-                {/* Dual-Screen Mode Switch */}
-                <div className="grid grid-cols-2 gap-1 rounded-[11px] border border-white/8 bg-[#050A14]/80 p-0.5">
+                {/* Dual-Screen Mode Switch (Clean iOS Segmented Control) */}
+                <div
+                  className={`grid grid-cols-2 gap-1 rounded-[12px] p-1 ${
+                    isDark ? 'bg-black/35' : 'bg-zinc-900/[0.05]'
+                  }`}
+                >
                   {DUAL_SCREEN_MODES.map((m) => {
                     const selected = activeMode === m.id
                     return (
@@ -940,15 +1118,26 @@ export function PetWindowScreen() {
                         key={m.id}
                         type="button"
                         onClick={() => void handleSetMode(m.id)}
-                        className={`cursor-pointer rounded-[9px] py-1 text-[11px] font-medium transition-all ${
+                        className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-[9px] py-1.5 text-[11px] font-medium transition-all ${
                           selected
-                            ? m.id === 'drive'
-                              ? 'bg-emerald-500/22 text-emerald-100 ring-1 ring-emerald-400/50'
-                              : 'bg-sky-500/22 text-sky-100 ring-1 ring-sky-400/50'
-                            : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                            ? isDark
+                              ? 'bg-zinc-800 text-white shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                              : 'bg-white text-zinc-950 shadow-[0_1px_3px_rgba(15,23,42,0.10)]'
+                            : `${mutedTextClass} hover:opacity-90`
                         }`}
                       >
-                        {m.label}
+                        <span
+                          className={`size-1.5 rounded-full ${
+                            selected
+                              ? m.id === 'drive'
+                                ? 'bg-emerald-500'
+                                : 'bg-sky-500'
+                              : isDark
+                                ? 'bg-zinc-600'
+                                : 'bg-zinc-300'
+                          }`}
+                        />
+                        <span>{m.label}</span>
                       </button>
                     )
                   })}
@@ -962,9 +1151,9 @@ export function PetWindowScreen() {
                       setMenuOpen(false)
                       void invokePetAction('open_workbench')
                     }}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-[11px] border border-white/10 bg-white/[0.045] px-2.5 py-1.5 text-[11px] font-medium text-slate-100 transition-colors hover:border-sky-400/35 hover:bg-white/10"
+                    className={`flex cursor-pointer items-center gap-2 rounded-[11px] px-2.5 py-2 text-[11.5px] font-medium transition-colors ${subtleTileClass}`}
                   >
-                    <LayoutGrid className="size-3.5 text-sky-300" />
+                    <LayoutGrid className={`size-3.5 ${mutedTextClass}`} />
                     <span>打开工作台</span>
                   </button>
                   <button
@@ -974,17 +1163,17 @@ export function PetWindowScreen() {
                       setChatExpanded(true)
                       setKeyboardMode(true)
                     }}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-[11px] border border-white/10 bg-white/[0.045] px-2.5 py-1.5 text-[11px] font-medium text-slate-100 transition-colors hover:border-sky-400/35 hover:bg-white/10"
+                    className={`flex cursor-pointer items-center gap-2 rounded-[11px] px-2.5 py-2 text-[11.5px] font-medium transition-colors ${subtleTileClass}`}
                   >
-                    <MessageSquare className="size-3.5 text-cyan-300" />
+                    <MessageSquare className={`size-3.5 ${mutedTextClass}`} />
                     <span>展开对话</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleScreenshot()}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-[11px] border border-white/10 bg-white/[0.045] px-2.5 py-1.5 text-[11px] font-medium text-slate-100 transition-colors hover:border-sky-400/35 hover:bg-white/10"
+                    className={`flex cursor-pointer items-center gap-2 rounded-[11px] px-2.5 py-2 text-[11.5px] font-medium transition-colors ${subtleTileClass}`}
                   >
-                    <Crop className="size-3.5 text-slate-300" />
+                    <Crop className={`size-3.5 ${mutedTextClass}`} />
                     <span>区域截图</span>
                   </button>
                   <button
@@ -993,84 +1182,81 @@ export function PetWindowScreen() {
                       setMenuOpen(false)
                       void invokePetAction('toggle_pip')
                     }}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-[11px] border border-white/10 bg-white/[0.045] px-2.5 py-1.5 text-[11px] font-medium text-slate-100 transition-colors hover:border-sky-400/35 hover:bg-white/10"
+                    className={`flex cursor-pointer items-center gap-2 rounded-[11px] px-2.5 py-2 text-[11.5px] font-medium transition-colors ${subtleTileClass}`}
                   >
-                    <Monitor className="size-3.5 text-indigo-300" />
+                    <Monitor className={`size-3.5 ${mutedTextClass}`} />
                     <span>屏幕小窗</span>
                   </button>
                 </div>
 
-                {/* Companion Appearance & Voice Preferences (includes TTS & Continuous toggles) */}
+                {/* Companion Preferences */}
                 <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={handleToggleTts}
-                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                    className={`flex cursor-pointer items-center justify-between rounded-[10px] px-2.5 py-1.5 text-[11px] transition-colors ${subtleTileClass}`}
                   >
-                    <span className="flex items-center gap-1">
+                    <span className="flex items-center gap-1.5">
                       {ttsEnabled ? (
-                        <Volume2 className={`size-3 ${accentText}`} />
+                        <Volume2 className="size-3 text-emerald-500" />
                       ) : (
-                        <VolumeX className="size-3 text-slate-500" />
+                        <VolumeX className={`size-3 ${mutedTextClass}`} />
                       )}
                       <span>语音播报</span>
                     </span>
-                    <span className={`font-semibold ${ttsEnabled ? accentText : 'text-slate-500'}`}>
+                    <span className={`font-medium ${ttsEnabled ? '' : mutedTextClass}`}>
                       {ttsEnabled ? '开' : '关'}
                     </span>
                   </button>
                   <button
                     type="button"
                     onClick={handleToggleContinuous}
-                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                    className={`flex cursor-pointer items-center justify-between rounded-[10px] px-2.5 py-1.5 text-[11px] transition-colors ${subtleTileClass}`}
                   >
-                    <span className="flex items-center gap-1">
+                    <span className="flex items-center gap-1.5">
                       <InfinityIcon
-                        className={`size-3 ${continuousMode ? 'text-emerald-300' : 'text-slate-500'}`}
+                        className={`size-3 ${continuousMode ? 'text-emerald-500' : mutedTextClass}`}
                       />
                       <span>连续对话</span>
                     </span>
-                    <span
-                      className={`font-semibold ${
-                        continuousMode ? 'text-emerald-300' : 'text-slate-500'
-                      }`}
-                    >
+                    <span className={`font-medium ${continuousMode ? '' : mutedTextClass}`}>
                       {continuousMode ? '开' : '单轮'}
                     </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleTogglePersona()}
-                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                    className={`flex cursor-pointer items-center justify-between rounded-[10px] px-2.5 py-1.5 text-[11px] transition-colors ${subtleTileClass}`}
                   >
-                    <span>伴侣形象</span>
-                    <span className={`font-semibold ${accentText}`}>
-                      {isGirl ? '女·小柠' : '男·小墨'}
-                    </span>
+                    <span className={mutedTextClass}>伴侣形象</span>
+                    <span className="font-medium">{isGirl ? '小柠' : '小墨'}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      void updateRobotProfile({
-                        voice_style:
-                          robotProfile.voice_style === 'cute_robot' ? 'natural' : 'cute_robot',
-                      })
-                    }
-                    className="flex cursor-pointer items-center justify-between rounded-[11px] border border-white/8 bg-white/[0.035] px-2.5 py-1.5 text-[10.5px] text-slate-200 transition-colors hover:bg-white/[0.08]"
+                    onClick={handleCycleAppearance}
+                    className={`flex cursor-pointer items-center justify-between rounded-[10px] px-2.5 py-1.5 text-[11px] transition-colors ${subtleTileClass}`}
                   >
-                    <span>声线风格</span>
-                    <span className="font-semibold text-teal-200">
-                      {robotProfile.voice_style === 'cute_robot' ? '萌系机声' : '纯自然声'}
+                    <span className={mutedTextClass}>外观主题</span>
+                    <span className="font-medium">
+                      {appearance === 'auto' ? '自动' : appearance === 'light' ? '浅色' : '深色'}
                     </span>
                   </button>
                 </div>
 
                 {/* Footer Controls */}
-                <div className="grid grid-cols-4 gap-1 border-t border-white/8 pt-1.5">
+                <div
+                  className={`grid grid-cols-4 gap-1 border-t pt-2 ${
+                    isDark ? 'border-white/[0.08]' : 'border-zinc-900/[0.07]'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => void handleEmergencyStop()}
-                    className="flex cursor-pointer items-center justify-center gap-0.5 rounded-lg border border-rose-400/35 bg-rose-500/18 py-1.5 text-[10.5px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
+                    className={`flex cursor-pointer items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+                      isDark
+                        ? 'bg-rose-500/18 text-rose-300 hover:bg-rose-500/28'
+                        : 'bg-rose-500/10 text-rose-600 hover:bg-rose-500/18'
+                    }`}
                   >
                     <OctagonAlert className="size-3" />
                     <span>急停</span>
@@ -1081,7 +1267,7 @@ export function PetWindowScreen() {
                       setMenuOpen(false)
                       applyReaction('sleep')
                     }}
-                    className="cursor-pointer rounded-lg border border-white/8 bg-white/[0.04] py-1.5 text-[10.5px] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+                    className={`cursor-pointer rounded-lg py-1.5 text-[11px] transition-colors ${ghostIconClass}`}
                   >
                     {isSleeping ? '唤醒' : '休眠'}
                   </button>
@@ -1091,7 +1277,7 @@ export function PetWindowScreen() {
                       setMenuOpen(false)
                       void invokePetAction('hide')
                     }}
-                    className="cursor-pointer rounded-lg border border-white/8 bg-white/[0.04] py-1.5 text-[10.5px] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+                    className={`cursor-pointer rounded-lg py-1.5 text-[11px] transition-colors ${ghostIconClass}`}
                   >
                     收起
                   </button>
@@ -1101,7 +1287,7 @@ export function PetWindowScreen() {
                       setMenuOpen(false)
                       void invokePetAction('quit')
                     }}
-                    className="cursor-pointer rounded-lg border border-white/8 bg-white/[0.04] py-1.5 text-[10.5px] text-slate-400 transition-colors hover:bg-white/10 hover:text-rose-200"
+                    className={`cursor-pointer rounded-lg py-1.5 text-[11px] transition-colors ${ghostIconClass}`}
                   >
                     退出
                   </button>
@@ -1111,23 +1297,29 @@ export function PetWindowScreen() {
               <>
                 {/* High-Risk Inline Confirm Card */}
                 {topConfirm && (
-                  <div className="w-full rounded-[18px] border border-amber-400/45 bg-[#181207]/94 px-3.5 py-2.5 text-amber-50 shadow-[0_14px_34px_rgba(2,6,18,0.64)] backdrop-blur-2xl">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-100">
-                      <ShieldAlert className="size-3.5 shrink-0 text-amber-400" />
+                  <div
+                    className={`pet-sheet-in w-full rounded-[18px] border px-3.5 py-2.5 backdrop-blur-2xl ${sheetOriginClass} ${
+                      isDark
+                        ? 'border-amber-400/35 bg-[#1B1710]/[0.96] text-amber-50 shadow-[0_8px_20px_rgba(0,0,0,0.4)]'
+                        : 'border-amber-500/35 bg-amber-50/[0.97] text-amber-950 shadow-[0_6px_18px_rgba(180,83,9,0.12)]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                      <ShieldAlert className="size-3.5 shrink-0 text-amber-500" />
                       <span className="truncate">{topConfirm.summary}</span>
                     </div>
-                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
                       <button
                         type="button"
                         onClick={() => void handleConfirm(topConfirm.confirm_id, true)}
-                        className="cursor-pointer rounded-lg bg-amber-400 py-1 text-[10.5px] font-semibold text-slate-950 transition-colors hover:bg-amber-300"
+                        className="cursor-pointer rounded-lg bg-amber-500 py-1 text-[11px] font-semibold text-white transition-all hover:bg-amber-400 active:scale-[0.97]"
                       >
                         批准执行
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleConfirm(topConfirm.confirm_id, false)}
-                        className="cursor-pointer rounded-lg border border-white/14 bg-white/8 py-1 text-[10.5px] text-slate-200 transition-colors hover:bg-white/15"
+                        className={`cursor-pointer rounded-lg py-1 text-[11px] transition-all active:scale-[0.97] ${subtleTileClass}`}
                       >
                         拒绝
                       </button>
@@ -1135,13 +1327,19 @@ export function PetWindowScreen() {
                   </div>
                 )}
 
-                {/* Above-Capsule Multi-Turn Conversation Stream */}
+                {/* Above-Capsule Multi-Turn Conversation Stream (exact 380px flush alignment!) */}
                 {chatExpanded && (
                   <div
-                    className={`flex h-[288px] w-full flex-col rounded-[22px] border border-white/15 bg-[#070B16]/94 text-slate-100 shadow-[0_18px_46px_rgba(2,6,18,0.72)] backdrop-blur-2xl ${wingEdgeAccent}`}
+                    className={`pet-sheet-in flex w-full flex-col rounded-[20px] transition-[height] duration-200 ${
+                      pendingImages.length > 0 ? 'h-[246px]' : 'h-[288px]'
+                    } ${sheetOriginClass} ${cardSurfaceClass}`}
                   >
-                    <div className="flex items-center justify-between border-b border-white/[0.08] px-3.5 py-2">
-                      <span className="text-[11.5px] font-semibold text-slate-300">
+                    <div
+                      className={`flex items-center justify-between border-b px-3.5 py-2.5 ${
+                        isDark ? 'border-white/[0.08]' : 'border-zinc-900/[0.07]'
+                      }`}
+                    >
+                      <span className={`text-[11.5px] font-semibold ${mutedTextClass}`}>
                         实时对话 · {transcript.length} 条
                       </span>
                       <div className="flex items-center gap-1">
@@ -1153,7 +1351,7 @@ export function PetWindowScreen() {
                               voiceClientRef.current?.clearTranscript()
                               setTranscript([])
                             }}
-                            className="flex size-6 cursor-pointer items-center justify-center rounded-full text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
+                            className={`flex size-6 cursor-pointer items-center justify-center rounded-full transition-all hover:scale-105 active:scale-90 ${ghostIconClass}`}
                           >
                             <Trash2 className="size-3.5" />
                           </button>
@@ -1165,7 +1363,7 @@ export function PetWindowScreen() {
                             setChatExpanded(false)
                             setKeyboardMode(false)
                           }}
-                          className="flex size-6 cursor-pointer items-center justify-center rounded-full text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
+                          className={`flex size-6 cursor-pointer items-center justify-center rounded-full transition-all hover:scale-105 active:scale-90 ${ghostIconClass}`}
                         >
                           <ChevronDown className="size-4" />
                         </button>
@@ -1176,30 +1374,54 @@ export function PetWindowScreen() {
                       className="flex flex-1 flex-col gap-2 overflow-y-auto px-3.5 py-2.5 text-[13px] leading-relaxed select-text"
                     >
                       {transcript.length === 0 && !partialUserText ? (
-                        <p className="py-6 text-center text-[12px] text-slate-400">
-                          输入文字或点击语音按钮，即可与{isGirl ? '小柠' : '小墨'}连续对话
+                        <p className={`py-8 text-center text-[12px] ${mutedTextClass}`}>
+                          输入文字、截图或点击语音，即可与{isGirl ? '小柠' : '小墨'}对话
                         </p>
                       ) : (
                         transcript.map((item) => (
                           <div
                             key={item.id}
-                            className={`flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                            className={`pet-msg-in flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
                           >
                             <div
-                              className={`max-w-[88%] rounded-2xl px-3 py-2 ${
+                              className={`flex max-w-[86%] flex-col gap-1.5 rounded-2xl px-3 py-2 ${
                                 item.role === 'user'
-                                  ? `${accentSoftBg} border ${accentBorder} text-slate-50`
-                                  : 'border border-white/12 bg-white/[0.07] text-slate-50'
+                                  ? isDark
+                                    ? 'bg-zinc-100 text-zinc-950'
+                                    : 'bg-zinc-900 text-white'
+                                  : isDark
+                                    ? 'bg-white/[0.08] text-zinc-100'
+                                    : 'bg-zinc-100 text-zinc-900'
                               }`}
                             >
-                              {item.text}
+                              {item.images && item.images.length > 0 && (
+                                <div
+                                  className={`grid gap-1.5 ${
+                                    item.images.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
+                                  }`}
+                                >
+                                  {item.images.map((img) => (
+                                    <img
+                                      key={img.id}
+                                      src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                                      alt={img.fileName || '截图'}
+                                      className="max-h-36 w-full rounded-xl object-cover ring-1 ring-black/10"
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                              {item.text && <span>{item.text}</span>}
                             </div>
                           </div>
                         ))
                       )}
                       {partialUserText && (
-                        <div className="flex justify-end">
-                          <div className="max-w-[88%] rounded-2xl border border-white/12 bg-white/8 px-3 py-1.5 text-[12px] text-slate-300">
+                        <div className="pet-msg-in flex justify-end">
+                          <div
+                            className={`max-w-[86%] rounded-2xl px-3 py-1.5 text-[12px] ${
+                              isDark ? 'bg-white/[0.08] text-zinc-300' : 'bg-zinc-100 text-zinc-600'
+                            }`}
+                          >
                             {partialUserText}…
                           </div>
                         </div>
@@ -1228,58 +1450,98 @@ export function PetWindowScreen() {
                         setWhisper('')
                       }
                     }}
-                    className={`flex w-full cursor-pointer flex-col items-start gap-1 rounded-[18px] border border-white/15 bg-[#070B16]/92 px-4 py-3 text-left shadow-[0_14px_36px_rgba(2,6,18,0.65)] backdrop-blur-2xl transition-colors hover:border-white/28 ${wingEdgeAccent}`}
+                    className={`pet-sheet-in flex w-full cursor-pointer flex-col items-start gap-1 rounded-[18px] px-4 py-3 text-left transition-opacity hover:opacity-95 ${sheetOriginClass} ${cardSurfaceClass}`}
                   >
                     {activeToolLabel ? (
-                      <span className={`text-[12px] font-medium ${accentText}`}>
+                      <span className={`text-[11.5px] font-medium ${mutedTextClass}`}>
                         ⚙ {activeToolLabel}
                       </span>
                     ) : subtitleUser ? (
-                      <span className="line-clamp-1 w-full text-[12px] text-slate-300/80">
+                      <span className={`line-clamp-1 w-full text-[12px] ${mutedTextClass}`}>
                         {subtitleUser}
                       </span>
                     ) : null}
 
                     {whisper && !subtitleReply ? (
-                      <span className="line-clamp-3 w-full text-[14px] font-medium leading-relaxed text-slate-100">
+                      <span className="line-clamp-3 w-full text-[13.5px] font-medium leading-relaxed">
                         {whisper}
                       </span>
                     ) : subtitleReply ? (
-                      <span className="line-clamp-4 w-full text-[14px] font-medium leading-relaxed text-white">
+                      <span className="line-clamp-4 w-full text-[13.5px] font-medium leading-relaxed">
                         {subtitleReply}
                       </span>
                     ) : isThinking ? (
-                      <span className={`text-[13.5px] font-medium ${accentText}`}>正在思考…</span>
+                      <span className={`text-[13px] font-medium ${mutedTextClass}`}>正在思考…</span>
                     ) : null}
 
                     {whisper && subtitleReply && (
-                      <span className="line-clamp-1 w-full text-[11px] text-slate-400">
+                      <span className={`line-clamp-1 w-full text-[11px] ${mutedTextClass}`}>
                         {whisper}
                       </span>
                     )}
                     {pendingNoticeOpen ? (
-                      <span className={`mt-0.5 text-[10.5px] font-semibold ${accentText}`}>
+                      <span className={`mt-0.5 text-[10.5px] font-medium ${mutedTextClass}`}>
                         轻点查看详情 ↗
                       </span>
                     ) : transcript.length >= 1 ? (
-                      <span className={`mt-0.5 text-[10.5px] font-semibold ${accentText} opacity-90`}>
+                      <span className={`mt-0.5 text-[10.5px] font-medium ${mutedTextClass}`}>
                         轻点展开完整对话 ↗
                       </span>
                     ) : null}
                   </button>
+                )}
+
+                {/* Aligned 380px Screenshot Attachment Preview Tray (appears immediately after capture/paste!) */}
+                {pendingImages.length > 0 && (
+                  <div
+                    className={`pet-sheet-in flex w-full items-center gap-2.5 rounded-[16px] px-2.5 py-2 ${sheetOriginClass} ${cardSurfaceClass}`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+                      {pendingImages.map((img) => (
+                        <div
+                          key={img.id}
+                          className="pet-thumb-in group relative h-12 w-[74px] shrink-0 overflow-hidden rounded-[10px] ring-1 ring-black/10 dark:ring-white/15"
+                        >
+                          <img
+                            src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                            alt={img.fileName || '截图'}
+                            className="h-full w-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            aria-label="移除截图"
+                            onClick={() =>
+                              setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
+                            }
+                            className="absolute top-1 right-1 flex size-4 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white opacity-90 transition-transform hover:scale-110 hover:bg-black"
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                      <div className="min-w-0 flex-1 pl-0.5">
+                        <div className="truncate text-[11.5px] font-medium">
+                          已附带 {pendingImages.length} 张截图
+                        </div>
+                        <div className={`truncate text-[10.5px] ${mutedTextClass}`}>
+                          输入说明或直接回车发送给{isGirl ? '小柠' : '小墨'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </>
             )}
           </div>
         )}
 
-        {/* Single-Row Unified Obsidian Liquid-Glass Capsule + Stationary 58px Ceramic Head */}
-        <div className="relative flex items-end">
-          {/* Micro Hover Tooltip Pill (zero clutter when idle or when any card is open!) */}
-          {dockVisible && hoverHint && !menuOpen && !chatExpanded && !showSubtitleCard && (
+        {/* Raycast / Apple Minimal Companion Pill (44px tall; smooth continuous spring width morph!) */}
+        <div className="relative flex items-center">
+          {/* Neutral Micro Tooltip (outside overflow-hidden so never clipped) */}
+          {dockVisible && hoverHint && !menuOpen && !chatExpanded && !showSubtitleCard && pendingImages.length === 0 && (
             <div
-              className={`pointer-events-none absolute -top-7 rounded-full border bg-[#0E1628]/94 px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-slate-100 shadow-[0_6px_16px_rgba(2,6,18,0.5)] backdrop-blur-xl ${accentBorder} ${
-                wingSide === 'left' ? 'right-14' : 'left-14'
+              className={`pet-tooltip-in pointer-events-none absolute -top-8 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${tooltipClass} ${
+                wingSide === 'left' ? 'right-12' : 'left-12'
               }`}
             >
               {hoverHint}
@@ -1287,159 +1549,98 @@ export function PetWindowScreen() {
           )}
 
           <div
-            className={`relative flex h-[46px] items-center rounded-full transition-all duration-200 ${
-              wingSide === 'left' ? 'flex-row' : 'flex-row-reverse'
+            className={`relative flex h-[44px] items-center overflow-hidden rounded-full transition-[width,background-color,border-color,box-shadow] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              wingSide === 'left' ? 'flex-row justify-end' : 'flex-row-reverse justify-end'
             } ${
-              dockVisible
-                ? `border bg-gradient-to-b from-[#131C31]/94 to-[#0B1120]/96 shadow-[0_14px_34px_rgba(2,6,18,0.58),inset_0_1px_0_rgba(255,255,255,0.12)] backdrop-blur-2xl ${
-                    keyboardMode || chatExpanded || isVoiceBusy ? accentBorder : 'border-white/18'
-                  }`
-                : 'border border-transparent bg-transparent shadow-none'
-            }`}
+              isInputMode ? 'w-[380px] px-1' : dockVisible ? 'w-[184px] px-1' : 'w-[44px] p-1'
+            } ${surfaceClass}`}
           >
-            {/* Unified Inline Text Composer (merges seamlessly into the SAME 46px row!) */}
-            {(keyboardMode || chatExpanded) && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  handleSubmitText()
-                }}
-                className="flex h-full w-[254px] shrink-0 items-center gap-1.5 px-2"
-              >
-                <button
-                  type="button"
-                  aria-label="收起文字对话"
-                  onClick={() => {
-                    setKeyboardMode(false)
-                    setChatExpanded(false)
-                  }}
-                  className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/10 text-slate-100 transition-colors hover:bg-white/20 hover:text-white"
-                >
-                  <X className="size-3.5" />
-                </button>
-
-                <input
-                  ref={textInputRef}
-                  type="text"
-                  value={textDraft}
-                  onChange={(e) => setTextDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      handleSubmitText()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      setKeyboardMode(false)
-                      setChatExpanded(false)
-                    }
-                  }}
-                  placeholder={`和 ${isGirl ? '小柠' : '小墨'} 对话，或下达控屏指令…`}
-                  className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-white placeholder-slate-400/70 outline-none"
-                />
-
-                <button
-                  type="submit"
-                  aria-label="发送"
-                  disabled={!textDraft.trim()}
-                  className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all ${
-                    textDraft.trim()
-                      ? 'bg-slate-50 text-slate-950 hover:bg-white'
-                      : 'bg-white/10 text-slate-500'
-                  }`}
-                >
-                  <ArrowUp className="size-3.5" />
-                </button>
-              </form>
-            )}
-
-            {/* Compact Single-Row Quick Controls (appear smoothly beside the head on hover/active) */}
-            {dockVisible && (
+            {/* State 3 — Pure 380px Command Pill (exact width flush with above sheets!) */}
+            {isInputMode ? (
               <div
-                className={`flex h-full items-center gap-1 ${
-                  wingSide === 'left' ? 'flex-row pl-2 pr-1' : 'flex-row-reverse pl-1 pr-2'
+                className={`pet-bar-reveal flex h-full min-w-0 flex-1 items-center ${
+                  wingSide === 'left' ? 'flex-row pl-0.5' : 'flex-row-reverse pr-0.5'
                 }`}
               >
-                {(keyboardMode || chatExpanded) && (
-                  <span className="mx-0.5 h-4 w-px shrink-0 bg-white/14" />
-                )}
-
-                <button
-                  type="button"
-                  aria-label="能力与设置"
-                  onClick={() => setMenuOpen((prev) => !prev)}
-                  onMouseEnter={() => setHoverHint('能力与设置')}
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    menuOpen
-                      ? `${accentSoftBg} ${accentText} ring-1 ring-white/20`
-                      : 'text-slate-200/85 hover:bg-white/12 hover:text-white'
-                  }`}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    handleSubmitText()
+                  }}
+                  className="flex h-full min-w-0 flex-1 items-center gap-1"
                 >
-                  <Zap className="size-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  aria-label="区域截图"
-                  disabled={screenshotBusy}
-                  onClick={() => void handleScreenshot()}
-                  onMouseEnter={() => setHoverHint('区域截图')}
-                  onMouseLeave={() => setHoverHint('')}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-full text-slate-200/85 transition-colors hover:bg-white/12 hover:text-white disabled:opacity-40"
-                >
-                  <Crop className="size-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  aria-label="文字对话"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    if (keyboardMode || chatExpanded) {
+                  <button
+                    type="button"
+                    aria-label="收起文字对话"
+                    onClick={() => {
                       setKeyboardMode(false)
                       setChatExpanded(false)
-                    } else {
-                      if (transcript.length > 0) setChatExpanded(true)
-                      setKeyboardMode(true)
+                      setPendingImages([])
+                    }}
+                    className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] ${ghostIconClass}`}
+                  >
+                    <X className="size-3.5" />
+                  </button>
+
+                  <input
+                    ref={textInputRef}
+                    type="text"
+                    value={textDraft}
+                    onChange={(e) => setTextDraft(e.target.value)}
+                    onPaste={handlePasteInInput}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault()
+                        handleSubmitText()
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setKeyboardMode(false)
+                        setChatExpanded(false)
+                      }
+                    }}
+                    placeholder={
+                      pendingImages.length > 0
+                        ? `说说截图想让${isGirl ? '小柠' : '小墨'}做什么…`
+                        : `问${isGirl ? '小柠' : '小墨'}任何事…`
                     }
-                  }}
-                  onMouseEnter={() =>
-                    setHoverHint(keyboardMode || chatExpanded ? '收起文字对话' : '文字对话')
-                  }
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    keyboardMode || chatExpanded
-                      ? `${accentSoftBg} ${accentText} ring-1 ring-white/20`
-                      : 'text-slate-200/85 hover:bg-white/12 hover:text-white'
-                  }`}
-                >
-                  <MessageSquare className="size-3.5" />
-                </button>
-
-                <span className="mx-0.5 h-4 w-px shrink-0 bg-white/12" />
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleSetMode(activeMode === 'drive' ? 'background' : 'drive')
-                  }
-                  onMouseEnter={() =>
-                    setHoverHint(activeMode === 'drive' ? '物理主屏 · 点切隔离' : '隔离屏 · 点切主屏')
-                  }
-                  onMouseLeave={() => setHoverHint('')}
-                  className={`flex h-[26px] cursor-pointer items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition-colors ${
-                    activeMode === 'drive'
-                      ? 'border-emerald-400/35 bg-emerald-400/12 text-emerald-100 hover:bg-emerald-400/22'
-                      : 'border-sky-400/35 bg-sky-400/12 text-sky-100 hover:bg-sky-400/22'
-                  }`}
-                >
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      activeMode === 'drive' ? 'bg-emerald-400' : 'bg-sky-400'
+                    className={`min-w-0 flex-1 bg-transparent px-0.5 text-[13px] outline-none ${
+                      isDark
+                        ? 'text-zinc-50 placeholder-zinc-500'
+                        : 'text-zinc-900 placeholder-zinc-400'
                     }`}
                   />
-                  <span>{activeMode === 'drive' ? '主屏' : '隔离'}</span>
-                </button>
+
+                  <button
+                    type="button"
+                    aria-label="区域截图"
+                    disabled={screenshotBusy}
+                    onClick={() => void handleScreenshot()}
+                    onMouseEnter={() => setHoverHint('截一张图附带提问')}
+                    onMouseLeave={() => setHoverHint('')}
+                    className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] disabled:opacity-40 ${ghostIconClass}`}
+                  >
+                    <Crop className="size-3.5" />
+                  </button>
+
+                  <button
+                    type="submit"
+                    aria-label="发送"
+                    disabled={!canSubmit}
+                    className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      canSubmit
+                        ? isDark
+                          ? 'scale-100 bg-zinc-50 text-zinc-950 hover:scale-[1.06] hover:bg-white active:scale-[0.92]'
+                          : 'scale-100 bg-zinc-900 text-white hover:scale-[1.06] hover:bg-zinc-800 active:scale-[0.92]'
+                        : isDark
+                          ? 'scale-95 bg-white/[0.07] text-zinc-600'
+                          : 'scale-95 bg-zinc-900/[0.06] text-zinc-400'
+                    }`}
+                  >
+                    <ArrowUp className="size-3.5" />
+                  </button>
+                </form>
+
+                <span className={`mx-1.5 h-4 w-px shrink-0 ${dividerClass}`} />
 
                 <button
                   type="button"
@@ -1453,15 +1654,13 @@ export function PetWindowScreen() {
                           ? '结束对话'
                           : continuousMode
                             ? '连续语音对话'
-                            : '单轮语音',
+                            : '语音对话',
                     )
                   }
                   onMouseLeave={() => setHoverHint('')}
-                  className={`ml-0.5 flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-full shadow-[0_4px_14px_rgba(56,189,248,0.28)] transition-transform active:scale-95 ${voiceOrbBg}`}
-                  style={{
-                    transform:
-                      voiceLevel > 0.04 ? `scale(${(1 + voiceLevel * 0.08).toFixed(3)})` : undefined,
-                  }}
+                  className={`flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] ${
+                    wingSide === 'left' ? 'mr-1' : 'ml-1'
+                  } ${voiceIconBtnClass}`}
                 >
                   {isSpeaking ? (
                     <Volume2 className="size-3.5 animate-pulse" />
@@ -1472,14 +1671,92 @@ export function PetWindowScreen() {
                   )}
                 </button>
               </div>
-            )}
+            ) : dockVisible ? (
+              /* State 2 — Ultra-Clean Minimal Hover Bar (only 4 uniform monochrome ghost icons!) */
+              <div
+                className={`pet-bar-reveal flex h-full items-center gap-0.5 ${
+                  wingSide === 'left' ? 'flex-row pl-1.5 pr-0.5' : 'flex-row-reverse pl-0.5 pr-1.5'
+                }`}
+              >
+                <button
+                  type="button"
+                  aria-label="更多设置"
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  onMouseEnter={() => setHoverHint('更多与模式切换')}
+                  onMouseLeave={() => setHoverHint('')}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] ${
+                    menuOpen ? ghostIconActiveClass : ghostIconClass
+                  }`}
+                >
+                  <Ellipsis className="size-4" />
+                </button>
 
-            {/* Stationary Ultra-Compact Living Ceramic Head Anchor (54x54, NEVER jumps!) */}
+                <button
+                  type="button"
+                  aria-label="区域截图"
+                  disabled={screenshotBusy}
+                  onClick={() => void handleScreenshot()}
+                  onMouseEnter={() => setHoverHint('区域截图')}
+                  onMouseLeave={() => setHoverHint('')}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] disabled:opacity-40 ${ghostIconClass}`}
+                >
+                  <Crop className="size-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="文字对话"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    if (transcript.length > 0) setChatExpanded(true)
+                    setKeyboardMode(true)
+                  }}
+                  onMouseEnter={() => setHoverHint('文字对话')}
+                  onMouseLeave={() => setHoverHint('')}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] ${ghostIconClass}`}
+                >
+                  <MessageSquare className="size-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={isSpeaking ? '打断播报' : micActive ? '停止聆听' : '语音对话'}
+                  onClick={toggleVoice}
+                  onMouseEnter={() =>
+                    setHoverHint(
+                      isSpeaking
+                        ? '打断播报'
+                        : micActive
+                          ? '结束对话'
+                          : continuousMode
+                            ? '连续语音对话'
+                            : '语音对话',
+                    )
+                  }
+                  onMouseLeave={() => setHoverHint('')}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full transition-all duration-150 hover:scale-[1.06] active:scale-[0.92] ${voiceIconBtnClass}`}
+                >
+                  {isSpeaking ? (
+                    <Volume2 className="size-3.5 animate-pulse" />
+                  ) : micActive ? (
+                    <Square className="size-2.5 fill-current" />
+                  ) : (
+                    <Mic className="size-3.5" />
+                  )}
+                </button>
+
+                <span className={`mx-1 h-4 w-px shrink-0 ${dividerClass}`} />
+              </div>
+            ) : null}
+
+            {/* Framed 36x36 Circular Avatar Medallion (cleanly contains full head & micro-dot inside capsule!) */}
             <div
               role="button"
               tabIndex={0}
-              className="relative flex size-[54px] shrink-0 cursor-pointer items-center justify-center outline-none -my-1"
-              onMouseEnter={() => setHoverHint(`${isGirl ? '小柠' : '小墨'} · ${statusTag}`)}
+              className="relative flex size-[36px] shrink-0 cursor-pointer items-center justify-center outline-none"
+              onMouseEnter={() =>
+                setHoverHint(`${isGirl ? '小柠' : '小墨'} · ${modeMeta.shortLabel} · ${statusTag}`)
+              }
               onMouseLeave={() => setHoverHint('')}
               onPointerDown={(e) => {
                 if (e.button === 1) {
@@ -1568,54 +1845,46 @@ export function PetWindowScreen() {
                 setMenuOpen((prev) => !prev)
               }}
             >
-              {/* Standalone Obsidian Liquid-Glass Pod (visible only in idle, melts seamlessly into bar!) */}
-              {!dockVisible && (
-                <span
-                  className={`pointer-events-none absolute inset-[4px] rounded-full border bg-gradient-to-b from-[#131C31]/92 to-[#0A101E]/95 shadow-[0_8px_22px_rgba(2,6,18,0.55)] backdrop-blur-xl ${accentBorder}`}
+              {/* Circular Studio Medallion Frame — keeps antenna & chin neatly enclosed */}
+              <span
+                className={`relative flex size-[36px] items-center justify-center overflow-hidden rounded-full transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-[1.03] ${medallionDiscClass} ${
+                  clicked ? 'scale-95' : ''
+                }`}
+              >
+                <AstmoraRobotAvatar
+                  mood={robotMood}
+                  variant="head"
+                  noBackdrop
+                  gazeX={gaze.x}
+                  gazeY={gaze.y}
+                  level={voiceLevel}
+                  hovered={false}
+                  clicked={clicked}
+                  size={30}
                 />
-              )}
+              </span>
 
-              {/* Subtle voice/alert pulse aura around the head */}
+              {/* Subtle Acoustic / Alert Pulse Ring (ONLY when actively speaking/listening/confirming) */}
               {(isVoiceBusy || pendingConfirms.length > 0 || reaction === 'stop') && (
                 <span
-                  className={`pointer-events-none absolute inset-[2px] animate-pulse rounded-full border ${
+                  className={`pointer-events-none absolute -inset-[1px] animate-pulse rounded-full border ${
                     reaction === 'stop'
-                      ? 'border-rose-400/70'
+                      ? 'border-rose-500/70'
                       : pendingConfirms.length > 0
-                        ? 'border-amber-400/70'
+                        ? 'border-amber-500/70'
                         : isSpeaking
-                          ? 'border-teal-400/70'
+                          ? 'border-teal-500/65'
                           : isThinking
-                            ? 'border-indigo-400/70'
-                            : isGirl
-                              ? 'border-rose-400/70'
-                              : 'border-sky-400/70'
+                            ? 'border-indigo-500/65'
+                            : 'border-rose-500/65'
                   }`}
                 />
               )}
 
-              <AstmoraRobotAvatar
-                mood={robotMood}
-                variant="head"
-                noBackdrop
-                gazeX={gaze.x}
-                gazeY={gaze.y}
-                level={voiceLevel}
-                hovered={hovered}
-                clicked={clicked}
-                size={52}
+              {/* Minimal Mode / Live Status Micro-Dot — neatly tucked inside the 44px capsule curve */}
+              <span
+                className={`pointer-events-none absolute right-[1px] bottom-[1px] size-[7px] rounded-full ring-[1.5px] ${dotRingClass} ${statusDotClass}`}
               />
-
-              {/* Idle Live Mode Micro-Dot */}
-              {!dockVisible && (
-                <span
-                  className={`pointer-events-none absolute right-1 bottom-1 size-2.5 rounded-full ring-2 ring-[#0A101E] ${
-                    activeMode === 'drive' && wsConnected && !topConfirm && reaction !== 'stop'
-                      ? 'bg-emerald-400'
-                      : statusDotClass
-                  }`}
-                />
-              )}
             </div>
           </div>
         </div>

@@ -515,9 +515,28 @@ impl HubControlToolProvider {
                         "ok": true,
                         "outcome": "accepted",
                         "feedback": record,
-                        "group_id": crate::local_groups::BUILTIN_FEEDBACK_GROUP_ID,
-                        "message": "已上报至「问题与优化反馈群」并交由智能中枢后台分诊处理。"
+                        "message": "已在「任务」中心创建故障/优化任务卡并交由智能中枢后台分诊处理。"
                     })),
+                    Ok(FeedbackSubmitOutcome::ReportedToFeedbackGroup {
+                        record,
+                        group_id,
+                        seq,
+                    }) => json_out(json!({
+                        "ok": true,
+                        "outcome": "reported_to_feedback_group",
+                        "group_id": group_id,
+                        "seq": seq,
+                        "feedback": record,
+                        "message": "已脱敏上报至跨端反馈群，等待官方研发中枢巡检建单（普通客户端不创建本地平台工单）。"
+                    })),
+                    Ok(FeedbackSubmitOutcome::SuppressedClientLocal { record, reason }) => {
+                        json_out(json!({
+                            "ok": true,
+                            "outcome": "suppressed_client_local",
+                            "feedback": record,
+                            "reason": reason,
+                        }))
+                    }
                     Ok(FeedbackSubmitOutcome::Deduplicated { record }) => json_out(json!({
                         "ok": true,
                         "outcome": "deduplicated",
@@ -2164,7 +2183,7 @@ fn def_directive_report() -> ToolDefinition {
 fn def_report_feedback() -> ToolDefinition {
     ToolDefinition {
         name: "report_feedback".into(),
-        description: "向内置「问题与优化反馈群」上报结构化 Bug/摩擦/能力缺口（自动经 0-Token 24h 指纹去重与限频防刷屏，并交由智能中枢后台分诊处理）；智能中枢还可调用 `triage`（4 级分流并可直派责任专家后脑修复）和 `resolve`（回群结案），所有智能体可用 `list` 查看活跃反馈单。".into(),
+        description: "向统一「任务」中心上报结构化 Bug/摩擦/能力缺口（自动经 0-Token 24h 指纹去重与限频防刷屏，自动关联当前活跃父任务，并交由智能中枢后台分诊处理）；智能中枢还可调用 `triage`（4 级分流并直派责任专家后脑修复）和 `resolve`（结案），所有智能体可用 `list` 查看活跃反馈单。".into(),
         parameters: json!({
             "type": "object",
             "properties": {

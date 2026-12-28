@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     companion::{self, CompanionMoment, CompanionOutreachResult},
-    evolution::{self, EvolutionRunRecord},
+    evolution::{self, EvolutionMode, EvolutionRunRecord},
     fitness::{FitnessDailySnapshot, GeneStore},
     jobs::{JobFilter, JobLane, JobRecord, JobStatus, JobStore},
     proposals::{
@@ -79,6 +79,8 @@ pub type FeedbackEscalator =
 
 pub type ProposalNotifier = Arc<dyn Fn(&EvolutionProposalRecord) + Send + Sync>;
 
+pub type FeedbackGroupPoller = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AutonomyKernel {
     inner: Arc<AutonomyInner>,
@@ -110,6 +112,7 @@ struct AutonomyInner {
     proactive_patrol_enabled: AtomicBool,
     proactive_patrol_idle_mins: AtomicU64,
     proactive_patrol_daily_cap: AtomicU32,
+    evolution_mode: AtomicU8,
     busy_agents: Mutex<HashSet<String>>,
     busy_keys: Mutex<HashSet<String>>,
     last_ops_wake: Mutex<Option<Instant>>,
@@ -130,6 +133,7 @@ struct AutonomyInner {
     router_quota_probe: std::sync::RwLock<Option<RouterQuotaProbe>>,
     feedback_escalator: std::sync::RwLock<Option<FeedbackEscalator>>,
     proposal_notifier: std::sync::RwLock<Option<ProposalNotifier>>,
+    feedback_group_poller: std::sync::RwLock<Option<FeedbackGroupPoller>>,
 }
 
 struct JobLeaseGuard {
@@ -196,6 +200,7 @@ impl AutonomyKernel {
                 proactive_patrol_enabled: AtomicBool::new(true),
                 proactive_patrol_idle_mins: AtomicU64::new(30),
                 proactive_patrol_daily_cap: AtomicU32::new(2),
+                evolution_mode: AtomicU8::new(EvolutionMode::resolve_from_env().to_u8()),
                 busy_agents: Mutex::new(HashSet::new()),
                 busy_keys: Mutex::new(HashSet::new()),
                 last_ops_wake: Mutex::new(None),
@@ -214,8 +219,25 @@ impl AutonomyKernel {
                 router_quota_probe: std::sync::RwLock::new(None),
                 feedback_escalator: std::sync::RwLock::new(None),
                 proposal_notifier: std::sync::RwLock::new(None),
+                feedback_group_poller: std::sync::RwLock::new(None),
             }),
         })
+    }
+
+    pub fn evolution_mode(&self) -> EvolutionMode {
+        EvolutionMode::from_u8(self.inner.evolution_mode.load(Ordering::SeqCst))
+    }
+
+    pub fn set_evolution_mode(&self, mode: EvolutionMode) {
+        self.inner
+            .evolution_mode
+            .store(mode.to_u8(), Ordering::SeqCst);
+    }
+
+    pub fn attach_feedback_group_poller(&self, poller: FeedbackGroupPoller) {
+        if let Ok(mut guard) = self.inner.feedback_group_poller.write() {
+            *guard = Some(poller);
+        }
     }
 
     pub fn proposals(&self) -> &ProposalStore {
@@ -234,6 +256,12 @@ impl AutonomyKernel {
         &self,
         mut input: SubmitProposalInput,
     ) -> Result<(EvolutionProposalRecord, bool), String> {
+        if !self.evolution_mode().is_maintainer() {
+            return Err(
+                "client 模式仅通过整理个人记忆与经验达成进化，不创建平台源码建设提案；如遇平台缺陷请通过反馈群上报"
+                    .to_owned(),
+            );
+        }
         let hint = format!(
             "{}\n{}\n{}",
             input.title,
@@ -456,6 +484,7 @@ impl AutonomyKernel {
 
     pub fn patrol_stats(&self) -> Value {
         json!({
+            "evolution_mode": self.evolution_mode().as_str(),
             "enabled": self.proactive_patrol_enabled(),
             "idle_mins": self.proactive_patrol_idle_mins(),
             "daily_cap": self.proactive_patrol_daily_cap(),
@@ -473,7 +502,7 @@ impl AutonomyKernel {
     }
 
     /// Dispatches a dynamic evolution / experience-summary / proposal patrol to `intelligence-hub/brain-ops`,
-    /// where the mounted `backbrain-evolution` plugin + real inspection tools decide what to do.
+    /// where the native autonomy engine (`hub_evolve` + inspection tools) decides what to do.
     pub async fn trigger_backbrain_patrol(
         &self,
         trigger_reason: &str,
@@ -511,23 +540,43 @@ impl AutonomyKernel {
             "golden_job_ids": opportunities.base_digest.golden_job_ids,
         });
 
-        let goal = format!(
-            r#"你是 Astmora 智能中枢的后脑 (`brain-ops`)，已装配 `backbrain-evolution` 进化插件。
+        let mode = self.evolution_mode();
+        let goal = if mode.is_maintainer() {
+            format!(
+                r#"你是 Astmora 智能中枢的后脑 (`brain-ops`)，正在执行原生后脑动态自进化与巡检（`hub_evolve` + `experience_*` + `memory_*` + `read`/`grep`）。
 触发原因：`{trigger_reason}`。以下是本轮 0-Token 多维机会快照：
 
 ```json
 {}
 ```
 
-请你作为有工具、有独立判断力的后脑，按以下原则**快查快决、动态自主决策**（可以做 0 项，或聚焦 1~2 个最高杠杆项；严格控制在 **≤ 6~8 轮工具调用**内收口，禁止无边界翻目录或超时）：
-1. **精准查证（拒盲猜、拒用 `bash grep`）**：先调 `hub_evolve(action="scan_opportunities")` 获取明细；只挑最值得深挖的 1~2 个会话/痛点，用 `hub_evolve(action="inspect_session", ...)` 或原生 `read`/`grep` 查证（不要用 `bash` 跑 `grep` 触发策略拒绝）；若某痛点已被既有活跃基因覆盖则直接跳过。
-2. **落地验收闭环（优先）**：若 `recently_executed_proposals` 非空，对照其 `expected_benefit` 与近期轨迹核验落地效果，调用 `hub_evolve(action="verify_proposal", proposal_id=..., verified=true|false, note=...)` 闭环记录。
-3. **经验总结与减法代谢**：对高价值会话/黄金样本，先 `experience_recall` / `memory_recall` 查重，有复用价值再沉淀；对失效或长期零命中基因用 `hub_evolve(action="rollback_gene")` 做减法。
-4. **即时软进化**：单智能体（含 `intelligence-hub`）反复摩擦或主人纠偏，用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（避开 `guide_cooldown_agents`）。
-5. **主动建设建议（禁止巡检内调 `report_feedback` 给自己回派）**：若发现跨智能体工具缺陷、慢链路或可自动化的高频操作，避开 `recently_dismissed_proposals` 后直接调用 `hub_evolve(action="submit_proposal", ...)` 提交结构化建议（若取代某临时 L1 基因请填 `supersedes_gene_id`；新建议静默入箱，绝不打断主人）。
-6. **快速收尾**：完成决策后立即调用 `directive_report(status="done", summary=...)` 输出简洁结论（内核会在 `done` 时自动推进本轮快照水位线）。"#,
-            serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
-        );
+请你作为有工具、有独立判断力的后脑，遵循**反熵正向循环、减法优先于加法、先查证再决策、宁缺毋滥**原则，**快查快决、动态自主决策**（可以做 0 项，或聚焦 1~2 个最高杠杆项；严格控制在 **≤ 6~8 轮工具调用**内收口，禁止无边界翻目录或超时）：
+1. **精准查证（拒盲猜、拒用 `bash grep`）**：先调 `hub_evolve(action="scan_opportunities")` 获取明细；只挑最值得深挖的 1~2 个会话/痛点，用 `hub_evolve(action="inspect_session", ...)` 或原生 `read`/`grep` 查证（不要用 `bash` 跑 `grep` 触发策略拒绝）；若痛点已被既有活跃基因覆盖或无高杠杆机会，直接 `directive_report(status="done")` 收口。
+2. **落地验收闭环与旧补丁清理（优先）**：若 `recently_executed_proposals` 非空，对照其 `outcome_summary`、`expected_benefit` 与上线后最新 `trace_spans` / `chat_tool_frictions` 核验原痛点是否真的消失，调用 `hub_evolve(action="verify_proposal", proposal_id=..., verified=true|false, note=...)` 闭环记录；若旧痛点已由代码/工具彻底修复，对已过时的临时 `guide_clause` / `memory_rule` 调 `hub_evolve(action="rollback_gene", gene_id=...)` 做减法。
+3. **经验总结与基因代谢**：对 `high_value_completed_sessions` / `golden_samples`（含中枢 `intelligence-hub/main` 真实对话），先 `experience_recall` / `memory_recall` 查重，优先合并改写而非堆砌，提炼不含临时文件名/单次日期的通用 SOP；对 `stale_active_genes`（超 7 天在任务和对话里均零命中，或负命中 > 正命中）查证确已失效或有害后，主动调 `hub_evolve(action="rollback_gene", gene_id=...)` 淘汰。
+4. **即时软进化（L1 基因）**：单智能体（含 `intelligence-hub`）反复踩坑或主人明确纠偏（且目标不在 `guide_cooldown_agents` 冷却名单），调用 `hub_evolve(action="apply_gene", action_kind="guide_clause"|"memory_rule"|"sop_card", ...)` 精准修订（退化时内核会自动外科手术式回滚）。
+5. **主动建设建议（L2/L3 升级阶梯；禁止巡检内调 `report_feedback` 给自己回派）**：从提示词向确定性能力升级——发现跨 ≥ 2 个智能体的同类工具/平台缺陷、反复高耗时（≥ 45s）/高轮次（≥ 6 轮）的低效链路、或主人高频重复 ≥ 3 次值得封装成一键 Skill/脚本/插件的操作时，核查 `pending_proposals` 与 `recently_dismissed_proposals`（避开 14 天内已驳回方向）并翻源码查明事实后，直接调用 `hub_evolve(action="submit_proposal", ...)` 提交结构化建议（若取代某临时 L1 基因请填 `supersedes_gene_id`；新建议静默入箱，绝不打断主人）。
+6. **快速收尾**：完成决策后立即调用 `directive_report(status="done", summary=...)` 输出简洁事实结论（内核会在 `done` 时自动确定性推进本轮快照水位线）。"#,
+                serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
+            )
+        } else {
+            format!(
+                r#"你是 Astmora 智能中枢的后脑 (`brain-ops`)，正在执行**个人记忆与经验整理进化**（Client 模式，仅使用 `hub_evolve` + `experience_*` + `memory_*`）。
+触发原因：`{trigger_reason}`。以下是本轮 0-Token 机会快照：
+
+```json
+{}
+```
+
+当前为**普通客户端模式**，严禁翻阅或修改 Astmora 源码、严禁调用 `submit_proposal`、严禁提交 `code_job` / `plugin_evolve` 或在本地建平台工单；请严格控制在 **≤ 5~6 轮工具调用**内专注做好个人记忆与经验整理：
+1. **查看机会**：调用 `hub_evolve(action="scan_opportunities")` 了解近期高价值对话、用户明确纠偏、以及过时记忆基因；若无高杠杆整理价值，直接 `directive_report(status="done")` 收口。
+2. **整理个人记忆与 SOP 经验**：对 `high_value_completed_sessions` / `golden_samples` / `user_corrections`，先 `experience_recall` / `memory_recall` 查重合并，通过 `hub_evolve(action="apply_gene", action_kind="memory_rule"|"sop_card"|"guide_clause", ...)` 沉淀用户习惯、长期偏好与可复用工作流 SOP（不含临时文件名或一次性日期）。
+3. **淘汰过时记忆**：对 `stale_active_genes`（长期零命中或负命中）确认已失效后调用 `hub_evolve(action="rollback_gene", gene_id=...)` 精简。
+4. **遇到平台自身 Bug**：不要在本地改源码或建平台工单；若确认为可复现的平台工具缺陷，可调用 `report_feedback`（系统会在用户开启反馈群开关时自动脱敏上报至官方反馈群）。
+5. **快速收尾**：完成后立即调用 `directive_report(status="done", summary=...)` 输出简洁事实结论。"#,
+                serde_json::to_string_pretty(&summary_json).unwrap_or_else(|_| "{}".to_owned())
+            )
+        };
 
         let is_auto_idle = trigger_reason == "idle_proactive_patrol";
         if let Some(bus_res) = self.dispatch_via_bus(crate::hub_control::CreateDirectiveInput {
@@ -768,6 +817,7 @@ impl AutonomyKernel {
             &self.inner.runtime,
             &self.inner.experiences,
             trigger_reason,
+            self.evolution_mode(),
         )
         .await
     }
@@ -1105,6 +1155,17 @@ impl AutonomyKernel {
                         }
                     }
                 }
+                if self.evolution_mode().is_maintainer() {
+                    if let Some(poller) = self
+                        .inner
+                        .feedback_group_poller
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                    {
+                        poller();
+                    }
+                }
                 if !rolled_back.is_empty() {
                     tracing::warn!(
                         rolled_back = ?rolled_back,
@@ -1113,8 +1174,8 @@ impl AutonomyKernel {
                 }
                 // 4b. Dynamic Back-Brain Evolution & Proactive Idle Patrol:
                 // - When reactive signals exist (`golden_unharvested` or chat friction/corrections),
-                //   dispatch dynamic evolution to `brain-ops` (equipped with `backbrain-evolution`
-                //   plugin + real inspection tools) when DirectiveBus is attached, or fall back to
+                //   dispatch dynamic evolution to `brain-ops` (native autonomy engine + real
+                //   inspection tools) when DirectiveBus is attached, or fall back to
                 //   the fast 2-step cycle in standalone mode.
                 // - When the system is idle (`GREEN`, empty immediate queue, owner idle >= N mins,
                 //   under daily patrol cap), proactively wake `brain-ops` to audit slow turns,

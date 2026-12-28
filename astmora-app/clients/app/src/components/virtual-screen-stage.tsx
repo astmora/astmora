@@ -861,8 +861,13 @@ export const VirtualScreenStage = forwardRef<
         params.set('lossless_refine', initTierEffective.losslessRefine ? 'true' : 'false')
       }
     }
+    const dispLower = initial.display.trim().toLowerCase()
     const isExplicitVirtualTarget =
-      (!initial.isPhone && initial.display.trim().toLowerCase() === '@virtual') ||
+      (!initial.isPhone &&
+        (dispLower === '@virtual' ||
+          dispLower === 'iso-x11' ||
+          dispLower === 'iso-win' ||
+          dispLower === '@isolated')) ||
       activeDisplayIsVirtualRef.current
     if (localTarget && isExplicitVirtualTarget) {
       params.set('target_width', String(localTarget.width))

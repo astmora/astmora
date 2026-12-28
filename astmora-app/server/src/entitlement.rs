@@ -26,9 +26,38 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::{config::ConfigStore, mesh::MeshManager};
 
 const INTERNAL_ENTITLEMENT_CACHE_KEY: &str = "__astmora.entitlement_cache";
+const INTERNAL_OFFICIAL_GATEWAY_DISABLED_KEY: &str = "__astmora.official_gateway_disabled";
 pub const OFFICIAL_GATEWAY_PROVIDER_ID: &str = "astmora-official";
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const OFFLINE_GRACE_SECS: i64 = 24 * 3600;
+
+/// Returns true when a provider ID refers to the built-in Hub-managed official gateway.
+pub fn is_official_gateway_provider_id(id: &str) -> bool {
+    id.trim().eq_ignore_ascii_case(OFFICIAL_GATEWAY_PROVIDER_ID)
+}
+
+/// Reads the user's local opt-out preference for the built-in official gateway channel.
+pub fn is_official_gateway_locally_disabled(config: &ConfigStore) -> bool {
+    config
+        .load_internal_json::<bool>(INTERNAL_OFFICIAL_GATEWAY_DISABLED_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Persists the user's local opt-out preference for the built-in official gateway channel.
+pub fn set_official_gateway_locally_disabled(
+    config: &ConfigStore,
+    disabled: bool,
+) -> Result<(), String> {
+    config
+        .save_internal_json(
+            INTERNAL_OFFICIAL_GATEWAY_DISABLED_KEY,
+            "Local opt-out flag for built-in official Astmora gateway provider",
+            &disabled,
+        )
+        .map_err(|e| e.to_string())
+}
 
 /// Returns true when an HTTP `Origin` header belongs to a trusted local/desktop/mobile/LAN/Mesh
 /// or official Astmora surface (rejects arbitrary public websites like `https://evil.com`).
@@ -440,7 +469,8 @@ impl EntitlementManager {
         if let Some(ref client) = hub_client {
             if let Ok(gw) = client.billing_gateway().await {
                 if let Some(ref llm) = self.llm {
-                    sync_official_gateway_to_llm(llm, &gw);
+                    let locally_disabled = is_official_gateway_locally_disabled(&self.config);
+                    sync_official_gateway_to_llm_with_pref(llm, &gw, locally_disabled);
                 }
                 gateway_summary = Some(BillingGatewaySummary::from(&gw));
             }
@@ -522,8 +552,17 @@ impl EntitlementManager {
 /// Guarantees:
 /// - Never modifies, disables, or deletes any user BYOK provider or BYOK model route.
 /// - Only sets `default_model` when no working BYOK provider/default model is configured yet.
-/// - Disables `astmora-official` cleanly when the gateway is disabled or credits are depleted.
+/// - Disables `astmora-official` cleanly when the gateway is disabled, credits are depleted,
+///   or the user has locally opted out via the built-in provider toggle.
 pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGatewayDto) {
+    sync_official_gateway_to_llm_with_pref(llm, gw, false);
+}
+
+pub fn sync_official_gateway_to_llm_with_pref(
+    llm: &Arc<ApiLlmClient>,
+    gw: &BillingGatewayDto,
+    locally_disabled: bool,
+) {
     let Some(store) = llm.store() else {
         return;
     };
@@ -551,6 +590,13 @@ pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGateway
                 let _ = store.upsert_provider(&managed);
             }
         }
+        for mut m in store.list_models().unwrap_or_default() {
+            if m.provider_id == OFFICIAL_GATEWAY_PROVIDER_ID && m.enabled {
+                m.enabled = false;
+                let _ = store.upsert_model(&m);
+            }
+        }
+        llm.clear_provider_discovered_models(OFFICIAL_GATEWAY_PROVIDER_ID);
         return;
     }
 
@@ -559,7 +605,7 @@ pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGateway
     } else {
         format!("{raw_base}/v1")
     };
-    let should_enable = !gw.depleted;
+    let should_enable = !gw.depleted && !locally_disabled;
     let changed = prev_managed
         .as_ref()
         .map(|p| p.base_url != base_url || p.api_key != api_key || p.enabled != should_enable)
@@ -580,11 +626,13 @@ pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGateway
     }
 
     let existing_models = store.list_models().unwrap_or_default();
-    for model_id in gw.models.iter().take(64) {
+    let mut synced_ids = std::collections::HashSet::new();
+    for model_id in gw.models.iter().take(512) {
         let mid = model_id.trim();
         if mid.is_empty() {
             continue;
         }
+        synced_ids.insert(mid.to_owned());
         // Never overwrite a model ID owned by a user BYOK provider.
         let claimed_by_user = existing_models
             .iter()
@@ -601,6 +649,20 @@ pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGateway
             context_tokens: 128_000,
             enabled: should_enable,
         });
+    }
+    // Disable stale official models that Hub excluded (via channel disable, health hold, or exclude_models).
+    let mut pruned_stale = false;
+    if !synced_ids.is_empty() {
+        for mut m in existing_models {
+            if m.provider_id == OFFICIAL_GATEWAY_PROVIDER_ID
+                && m.enabled
+                && !synced_ids.contains(&m.id)
+            {
+                m.enabled = false;
+                let _ = store.upsert_model(&m);
+                pruned_stale = true;
+            }
+        }
     }
 
     // Only auto-select a default model when the user has not configured any BYOK provider yet.
@@ -622,10 +684,12 @@ pub fn sync_official_gateway_to_llm(llm: &Arc<ApiLlmClient>, gw: &BillingGateway
         }
     }
 
-    if changed {
-        llm.invalidate_upstream_scan();
+    if changed || pruned_stale {
         if should_enable {
+            llm.invalidate_upstream_scan();
             let _ = llm.spawn_background_upstream_scan();
+        } else {
+            llm.clear_provider_discovered_models(OFFICIAL_GATEWAY_PROVIDER_ID);
         }
     }
 }
@@ -846,5 +910,19 @@ mod tests {
             .unwrap()
             .enabled);
         assert!(after.iter().find(|p| p.id == "my-byok").unwrap().enabled);
+
+        // 3. Respects local opt-out preference even when Hub reports healthy credits.
+        sync_official_gateway_to_llm_with_pref(&llm, &gw, true);
+        let opted_out = store.list_providers().unwrap();
+        assert!(!opted_out
+            .iter()
+            .find(|p| p.id == OFFICIAL_GATEWAY_PROVIDER_ID)
+            .unwrap()
+            .enabled);
+        let opted_out_models = store.list_models().unwrap();
+        assert!(opted_out_models
+            .iter()
+            .filter(|m| m.provider_id == OFFICIAL_GATEWAY_PROVIDER_ID)
+            .all(|m| !m.enabled));
     }
 }

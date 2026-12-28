@@ -62,6 +62,12 @@ pub struct UpdateHubAutonomyBody {
     #[serde(default)]
     pub proactive_patrol_daily_cap: Option<u32>,
     #[serde(default)]
+    pub feedback_group_enabled: Option<bool>,
+    #[serde(default)]
+    pub feedback_group_id: Option<String>,
+    #[serde(default)]
+    pub feedback_group_poll_mins: Option<u64>,
+    #[serde(default)]
     pub research_model: Option<String>,
     #[serde(default)]
     pub dispatch_model: Option<String>,
@@ -249,6 +255,15 @@ pub async fn update_hub_autonomy(
     }
     if let Some(v) = body.proactive_patrol_daily_cap {
         next.proactive_patrol_daily_cap = v;
+    }
+    if let Some(v) = body.feedback_group_enabled {
+        next.feedback_group_enabled = v;
+    }
+    if let Some(v) = body.feedback_group_id {
+        next.feedback_group_id = v.trim().to_owned();
+    }
+    if let Some(v) = body.feedback_group_poll_mins {
+        next.feedback_group_poll_mins = v;
     }
     if let Some(v) = body.research_model {
         let trimmed = v.trim();
@@ -534,4 +549,22 @@ pub async fn submit_feedback(
             "result": outcome,
         })),
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PollFeedbackGroupBody {
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+pub async fn poll_feedback_group(
+    Extension(hub): Extension<HubControlService>,
+    body: Option<Json<PollFeedbackGroupBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let force = body.and_then(|b| b.0.force).unwrap_or(true);
+    let res = hub
+        .poll_feedback_group_once(force)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
 }

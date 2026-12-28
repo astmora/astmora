@@ -1,6 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(res) = astmora_control::maybe_run_vdd_maintenance_from_env() {
+        if let Err(err) = res {
+            eprintln!("[vdd-maintenance] {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(res) = astmora_control::maybe_run_display_watchdog_from_env() {
+        if let Err(err) = res {
+            eprintln!("[display-watchdog] {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().collect();

@@ -1186,6 +1186,483 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostShellKind {
+    /// Standard Unix POSIX bash (`bash -lc`).
+    PosixBash,
+    /// Windows Git Bash / MSYS2 bash (`bash.exe --noprofile --norc -c`).
+    GitBash,
+    /// Windows PowerShell fallback (`pwsh.exe` / `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command`).
+    PowerShell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedShell {
+    pub kind: HostShellKind,
+    pub program: String,
+    pub pre_args: Vec<&'static str>,
+    /// Extra directories to prepend to child `PATH` (e.g. Git's `mingw64\bin` and `usr\bin`)
+    /// so POSIX coreutils remain on `PATH` under `--noprofile --norc`.
+    pub extra_path_dirs: Vec<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, Default)]
+struct WindowsShellEnv {
+    explicit_override: String,
+    path: String,
+    program_files: String,
+    program_files_x86: String,
+    local_app_data: String,
+    user_profile: String,
+    program_data: String,
+    system_root: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_wsl_or_system_bash_dir(dir: &str) -> bool {
+    let norm = dir
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let last = norm.rsplit('\\').next().unwrap_or(norm.as_str());
+    matches!(last, "system32" | "syswow64" | "sysnative" | "windowsapps")
+        || norm.contains("\\windows\\system32")
+        || norm.contains("\\windows\\syswow64")
+        || norm.contains("\\windows\\sysnative")
+        || norm.contains("\\microsoft\\windowsapps")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_unique_ci(out: &mut Vec<String>, candidate: String) {
+    let trimmed = candidate.trim().trim_end_matches(['\\', '/']).to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&trimmed)) {
+        out.push(trimmed);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn derive_git_root_from_path_dir(dir: &str) -> Option<String> {
+    let norm = dir.trim().replace('/', "\\");
+    let norm = norm.trim_end_matches('\\');
+    let lower = norm.to_ascii_lowercase();
+    for suffix in ["\\mingw64\\bin", "\\mingw32\\bin", "\\usr\\bin", "\\cmd", "\\bin"] {
+        if lower.ends_with(suffix) && norm.len() > suffix.len() {
+            return Some(norm[..norm.len() - suffix.len()].to_owned());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_windows_git_roots(
+    env: &WindowsShellEnv,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut roots = Vec::new();
+    let pf = env.program_files.trim();
+    let pf_root = if pf.is_empty() {
+        r"C:\Program Files"
+    } else {
+        pf.trim_end_matches(['\\', '/'])
+    };
+    push_unique_ci(&mut roots, format!(r"{pf_root}\Git"));
+
+    let pfx86 = env.program_files_x86.trim();
+    let pfx86_root = if pfx86.is_empty() {
+        r"C:\Program Files (x86)"
+    } else {
+        pfx86.trim_end_matches(['\\', '/'])
+    };
+    push_unique_ci(&mut roots, format!(r"{pfx86_root}\Git"));
+
+    let local_app_data = env.local_app_data.trim().trim_end_matches(['\\', '/']);
+    if !local_app_data.is_empty() {
+        push_unique_ci(&mut roots, format!(r"{local_app_data}\Programs\Git"));
+    }
+    let user_profile = env.user_profile.trim().trim_end_matches(['\\', '/']);
+    if !user_profile.is_empty() {
+        push_unique_ci(&mut roots, format!(r"{user_profile}\scoop\apps\git\current"));
+    }
+    let program_data = env.program_data.trim().trim_end_matches(['\\', '/']);
+    if !program_data.is_empty() {
+        push_unique_ci(&mut roots, format!(r"{program_data}\scoop\apps\git\current"));
+    }
+
+    for dir in env.path.split(';') {
+        let dir = dir.trim().trim_end_matches(['\\', '/']);
+        if dir.is_empty() || is_windows_wsl_or_system_bash_dir(dir) {
+            continue;
+        }
+        if is_file(&format!(r"{dir}\git.exe")) {
+            if let Some(root) = derive_git_root_from_path_dir(dir) {
+                push_unique_ci(&mut roots, root);
+            }
+        }
+    }
+
+    push_unique_ci(&mut roots, r"C:\msys64".to_owned());
+    push_unique_ci(&mut roots, r"C:\msys32".to_owned());
+    roots
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_git_extra_path_dirs(
+    bash_path: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let norm = bash_path.trim().replace('/', "\\");
+    let Some(parent_idx) = norm.rfind('\\') else {
+        return Vec::new();
+    };
+    let parent_dir = &norm[..parent_idx];
+    let mut extra = Vec::new();
+    if let Some(root) = derive_git_root_from_path_dir(parent_dir) {
+        for sub in [r"mingw64\bin", r"usr\bin"] {
+            let dir = format!(r"{root}\{sub}");
+            if is_dir(&dir) {
+                push_unique_ci(&mut extra, dir);
+            }
+        }
+    } else if is_dir(parent_dir) {
+        push_unique_ci(&mut extra, parent_dir.to_owned());
+    }
+    extra
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_windows_shell(
+    env: &WindowsShellEnv,
+    is_file: &dyn Fn(&str) -> bool,
+    is_dir: &dyn Fn(&str) -> bool,
+) -> Result<ResolvedShell, String> {
+    let explicit = env.explicit_override.trim().trim_matches('"');
+    if !explicit.is_empty() && is_file(explicit) {
+        let base = explicit
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(explicit)
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "pwsh.exe" | "pwsh" | "powershell.exe" | "powershell"
+        ) {
+            return Ok(ResolvedShell {
+                kind: HostShellKind::PowerShell,
+                program: explicit.to_owned(),
+                pre_args: vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ],
+                extra_path_dirs: Vec::new(),
+            });
+        }
+        let pre_args = if matches!(base.as_str(), "sh.exe" | "sh") {
+            vec!["-c"]
+        } else {
+            vec!["--noprofile", "--norc", "-c"]
+        };
+        return Ok(ResolvedShell {
+            kind: HostShellKind::GitBash,
+            program: explicit.to_owned(),
+            pre_args,
+            extra_path_dirs: collect_git_extra_path_dirs(explicit, is_dir),
+        });
+    }
+
+    let git_roots = collect_windows_git_roots(env, is_file);
+    let find_posix = |names: &[&str]| -> Option<String> {
+        for root in &git_roots {
+            for sub in ["bin", r"usr\bin"] {
+                for name in names {
+                    let candidate = format!(r"{root}\{sub}\{name}");
+                    if is_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        for dir in env.path.split(';') {
+            let dir = dir.trim().trim_end_matches(['\\', '/']);
+            if dir.is_empty() || is_windows_wsl_or_system_bash_dir(dir) {
+                continue;
+            }
+            for name in names {
+                let candidate = format!(r"{dir}\{name}");
+                if is_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(program) = find_posix(&["bash.exe", "bash"]) {
+        let extra_path_dirs = collect_git_extra_path_dirs(&program, is_dir);
+        return Ok(ResolvedShell {
+            kind: HostShellKind::GitBash,
+            program,
+            pre_args: vec!["--noprofile", "--norc", "-c"],
+            extra_path_dirs,
+        });
+    }
+    if let Some(program) = find_posix(&["sh.exe", "sh"]) {
+        let extra_path_dirs = collect_git_extra_path_dirs(&program, is_dir);
+        return Ok(ResolvedShell {
+            kind: HostShellKind::GitBash,
+            program,
+            pre_args: vec!["-c"],
+            extra_path_dirs,
+        });
+    }
+
+    // Fallback: PowerShell (`pwsh.exe` first, then built-in Windows `powershell.exe`).
+    // Never fall back to `System32\bash.exe` (WSL launcher), which fails under Windows Service /
+    // LOCAL SYSTEM with `WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED`.
+    for dir in env.path.split(';') {
+        let dir = dir.trim().trim_end_matches(['\\', '/']);
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = format!(r"{dir}\pwsh.exe");
+        if is_file(&candidate) {
+            return Ok(ResolvedShell {
+                kind: HostShellKind::PowerShell,
+                program: candidate,
+                pre_args: vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ],
+                extra_path_dirs: Vec::new(),
+            });
+        }
+    }
+    let pf = env.program_files.trim();
+    let pf_root = if pf.is_empty() {
+        r"C:\Program Files"
+    } else {
+        pf.trim_end_matches(['\\', '/'])
+    };
+    for sub in [r"PowerShell\7\pwsh.exe", r"PowerShell\7-preview\pwsh.exe"] {
+        let candidate = format!(r"{pf_root}\{sub}");
+        if is_file(&candidate) {
+            return Ok(ResolvedShell {
+                kind: HostShellKind::PowerShell,
+                program: candidate,
+                pre_args: vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ],
+                extra_path_dirs: Vec::new(),
+            });
+        }
+    }
+
+    let sys_root = env.system_root.trim();
+    let win_root = if sys_root.is_empty() {
+        r"C:\Windows"
+    } else {
+        sys_root.trim_end_matches(['\\', '/'])
+    };
+    let builtin_ps = format!(r"{win_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+    if is_file(&builtin_ps) {
+        return Ok(ResolvedShell {
+            kind: HostShellKind::PowerShell,
+            program: builtin_ps,
+            pre_args: vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ],
+            extra_path_dirs: Vec::new(),
+        });
+    }
+    for dir in env.path.split(';') {
+        let dir = dir.trim().trim_end_matches(['\\', '/']);
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = format!(r"{dir}\powershell.exe");
+        if is_file(&candidate) {
+            return Ok(ResolvedShell {
+                kind: HostShellKind::PowerShell,
+                program: candidate,
+                pre_args: vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ],
+                extra_path_dirs: Vec::new(),
+            });
+        }
+    }
+
+    Err(
+        "no usable shell found on Windows (checked Git Bash, MSYS2 bash, pwsh.exe, and powershell.exe; WSL System32\\bash.exe is excluded)".to_owned(),
+    )
+}
+
+/// Resolve the host shell used by `bash` and shell-based verifiers/triggers.
+///
+/// - On Unix: standard `bash -lc`.
+/// - On Windows: prefers Git Bash / MSYS2 bash (skipping WSL `System32\bash.exe`),
+///   falling back to PowerShell (`pwsh.exe` → `powershell.exe`).
+pub fn resolve_host_shell() -> Result<ResolvedShell, String> {
+    #[cfg(windows)]
+    {
+        let explicit_override = std::env::var("ASTMORA_BASH_PATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CLAUDE_CODE_GIT_BASH_PATH")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let env = WindowsShellEnv {
+            explicit_override,
+            path: std::env::var("PATH").unwrap_or_default(),
+            program_files: std::env::var("ProgramFiles").unwrap_or_default(),
+            program_files_x86: std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+            local_app_data: std::env::var("LOCALAPPDATA").unwrap_or_default(),
+            user_profile: std::env::var("USERPROFILE").unwrap_or_default(),
+            program_data: std::env::var("ProgramData").unwrap_or_default(),
+            system_root: std::env::var("SystemRoot")
+                .or_else(|_| std::env::var("WINDIR"))
+                .unwrap_or_default(),
+        };
+        select_windows_shell(
+            &env,
+            &|p| Path::new(p).is_file(),
+            &|p| Path::new(p).is_dir(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(ResolvedShell {
+            kind: HostShellKind::PosixBash,
+            program: "bash".to_owned(),
+            pre_args: vec!["-lc"],
+            extra_path_dirs: Vec::new(),
+        })
+    }
+}
+
+fn prepare_shell_command_arg(shell: &ResolvedShell, command: &str) -> String {
+    match shell.kind {
+        HostShellKind::PowerShell => format!(
+            "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{command}"
+        ),
+        HostShellKind::PosixBash | HostShellKind::GitBash => command.to_owned(),
+    }
+}
+
+fn merge_extra_path_dirs(base_path: &str, extra_dirs: &[String], sep: char) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for dir in extra_dirs {
+        push_unique_ci(&mut parts, dir.clone());
+    }
+    for existing in base_path.split(sep) {
+        let trimmed = existing.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+fn apply_resolved_shell_env(
+    cmd: &mut tokio::process::Command,
+    shell: &ResolvedShell,
+    extra_env: Option<&BTreeMap<String, String>>,
+) {
+    if shell.kind == HostShellKind::GitBash {
+        cmd.env("CHERE_INVOKING", "1");
+    }
+    if !shell.extra_path_dirs.is_empty() {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let base_path = extra_env
+            .and_then(|map| {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+        let merged = merge_extra_path_dirs(&base_path, &shell.extra_path_dirs, sep);
+        cmd.env("PATH", merged);
+    }
+}
+
+/// Build a `tokio::process::Command` configured for the resolved host shell (Git Bash or
+/// PowerShell on Windows, `bash -lc` on Unix).
+pub fn build_tokio_shell_command(
+    command: &str,
+) -> Result<(tokio::process::Command, ResolvedShell), String> {
+    let shell = resolve_host_shell()?;
+    let mut cmd = tokio::process::Command::new(&shell.program);
+    cmd.args(&shell.pre_args)
+        .arg(prepare_shell_command_arg(&shell, command));
+    apply_resolved_shell_env(&mut cmd, &shell, None);
+    Ok((cmd, shell))
+}
+
+/// Decode subprocess stdout/stderr bytes cleanly, handling Windows UTF-16LE output (both with
+/// BOM and BOM-less, such as WSL/system error messages) without emitting `\u0000` mojibake.
+pub(crate) fn decode_process_output_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return std::borrow::Cow::Owned(String::from_utf16_lossy(&units));
+    }
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 && bytes.contains(&0) {
+        let sample_len = bytes.len().min(512) & !1;
+        let mut odd_zeros = 0usize;
+        let mut even_zeros = 0usize;
+        for chunk in bytes[..sample_len].chunks_exact(2) {
+            if chunk[0] == 0 {
+                even_zeros += 1;
+            }
+            if chunk[1] == 0 {
+                odd_zeros += 1;
+            }
+        }
+        if odd_zeros >= 2 && odd_zeros > even_zeros.saturating_mul(4) {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let decoded = String::from_utf16_lossy(&units);
+            return std::borrow::Cow::Owned(decoded.trim_end_matches('\0').to_owned());
+        }
+    }
+    String::from_utf8_lossy(bytes)
+}
+
 pub async fn execute_bash(
     args: &Value,
     base_cwd: &Path,
@@ -1309,23 +1786,34 @@ pub async fn execute_bash_streaming(
     let prepared_sandbox = sandbox.and_then(prepare_sandbox);
     let command_wrapper = sandbox.and_then(|cfg| prepare_command_wrapper(cfg, false));
 
-    let mut cmd = if let Some(wrapper) = command_wrapper {
+    let (mut cmd, resolved_shell) = if let Some(wrapper) = command_wrapper {
         let mut c = tokio::process::Command::new(wrapper.program);
-        c.args(wrapper.prefix_args).arg("bash");
-        c
+        c.args(wrapper.prefix_args)
+            .arg("bash")
+            .arg("-lc")
+            .arg(command);
+        (c, None)
     } else {
-        tokio::process::Command::new("bash")
+        let shell = match resolve_host_shell() {
+            Ok(s) => s,
+            Err(err) => return ToolExecutionOutput::err(format!("bash failed: {err}")),
+        };
+        let mut c = tokio::process::Command::new(&shell.program);
+        c.args(&shell.pre_args)
+            .arg(prepare_shell_command_arg(&shell, command));
+        (c, Some(shell))
     };
     scrub_sensitive_host_env_tokio(&mut cmd);
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(&cwd)
+    cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if !extra_env.is_empty() {
         cmd.envs(extra_env);
+    }
+    if let Some(ref shell) = resolved_shell {
+        apply_resolved_shell_env(&mut cmd, shell, Some(extra_env));
     }
     #[cfg(unix)]
     {
@@ -1521,8 +2009,8 @@ fn format_bash_output_payload(
     redact_secrets: &[(String, String)],
     mut payload: Value,
 ) -> String {
-    let raw_stdout_lossy = String::from_utf8_lossy(stdout_bytes);
-    let raw_stderr_lossy = String::from_utf8_lossy(stderr_bytes);
+    let raw_stdout_lossy = decode_process_output_bytes(stdout_bytes);
+    let raw_stderr_lossy = decode_process_output_bytes(stderr_bytes);
     let raw_stdout = if redact_secrets.is_empty() {
         raw_stdout_lossy
     } else {
@@ -1648,7 +2136,7 @@ fn flush_stream_delta(
         return;
     }
     let text = if eof {
-        let s = String::from_utf8_lossy(pending).into_owned();
+        let s = decode_process_output_bytes(pending).into_owned();
         pending.clear();
         s
     } else {
@@ -1689,6 +2177,9 @@ fn flush_stream_delta(
 const SKIP_WALK_DIRS: &[&str] = &[
     ".git",
     ".astmora",
+    ".worktrees",
+    ".idea",
+    ".gradle",
     "target",
     "node_modules",
     ".data",
@@ -1703,6 +2194,7 @@ const SKIP_WALK_DIRS: &[&str] = &[
 const GLOB_RG_TIMEOUT: Duration = Duration::from_secs(15);
 const GREP_RG_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_WALK_VISITED_ENTRIES: usize = 100_000;
+const MAX_FALLBACK_GREP_VISITED_ENTRIES: usize = 250_000;
 const MAX_RG_STDERR_BYTES: usize = 16 * 1024;
 
 fn is_filesystem_root(path: &Path) -> bool {
@@ -2206,15 +2698,19 @@ pub fn execute_grep(args: &Value, base_cwd: &Path) -> ToolExecutionOutput {
                 let stderr = res.stderr.trim();
                 return ToolExecutionOutput::err(format!("grep failed: {stderr}"));
             }
-            Err(_) => fallback_grep(
+            Err(_) => match fallback_grep(
                 &target,
                 pattern,
                 glob_filter,
                 case_insensitive,
                 fixed_strings,
+                context_lines,
                 scan_line_cap,
                 scan_byte_cap,
-            ),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => return ToolExecutionOutput::err(format!("grep failed: {err}")),
+            },
         };
 
     if !is_dir_search {
@@ -2418,67 +2914,303 @@ fn walk_files_for_glob(
     }
 }
 
+enum FallbackGrepMatcher {
+    LiteralSensitive(String),
+    Regex(regex::Regex),
+}
+
+impl FallbackGrepMatcher {
+    fn compile(
+        pattern: &str,
+        case_insensitive: bool,
+        fixed_strings: bool,
+    ) -> Result<Self, String> {
+        if fixed_strings {
+            if case_insensitive {
+                let re = regex::RegexBuilder::new(&regex::escape(pattern))
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("invalid fixed pattern `{pattern}`: {e}"))?;
+                Ok(Self::Regex(re))
+            } else {
+                Ok(Self::LiteralSensitive(pattern.to_owned()))
+            }
+        } else {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
+            Ok(Self::Regex(re))
+        }
+    }
+
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::LiteralSensitive(needle) => line.contains(needle.as_str()),
+            Self::Regex(re) => re.is_match(line),
+        }
+    }
+}
+
+fn expand_simple_glob_braces(pattern: &str) -> Vec<String> {
+    let norm = pattern.replace('\\', "/");
+    let Some(open) = norm.find('{') else {
+        return vec![norm];
+    };
+    let Some(rel_close) = norm[open + 1..].find('}') else {
+        return vec![norm];
+    };
+    let close = open + 1 + rel_close;
+    let prefix = &norm[..open];
+    let suffix = &norm[close + 1..];
+    let mut expanded = Vec::new();
+    for part in norm[open + 1..close].split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            expanded.push(format!("{prefix}{trimmed}{suffix}"));
+        }
+    }
+    if expanded.is_empty() {
+        vec![norm]
+    } else {
+        expanded
+    }
+}
+
+fn glob_filter_matches(filters: &[String], rel: &str, name: &str) -> bool {
+    filters
+        .iter()
+        .any(|pat| glob_matches(pat, rel) || (!pat.contains('/') && glob_matches(pat, name)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grep_text_into(
+    label: &str,
+    text: &str,
+    matcher: &FallbackGrepMatcher,
+    context_lines: usize,
+    limit: usize,
+    max_bytes: usize,
+    matches: &mut Vec<String>,
+    bytes: &mut usize,
+) -> bool {
+    if context_lines == 0 {
+        for (idx, line) in text.lines().enumerate() {
+            if matcher.is_match(line) {
+                let formatted = format!("{label}:{}:{}", idx + 1, line);
+                if matches.len() >= limit || *bytes + formatted.len() > max_bytes {
+                    return true;
+                }
+                *bytes += formatted.len() + 1;
+                matches.push(formatted);
+            }
+        }
+        return false;
+    }
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if matcher.is_match(line) {
+            matched_indices.push(idx);
+        }
+    }
+    if matched_indices.is_empty() {
+        return false;
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let max_idx = lines.len().saturating_sub(1);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &idx in &matched_indices {
+        let start = idx.saturating_sub(context_lines);
+        let end = idx.saturating_add(context_lines).min(max_idx);
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    let mut match_cursor = 0usize;
+    for (range_i, (start, end)) in ranges.into_iter().enumerate() {
+        if range_i > 0 {
+            if matches.len() >= limit || *bytes + 3 > max_bytes {
+                return true;
+            }
+            *bytes += 3;
+            matches.push("--".to_owned());
+        }
+        for line_idx in start..=end {
+            while match_cursor < matched_indices.len() && matched_indices[match_cursor] < line_idx {
+                match_cursor += 1;
+            }
+            let is_hit = match_cursor < matched_indices.len()
+                && matched_indices[match_cursor] == line_idx;
+            let sep = if is_hit { ':' } else { '-' };
+            let formatted = format!("{label}{sep}{}{sep}{}", line_idx + 1, lines[line_idx]);
+            if matches.len() >= limit || *bytes + formatted.len() > max_bytes {
+                return true;
+            }
+            *bytes += formatted.len() + 1;
+            matches.push(formatted);
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_and_grep_dir(
+    root: &Path,
+    dir: &Path,
+    glob_filters: Option<&[String]>,
+    matcher: &FallbackGrepMatcher,
+    context_lines: usize,
+    limit: usize,
+    max_bytes: usize,
+    budget: &mut WalkBudget,
+    matches: &mut Vec<String>,
+    bytes: &mut usize,
+    hit_cap: &mut bool,
+) {
+    if *hit_cap || budget.truncated {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if *hit_cap || budget.truncated {
+            break;
+        }
+        budget.visited += 1;
+        if budget.visited >= budget.max_visited
+            || (budget.visited & 255 == 0 && Instant::now() >= budget.deadline)
+        {
+            budget.truncated = true;
+            break;
+        }
+        // Use lstat-based `entry.file_type()` so symlinks are never followed into loops.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if SKIP_WALK_DIRS.contains(&name_str.as_ref()) || is_linux_virtual_fs_dir(&path) {
+                continue;
+            }
+            walk_and_grep_dir(
+                root,
+                &path,
+                glob_filters,
+                matcher,
+                context_lines,
+                limit,
+                max_bytes,
+                budget,
+                matches,
+                bytes,
+                hit_cap,
+            );
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(filters) = glob_filters {
+                if !glob_filter_matches(filters, &rel, &name_str) {
+                    continue;
+                }
+            }
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            if raw.len() > 2 * 1024 * 1024 || raw.iter().take(4096).any(|&b| b == 0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            if grep_text_into(
+                &rel,
+                text,
+                matcher,
+                context_lines,
+                limit,
+                max_bytes,
+                matches,
+                bytes,
+            ) {
+                *hit_cap = true;
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fallback_grep(
     target: &Path,
     pattern: &str,
     glob_filter: Option<&str>,
     case_insensitive: bool,
-    _fixed_strings: bool,
+    fixed_strings: bool,
+    context_lines: usize,
     limit: usize,
     max_bytes: usize,
-) -> (Vec<String>, bool) {
-    let needle = if case_insensitive {
-        pattern.to_ascii_lowercase()
-    } else {
-        pattern.to_owned()
-    };
-    let mut files = Vec::new();
-    if target.is_file() {
-        files.push((target.display().to_string(), target.to_path_buf()));
-    } else {
-        let mut walked = Vec::new();
-        let mut budget = WalkBudget::new(MAX_WALK_VISITED_ENTRIES, GLOB_RG_TIMEOUT);
-        walk_files_for_glob(
-            target,
-            target,
-            glob_filter.unwrap_or("**/*"),
-            &mut walked,
-            4000,
-            &mut budget,
-        );
-        for (rel, _) in walked {
-            files.push((rel.clone(), target.join(&rel)));
-        }
-    }
+) -> Result<(Vec<String>, bool), String> {
+    let matcher = FallbackGrepMatcher::compile(pattern, case_insensitive, fixed_strings)?;
     let mut matches = Vec::new();
     let mut bytes = 0usize;
-    for (label, path) in files {
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
+
+    if target.is_file() {
+        let Ok(raw) = std::fs::read(target) else {
+            return Ok((matches, false));
         };
         if raw.len() > 2 * 1024 * 1024 || raw.iter().take(4096).any(|&b| b == 0) {
-            continue;
+            return Ok((matches, false));
         }
         let Ok(text) = std::str::from_utf8(&raw) else {
-            continue;
+            return Ok((matches, false));
         };
-        for (idx, line) in text.lines().enumerate() {
-            let hit = if case_insensitive {
-                line.to_ascii_lowercase().contains(&needle)
-            } else {
-                line.contains(&needle)
-            };
-            if hit {
-                let formatted = format!("{label}:{}:{}", idx + 1, line);
-                if matches.len() >= limit || bytes + formatted.len() > max_bytes {
-                    return (matches, true);
-                }
-                bytes += formatted.len() + 1;
-                matches.push(formatted);
-            }
-        }
+        let label = target.display().to_string();
+        let hit_cap = grep_text_into(
+            &label,
+            text,
+            &matcher,
+            context_lines,
+            limit,
+            max_bytes,
+            &mut matches,
+            &mut bytes,
+        );
+        return Ok((matches, hit_cap));
     }
-    (matches, false)
+
+    let filters = glob_filter.map(expand_simple_glob_braces);
+    let mut budget = WalkBudget::new(MAX_FALLBACK_GREP_VISITED_ENTRIES, GREP_RG_TIMEOUT);
+    let mut hit_cap = false;
+    walk_and_grep_dir(
+        target,
+        target,
+        filters.as_deref(),
+        &matcher,
+        context_lines,
+        limit,
+        max_bytes,
+        &mut budget,
+        &mut matches,
+        &mut bytes,
+        &mut hit_cap,
+    );
+    Ok((matches, hit_cap || budget.truncated))
 }
 
 /// Simple pure-Rust glob matcher supporting `*`, `**`, and `?`.
@@ -4026,5 +4758,247 @@ mod tests {
         );
         // Regular relative file inside `proj-a` stays rooted in `proj-a`
         assert_eq!(resolve_path("local.py", &proj_a), proj_a.join("local.py"));
+    }
+
+    #[test]
+    fn windows_shell_prefers_git_bash_and_skips_wsl_system32() {
+        let env = WindowsShellEnv {
+            path: r"C:\Windows\System32;C:\Windows\SysWOW64;C:\Windows\System32\WindowsPowerShell\v1.0".into(),
+            program_files: r"C:\Program Files".into(),
+            system_root: r"C:\Windows".into(),
+            ..Default::default()
+        };
+        let shell = select_windows_shell(
+            &env,
+            &|p| {
+                p.eq_ignore_ascii_case(r"C:\Windows\System32\bash.exe")
+                    || p.eq_ignore_ascii_case(r"C:\Program Files\Git\bin\bash.exe")
+                    || p.eq_ignore_ascii_case(
+                        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    )
+            },
+            &|d| {
+                d.eq_ignore_ascii_case(r"C:\Program Files\Git\usr\bin")
+                    || d.eq_ignore_ascii_case(r"C:\Program Files\Git\mingw64\bin")
+            },
+        )
+        .expect("should resolve Git Bash");
+        assert_eq!(shell.kind, HostShellKind::GitBash);
+        assert_eq!(shell.program, r"C:\Program Files\Git\bin\bash.exe");
+        assert_eq!(shell.pre_args, ["--noprofile", "--norc", "-c"]);
+        assert!(shell
+            .extra_path_dirs
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(r"C:\Program Files\Git\usr\bin")));
+    }
+
+    #[test]
+    fn windows_shell_derives_git_bash_from_custom_git_in_path() {
+        let env = WindowsShellEnv {
+            path: r"C:\Windows\System32;D:\Tools\Git\cmd".into(),
+            program_files: r"C:\Program Files".into(),
+            system_root: r"C:\Windows".into(),
+            ..Default::default()
+        };
+        let shell = select_windows_shell(
+            &env,
+            &|p| {
+                p.eq_ignore_ascii_case(r"C:\Windows\System32\bash.exe")
+                    || p.eq_ignore_ascii_case(r"D:\Tools\Git\cmd\git.exe")
+                    || p.eq_ignore_ascii_case(r"D:\Tools\Git\bin\bash.exe")
+            },
+            &|d| d.eq_ignore_ascii_case(r"D:\Tools\Git\usr\bin"),
+        )
+        .expect("should resolve custom Git Bash");
+        assert_eq!(shell.kind, HostShellKind::GitBash);
+        assert_eq!(shell.program, r"D:\Tools\Git\bin\bash.exe");
+        assert_eq!(shell.extra_path_dirs, vec![r"D:\Tools\Git\usr\bin"]);
+    }
+
+    #[test]
+    fn windows_shell_falls_back_to_powershell_when_git_bash_missing_and_never_uses_wsl() {
+        let env = WindowsShellEnv {
+            path: r"C:\Windows\System32;C:\Users\Might\AppData\Local\Microsoft\WindowsApps".into(),
+            program_files: r"C:\Program Files".into(),
+            system_root: r"C:\Windows".into(),
+            ..Default::default()
+        };
+        // Only WSL System32\bash.exe + WindowsApps\bash.exe + pwsh + powershell exist.
+        let pwsh = select_windows_shell(
+            &env,
+            &|p| {
+                p.eq_ignore_ascii_case(r"C:\Windows\System32\bash.exe")
+                    || p.eq_ignore_ascii_case(
+                        r"C:\Users\Might\AppData\Local\Microsoft\WindowsApps\bash.exe",
+                    )
+                    || p.eq_ignore_ascii_case(r"C:\Program Files\PowerShell\7\pwsh.exe")
+                    || p.eq_ignore_ascii_case(
+                        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    )
+            },
+            &|_| false,
+        )
+        .expect("should fall back to pwsh");
+        assert_eq!(pwsh.kind, HostShellKind::PowerShell);
+        assert_eq!(pwsh.program, r"C:\Program Files\PowerShell\7\pwsh.exe");
+
+        // Without pwsh, falls back to built-in Windows PowerShell.
+        let winps = select_windows_shell(
+            &env,
+            &|p| {
+                p.eq_ignore_ascii_case(r"C:\Windows\System32\bash.exe")
+                    || p.eq_ignore_ascii_case(
+                        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    )
+            },
+            &|_| false,
+        )
+        .expect("should fall back to powershell.exe");
+        assert_eq!(winps.kind, HostShellKind::PowerShell);
+        assert_eq!(
+            winps.program,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        let prepared = prepare_shell_command_arg(&winps, "git status");
+        assert!(prepared.contains("UTF8Encoding"));
+        assert!(prepared.ends_with("\ngit status"));
+    }
+
+    #[test]
+    fn decode_process_output_handles_utf16le_wsl_errors_and_utf8() {
+        let msg = "/bin/bash: WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED\r\n";
+        let utf16_no_bom: Vec<u8> = msg.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(decode_process_output_bytes(&utf16_no_bom), msg);
+
+        let mixed = "在本地系统账户中不支持 WSL (WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED)\r\n";
+        let mixed_utf16: Vec<u8> = mixed.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(decode_process_output_bytes(&mixed_utf16), mixed);
+
+        let mut with_bom = vec![0xFF, 0xFE];
+        with_bom.extend_from_slice(&mixed_utf16);
+        assert_eq!(decode_process_output_bytes(&with_bom), mixed);
+
+        assert_eq!(decode_process_output_bytes("正常 UTF-8 输出".as_bytes()), "正常 UTF-8 输出");
+    }
+
+    #[test]
+    fn fallback_grep_supports_regex_invalid_regex_error_context_and_large_repos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = dir.path().join("AGENTS.md");
+        std::fs::write(
+            &doc,
+            "line1 AGENTS.md\nline2 engineering_context_library\nline3 CONTEXT-MAP.md\nline4 AGENTS\n",
+        )
+        .unwrap();
+
+        // 1. Escaped dot, character class, alternation, and wildcard regex must work.
+        let (hits_dot, trunc) =
+            fallback_grep(&doc, r"AGENTS\.md", None, false, false, 0, 100, 64 * 1024).unwrap();
+        assert!(!trunc);
+        assert_eq!(hits_dot.len(), 1);
+        assert!(hits_dot[0].contains("line1 AGENTS.md"));
+
+        let (hits_class, _) =
+            fallback_grep(&doc, r"AGENTS[.]md", None, false, false, 0, 100, 64 * 1024).unwrap();
+        assert_eq!(hits_class.len(), 1);
+
+        let (hits_alt, _) = fallback_grep(
+            &doc,
+            r"CONTEXT|engineering_context_library",
+            None,
+            false,
+            false,
+            0,
+            100,
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(hits_alt.len(), 2);
+
+        let (hits_wild, _) =
+            fallback_grep(&doc, r"A.GENTS|AG.NTS", None, false, false, 0, 100, 64 * 1024).unwrap();
+        assert_eq!(hits_wild.len(), 2);
+
+        // 2. Invalid regex must return Err instead of silent 0 matches.
+        let err = fallback_grep(&doc, r"AGENTS(", None, false, false, 0, 100, 64 * 1024)
+            .expect_err("invalid regex must error");
+        assert!(err.contains("invalid regex"), "{err}");
+
+        // 3. fixed_strings=true treats regex metacharacters literally.
+        let (hits_fixed, _) =
+            fallback_grep(&doc, r"AGENTS.md", None, false, true, 0, 100, 64 * 1024).unwrap();
+        assert_eq!(hits_fixed.len(), 1);
+        let (hits_fixed_ci, _) =
+            fallback_grep(&doc, r"agents.md", None, true, true, 0, 100, 64 * 1024).unwrap();
+        assert_eq!(hits_fixed_ci.len(), 1);
+
+        // 4. context_lines emits `-` context lines around `:` hit lines.
+        let (hits_ctx, _) = fallback_grep(
+            &doc,
+            r"engineering_context_library",
+            None,
+            false,
+            true,
+            1,
+            100,
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(hits_ctx.len(), 3);
+        assert!(hits_ctx[0].contains("-1-line1 AGENTS.md"));
+        assert!(hits_ctx[1].contains(":2:line2 engineering_context_library"));
+        assert!(hits_ctx[2].contains("-3-line3 CONTEXT-MAP.md"));
+
+        // 5. Directory walk skips `.worktrees` and finds files even past 4000-file repos.
+        let wt_dir = dir.path().join(".worktrees").join("old");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("Old.java"), "isMiyi561 stale\n").unwrap();
+        let src_dir = dir.path().join("z-module").join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("WebUtils.java"), "public boolean isMiyi561() {}\n").unwrap();
+
+        let (dir_hits, dir_trunc) = fallback_grep(
+            dir.path(),
+            r"isMiyi561",
+            Some("*.java"),
+            false,
+            false,
+            0,
+            100,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(!dir_trunc);
+        assert_eq!(dir_hits.len(), 1, "should skip .worktrees and hit real WebUtils.java: {dir_hits:?}");
+        assert!(dir_hits[0].contains("z-module/src/WebUtils.java:1:"));
+
+        // 6. Brace glob filter `*.{java,md}` works.
+        let (brace_hits, _) = fallback_grep(
+            dir.path(),
+            r"AGENTS\.md|isMiyi561",
+            Some("*.{java,md}"),
+            false,
+            false,
+            0,
+            100,
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(brace_hits.len(), 2, "{brace_hits:?}");
+
+        // 7. When match cap is reached, truncated MUST be true.
+        let (capped, was_trunc) = fallback_grep(
+            &doc,
+            r"line",
+            None,
+            false,
+            false,
+            0,
+            2,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(was_trunc, "capped fallback_grep must report truncated=true");
+        assert_eq!(capped.len(), 2);
     }
 }

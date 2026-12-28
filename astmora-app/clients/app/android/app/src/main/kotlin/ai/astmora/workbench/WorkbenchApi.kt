@@ -203,6 +203,7 @@ data class LlmProviderItem(
     val hasApiKey: Boolean,
     val defaultProtocol: String,
     val enabled: Boolean,
+    val builtin: Boolean = false,
 )
 
 @Immutable
@@ -1555,7 +1556,8 @@ object WorkbenchApi {
             val obj = element as? JsonObject ?: return@mapNotNull null
             val id = obj.str("id").trim()
             if (id.isEmpty()) return@mapNotNull null
-            val name = obj.str("name").trim().ifBlank { id }
+            val rawName = obj.str("name").trim().ifBlank { id }
+            val name = if (id == "astmora-official") "官方渠道" else rawName
             val groupModels = obj.arr("models").orEmpty().mapNotNull { m ->
                 (m as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.ifBlank { null }
             }
@@ -3265,6 +3267,7 @@ object WorkbenchApi {
                     hasApiKey = obj.bool("has_api_key", false),
                     defaultProtocol = obj.str("default_protocol", "openai_responses"),
                     enabled = obj.bool("enabled", true),
+                    builtin = obj.bool("builtin", id.equals("astmora-official", ignoreCase = true)),
                 )
             }
         }
@@ -3301,9 +3304,37 @@ object WorkbenchApi {
                 hasApiKey = obj?.bool("has_api_key", apiKey.isNotBlank()) ?: apiKey.isNotBlank(),
                 defaultProtocol = obj?.str("default_protocol").orEmpty().ifBlank { defaultProtocol },
                 enabled = obj?.bool("enabled", enabled) ?: enabled,
+                builtin = obj?.bool("builtin", id.trim().equals("astmora-official", ignoreCase = true))
+                    ?: id.trim().equals("astmora-official", ignoreCase = true),
             )
         }
     }
+
+    suspend fun setLlmProviderEnabled(id: String, enabled: Boolean): Result<LlmProviderItem> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (status, body) = request(
+                    "/api/llm/providers/${android.net.Uri.encode(id)}/enabled",
+                    "PATCH",
+                    buildJsonObject {
+                        put("enabled", enabled)
+                    },
+                )
+                if (status !in 200..299) error(readError(body, "切换渠道状态失败"))
+                val root = parseJsonObject(body)
+                val obj = root?.obj("provider") ?: root
+                LlmProviderItem(
+                    id = obj?.str("id").orEmpty().ifBlank { id },
+                    vendor = obj?.str("vendor").orEmpty(),
+                    baseUrl = obj?.str("base_url").orEmpty(),
+                    hasApiKey = obj?.bool("has_api_key", false) ?: false,
+                    defaultProtocol = obj?.str("default_protocol").orEmpty().ifBlank { "openai_chat" },
+                    enabled = obj?.bool("enabled", enabled) ?: enabled,
+                    builtin = obj?.bool("builtin", id.equals("astmora-official", ignoreCase = true))
+                        ?: id.equals("astmora-official", ignoreCase = true),
+                )
+            }
+        }
 
     suspend fun deleteLlmProvider(id: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {

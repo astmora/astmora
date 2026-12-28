@@ -85,20 +85,30 @@ pub async fn get_companion_weather(
 }
 
 pub async fn get_autonomy_overview(Extension(kernel): Extension<AutonomyKernel>) -> Response {
+    let mode = kernel.evolution_mode();
     let sensor = kernel.sensor_snapshot();
     let fitness = kernel.daily_fitness().ok();
     let recent_runs = evolution::list_evolution_runs(kernel.db(), 10).unwrap_or_default();
     let active_genes = kernel.fitness().list_genes(Some("active"), 20).unwrap_or_default();
-    let pending_proposals = kernel
-        .proposals()
-        .list(Some("pending"), 20)
-        .unwrap_or_default();
-    let recently_executed_proposals = kernel
-        .proposals()
-        .list_unverified_executed(10)
-        .unwrap_or_default();
+    let pending_proposals = if mode.is_maintainer() {
+        kernel
+            .proposals()
+            .list(Some("pending"), 20)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let recently_executed_proposals = if mode.is_maintainer() {
+        kernel
+            .proposals()
+            .list_unverified_executed(10)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let patrol = kernel.patrol_stats();
     Json(json!({
+        "evolution_mode": mode.as_str(),
         "sensor": sensor,
         "today_fitness": fitness,
         "recent_evolution_runs": recent_runs,
@@ -253,6 +263,7 @@ pub async fn apply_evolution_gene(
         kernel.runtime(),
         kernel.experiences(),
         input,
+        kernel.evolution_mode(),
     )
     .await
     {

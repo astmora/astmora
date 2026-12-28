@@ -91,6 +91,7 @@ import {
 } from '@/components/workspace-file-tab-pane'
 import { ChatMarkdownBody, type ChatFileLinkHandler } from '@/components/chat-markdown-body'
 import { HubBrainsFloatingPill } from '@/components/home/hub-brains-pill'
+import { SessionTasksStrip } from '@/components/chat/session-tasks-strip'
 import { VoiceCallDialog } from '@/components/voice-call-dialog'
 import { useVoiceCapabilityEnabled } from '@/lib/system-capabilities'
 import { copyTextToClipboard, SubtleFileIcon } from '@/components/markdown-code'
@@ -1444,7 +1445,6 @@ export function Messages({
     const pendingCount =
       (currentWindow?.deferred_stack.length ?? 0) +
       (isMainSession ? (chatBoard.data?.schedules.length ?? 0) : 0)
-    const activePlans = isMainSession ? (chatBoard.data?.active_dags.length ?? 0) : 0
     const budget = chatContext.data?.budget
     const pct = budget ? Math.round(Math.max(0, Math.min(1, budget.usageRatio)) * 100) : null
     const title = [
@@ -1459,7 +1459,7 @@ export function Messages({
       ? 'hard'
       : budget?.softExceeded
         ? 'soft'
-        : goalText || pendingCount > 0 || activePlans > 0
+        : goalText || pendingCount > 0
           ? 'goal'
           : undefined
     if (!tone) return undefined
@@ -5761,6 +5761,11 @@ export function Messages({
               void queryClient.invalidateQueries({ queryKey: ['choices'] })
             }}
           />
+          <SessionTasksStrip
+            agentId={chatAgentId || 'intelligence-hub'}
+            sessionId={sessionId}
+            onOpenSession={(aid, sid) => openAgent(aid, sid)}
+          />
           <HubBrainsFloatingPill
             enabled={Boolean(chatAgentId)}
             agentId={chatAgentId || 'intelligence-hub'}
@@ -9666,9 +9671,11 @@ const Composer = forwardRef<
                             const active = activeApiGroup?.id === group.id
                             const isShared = group.id.startsWith('share.')
                             const displayName =
-                              group.id === 'env-default' && group.name === 'env-default'
-                                ? '默认渠道'
-                                : group.name
+                              group.id === 'astmora-official'
+                                ? '官方渠道'
+                                : group.id === 'env-default' && group.name === 'env-default'
+                                  ? '默认渠道'
+                                  : group.name
                             return (
                               <button
                                 key={group.id}
