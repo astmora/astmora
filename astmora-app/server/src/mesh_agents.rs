@@ -1622,11 +1622,11 @@ fn def_mesh_agent_tool() -> ToolDefinition {
                 },
                 "node_id": {
                     "type": "string",
-                    "description": "目标同账号设备的 node_id（可先通过 action=list 获取）"
+                    "description": "目标同账号设备的 node_id（action=ask|delegate|status|stop 时均必填，可先通过 action=list 获取）"
                 },
                 "agent_id": {
                     "type": "string",
-                    "description": "目标设备上的智能体 ID（如 intelligence-hub 或专职专家 ID）"
+                    "description": "目标设备上的智能体 ID，如 intelligence-hub 或专职专家 ID（action=ask|delegate|status|stop 时均必填，可先通过 action=list 查看对端共享智能体）"
                 },
                 "message": {
                     "type": "string",
@@ -1654,7 +1654,7 @@ fn def_mesh_agent_tool() -> ToolDefinition {
                 },
                 "directive_id": {
                     "type": "string",
-                    "description": "action=status|stop 时的远端委派指令 ID"
+                    "description": "action=status|stop 时的远端委派指令 ID（与 node_id、agent_id 一起必填，三者缺一即拒）"
                 },
                 "reason": {
                     "type": "string",
@@ -1808,13 +1808,19 @@ impl ToolProvider for MeshAgentToolProvider {
             }
             "status" => {
                 let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("status 缺少 node_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "status 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 let Some(agent_id) = arguments.get("agent_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("status 缺少 agent_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "status 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 let Some(directive_id) = arguments.get("directive_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("status 缺少 directive_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "status 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 self.coordinator
                     .call_remote_delegate_status(node_id, agent_id, directive_id)
@@ -1822,13 +1828,19 @@ impl ToolProvider for MeshAgentToolProvider {
             }
             "stop" => {
                 let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("stop 缺少 node_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "stop 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 let Some(agent_id) = arguments.get("agent_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("stop 缺少 agent_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "stop 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 let Some(directive_id) = arguments.get("directive_id").and_then(Value::as_str) else {
-                    return Some(ToolExecutionOutput::err("stop 缺少 directive_id"));
+                    return Some(ToolExecutionOutput::err(
+                        "stop 需要 node_id + agent_id + directive_id 三参（可先 action=list 获取 node_id 与对端智能体）",
+                    ));
                 };
                 let reason = arguments.get("reason").and_then(Value::as_str);
                 self.coordinator
