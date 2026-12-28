@@ -15,6 +15,8 @@ name = "astmora-hub"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
 astmora-mesh = { path = "../astmora-mesh", default-features = false }
 async-trait = "0.1"
@@ -23,16 +25,18 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
+futures-util = "0.3"
 iroh-base = { version = "1.6.0", features = ["key", "relay"] }
 iroh-relay = { version = "1.6.0", features = ["server"] }
 rand = "0.8"
 rcgen = "0.14"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

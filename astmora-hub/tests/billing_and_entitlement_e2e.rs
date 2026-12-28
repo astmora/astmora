@@ -220,13 +220,14 @@ async fn free_all_to_subscription_hot_switch_and_quotas_e2e() {
         .expect("grant credits");
     assert_eq!(credit_resp.status(), 200);
 
-    // Bob's signed entitlement now shows Pro (10 devices) and 100,000 credits!
+    // Bob's signed entitlement now shows Pro (10 devices) and 600,000 credits
+    // (500,000 auto-granted monthly Pro credits + 100,000 welcome_bonus)!
     let bob_ent = b1.billing_entitlement().await.expect("bob entitlement");
     verify_entitlement_token(&hub_vk, &bob_ent).expect("valid signature");
     assert!(bob_ent.entitlement.billing_enforced);
     assert_eq!(bob_ent.entitlement.effective_plan_id, PLAN_PRO);
     assert_eq!(bob_ent.entitlement.limits.max_devices, 10);
-    assert_eq!(bob_ent.entitlement.usage.credits_balance, 100000);
+    assert_eq!(bob_ent.entitlement.usage.credits_balance, 600000);
 
     // Bob's 3rd device now succeeds!
     b3.register_device(&reg_req("bob-d3"))

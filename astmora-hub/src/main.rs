@@ -1,24 +1,28 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use astmora_hub::{
-    blob_store::default_blobs_dir_from_db, BlobBackendConfig, HubConfig, HubServer,
-    DEFAULT_MAX_FILE_BYTES,
+    blob_store::default_blobs_dir_from_db, BlobBackendConfig, HubConfig, HubRuntimeOptions,
+    HubServer, DEFAULT_MAX_FILE_BYTES,
 };
+use astmora_mesh::proto::{BillingMode, HubEdition};
 use clap::Parser;
 use tracing::info;
 use url::Url;
 
 #[derive(Debug, Parser)]
-#[command(name = "astmora-hub", version, about = "Astmora Hub directory and embedded iroh-relay server")]
+#[command(
+    name = "astmora-hub",
+    version,
+    about = "Astmora Hub directory, embedded iroh-relay, and native AI model gateway"
+)]
 struct Args {
-    /// Hub HTTP/WebSocket control-plane bind address (fixed default TCP 16880)
+    /// Hub HTTP/WebSocket control-plane & AI gateway bind address (default TCP 16880)
     #[arg(long, env = "ASTMORA_HUB_HTTP_BIND", default_value = "0.0.0.0:16880")]
     http_bind: SocketAddr,
-    /// Embedded iroh-relay HTTP/WS Upgrade bind address (fixed default TCP 16881)
+    /// Embedded iroh-relay HTTP/WS Upgrade bind address (default TCP 16881)
     #[arg(long, env = "ASTMORA_HUB_RELAY_BIND", default_value = "0.0.0.0:16881")]
     relay_bind: SocketAddr,
     /// Optional explicit UDP bind address for QUIC Address Discovery (QAD).
-    /// Defaults to `(relay_bind.ip(), relay_bind.port() + 1)` — fixed default UDP 16882.
     #[arg(long, env = "ASTMORA_HUB_RELAY_QUIC_BIND")]
     relay_quic_bind: Option<SocketAddr>,
     /// Disable QUIC Address Discovery (QAD) on the embedded iroh-relay.
@@ -39,12 +43,12 @@ struct Args {
     allow_anonymous_enroll: bool,
     #[arg(long, env = "ASTMORA_HUB_ACCESS_KEY")]
     access_key: Option<String>,
-    /// Separate Hub Admin & Global Edge Relay registration key (keeps anonymous device enrollment open when access_key is unset)
+    /// Separate Hub Admin & Global Edge Relay registration key
     #[arg(long, env = "ASTMORA_HUB_ADMIN_KEY")]
     admin_key: Option<String>,
     #[arg(long, env = "ASTMORA_HUB_ADDR_TTL_SECS", default_value_t = 300)]
     addr_ttl_secs: i64,
-    /// Pluggable group file blob storage backend: "local" or "s3" (RustFS / MinIO / OSS / R2 / TOS / AWS S3).
+    /// Pluggable group file blob storage backend: "local" or "s3"
     #[arg(long, env = "ASTMORA_HUB_BLOB_BACKEND", default_value = "local")]
     blob_backend: String,
     #[arg(long, env = "ASTMORA_HUB_BLOB_DIR")]
@@ -65,8 +69,7 @@ struct Args {
     s3_prefix: String,
     #[arg(long, env = "ASTMORA_HUB_MAX_FILE_BYTES", default_value_t = DEFAULT_MAX_FILE_BYTES)]
     max_file_bytes: usize,
-    /// Pre-seed one or more Mesh groups with fixed reusable invite codes on boot.
-    /// Format: `group-name:MG-FIXED-CODE` (repeatable or comma-separated via env).
+    /// Pre-seed one or more Mesh groups with fixed reusable invite codes (`group-name:MG-FIXED-CODE`).
     #[arg(
         long = "bootstrap-group",
         env = "ASTMORA_HUB_BOOTSTRAP_GROUPS",
@@ -76,15 +79,18 @@ struct Args {
     /// Product edition: `personal_saas` (default) or `enterprise`.
     #[arg(long, env = "ASTMORA_HUB_EDITION", default_value = "personal_saas")]
     edition: String,
-    /// Initial monetization switch: `free_all` (default, all personal features unlocked) or `subscription`.
+    /// Initial monetization switch: `free_all` (default) or `subscription`.
     #[arg(long, env = "ASTMORA_HUB_BILLING_MODE", default_value = "free_all")]
     billing_mode: String,
     /// Plan tier unlocked for every user while `billing_mode=free_all` (default `max`).
     #[arg(long, env = "ASTMORA_HUB_FREE_ALL_PLAN", default_value = "max")]
     free_all_plan: String,
-    /// Allow self-serve plan switching in `subscription` mode without external payment gateway (staging/demo).
+    /// Allow self-serve plan switching in `subscription` mode without external payment gateway.
     #[arg(long, env = "ASTMORA_HUB_SELF_SERVE_CHECKOUT", default_value_t = false)]
     self_serve_checkout: bool,
+    /// Optional legacy standalone `astmora-router` `config.yaml` for one-time auto-import into Hub SQLite.
+    #[arg(long, env = "ASTMORA_HUB_ROUTER_CONFIG")]
+    router_config: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -106,22 +112,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let args = Args::parse();
+    let mut options = HubRuntimeOptions::from_env();
+    options.max_file_bytes = args.max_file_bytes;
+    if let Some(key) = args.admin_key {
+        options.admin_key = Some(key);
+    }
     if !args.public_domain_base.trim().is_empty() {
-        // Propagate CLI flag to `HubServer` without changing `HubConfig`'s public struct layout.
-        std::env::set_var("ASTMORA_HUB_PUBLIC_DOMAIN", args.public_domain_base.trim());
+        options.public_domain_base = args
+            .public_domain_base
+            .trim()
+            .trim_matches('.')
+            .to_ascii_lowercase();
     }
     if !args.edition.trim().is_empty() {
-        std::env::set_var("ASTMORA_HUB_EDITION", args.edition.trim());
+        options.default_billing.edition = HubEdition::from_str_lossy(&args.edition);
     }
     if !args.billing_mode.trim().is_empty() {
-        std::env::set_var("ASTMORA_HUB_BILLING_MODE", args.billing_mode.trim());
+        let mode = BillingMode::from_str_lossy(&args.billing_mode);
+        options.default_billing.billing_mode = mode;
+        options.default_billing.subscriptions_enabled = mode == BillingMode::Subscription;
     }
     if !args.free_all_plan.trim().is_empty() {
-        std::env::set_var("ASTMORA_HUB_FREE_ALL_PLAN", args.free_all_plan.trim());
+        options.default_billing.free_all_effective_plan_id =
+            args.free_all_plan.trim().to_ascii_lowercase();
     }
     if args.self_serve_checkout {
-        std::env::set_var("ASTMORA_HUB_SELF_SERVE_CHECKOUT", "1");
+        options.default_billing.self_serve_checkout_enabled = true;
     }
+    if args.router_config.is_some() {
+        options.legacy_router_config_path = args.router_config;
+    }
+
     let local_dir = args
         .blob_dir
         .clone()
@@ -152,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let backend_label = args.blob_backend.clone();
-    let server = HubServer::start_with_blob_and_admin_key(
+    let server = HubServer::start_with_options(
         HubConfig {
             http_bind: args.http_bind,
             relay_bind: args.relay_bind,
@@ -167,8 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             addr_ttl_secs: args.addr_ttl_secs,
         },
         blob_config,
-        args.max_file_bytes,
-        args.admin_key,
+        options,
     )
     .await?;
 

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::{
     http::{ApiError, AppState, ClientIp},
-    mesh_groups_http::{notify_mesh_group_changed, verify_hub_admin_key},
+    api::mesh_groups::{notify_mesh_group_changed, verify_hub_admin_key},
     store::AdminRelayView,
 };
 
@@ -168,7 +168,7 @@ pub async fn admin_overview(
         .iter()
         .filter(|s| s.status == "active")
         .count();
-    let billing = crate::billing_http::resolve_billing_config(&state).await;
+    let billing = crate::api::billing::resolve_billing_config(&state).await;
     let paid_accounts = accounts
         .iter()
         .filter(|a| a.plan_id != "free" && a.subscription_status == "active")
@@ -720,15 +720,15 @@ pub async fn admin_auth_me(
     ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let auth_kind = crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
     let current = state
         .admin_auth
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let auth_mode = match auth_kind {
-        crate::mesh_groups_http::AdminAuthKind::StaticKey => "admin_key",
-        crate::mesh_groups_http::AdminAuthKind::SessionToken => "session",
+        crate::api::mesh_groups::AdminAuthKind::StaticKey => "admin_key",
+        crate::api::mesh_groups::AdminAuthKind::SessionToken => "session",
     };
     Ok(Json(json!({
         "username": current.username,
@@ -754,7 +754,7 @@ pub async fn admin_update_credentials(
     headers: HeaderMap,
     Json(body): Json<UpdateAdminCredentialsBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    let auth_kind = crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
     let current = state
         .admin_auth
         .read()
@@ -762,7 +762,7 @@ pub async fn admin_update_credentials(
         .clone();
 
     // When authenticated via admin session, require current password confirmation.
-    if auth_kind == crate::mesh_groups_http::AdminAuthKind::SessionToken {
+    if auth_kind == crate::api::mesh_groups::AdminAuthKind::SessionToken {
         let cur_pass = body.current_password.unwrap_or_default();
         if cur_pass.is_empty() {
             return Err(ApiError::new(
@@ -847,8 +847,8 @@ pub async fn admin_auth_logout(
     ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let auth_kind = crate::mesh_groups_http::verify_hub_admin_auth(&state, &headers, &client_ip)?;
-    if auth_kind == crate::mesh_groups_http::AdminAuthKind::SessionToken {
+    let auth_kind = crate::api::mesh_groups::verify_hub_admin_auth(&state, &headers, &client_ip)?;
+    if auth_kind == crate::api::mesh_groups::AdminAuthKind::SessionToken {
         let mut updated = state
             .admin_auth
             .read()

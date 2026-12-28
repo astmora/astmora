@@ -19,7 +19,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::{
     auth::{authenticate_device_signature, authenticate_session, extract_bearer_token},
     http::{path_and_query_from_req, ApiError, AppState, ClientIp},
-    mesh_groups_http::verify_hub_admin_key,
+    api::mesh_groups::verify_hub_admin_key,
 };
 
 const ENTITLEMENT_TTL_SECS: i64 = 3600;
@@ -477,7 +477,7 @@ pub async fn billing_checkout(
         if let Ok(nodes) = state.store.list_account_node_ids(&account.id).await {
             broadcast_entitlement_changed(&state, &nodes, "subscription_updated");
         }
-        crate::gateway_http::spawn_sync_account_gateway_state(state.clone(), account.id.clone());
+        crate::api::gateway::spawn_sync_account_gateway_state(state.clone(), account.id.clone());
         let tok = resolve_account_entitlement(&state, &account.id).await?;
         return Ok(Json(BillingCheckoutResponse {
             ok: true,
@@ -554,7 +554,7 @@ pub async fn admin_update_billing_config(
     if let Ok(online_nodes) = state.store.list_online_node_ids(now).await {
         broadcast_entitlement_changed(&state, &online_nodes, "billing_mode_changed");
     }
-    crate::gateway_http::spawn_sync_all_gateway_accounts(state.clone());
+    crate::api::gateway::spawn_sync_all_gateway_accounts(state.clone());
     Ok(Json(json!({
         "ok": true,
         "billing": updated,
@@ -632,7 +632,7 @@ pub async fn admin_set_account_subscription(
     if let Ok(nodes) = state.store.list_account_node_ids(&account_id).await {
         broadcast_entitlement_changed(&state, &nodes, "account_subscription_changed");
     }
-    crate::gateway_http::spawn_sync_account_gateway_state(state.clone(), account_id.clone());
+    crate::api::gateway::spawn_sync_account_gateway_state(state.clone(), account_id.clone());
     let entitlement = resolve_account_entitlement(&state, &account_id).await?;
     Ok(Json(json!({
         "ok": true,
@@ -677,7 +677,7 @@ pub async fn admin_adjust_account_credits(
     if let Ok(nodes) = state.store.list_account_node_ids(&account_id).await {
         broadcast_entitlement_changed(&state, &nodes, "account_credits_adjusted");
     }
-    crate::gateway_http::spawn_sync_account_gateway_state(state.clone(), account_id.clone());
+    crate::api::gateway::spawn_sync_account_gateway_state(state.clone(), account_id.clone());
     Ok(Json(json!({ "ok": true, "entry": entry })))
 }
 

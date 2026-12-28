@@ -280,6 +280,7 @@ export type AdminDomainRoute = {
 }
 
 export type AdminGatewayConfig = {
+  mode: 'embedded' | 'external'
   enabled: boolean
   router_url: string
   router_public_url: string
@@ -291,17 +292,94 @@ export type AdminGatewayConfig = {
   models: string[]
 }
 
+export type EmbeddedUpstreamView = {
+  name: string
+  base_url: string
+  generic_url?: string
+  responses_url?: string
+  anthropic_url?: string
+  api_key_masked: string
+  models: string[]
+  auth_mode?: string
+  protocol?: string | null
+  priority: number
+  healthy?: boolean
+  consecutive_failures?: number
+  hold?: boolean
+  hold_status?: number | null
+}
+
+export type EmbeddedUpstreamInput = {
+  name: string
+  previous_name?: string
+  base_url: string
+  api_key: string
+  models: string[]
+  priority?: number
+}
+
+export type EmbeddedModelPricingRule = {
+  model: string
+  input_credits_per_1k: number
+  output_credits_per_1k: number
+  cache_read_credits_per_1k?: number | null
+}
+
+export type EmbeddedGatewayPricing = {
+  default_input_credits_per_1k: number
+  default_output_credits_per_1k: number
+  web_search_credits: number
+  model_pricing: EmbeddedModelPricingRule[]
+}
+
 export type AdminGatewayStatus = {
+  mode: 'embedded' | 'external'
+  public_endpoint?: string
   config: AdminGatewayConfig
   active: boolean
   provisioned_accounts: number
   router_reachable: boolean
   router_status?: {
     upstreams?: Array<{ name: string; healthy?: boolean; hold?: boolean }>
+    models_count?: number
     alerts?: Array<{ upstream?: string; level?: string; message?: string }>
     recommended_tier?: string
   } | null
   router_error?: string | null
+  embedded?: {
+    upstreams: EmbeddedUpstreamView[]
+    models: string[]
+    pricing: EmbeddedGatewayPricing
+  }
+}
+
+export type GatewayRequestLogRow = {
+  id: number
+  ts: number
+  key_name: string
+  model: string
+  upstream: string
+  path: string
+  status?: number | null
+  latency_ms: number
+  failover_from?: string | null
+  error?: string | null
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  credits_cost: number
+  client_ip: string
+  user_agent: string
+}
+
+export type AdminGatewayLogsResponse = {
+  requests: GatewayRequestLogRow[]
+  totals: {
+    requests: number
+    input_tokens: number
+    output_tokens: number
+    total_tokens: number
+  }
 }
 
 export class HubApiError extends Error {

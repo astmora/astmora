@@ -700,8 +700,10 @@ impl SqliteHubStore {
             }
         });
 
+        let grant_month = now.format("%Y-%m").to_string();
         self.run(move |conn| {
-            let acc_exists: Option<i64> = conn
+            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let acc_exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM accounts WHERE id = ?1",
                     params![account_id],
@@ -712,10 +714,10 @@ impl SqliteHubStore {
             if acc_exists.is_none() {
                 return Err(StoreError::NotFound("account not found".into()));
             }
-            let plan = get_plan_sync(conn, &plan_id)?
+            let plan = get_plan_sync(&tx, &plan_id)?
                 .ok_or_else(|| StoreError::NotFound(format!("plan '{plan_id}' not found")))?;
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO account_subscriptions (
                      account_id, plan_id, status, source, current_period_start,
                      current_period_end, cancel_at_period_end, note, updated_at
@@ -742,6 +744,54 @@ impl SqliteHubStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
+
+            // Auto-grant the plan's monthly Credits bundle once per (account, plan, YYYY-MM)
+            // when activating or trialing a plan with `monthly_credits > 0`.
+            if matches!(status.as_str(), "active" | "trialing") && plan.limits.monthly_credits > 0 {
+                let grant_ref = format!("plan_grant:{}:{}", plan.id, grant_month);
+                let already_granted: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM billing_credit_ledger
+                         WHERE account_id = ?1 AND ref_id = ?2
+                         LIMIT 1",
+                        params![account_id, grant_ref],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if already_granted.is_none() {
+                    let current: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(SUM(delta), 0)
+                             FROM billing_credit_ledger
+                             WHERE account_id = ?1",
+                            params![account_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let delta = plan.limits.monthly_credits;
+                    let balance_after = current.saturating_add(delta);
+                    let entry_id = format!("cl_{}", Uuid::new_v4().simple());
+                    let reason = format!("plan_monthly_credits:{}", plan.id);
+                    tx.execute(
+                        "INSERT INTO billing_credit_ledger (
+                             id, account_id, delta, balance_after, reason, ref_id, created_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            entry_id,
+                            account_id,
+                            delta,
+                            balance_after,
+                            reason,
+                            grant_ref,
+                            now_str
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
 
             Ok(AccountSubscriptionDto {
                 account_id,

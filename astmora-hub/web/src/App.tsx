@@ -30,6 +30,7 @@ import {
   type AdminControlSession,
   type AdminDevice,
   type AdminDomainRoute,
+  type AdminGatewayLogsResponse,
   type AdminGatewayStatus,
   type AdminMeshGroup,
   type AdminOverview,
@@ -860,8 +861,44 @@ export function App() {
                     method: 'PUT',
                     body: JSON.stringify(patch),
                   })
-                  showToast('已保存官方 AI 网关桥接配置并通知在线设备刷新')
+                  showToast('已保存官方 AI 网关配置并通知在线设备刷新')
                 })
+              }}
+              onSaveEmbeddedGateway={async (payload) => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/gateway/upstreams', {
+                    method: 'PUT',
+                    body: JSON.stringify(payload),
+                  })
+                  showToast('已保存内置网关上游与计费规则并刷新模型列表')
+                })
+              }}
+              onScanEmbeddedModels={async () => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/gateway/models/scan', {
+                    method: 'POST',
+                  })
+                  showToast('已完成上游模型扫描并更新目录')
+                })
+              }}
+              onImportGatewayYaml={async (payload) => {
+                await runAction(async () => {
+                  await adminApi(adminKey, '/api/v1/admin/gateway/import-yaml', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                  })
+                  showToast('已导入旧版 Router 配置到 Hub 数据库并刷新模型列表')
+                })
+              }}
+              onFetchGatewayLogs={async () => {
+                try {
+                  return await adminApi<AdminGatewayLogsResponse>(
+                    adminKey,
+                    '/api/v1/admin/gateway/logs?limit=25',
+                  )
+                } catch {
+                  return null
+                }
               }}
               onSaveConfig={async (patch) => {
                 await runAction(async () => {

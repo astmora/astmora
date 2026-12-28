@@ -166,9 +166,14 @@ pub struct NodeWithStatus {
     pub relay_url: Option<String>,
 }
 
-/// Persisted Hub <-> `astmora-router` gateway bridge settings.
+/// Persisted Hub <-> `astmora-router` gateway settings (embedded in-process by default,
+/// with optional external standalone Router bridge mode).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GatewayBridgeConfig {
+    /// `"embedded"` (default: in-process `astmora-router` on Hub's own HTTP port)
+    /// or `"external"` (remote standalone `astmora-router` over HTTP).
+    #[serde(default)]
+    pub mode: String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -186,10 +191,35 @@ pub struct GatewayBridgeConfig {
 }
 
 impl GatewayBridgeConfig {
+    /// Effective gateway execution mode: `"external"` when explicitly set or when legacy
+    /// external Router URL + admin token were configured without a mode field; otherwise `"embedded"`.
+    pub fn effective_mode(&self) -> &'static str {
+        let m = self.mode.trim().to_ascii_lowercase();
+        if m == "external" {
+            return "external";
+        }
+        if m == "embedded" {
+            return "embedded";
+        }
+        if !self.router_url.trim().is_empty() && !self.router_admin_token.trim().is_empty() {
+            "external"
+        } else {
+            "embedded"
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.effective_mode() == "external"
+    }
+
     pub fn is_active(&self) -> bool {
-        self.enabled
-            && !self.router_url.trim().is_empty()
-            && !self.router_admin_token.trim().is_empty()
+        if self.is_external() {
+            self.enabled
+                && !self.router_url.trim().is_empty()
+                && !self.router_admin_token.trim().is_empty()
+        } else {
+            self.enabled
+        }
     }
 }
 

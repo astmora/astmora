@@ -148,7 +148,7 @@ pub(crate) fn verify_hub_admin_auth(
             }
         }
         // 2. Accept Ed25519-signed Hub Admin Console session token (`admsess.*`).
-        if crate::admin_http::verify_admin_session_token(state, provided) {
+        if crate::api::admin::verify_admin_session_token(state, provided) {
             state.invite_rate_limiter.clear("hub_admin", client_ip);
             return Ok(AdminAuthKind::SessionToken);
         }
@@ -392,10 +392,10 @@ pub async fn create_mesh_group(
     )
     .await?;
     let body: CreateMeshGroupRequest = parse_json(&bytes)?;
-    crate::billing_http::enforce_account_quota(
+    crate::api::billing::enforce_account_quota(
         &state,
         &dev.account_id,
-        crate::billing_http::QuotaKind::MeshGroups,
+        crate::api::billing::QuotaKind::MeshGroups,
     )
     .await?;
     let group = state.store.create_mesh_group(&dev, &body).await?;

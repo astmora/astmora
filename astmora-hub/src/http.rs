@@ -25,20 +25,23 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    admin_http,
+    api::{
+        admin as admin_http,
+        billing as billing_http,
+        domain_routes as domain_routes_http,
+        gateway as gateway_http,
+        groups as groups_http,
+        mesh_groups::{self as mesh_groups_http, InviteRateLimiter},
+    },
     auth::{
         authenticate_device_signature, authenticate_session, constant_time_eq_secret,
         extract_bearer_token, hash_password_blocking, sha256_hex, verify_dummy_password_blocking,
         verify_password_blocking, verify_unregistered_device_signature, AuthError, NonceReplayCache,
         MAX_PASSWORD_BYTES,
     },
-    billing_http,
     blob_store::BlobStore,
-    domain_routes_http,
     events::EventBellHub,
-    groups_http,
     mailer::{EmailMailer, MailerError},
-    mesh_groups_http::{self, InviteRateLimiter},
     oauth::{render_oauth_callback_html, OAuthError, OAuthProvider, OAuthService},
     store::{
         AccountRecord, CreateAccountProfileInput, DeviceRecord, EnrollDeviceInput, HubStore,
@@ -144,6 +147,7 @@ pub struct AppState {
     pub default_billing: astmora_mesh::proto::BillingPublicInfo,
     pub default_gateway: crate::store::GatewayBridgeConfig,
     pub gateway_http: reqwest::Client,
+    pub gateway: crate::gateway::state::GatewayState,
     pub relay_url: String,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_der_b64: Option<String>,
@@ -530,16 +534,31 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/billing/gateway",
-            get(crate::gateway_http::get_account_gateway),
+            get(gateway_http::get_account_gateway),
         )
         .route(
             "/api/v1/internal/billing/consume",
-            post(crate::gateway_http::internal_consume_credits),
+            post(gateway_http::internal_consume_credits),
         )
         .route(
             "/api/v1/admin/gateway",
-            get(crate::gateway_http::admin_get_gateway)
-                .put(crate::gateway_http::admin_update_gateway),
+            get(gateway_http::admin_get_gateway).put(gateway_http::admin_update_gateway),
+        )
+        .route(
+            "/api/v1/admin/gateway/upstreams",
+            put(gateway_http::admin_update_embedded_gateway),
+        )
+        .route(
+            "/api/v1/admin/gateway/models/scan",
+            post(gateway_http::admin_scan_embedded_models),
+        )
+        .route(
+            "/api/v1/admin/gateway/import-yaml",
+            post(gateway_http::admin_import_gateway_yaml),
+        )
+        .route(
+            "/api/v1/admin/gateway/logs",
+            get(gateway_http::admin_list_gateway_logs),
         )
         .route(
             "/api/v1/admin/billing/config",
@@ -569,9 +588,10 @@ pub fn build_router(state: AppState) -> Router {
                 .post(billing_http::admin_install_enterprise_license)
                 .delete(billing_http::admin_delete_enterprise_license),
         )
+        .with_state(state.clone())
+        .merge(crate::gateway::client_gateway_routes(state.gateway.clone()))
         .layer(axum::middleware::from_fn(request_id_middleware))
         .layer(billing_http::build_hub_cors_layer())
-        .with_state(state)
 }
 
 async fn request_id_middleware(

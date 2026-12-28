@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use iroh_base::SecretKey;
@@ -7,15 +7,17 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use url::Url;
 
 use crate::{
+    api::{gateway::HubBillingLedgerHook, mesh_groups::InviteRateLimiter},
     auth::NonceReplayCache,
     blob_store::{
         build_blob_store, default_blobs_dir_from_db, BlobBackendConfig, BlobError,
         DEFAULT_MAX_FILE_BYTES,
     },
+    config::{HubConfig, HubRuntimeOptions},
     events::EventBellHub,
+    gateway,
     http::{build_router, AppState},
     mailer::{EmailMailer, MailerConfig},
-    mesh_groups_http::InviteRateLimiter,
     oauth::{OAuthConfig, OAuthService},
     relay::{EmbeddedRelay, RelayError},
     store::{sqlite::SqliteHubStore, HubStore, StoreError},
@@ -31,43 +33,8 @@ pub enum ServerError {
     Relay(#[from] RelayError),
     #[error("http bind error: {0}")]
     Bind(#[from] std::io::Error),
-}
-
-#[derive(Clone, Debug)]
-pub struct HubConfig {
-    pub http_bind: SocketAddr,
-    pub relay_bind: SocketAddr,
-    /// Optional explicit UDP bind address for QUIC Address Discovery (QAD).
-    /// When `None`, automatically derives `(relay_bind.ip(), relay_bind.port() + 1)`
-    /// (or port `0` when `relay_bind.port() == 0`) so QAD is enabled out of the box.
-    pub relay_quic_bind: Option<SocketAddr>,
-    /// Disable the embedded QAD UDP listener (defaults to `false`, i.e. QAD enabled).
-    pub disable_relay_quic: bool,
-    pub public_hub_url: Option<Url>,
-    pub public_relay_url: Option<Url>,
-    pub db_path: Option<PathBuf>,
-    pub allow_register: bool,
-    pub allow_anonymous_enroll: bool,
-    pub access_key: Option<String>,
-    pub addr_ttl_secs: i64,
-}
-
-impl Default for HubConfig {
-    fn default() -> Self {
-        Self {
-            http_bind: "127.0.0.1:16880".parse().unwrap(),
-            relay_bind: "127.0.0.1:16881".parse().unwrap(),
-            relay_quic_bind: None,
-            disable_relay_quic: false,
-            public_hub_url: None,
-            public_relay_url: None,
-            db_path: Some(PathBuf::from("astmora-hub.db")),
-            allow_register: true,
-            allow_anonymous_enroll: true,
-            access_key: None,
-            addr_ttl_secs: 300,
-        }
-    }
+    #[error("gateway init error: {0}")]
+    Gateway(String),
 }
 
 pub struct HubServer {
@@ -78,6 +45,7 @@ pub struct HubServer {
     shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     wal_task: JoinHandle<()>,
+    gateway_tasks: (JoinHandle<()>, JoinHandle<()>),
 }
 
 impl HubServer {
@@ -109,6 +77,19 @@ impl HubServer {
         max_file_bytes: usize,
         admin_key: Option<String>,
     ) -> Result<Self, ServerError> {
+        let mut options = HubRuntimeOptions::from_env();
+        options.max_file_bytes = max_file_bytes;
+        if admin_key.is_some() {
+            options.admin_key = admin_key;
+        }
+        Self::start_with_options(config, blob_config, options).await
+    }
+
+    pub async fn start_with_options(
+        config: HubConfig,
+        blob_config: BlobBackendConfig,
+        options: HubRuntimeOptions,
+    ) -> Result<Self, ServerError> {
         let cert_dir = resolve_cert_dir(config.db_path.as_deref());
         let signing_key = load_or_create_hub_signing_key(cert_dir)?;
 
@@ -117,6 +98,7 @@ impl HubServer {
             None => SqliteHubStore::open_in_memory()?,
         };
         sqlite.set_hub_signing_key(signing_key.clone());
+        let shared_db_conn = sqlite.shared_conn();
         let store: Arc<dyn HubStore> = Arc::new(sqlite);
         let blobs = build_blob_store(blob_config).await?;
         let quic_bind_addr = if config.disable_relay_quic {
@@ -151,61 +133,17 @@ impl HubServer {
         let public_hub_url = http_url.as_str().trim_end_matches('/').to_owned();
         let mailer = Arc::new(EmailMailer::new(MailerConfig::from_env()));
         let oauth = Arc::new(OAuthService::new(OAuthConfig::from_env(&public_hub_url)));
-        let require_email_register = std::env::var("ASTMORA_HUB_REQUIRE_EMAIL_REGISTER")
-            .ok()
-            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-
-        let edition = std::env::var("ASTMORA_HUB_EDITION")
-            .ok()
-            .map(|s| astmora_mesh::proto::HubEdition::from_str_lossy(&s))
-            .unwrap_or(astmora_mesh::proto::HubEdition::PersonalSaas);
-        let billing_mode = std::env::var("ASTMORA_HUB_BILLING_MODE")
-            .ok()
-            .map(|s| astmora_mesh::proto::BillingMode::from_str_lossy(&s))
-            .unwrap_or(astmora_mesh::proto::BillingMode::FreeAll);
-        let free_all_effective_plan_id = std::env::var("ASTMORA_HUB_FREE_ALL_PLAN")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| astmora_mesh::proto::PLAN_MAX.to_owned());
-        let self_serve_checkout_enabled = std::env::var("ASTMORA_HUB_SELF_SERVE_CHECKOUT")
-            .ok()
-            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-        let billing_notice = std::env::var("ASTMORA_HUB_BILLING_NOTICE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let default_billing = astmora_mesh::proto::BillingPublicInfo {
-            edition,
-            billing_mode,
-            subscriptions_enabled: billing_mode == astmora_mesh::proto::BillingMode::Subscription,
-            default_plan_id: astmora_mesh::proto::PLAN_FREE.to_owned(),
-            free_all_effective_plan_id,
-            self_serve_checkout_enabled,
-            notice: billing_notice,
-        };
 
         let admin_creds = match store.get_admin_credentials().await? {
             Some(existing) => existing,
             None => {
-                let default_user = std::env::var("ASTMORA_HUB_ADMIN_USER")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "admin".to_owned());
-                let default_pass = std::env::var("ASTMORA_HUB_ADMIN_PASSWORD")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "admin123".to_owned());
-                let is_default_password = default_pass == "admin123";
-                let password_hash = crate::auth::hash_password(&default_pass).map_err(|e| {
-                    StoreError::Storage(format!("hash default admin password: {e}"))
-                })?;
+                let is_default_password = options.default_admin_password == "admin123";
+                let password_hash =
+                    crate::auth::hash_password(&options.default_admin_password).map_err(|e| {
+                        StoreError::Storage(format!("hash default admin password: {e}"))
+                    })?;
                 let initial = crate::store::AdminCredentialsRecord {
-                    username: default_user,
+                    username: options.default_admin_user.clone(),
                     password_hash,
                     is_default_password,
                     token_epoch: 1,
@@ -216,44 +154,106 @@ impl HubServer {
             }
         };
 
-        let default_gateway = crate::gateway_http::default_gateway_config_from_env();
         let gateway_http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let bell_hub = EventBellHub::new();
+
+        // Initialize the native AI gateway sharing Hub's single SQLite database (`astmora-hub.db`).
+        let key_seal_secret = format!(
+            "hub-gateway-{}",
+            crate::auth::sha256_hex(&B64_STD.encode(signing_key.to_bytes()))
+        );
+        let gateway_store = Arc::new(
+            gateway::store::Store::from_shared_conn(shared_db_conn)
+                .map_err(|e| ServerError::Gateway(format!("init unified gateway schema: {e}")))?,
+        );
+        let engine_cfg = match gateway_store
+            .load_engine_config()
+            .map_err(|e| ServerError::Gateway(format!("load gateway config from sqlite: {e}")))?
+        {
+            Some(existing) => existing,
+            None => {
+                // Optional one-time auto-import from a legacy standalone `astmora-router` config.yaml.
+                let mut loaded = gateway::config::GatewayEngineConfig::default();
+                if let Some(ref yaml_path) = options.legacy_router_config_path {
+                    if yaml_path.is_file() {
+                        loaded = gateway::config::GatewayEngineConfig::load_legacy_yaml_file(
+                            yaml_path,
+                        )
+                        .map_err(|e| {
+                            ServerError::Gateway(format!(
+                                "import legacy router yaml {}: {e}",
+                                yaml_path.display()
+                            ))
+                        })?;
+                        gateway_store.save_engine_config(&loaded).map_err(|e| {
+                            ServerError::Gateway(format!(
+                                "persist imported gateway config: {e}"
+                            ))
+                        })?;
+                        tracing::info!(
+                            path = %yaml_path.display(),
+                            upstreams = loaded.upstreams.len(),
+                            "imported legacy astmora-router config.yaml into astmora-hub.db"
+                        );
+                    }
+                }
+                loaded
+            }
+        };
+        let billing_hook = Arc::new(HubBillingLedgerHook::new(
+            store.clone(),
+            bell_hub.clone(),
+            options.default_billing.clone(),
+        ));
+        let gateway_state = gateway::build_gateway_state(
+            engine_cfg,
+            key_seal_secret,
+            gateway_store,
+            Some(billing_hook),
+        )
+        .map_err(|e| ServerError::Gateway(format!("build gateway state: {e}")))?;
+        let gateway_tasks = gateway::spawn_background_tasks(gateway_state.clone());
 
         let app_state = AppState {
             store: store.clone(),
             blobs,
-            max_file_bytes: max_file_bytes.max(1024 * 1024),
+            max_file_bytes: options.max_file_bytes.max(1024 * 1024),
             replay_cache: NonceReplayCache::new(),
-            bell_hub: EventBellHub::new(),
+            bell_hub,
             signing_key,
             invite_rate_limiter: InviteRateLimiter::new(),
             mailer,
             oauth,
-            require_email_register,
-            default_billing,
-            default_gateway,
+            require_email_register: options.require_email_register,
+            default_billing: options.default_billing,
+            default_gateway: options.default_gateway,
             gateway_http,
+            gateway: gateway_state,
             relay_url: relay.public_url().to_string(),
             relay_quic_port: relay.quic_addr().map(|a| a.port()),
             relay_quic_cert_der_b64: relay.quic_cert_der_b64().map(str::to_owned),
             public_hub_url,
-            public_domain_base: std::env::var("ASTMORA_HUB_PUBLIC_DOMAIN")
-                .ok()
-                .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| astmora_mesh::proto::DEFAULT_PUBLIC_DOMAIN_BASE.to_owned()),
+            public_domain_base: options.public_domain_base,
             allow_register: config.allow_register,
             allow_anonymous_enroll: config.allow_anonymous_enroll,
             access_key: config.access_key.and_then(|k| {
                 let t = k.trim().to_owned();
-                if t.is_empty() { None } else { Some(t) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
             }),
-            admin_key: admin_key.and_then(|k| {
+            admin_key: options.admin_key.and_then(|k| {
                 let t = k.trim().to_owned();
-                if t.is_empty() { None } else { Some(t) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
             }),
             admin_auth: Arc::new(std::sync::RwLock::new(admin_creds)),
             addr_ttl_secs: config.addr_ttl_secs,
@@ -276,7 +276,6 @@ impl HubServer {
         let wal_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate first tick at startup.
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -294,6 +293,7 @@ impl HubServer {
             shutdown_tx: Some(shutdown_tx),
             http_task,
             wal_task,
+            gateway_tasks,
         })
     }
 
@@ -327,6 +327,8 @@ impl HubServer {
 
     pub async fn shutdown(mut self) {
         self.wal_task.abort();
+        self.gateway_tasks.0.abort();
+        self.gateway_tasks.1.abort();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }

@@ -584,6 +584,12 @@ impl SqliteHubStore {
         *guard = Some(key);
     }
 
+    /// Share the underlying SQLite WAL connection (`astmora-hub.db`) with the embedded gateway
+    /// so Hub and Gateway live in one single database with zero duplicate files.
+    pub fn shared_conn(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.conn)
+    }
+
     pub(super) fn hub_signing_key(&self) -> Option<SecretKey> {
         self.hub_signing_key
             .read()

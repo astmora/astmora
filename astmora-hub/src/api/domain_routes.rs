@@ -16,7 +16,7 @@ use crate::{
         client_ip_from_extensions, parse_json, path_and_query_from_req, ApiError, AppState,
         ClientIp,
     },
-    mesh_groups_http::verify_hub_admin_key,
+    api::mesh_groups::verify_hub_admin_key,
 };
 
 pub async fn list_domain_routes(
@@ -68,10 +68,10 @@ pub async fn create_domain_route(
     )
     .await?;
     let body: CreateDomainRouteRequest = parse_json(&body_bytes)?;
-    crate::billing_http::enforce_account_quota(
+    crate::api::billing::enforce_account_quota(
         &state,
         &dev.account_id,
-        crate::billing_http::QuotaKind::DomainRoutes,
+        crate::api::billing::QuotaKind::DomainRoutes,
     )
     .await?;
     let route = state

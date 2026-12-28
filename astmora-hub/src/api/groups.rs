@@ -214,10 +214,10 @@ pub(crate) async fn create_group(
 ) -> Result<Json<GroupView>, ApiError> {
     let (owner, body): (DeviceRecord, CreateGroupRequest) =
         auth_device_with_body(&state, req, 32 * 1024).await?;
-    crate::billing_http::enforce_account_quota(
+    crate::api::billing::enforce_account_quota(
         &state,
         &owner.account_id,
-        crate::billing_http::QuotaKind::Groups,
+        crate::api::billing::QuotaKind::Groups,
     )
     .await?;
     let group = state.store.create_group(&owner, &body).await?;
@@ -863,7 +863,7 @@ pub(crate) async fn upload_group_file(
         ));
     }
     let (effective_max_bytes, is_plan_capped, plan_name) =
-        crate::billing_http::resolve_effective_max_file_bytes(&state, &precheck_dev.account_id)
+        crate::api::billing::resolve_effective_max_file_bytes(&state, &precheck_dev.account_id)
             .await;
     if let Some(cl) = headers
         .get(CONTENT_LENGTH)
