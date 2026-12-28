@@ -43,7 +43,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,6 +59,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -91,7 +91,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -156,6 +158,18 @@ internal fun isPagerAlignedForVerticalGesture(
     return currentPageOffsetFraction.absoluteValue <= PAGER_ALIGNED_FOR_VERTICAL_GESTURE_MAX_OFFSET
 }
 
+/**
+ * Returns true when the launcher is currently displaying a plain Home desktop canvas (Page 1/2)
+ * with no interactive text-input surface open, so any lingering soft keyboard / text focus from
+ * Page 0 (Negative-One Hub), App Drawer search, AI Sheet, Folder rename, or a previous app must
+ * be cleared immediately.
+ */
+internal fun shouldDismissLauncherIme(
+    currentPage: Int,
+    drawerOpen: Boolean,
+    modalOverlayOpen: Boolean,
+): Boolean = currentPage != 0 && !drawerOpen && !modalOverlayOpen
+
 internal fun resolveLiveContextPillLabel(
     phoneAgentState: PhoneAgentRunState,
     hasVirtualBg: Boolean,
@@ -217,11 +231,14 @@ internal fun AstmoraHomeScreen(
     onLauncherConfigChanged: () -> Unit,
     onBackdropBlurRequested: (Int) -> Unit,
     onWallpaperOffsetChanged: (Float) -> Unit = {},
+    onDismissSoftKeyboard: () -> Unit = {},
     onExitPreview: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val liveClient = remember(context.applicationContext) { MeshLiveVoiceClient(context) }
     val robotVoiceEngine = remember(context.applicationContext) { AstmoraRobotVoiceEngine(context) }
     val ui by liveClient.state.collectAsState()
@@ -312,8 +329,15 @@ internal fun AstmoraHomeScreen(
         scope.launch { drawerProgress.animateTo(1f, drawerSpring) }
     }
 
+    fun dismissLauncherIme() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        onDismissSoftKeyboard()
+    }
+
     fun closeDrawerAnimated() {
         drawerQuery = ""
+        dismissLauncherIme()
         scope.launch { drawerProgress.animateTo(0f, drawerSpring) }
     }
 
@@ -548,6 +572,7 @@ internal fun AstmoraHomeScreen(
 
     LaunchedEffect(homeSignalVersion) {
         if (homeSignalVersion > 0) {
+            dismissLauncherIme()
             drawerQuery = ""
             aiSheetOpen = false
             customizeSheetOpen = false
@@ -615,6 +640,24 @@ internal fun AstmoraHomeScreen(
     LaunchedEffect(drawerOpen, modalOverlayOpen) {
         if (drawerOpen || modalOverlayOpen) {
             settlePagerToAlignedPage(animate = true)
+        }
+    }
+
+    // Whenever the user lands on a plain Home desktop page (Page 1/2) with no drawer/sheet open
+    // (e.g. swiping away from Page 0 Hub, closing AI Sheet/App Drawer, or returning from another
+    // app), clear stale focus and hide any lingering soft keyboard so it never overlaps the grid.
+    val onPlainHomeDesktop by remember(pagerState, drawerOpen, modalOverlayOpen) {
+        derivedStateOf {
+            shouldDismissLauncherIme(
+                currentPage = pagerState.currentPage,
+                drawerOpen = drawerOpen,
+                modalOverlayOpen = modalOverlayOpen,
+            )
+        }
+    }
+    LaunchedEffect(onPlainHomeDesktop, isResumed, hasWindowFocus) {
+        if (onPlainHomeDesktop && isResumed && hasWindowFocus) {
+            dismissLauncherIme()
         }
     }
 
@@ -1330,6 +1373,7 @@ internal fun AstmoraHomeScreen(
 
     val pinchMinSpanPx = with(density) { 108.dp.toPx() }
 
+    CompositionLocalProvider(LocalLauncherIconShape provides launcherConfig.iconShape) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1468,95 +1512,31 @@ internal fun AstmoraHomeScreen(
                                     onLongClick = { customizeSheetOpen = true },
                                 ),
                         ) {
-                            // Sculpted Editorial Clock Header (Optionally hidden when user prefers a custom clock widget)
-                            if (launcherConfig.showHomeClock) {
-                                Row(
-                                    verticalAlignment = Alignment.Bottom,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 26.dp, start = 4.dp, end = 4.dp),
-                                ) {
-                                    Column(
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Text(
-                                            text = timeText,
-                                            color = Color.White,
-                                            fontSize = 62.sp,
-                                            fontWeight = FontWeight.Light,
-                                            letterSpacing = (-2.2).sp,
-                                            lineHeight = 64.sp,
-                                            style = TextStyle(
-                                                shadow = glass.textShadow,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                        )
-                                        Text(
-                                            text = dateText,
-                                            color = Color(0xECFFFFFF),
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            letterSpacing = 0.2.sp,
-                                            style = TextStyle(shadow = glass.textShadow),
-                                            modifier = Modifier.padding(start = 2.dp),
-                                        )
-                                    }
-
-                                    Column(
-                                        horizontalAlignment = Alignment.End,
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.padding(bottom = 3.dp),
-                                    ) {
-                                        if (previewMode) {
-                                            GlassActionPill(label = "退出预览", accent = Color(0xFFF59E0B)) { onExitPreview() }
-                                        }
-                                        if (batteryPercent >= 0) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (isCharging) Color(0x38052E1E) else Color(0x280A0D14),
-                                                    )
-                                                    .border(
-                                                        0.6.dp,
-                                                        if (isCharging) Color(0x7834D399) else Color(0x2EFFFFFF),
-                                                        CircleShape,
-                                                    )
-                                                    .clickable { standByModeOpen = true }
-                                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            ) {
-                                                if (isCharging) {
-                                                    Icon(
-                                                        painter = painterResource(R.drawable.ic_lucide_zap),
-                                                        contentDescription = "充电中",
-                                                        tint = Color(0xFF6EE7B7),
-                                                        modifier = Modifier.size(11.dp),
-                                                    )
-                                                } else {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(6.dp)
-                                                            .clip(CircleShape)
-                                                            .background(Color(0xCCFFFFFF)),
-                                                    )
-                                                }
-                                                Text(
-                                                    text = "$batteryPercent%",
-                                                    color = if (isCharging) Color(0xFFA7F3D0) else Color(0xF0FFFFFF),
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    style = TextStyle(fontFeatureSettings = "tnum"),
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.height(14.dp))
-                            }
+                            // Playable Multi-Style Editorial Clock Gallery + Living Mini Buddy Companion
+                            DesktopClockAndBuddyHeader(
+                                context = context,
+                                timeText = timeText,
+                                dateText = dateText,
+                                clockStyle = launcherConfig.clockStyle,
+                                showClock = launcherConfig.showHomeClock,
+                                showBuddy = launcherConfig.showDesktopBuddy,
+                                previewMode = previewMode,
+                                batteryPercent = batteryPercent,
+                                isCharging = isCharging,
+                                hourOfDay = currentHour,
+                                onlineMeshCount = dutySnapshot.onlineMeshCount,
+                                unreadCount = phoneUnreadTotal,
+                                glass = glass,
+                                onCycleClockStyle = {
+                                    val next = launcherConfig.clockStyle.next()
+                                    AstmoraLauncherPreferences.setClockStyle(context, next)
+                                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                                    Toast.makeText(context, "时钟风格：${next.label}", Toast.LENGTH_SHORT).show()
+                                },
+                                onOpenCustomize = { customizeSheetOpen = true },
+                                onOpenStandBy = { standByModeOpen = true },
+                                onExitPreview = onExitPreview,
+                            )
 
                             // Optional Primary System Widgets (supports 2×2 side-by-side HalfSquare or full-width!)
                             if (widgetEditMode) {
@@ -1677,7 +1657,15 @@ internal fun AstmoraHomeScreen(
                                 )
                             }
 
-                            if (page1Widgets.isEmpty() && page1Apps.isEmpty() && !launcherConfig.showAstmoraMeshCard) {
+                            if (launcherConfig.showFocusTimerCard) {
+                                LauncherFocusTimerCard(
+                                    context = context,
+                                    glass = glass,
+                                    onOpenStandBy = { standByModeOpen = true },
+                                )
+                            }
+
+                            if (page1Widgets.isEmpty() && page1Apps.isEmpty() && !launcherConfig.showAstmoraMeshCard && !launcherConfig.showFocusTimerCard) {
                                 val shape = RoundedCornerShape(22.dp)
                                 SpringPressableBox(pressedScale = 0.97f, onClick = { widgetPickerOpen = true }) {
                                     Row(
@@ -1766,6 +1754,9 @@ internal fun AstmoraHomeScreen(
             }
 
             // 2. Floating Bottom Architecture (1:1 Finger-Tracked Glide-Out on Page 0 Living Robot Hub!)
+            // NOTE: Intentionally does NOT apply `.imePadding()` — the Home desktop Dock & AI Pill
+            // have no inline text fields and must stay anchored at the bottom instead of jumping
+            // onto the middle app grid rows if the soft keyboard is momentarily visible.
             if (dockVisible) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1774,7 +1765,6 @@ internal fun AstmoraHomeScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .imePadding()
                         .padding(start = 20.dp, end = 20.dp, bottom = 16.dp)
                         .graphicsLayer {
                             val immersion = (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction))
@@ -2095,6 +2085,23 @@ internal fun AstmoraHomeScreen(
                 onOpenNewFolder = { addToFolderState = AddToFolderDialogState(app = null) },
                 onOpenStandBy = { standByModeOpen = true },
                 onOpenDockManager = { dockManagerOpen = true },
+                onSmartAutoOrganize = {
+                    val grouped = AstmoraLauncherPreferences.applySmartAutoOrganize(
+                        context = context,
+                        looseHomeApps = homeGridApps,
+                        dockPinnedPackages = pinnedPackages,
+                    )
+                    launcherConfig = AstmoraLauncherPreferences.read(context)
+                    if (grouped > 0) {
+                        Toast.makeText(
+                            context,
+                            "已智能归类 $grouped 个桌面应用（已自动备份，可随时恢复）",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Toast.makeText(context, "当前主屏应用已很整洁，无需归类", Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onRestoreDockPackages = { restored ->
                     OverlayPreferences.setPinnedPackages(context, restored)
                     pinnedPackages = OverlayPreferences.pinnedPackages(context)
@@ -2324,6 +2331,7 @@ internal fun AstmoraHomeScreen(
                 dragGhostLiftPx = dragGhostLiftPx,
             )
         }
+    }
     }
 }
 

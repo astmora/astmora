@@ -1092,4 +1092,73 @@ class AstmoraLauncherLogicTest {
         assertEquals(null, AstmoraLauncherPreferences.parseLayoutBackup("not json"))
         assertEquals(null, AstmoraLauncherPreferences.parseLayoutBackup("{broken"))
     }
+
+    @Test
+    fun shouldDismissLauncherImeOnlyOnPlainHomeDesktopPages() {
+        // Page 1 & Page 2 with no drawer/modal open -> must dismiss any lingering IME
+        assertTrue(shouldDismissLauncherIme(currentPage = 1, drawerOpen = false, modalOverlayOpen = false))
+        assertTrue(shouldDismissLauncherIme(currentPage = 2, drawerOpen = false, modalOverlayOpen = false))
+
+        // Page 0 (Negative-One Hub chat input), App Drawer search, or Modal overlays (AI sheet / folder rename) -> keep IME
+        assertFalse(shouldDismissLauncherIme(currentPage = 0, drawerOpen = false, modalOverlayOpen = false))
+        assertFalse(shouldDismissLauncherIme(currentPage = 1, drawerOpen = true, modalOverlayOpen = false))
+        assertFalse(shouldDismissLauncherIme(currentPage = 1, drawerOpen = false, modalOverlayOpen = true))
+        assertFalse(shouldDismissLauncherIme(currentPage = 2, drawerOpen = true, modalOverlayOpen = true))
+    }
+
+    @Test
+    fun supportsPlayfulClockStylesIconShapesBuddyWhispersFocusTimerAndSmartAutoOrganize() {
+        // Clock style cycling & parsing
+        assertEquals(LauncherClockStyle.Stacked, LauncherClockStyle.Editorial.next())
+        assertEquals(LauncherClockStyle.Flip, LauncherClockStyle.Stacked.next())
+        assertEquals(LauncherClockStyle.Minimal, LauncherClockStyle.Flip.next())
+        assertEquals(LauncherClockStyle.Editorial, LauncherClockStyle.Minimal.next())
+        assertEquals(LauncherClockStyle.Flip, LauncherClockStyle.fromKey("flip"))
+        assertEquals(LauncherClockStyle.Editorial, LauncherClockStyle.fromKey("unknown"))
+
+        // Icon shape parsing
+        assertEquals(LauncherIconShape.Pebble, LauncherIconShape.fromKey("pebble"))
+        assertEquals(LauncherIconShape.Circle, LauncherIconShape.fromKey("circle"))
+        assertEquals(LauncherIconShape.Squircle, LauncherIconShape.fromKey("bad"))
+
+        // Focus countdown formatting
+        assertEquals("25:00", formatFocusCountdown(1500))
+        assertEquals("04:09", formatFocusCountdown(249))
+        assertEquals("00:00", formatFocusCountdown(-5))
+
+        // Desktop Mini Buddy situational & easter-egg whispers
+        val lowBat = resolveDesktopBuddyWhisper(1, isGirl = false, hourOfDay = 15, batteryPercent = 12, isCharging = false, onlineMeshCount = 0, unreadCount = 0)
+        assertTrue(lowBat.contains("12%"))
+        val dizzy = resolveDesktopBuddyWhisper(5, isGirl = true, hourOfDay = 15, batteryPercent = 80, isCharging = false, onlineMeshCount = 1, unreadCount = 0)
+        assertTrue(dizzy.contains("晕"))
+
+        // Smart auto-organize groups categories with >=2 apps and keeps singletons loose
+        val loose = listOf(
+            LauncherAppEntry("com.tencent.mm", ".Main", "微信"),
+            LauncherAppEntry("com.tencent.mobileqq", ".Main", "QQ"),
+            LauncherAppEntry("tv.danmaku.bili", ".Main", "Bilibili"),
+            LauncherAppEntry("com.ss.android.ugc.aweme", ".Main", "抖音"),
+            LauncherAppEntry("com.eg.android.AlipayGphone", ".Main", "支付宝"),
+        )
+        val plan = AstmoraLauncherPreferences.buildSmartAutoFolders(loose, emptyList())
+        assertEquals(4, plan.groupedCount)
+        assertEquals(2, plan.folders.size)
+        assertEquals(listOf("com.eg.android.AlipayGphone"), plan.remainingLoosePackages)
+
+        // Backup serialization preserves clockStyle, iconShape, showDesktopBuddy, showFocusTimerCard
+        val backupJson = AstmoraLauncherPreferences.serializeLayoutBackup(
+            config = LauncherConfig(
+                clockStyle = LauncherClockStyle.Flip,
+                iconShape = LauncherIconShape.Pebble,
+                showDesktopBuddy = false,
+                showFocusTimerCard = false,
+            ),
+            dockPinnedApps = emptyList(),
+        )
+        val parsed = AstmoraLauncherPreferences.parseLayoutBackup(backupJson)!!
+        assertEquals("flip", parsed.clockStyle)
+        assertEquals("pebble", parsed.iconShape)
+        assertFalse(parsed.showDesktopBuddy)
+        assertFalse(parsed.showFocusTimerCard)
+    }
 }

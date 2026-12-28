@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -356,7 +357,24 @@ internal fun GlassActionPill(
     }
 }
 
-private val AppIconShape = RoundedCornerShape(percent = 24)
+internal val LocalLauncherIconShape = staticCompositionLocalOf { LauncherIconShape.Squircle }
+
+private val IconShapeSquircle = RoundedCornerShape(percent = 26)
+private val IconShapeRounded = RoundedCornerShape(percent = 18)
+private val IconShapePebble = RoundedCornerShape(
+    topStartPercent = 34,
+    topEndPercent = 20,
+    bottomEndPercent = 34,
+    bottomStartPercent = 20,
+)
+
+internal fun LauncherIconShape.toComposeShape(): Shape = when (this) {
+    LauncherIconShape.Squircle -> IconShapeSquircle
+    LauncherIconShape.Rounded -> IconShapeRounded
+    LauncherIconShape.Circle -> CircleShape
+    LauncherIconShape.Pebble -> IconShapePebble
+}
+
 private val FloatingIconLabelShadow = Shadow(
     color = Color(0x96000000),
     offset = Offset(0f, 1.5f),
@@ -383,7 +401,7 @@ internal fun HomeAppIconTile(
         }
     }
 
-    val shape = AppIconShape
+    val shape = LocalLauncherIconShape.current.toComposeShape()
     val labelShadow = if (floatingOnWallpaper) FloatingIconLabelShadow else null
 
     Column(

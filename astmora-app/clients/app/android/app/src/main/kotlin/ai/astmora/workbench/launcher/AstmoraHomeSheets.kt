@@ -948,6 +948,7 @@ internal fun LauncherCustomizeSheet(
     onOpenNewFolder: () -> Unit = {},
     onOpenStandBy: () -> Unit = {},
     onOpenDockManager: () -> Unit = {},
+    onSmartAutoOrganize: () -> Unit = {},
     onRestoreDockPackages: (List<String>) -> Unit = {},
     onConfigUpdated: (LauncherConfig) -> Unit,
 ) {
@@ -1163,6 +1164,15 @@ internal fun LauncherCustomizeSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 SheetActionButton(
+                    label = "一键智能整理",
+                    iconRes = R.drawable.ic_lucide_sparkles,
+                    accent = glass.accent,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onDismiss()
+                    onSmartAutoOrganize()
+                }
+                SheetActionButton(
                     label = "切换/恢复原桌面",
                     iconRes = R.drawable.ic_lucide_layout_grid,
                     modifier = Modifier.weight(1f),
@@ -1183,6 +1193,76 @@ internal fun LauncherCustomizeSheet(
                         } else {
                             onDismiss()
                             AstmoraLauncherController.openHomeSettings(context)
+                        }
+                    }
+                }
+            }
+
+            // Editorial Clock Style Gallery (Tap clock on desktop to cycle anytime!)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("主屏时钟样式（点时钟也可切换）", color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    LauncherClockStyle.entries.forEach { style ->
+                        val selected = config.clockStyle == style
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.85f) else Color(0x24FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setClockStyle(context, style)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = style.label,
+                                color = if (selected) Color.White else Color(0xC8FFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Icon Geometry Playground (Live-morphs icons across Home, Dock & Drawer!)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("图标几何形态", color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    LauncherIconShape.entries.forEach { iconStyle ->
+                        val selected = config.iconShape == iconStyle
+                        val shape = RoundedCornerShape(12.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .clip(shape)
+                                .background(if (selected) glass.accent.copy(alpha = 0.28f) else Color(0x16FFFFFF))
+                                .border(
+                                    0.8.dp,
+                                    if (selected) glass.accent.copy(alpha = 0.85f) else Color(0x24FFFFFF),
+                                    shape,
+                                )
+                                .clickable {
+                                    AstmoraLauncherPreferences.setIconShape(context, iconStyle)
+                                    onConfigUpdated(AstmoraLauncherPreferences.read(context))
+                                },
+                        ) {
+                            Text(
+                                text = iconStyle.label,
+                                color = if (selected) Color.White else Color(0xC8FFFFFF),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
                         }
                     }
                 }
@@ -1456,6 +1536,26 @@ internal fun LauncherCustomizeSheet(
                 accentColor = glass.accent,
             ) { next ->
                 AstmoraLauncherPreferences.setShowAstmoraMeshCard(context, next)
+                onConfigUpdated(AstmoraLauncherPreferences.read(context))
+            }
+
+            SheetToggleRow(
+                title = "主屏时钟旁显示活体小宠物挂件",
+                subtitle = "轻点互动彩蛋 · 双击切小墨/小柠 · 长按直达桌搭模式",
+                checked = config.showDesktopBuddy,
+                accentColor = glass.accent,
+            ) { next ->
+                AstmoraLauncherPreferences.setShowDesktopBuddy(context, next)
+                onConfigUpdated(AstmoraLauncherPreferences.read(context))
+            }
+
+            SheetToggleRow(
+                title = "扩展页显示极简专注番茄钟",
+                subtitle = "内置 5m 呼吸 / 15m / 25m / 45m 专注环，静止零耗电",
+                checked = config.showFocusTimerCard,
+                accentColor = glass.accent,
+            ) { next ->
+                AstmoraLauncherPreferences.setShowFocusTimerCard(context, next)
                 onConfigUpdated(AstmoraLauncherPreferences.read(context))
             }
 

@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import type { WorldBounds, WorldSnapshot } from '@/lib/world-scene-model'
+import type { WorldSkyStyle } from '@/lib/world-themes'
 
 // The cutaway includes a service aisle behind the desks and a glazed facade.
 export function interiorBounds(bounds: WorldBounds) {
@@ -57,11 +58,14 @@ export function wallScreenDigest(snapshot: WorldSnapshot, day: boolean, hovered:
     .sort((a, b) => statusRank(a.status) - statusRank(b.status))
     .slice(0, 8)
     .map((w) => [w.key, w.name, w.status, w.taskTitle, w.liveTool ?? '', w.approval?.title ?? '', w.projectSlug])
+  const tasks = (snapshot.tasks ?? [])
+    .slice(0, 6)
+    .map((task) => [task.id, task.code, task.status, task.approvalState ?? '', task.ownerName, task.title])
   const rooms = snapshot.rooms
     .slice(0, 6)
     .map((r) => [r.id, r.name, r.workerCount, r.workingCount, r.approvalCount, r.openIssues])
   const feed = snapshot.feed.slice(0, 5).map((f) => [f.id, f.actor, f.text, f.tone])
-  return JSON.stringify([day, hovered, snapshot.mode, t, workers, rooms, feed])
+  return JSON.stringify([day, hovered, snapshot.mode, t, workers, tasks, rooms, feed])
 }
 
 export function paintWallScreen(
@@ -181,13 +185,18 @@ export function paintWallScreen(
   const activeWorkers = [...snapshot.workers]
     .filter((w) => w.status !== 'idle')
     .sort((a, b) => statusRank(a.status) - statusRank(b.status))
+  const openTasks = snapshot.tasks ?? []
 
   // Left section title
   ctx.textAlign = 'left'
   ctx.fillStyle = '#cfa25d'
   ctx.font = '600 20px ui-monospace, SFMono-Regular, Menlo, monospace'
   ctx.fillText(
-    activeWorkers.length > 0 ? 'ACTIVE MISSIONS · 实时任务队列' : 'WORKSPACE OVERVIEW · 部门与工位状态',
+    activeWorkers.length > 0
+      ? 'ACTIVE MISSIONS · 实时任务队列'
+      : openTasks.length > 0
+        ? 'TASK CENTER · 在途与待关注任务'
+        : 'WORKSPACE OVERVIEW · 部门与工位状态',
     leftX,
     bodyTop + 14,
   )
@@ -197,6 +206,11 @@ export function paintWallScreen(
     ctx.fillStyle = '#94a3b8'
     ctx.font = '500 18px ui-monospace, Menlo, monospace'
     ctx.fillText(`+${activeWorkers.length - 4} 项更多任务`, leftX + leftW, bodyTop + 14)
+  } else if (activeWorkers.length === 0 && openTasks.length > 4) {
+    ctx.textAlign = 'right'
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = '500 18px ui-monospace, Menlo, monospace'
+    ctx.fillText(`共 ${tel.openIssues || openTasks.length} 项在途任务`, leftX + leftW, bodyTop + 14)
   }
 
   if (activeWorkers.length > 0) {
@@ -284,6 +298,92 @@ export function paintWallScreen(
         ctx.fillText(truncateText(ctx, toolText, toolW - 22), tx + 12, cy + 79)
       }
     })
+  } else if (openTasks.length > 0) {
+    // Show live Task Center items on the Mission Control Big Screen when no live turn is streaming
+    const visible = openTasks.slice(0, 4)
+    const cardH = 114
+    const gap = 12
+    visible.forEach((task, idx) => {
+      const cy = bodyTop + 36 + idx * (cardH + gap)
+      const isPendingApproval = task.approvalState === 'pending'
+      const isBlocked = task.status === 'blocked'
+      const isReview = task.status === 'review'
+      const isRunning = task.status === 'running'
+      const barColor = isPendingApproval
+        ? '#f59e0b'
+        : isBlocked
+          ? '#f43f5e'
+          : isReview
+            ? '#38bdf8'
+            : isRunning
+              ? '#10b981'
+              : '#64748b'
+      const statusText = isPendingApproval
+        ? '待批准'
+        : isReview
+          ? '待验收'
+          : isBlocked
+            ? '已阻塞'
+            : isRunning
+              ? '进行中'
+              : '排队中'
+
+      fillRoundRect(ctx, leftX, cy, leftW, cardH, 14)
+      ctx.fillStyle = isPendingApproval
+        ? 'rgba(245, 158, 11, 0.11)'
+        : isBlocked
+          ? 'rgba(244, 63, 94, 0.1)'
+          : 'rgba(255, 255, 255, 0.045)'
+      ctx.fill()
+      ctx.strokeStyle = isPendingApproval
+        ? 'rgba(245, 158, 11, 0.42)'
+        : isBlocked
+          ? 'rgba(244, 63, 94, 0.36)'
+          : 'rgba(148, 163, 184, 0.18)'
+      ctx.lineWidth = 1.5
+      ctx.stroke()
+
+      fillRoundRect(ctx, leftX + 10, cy + 14, 7, cardH - 28, 4)
+      ctx.fillStyle = barColor
+      ctx.fill()
+
+      ctx.textAlign = 'left'
+      ctx.fillStyle = '#cfa25d'
+      ctx.font = '700 22px ui-monospace, SFMono-Regular, Menlo, monospace'
+      ctx.fillText(task.code, leftX + 30, cy + 32)
+      const codeW = ctx.measureText(task.code).width
+
+      const pillX = leftX + 44 + codeW
+      fillRoundRect(ctx, pillX, cy + 17, 86, 30, 8)
+      ctx.fillStyle = isPendingApproval
+        ? 'rgba(245, 158, 11, 0.24)'
+        : isBlocked
+          ? 'rgba(244, 63, 94, 0.22)'
+          : isRunning
+            ? 'rgba(16, 185, 129, 0.22)'
+            : 'rgba(56, 189, 248, 0.2)'
+      ctx.fill()
+      ctx.textAlign = 'center'
+      ctx.fillStyle = isPendingApproval
+        ? '#fde68a'
+        : isBlocked
+          ? '#fecdd3'
+          : isRunning
+            ? '#a7f3d0'
+            : '#bae6fd'
+      ctx.font = '600 17px system-ui, sans-serif'
+      ctx.fillText(statusText, pillX + 43, cy + 33)
+
+      ctx.textAlign = 'right'
+      ctx.fillStyle = '#94a3b8'
+      ctx.font = '500 19px system-ui, sans-serif'
+      ctx.fillText(truncateText(ctx, `${task.ownerName} · ${task.projectSlug}`, 360), leftX + leftW - 22, cy + 32)
+
+      ctx.textAlign = 'left'
+      ctx.fillStyle = '#f1f5f9'
+      ctx.font = '500 23px system-ui, sans-serif'
+      ctx.fillText(truncateText(ctx, task.title, leftW - 56), leftX + 30, cy + 79)
+    })
   } else {
     // Calm standby mode: show active rooms/departments grid so the screen stays rich and informative
     const rooms = [...snapshot.rooms]
@@ -362,11 +462,17 @@ export function paintWallScreen(
     cursorX += segW + 4
   }
 
-  const miniStats: Array<[string, string]> = [
-    ['部门', String(snapshot.rooms.length)],
-    ['运行中', String(tel.activeRuns)],
-    ['议题', String(tel.openIssues)],
-  ]
+  const miniStats: Array<[string, string]> = tel.taskSummary
+    ? [
+        ['部门', String(snapshot.rooms.length)],
+        ['在途任务', String(tel.taskSummary.running + tel.taskSummary.queued + tel.taskSummary.blocked + tel.taskSummary.review)],
+        ['待关注', String(tel.taskSummary.needsAttention)],
+      ]
+    : [
+        ['部门', String(snapshot.rooms.length)],
+        ['运行中', String(tel.activeRuns)],
+        ['议题', String(tel.openIssues)],
+      ]
   miniStats.forEach(([label, val], idx) => {
     const mx = rightX + 24 + idx * ((rightW - 48) / 3)
     ctx.textAlign = 'left'
@@ -449,27 +555,48 @@ function randomSource(seed: number) {
   }
 }
 
-function skyline(day: boolean) {
+function skyline(style: WorldSkyStyle) {
+  const isNight = style === 'night'
+  const isSunset = style === 'sunset'
+  const isMorning = style === 'morning'
+
   return canvasMap(2048, 512, (c) => {
     const random = randomSource(47)
     const sky = c.createLinearGradient(0, 0, 0, 500)
-    sky.addColorStop(0, day ? '#7faed0' : '#091129')
-    sky.addColorStop(0.48, day ? '#dce9f2' : '#1e284d')
-    sky.addColorStop(0.78, day ? '#fff1da' : '#3a3b64')
-    sky.addColorStop(1, day ? '#f7cfa2' : '#7b5568')
+    if (isMorning) {
+      sky.addColorStop(0, '#89b4d4')
+      sky.addColorStop(0.45, '#d5e6f2')
+      sky.addColorStop(0.76, '#f6f3ec')
+      sky.addColorStop(1, '#f4dfc6')
+    } else if (isSunset) {
+      sky.addColorStop(0, '#5a5a82')
+      sky.addColorStop(0.36, '#a96c7e')
+      sky.addColorStop(0.68, '#e89872')
+      sky.addColorStop(1, '#ffd296')
+    } else if (isNight) {
+      sky.addColorStop(0, '#070e22')
+      sky.addColorStop(0.48, '#172344')
+      sky.addColorStop(0.78, '#2d3357')
+      sky.addColorStop(1, '#5d475c')
+    } else {
+      sky.addColorStop(0, '#7faed0')
+      sky.addColorStop(0.48, '#dce9f2')
+      sky.addColorStop(0.78, '#fff1da')
+      sky.addColorStop(1, '#f7cfa2')
+    }
     c.fillStyle = sky
     c.fillRect(0, 0, 2048, 512)
 
-    // Soft atmospheric clouds / horizon mist
-    if (day) {
+    // Soft atmospheric clouds / stars
+    if (!isNight) {
       for (let i = 0; i < 8; i++) {
         const cx = 140 + i * 260 + random() * 90
         const cy = 95 + random() * 85
-        const cloud = c.createRadialGradient(cx, cy, 12, cx, cy, 180)
-        cloud.addColorStop(0, 'rgba(255,252,245,0.42)')
+        const cloud = c.createRadialGradient(cx, cy, 12, cx, cy, 185)
+        cloud.addColorStop(0, isSunset ? 'rgba(255,214,174,0.48)' : 'rgba(255,252,245,0.44)')
         cloud.addColorStop(1, 'rgba(255,252,245,0)')
         c.fillStyle = cloud
-        c.fillRect(cx - 180, cy - 80, 360, 160)
+        c.fillRect(cx - 185, cy - 82, 370, 164)
       }
     } else {
       for (let i = 0; i < 110; i++) {
@@ -480,7 +607,14 @@ function skyline(day: boolean) {
       }
     }
 
-    const colors = day ? ['#c5d3d9', '#9eb5c4', '#748fa3'] : ['#2e3659', '#1d2544', '#111830']
+    const colors = isNight
+      ? ['#2e3659', '#1d2544', '#111830']
+      : isSunset
+        ? ['#a88284', '#7e5d6b', '#523d52']
+        : isMorning
+          ? ['#cad8e0', '#a4bac9', '#7d98ad']
+          : ['#c5d3d9', '#9eb5c4', '#748fa3']
+
     colors.forEach((color, layer) => {
       for (let x = 0; x < 2048;) {
         const width = 28 + Math.floor(random() * 88)
@@ -490,21 +624,29 @@ function skyline(day: boolean) {
         if (random() < 0.65) c.fillRect(x + 6, top - 10, width * 0.6, 11)
         if (random() < 0.22) c.fillRect(x + width * 0.48, top - 52, 2, 46)
         // Sunlit/moonlit architectural side facade highlight
-        c.fillStyle = day ? 'rgba(255,244,224,0.34)' : 'rgba(138,162,224,0.16)'
-        c.fillRect(x, top, width * 0.22, 512 - top)
+        c.fillStyle = isNight
+          ? 'rgba(138,162,224,0.16)'
+          : isSunset
+            ? 'rgba(255,198,136,0.42)'
+            : 'rgba(255,244,224,0.34)'
+        c.fillRect(isSunset ? x + width * 0.76 : x, top, width * 0.24, 512 - top)
         for (let y = top + 9; y < 508; y += 11) {
-          const litFloor = !day && random() < 0.42
+          const litFloor = (isNight || isSunset) && random() < (isNight ? 0.44 : 0.24)
           for (let i = x + 5; i < x + width - 7; i += 9) {
-            if (day) {
+            if (!isNight && !isSunset) {
               c.fillStyle = random() < 0.35 ? 'rgba(255,252,240,0.36)' : 'rgba(218,236,246,0.22)'
             } else {
               const roll = random()
               c.fillStyle =
                 litFloor && roll < 0.62
-                  ? '#ffd999cc'
+                  ? isSunset
+                    ? '#ffe0a8b8'
+                    : '#ffd999cc'
                   : roll < 0.14
                     ? '#93c5fd88'
-                    : 'rgba(65,86,128,0.22)'
+                    : isSunset
+                      ? 'rgba(255,205,165,0.16)'
+                      : 'rgba(65,86,128,0.22)'
             }
             c.fillRect(i, y, 5, 5)
           }
@@ -513,8 +655,17 @@ function skyline(day: boolean) {
       }
     })
 
-    const glow = c.createRadialGradient(420, 150, 14, 420, 150, 560)
-    glow.addColorStop(0, day ? 'rgba(255,249,230,0.88)' : 'rgba(156,184,255,0.24)')
+    const glowX = isSunset ? 1580 : isMorning ? 360 : 420
+    const glowY = isSunset ? 235 : 150
+    const glow = c.createRadialGradient(glowX, glowY, 16, glowX, glowY, isSunset ? 660 : 560)
+    glow.addColorStop(
+      0,
+      isNight
+        ? 'rgba(156,184,255,0.24)'
+        : isSunset
+          ? 'rgba(255,214,148,0.92)'
+          : 'rgba(255,249,230,0.88)',
+    )
     glow.addColorStop(1, 'transparent')
     c.fillStyle = glow
     c.fillRect(0, 0, 2048, 512)
@@ -522,32 +673,57 @@ function skyline(day: boolean) {
     // Subtle lower horizon haze
     const mist = c.createLinearGradient(0, 340, 0, 512)
     mist.addColorStop(0, 'transparent')
-    mist.addColorStop(1, day ? 'rgba(248,235,216,0.52)' : 'rgba(14,22,40,0.55)')
+    mist.addColorStop(
+      1,
+      isNight
+        ? 'rgba(14,22,40,0.58)'
+        : isSunset
+          ? 'rgba(255,204,158,0.48)'
+          : isMorning
+            ? 'rgba(240,246,252,0.55)'
+            : 'rgba(248,235,216,0.52)',
+    )
     c.fillStyle = mist
     c.fillRect(0, 340, 2048, 172)
   })
 }
 
-function parquet(day: boolean, width: number, depth: number, bays: number) {
+function parquet(style: WorldSkyStyle, width: number, depth: number, bays: number) {
+  const isNight = style === 'night'
+  const isSunset = style === 'sunset'
+  const isMorning = style === 'morning'
+
   return canvasMap(2048, 1024, (c) => {
     const random = randomSource(192)
     c.scale(2048 / width, 1024 / depth)
-    c.fillStyle = day ? '#845f46' : '#241a16'
+    c.fillStyle = isNight ? '#241a16' : isSunset ? '#78503a' : isMorning ? '#8e7863' : '#845f46'
     c.fillRect(0, 0, width, depth)
     for (let z = 0; z < depth; z += 0.22) {
       for (let x = -random() * 2.4; x < width; x += 2.4) {
         const tone = random()
-        c.fillStyle = day
+        c.fillStyle = isNight
           ? tone < 0.33
-            ? '#d6b28d'
-            : tone < 0.66
-              ? '#cea680'
-              : '#c69d76'
-          : tone < 0.33
             ? '#644230'
             : tone < 0.66
               ? '#593a2a'
               : '#4f3325'
+          : isMorning
+            ? tone < 0.33
+              ? '#ddc4a8'
+              : tone < 0.66
+                ? '#d5ba9d'
+                : '#ccb092'
+            : isSunset
+              ? tone < 0.33
+                ? '#cc9d73'
+                : tone < 0.66
+                  ? '#c29066'
+                  : '#b8855c'
+              : tone < 0.33
+                ? '#d6b28d'
+                : tone < 0.66
+                  ? '#cea680'
+                  : '#c69d76'
         c.fillRect(x, z, 2.392, 0.213)
         c.fillStyle = `rgba(52,26,12,${0.03 + random() * 0.11})`
         c.fillRect(x, z, 2.4, 0.22)
@@ -558,36 +734,60 @@ function parquet(day: boolean, width: number, depth: number, bays: number) {
       }
     }
 
-    // Diffuse window light shafts across the timber floor
+    // Diffuse window light shafts across the timber floor (angled to match sun azimuth)
     c.save()
     const light = c.createLinearGradient(0, 0, 0, depth)
-    light.addColorStop(0, day ? 'rgba(255,248,225,0.58)' : 'rgba(155,192,255,0.22)')
-    light.addColorStop(0.72, day ? 'rgba(255,244,218,0.14)' : 'rgba(130,170,240,0.04)')
+    light.addColorStop(
+      0,
+      isNight
+        ? 'rgba(155,192,255,0.22)'
+        : isSunset
+          ? 'rgba(255,198,130,0.62)'
+          : isMorning
+            ? 'rgba(244,250,255,0.62)'
+            : 'rgba(255,248,225,0.58)',
+    )
+    light.addColorStop(
+      0.75,
+      isNight
+        ? 'rgba(130,170,240,0.04)'
+        : isSunset
+          ? 'rgba(255,188,120,0.18)'
+          : 'rgba(255,244,218,0.14)',
+    )
     light.addColorStop(1, 'transparent')
     c.fillStyle = light
-    c.transform(1, 0, 0.42, 1, 0, 0)
-    for (let i = 0; i < bays; i++) {
+    const skew = isMorning ? -0.48 : isSunset ? 0.65 : 0.42
+    c.transform(1, 0, skew, 1, 0, 0)
+    for (let i = -1; i <= bays + 1; i++) {
       c.fillRect((i * width) / bays + 0.08, 0, width / bays - 0.18, depth)
     }
     c.restore()
 
     // Subtle architectural contact occlusion along rear wall & outer perimeter
     const rearAO = c.createLinearGradient(0, 0, 0, 1.1)
-    rearAO.addColorStop(0, day ? 'rgba(45,30,18,0.26)' : 'rgba(5,8,15,0.45)')
+    rearAO.addColorStop(0, isNight ? 'rgba(5,8,15,0.45)' : 'rgba(45,30,18,0.26)')
     rearAO.addColorStop(1, 'transparent')
     c.fillStyle = rearAO
     c.fillRect(0, 0, width, 1.1)
 
     const frontEdge = c.createLinearGradient(0, depth - 0.65, 0, depth)
     frontEdge.addColorStop(0, 'transparent')
-    frontEdge.addColorStop(1, day ? 'rgba(45,30,18,0.14)' : 'rgba(5,8,15,0.3)')
+    frontEdge.addColorStop(1, isNight ? 'rgba(5,8,15,0.3)' : 'rgba(45,30,18,0.14)')
     c.fillStyle = frontEdge
     c.fillRect(0, depth - 0.65, width, 0.65)
   })
 }
 
 // Batch architectural details by material. The meshes are owned by the scene group.
-export function buildInterior(group: THREE.Group, snapshot: WorldSnapshot, bounds: WorldBounds, day: boolean) {
+export function buildInterior(
+  group: THREE.Group,
+  snapshot: WorldSnapshot,
+  bounds: WorldBounds,
+  skyStyle: WorldSkyStyle,
+) {
+  const day = skyStyle !== 'night'
+  const isSunset = skyStyle === 'sunset'
   const { width, depth, x, z, back, front } = interiorBounds(bounds)
   const bays = Math.max(4, Math.ceil(width / 2.4))
   const random = randomSource(934)
@@ -666,7 +866,7 @@ export function buildInterior(group: THREE.Group, snapshot: WorldSnapshot, bound
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(width, depth),
     new THREE.MeshStandardMaterial({
-      map: parquet(day, width, depth, bays),
+      map: parquet(skyStyle, width, depth, bays),
       roughness: day ? 0.54 : 0.46,
       metalness: 0.04,
     }),
@@ -679,7 +879,7 @@ export function buildInterior(group: THREE.Group, snapshot: WorldSnapshot, bound
   // Panoramic floor-to-ceiling skyline curtain wall
   const windows = new THREE.Mesh(
     new THREE.PlaneGeometry(width, 3.65),
-    new THREE.MeshBasicMaterial({ map: skyline(day), toneMapped: false }),
+    new THREE.MeshBasicMaterial({ map: skyline(skyStyle), toneMapped: false }),
   )
   windows.position.set(x, 1.86, back)
   group.add(windows)
@@ -793,16 +993,16 @@ export function buildInterior(group: THREE.Group, snapshot: WorldSnapshot, bound
     }
   }
 
-  // Warm architectural interior accent lights (zero shadow-pass cost; gives night mode rich warm pools)
+  // Warm architectural interior accent lights (zero shadow-pass cost; gives sunset & night rich warm pools)
   const hubRoom = snapshot.rooms.find((r) => r.isHub || r.id === 'hub-core')
-  if (!day) {
-    const hubLight = new THREE.PointLight('#ffcf8a', 6.5, 16, 1.5)
+  if (!day || isSunset) {
+    const hubLight = new THREE.PointLight('#ffcf8a', isSunset ? 3.8 : 6.5, 16, 1.5)
     hubLight.position.set(hubRoom?.x ?? x, 3.1, (hubRoom?.z ?? z) + 0.2)
     group.add(hubLight)
 
     const wingOffset = Math.max(4.5, width * 0.28)
     for (const dir of [-1, 1]) {
-      const wingLight = new THREE.PointLight('#ffd79c', 4.6, 15, 1.6)
+      const wingLight = new THREE.PointLight('#ffd79c', isSunset ? 2.6 : 4.6, 15, 1.6)
       wingLight.position.set(x + dir * wingOffset, 2.9, z + 0.3)
       group.add(wingLight)
     }

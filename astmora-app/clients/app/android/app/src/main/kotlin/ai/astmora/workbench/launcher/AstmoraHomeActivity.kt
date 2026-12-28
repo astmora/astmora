@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import ai.astmora.control.ControlShellBootstrapper
 import ai.astmora.workbench.EmbeddedMeshEngine
@@ -156,6 +158,7 @@ open class AstmoraHomeActivity : ComponentActivity() {
                     onLauncherConfigChanged = { syncKeepScreenOnFlag() },
                     onBackdropBlurRequested = { blurPx -> applyHardwareWallpaperBlur(blurPx) },
                     onWallpaperOffsetChanged = { offsetX -> applyWallpaperParallaxOffset(offsetX) },
+                    onDismissSoftKeyboard = { hideSoftKeyboard() },
                     onExitPreview = { finish() },
                 )
             }
@@ -206,7 +209,17 @@ open class AstmoraHomeActivity : ComponentActivity() {
         setIntent(intent)
         previewMode = intent.getBooleanExtra(AstmoraLauncherController.EXTRA_PREVIEW_MODE, false)
         maybeApplyBuiltInWallpaperFromIntent(intent)
+        hideSoftKeyboard()
         homeSignalVersion += 1
+    }
+
+    private fun hideSoftKeyboard() {
+        runCatching {
+            currentFocus?.clearFocus()
+            WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+            val imm = getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        }
     }
 
     private fun maybeApplyBuiltInWallpaperFromIntent(intent: Intent?) {

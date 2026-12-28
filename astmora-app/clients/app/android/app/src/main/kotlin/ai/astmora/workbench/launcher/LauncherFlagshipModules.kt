@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.astmora.workbench.AstmoraRobotProfileStore
 import ai.astmora.workbench.ControlDeviceItem
 import ai.astmora.workbench.MainActivity
 import ai.astmora.workbench.R
@@ -107,6 +109,9 @@ internal fun AstmoraNativeDesktopCard(
     }
 
     val onlineRemotes = remember(devices) { devices.filter { it.online } }
+    val robotProfile by AstmoraRobotProfileStore.profile.collectAsState()
+    val cardAccent = if (robotProfile.isGirl) Color(0xFFFB7185) else Color(0xFF38BDF8)
+    val cardAccentBright = if (robotProfile.isGirl) Color(0xFFFDA4AF) else Color(0xFF7DD3FC)
     val cardShape = RoundedCornerShape(24.dp)
 
     Column(
@@ -180,8 +185,8 @@ internal fun AstmoraNativeDesktopCard(
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier
                             .clip(pillShape)
-                            .background(Color(0x2838BDF8))
-                            .border(0.65.dp, Color(0x527DD3FC), pillShape)
+                            .background(cardAccent.copy(alpha = 0.18f))
+                            .border(0.65.dp, cardAccentBright.copy(alpha = 0.44f), pillShape)
                             .clickable { RemoteDesktopActivity.launch(context, dev) }
                             .padding(horizontal = 11.dp, vertical = 8.dp),
                     ) {
@@ -190,7 +195,7 @@ internal fun AstmoraNativeDesktopCard(
                                 if (dev.isPhone) R.drawable.ic_lucide_monitor_smartphone else R.drawable.ic_lucide_server,
                             ),
                             contentDescription = null,
-                            tint = Color(0xFF7DD3FC),
+                            tint = cardAccentBright,
                             modifier = Modifier.size(14.dp),
                         )
                         Column {
@@ -203,7 +208,7 @@ internal fun AstmoraNativeDesktopCard(
                             )
                             Text(
                                 text = "${dev.hostPlatform.uppercase()} · 远控",
-                                color = Color(0xB8BAE6FD),
+                                color = cardAccentBright.copy(alpha = 0.82f),
                                 fontSize = 9.5.sp,
                                 maxLines = 1,
                             )

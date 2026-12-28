@@ -6,6 +6,28 @@ import {
   wallScreenDigest,
   wallScreenPose,
 } from './world-interior.ts'
+import {
+  attachRoleDeskProps,
+  buildBossAvatar,
+  buildRoboCat,
+  buildShaniuIpHead,
+  buildSocialAlcoves,
+  createContactShadowPlane,
+  createContactShadowTexture,
+  createFloorRippleRig,
+  createSparkleBurstRig,
+  createWeatherSystem,
+  type BossAvatarRig,
+  type FloorRippleRig,
+  type RoboCatRig,
+  type SocialAlcoveHandles,
+  type SparkleBurstRig,
+  type WeatherSystemHandle,
+} from './world-props.ts'
+import {
+  WorldBehaviorController,
+  type BossNearbyTarget,
+} from './world-behavior.ts'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
@@ -32,6 +54,9 @@ export type ProjectedWorkerOverlay = {
   y: number
   visible: boolean
   distance: number
+  roaming?: boolean
+  moodEmoji?: string
+  moodLabel?: string
 }
 
 export type ProjectedRoomOverlay = {
@@ -41,29 +66,56 @@ export type ProjectedRoomOverlay = {
   visible: boolean
 }
 
+export type SavedWorldCameraState = {
+  pos: [number, number, number]
+  target: [number, number, number]
+  overviewActive: boolean
+  mode: 'live' | 'demo' | null
+}
+
 export type WorldEngineCallbacks = {
   onSelectWorker?: (key: string | null) => void
   onHoverWorker?: (key: string | null) => void
   onProject?: (items: ProjectedWorkerOverlay[]) => void
   onProjectRooms?: (items: ProjectedRoomOverlay[]) => void
+  onPetInteract?: (kind: string, message: string) => void
+  onDirectorChange?: (enabled: boolean) => void
+  onSelectRack?: (rack: WorldRack) => void
+  onSelectBonsai?: () => void
+  onSelectWallScreen?: () => void
+  onBellRing?: (huddleActive: boolean, gatheredCount: number) => void
+  onBossNearbyChange?: (target: BossNearbyTarget | null) => void
 }
 
 type WorkerRig = {
   worker: WorldWorker
   root: THREE.Group
+  avatarRoot: THREE.Group
   charGroup: THREE.Group
   headGroup: THREE.Group
+  leftEye: THREE.Mesh
+  rightEye: THREE.Mesh
   leftArmPivot: THREE.Group
   rightArmPivot: THREE.Group
   leftForearmPivot: THREE.Group
   rightForearmPivot: THREE.Group
+  leftHipPivot: THREE.Group
+  rightHipPivot: THREE.Group
+  leftKneePivot: THREE.Group
+  rightKneePivot: THREE.Group
+  coffeeMugInHand: THREE.Mesh
+  walkShadow: THREE.Mesh
+  homeAvatarPos: THREE.Vector3
+  homeAvatarYaw: number
   diamondMesh: THREE.Mesh | null
   diamondRing: THREE.Mesh | null
   statusHalo: THREE.Mesh | null
   hoverRing: THREE.Mesh
   selectionRing: THREE.Mesh
   hitMesh: THREE.Mesh
+  avatarHitMesh: THREE.Mesh
   anchorLocal: THREE.Vector3
+  avatarAnchorY: number
 }
 type LinkRig = {
   link: WorldLink
@@ -153,6 +205,25 @@ export class AstmoraWorldEngine {
   private readonly workersGroup = new THREE.Group()
   private readonly racksGroup = new THREE.Group()
   private readonly linksGroup = new THREE.Group()
+  private readonly socialGroup = new THREE.Group()
+  private readonly petGroup = new THREE.Group()
+  private readonly weatherGroup = new THREE.Group()
+  private readonly bossGroup = new THREE.Group()
+  private readonly contactShadowTex: THREE.CanvasTexture
+  private readonly behavior = new WorldBehaviorController()
+  private readonly sparkleRig: SparkleBurstRig
+  private readonly floorRippleRig: FloorRippleRig
+  private socialHandles: SocialAlcoveHandles | null = null
+  private roboCatRig: RoboCatRig | null = null
+  private bossAvatarRig: BossAvatarRig | null = null
+  private weatherHandle: WeatherSystemHandle | null = null
+  private animatedDeskProps: THREE.Object3D[] = []
+  private rackHitMeshes: THREE.Mesh[] = []
+  private bellHitMeshes: THREE.Object3D[] = []
+  private dropTargetKey: string | null = null
+  private lastBossNearbySig = ''
+  private prevWorkerStatuses = new Map<string, WorldWorkerStatus>()
+  private petClickCount = 0
 
   // Reusable sculpted architectural & character geometries
   private readonly geoDeskTop = new RoundedBoxGeometry(1.62, 0.048, 0.8, 3, 0.016)
@@ -348,7 +419,7 @@ export class AstmoraWorldEngine {
     this.renderer.toneMapping = THREE.NeutralToneMapping
     this.renderer.toneMappingExposure = this.theme.toneMappingExposure
     this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
     this.maxAnisotropy = Math.min(16, this.renderer.capabilities.getMaxAnisotropy() || 4)
     this.renderer.domElement.style.width = '100%'
     this.renderer.domElement.style.height = '100%'
@@ -385,6 +456,11 @@ export class AstmoraWorldEngine {
       this.overviewActive = false
       this.lastUserInteractionAt = performance.now()
       this.flyAnim = null
+      if (this.autoCruise) {
+        this.autoCruise = false
+        this.controls.autoRotate = false
+        this.callbacks.onDirectorChange?.(false)
+      }
     })
 
     // Studio light rig
@@ -438,13 +514,23 @@ export class AstmoraWorldEngine {
     this.floorMesh.receiveShadow = true
     this.scene.add(this.floorMesh)
 
+    this.contactShadowTex = createContactShadowTexture()
+    this.sparkleRig = createSparkleBurstRig()
+    this.floorRippleRig = createFloorRippleRig()
+
     this.scene.add(
       this.interior,
       this.promenadeGroup,
       this.roomsGroup,
       this.racksGroup,
+      this.socialGroup,
       this.workersGroup,
+      this.petGroup,
+      this.bossGroup,
       this.linksGroup,
+      this.weatherGroup,
+      this.sparkleRig.group,
+      this.floorRippleRig.group,
     )
 
     this.workingScreenCanvas = document.createElement('canvas')
@@ -947,10 +1033,21 @@ export class AstmoraWorldEngine {
     this.clearGroupDisposables(this.workersGroup)
     this.clearGroupDisposables(this.racksGroup)
     this.clearGroupDisposables(this.linksGroup)
+    this.clearGroupDisposables(this.socialGroup)
+    this.clearGroupDisposables(this.petGroup)
+    this.clearGroupDisposables(this.bossGroup)
+    this.clearGroupDisposables(this.weatherGroup)
     this.workerRigs = []
     this.linkRigs = []
     this.roomAnchors = []
     this.hubCommanderHalo = null
+    this.socialHandles = null
+    this.roboCatRig = null
+    this.bossAvatarRig = null
+    this.weatherHandle = null
+    this.animatedDeskProps = []
+    this.rackHitMeshes = []
+    this.bellHitMeshes = []
   }
 
   private clearGroupDisposables(group: THREE.Group) {
@@ -959,6 +1056,7 @@ export class AstmoraWorldEngine {
     const protectedTextures = new Set<THREE.Texture | null>([
       this.workingScreenTex,
       this.commanderWingTex,
+      this.contactShadowTex,
     ])
 
     group.traverse((obj) => {
@@ -966,7 +1064,8 @@ export class AstmoraWorldEngine {
       if (
         obj instanceof THREE.Mesh ||
         obj instanceof THREE.Line ||
-        obj instanceof THREE.LineSegments
+        obj instanceof THREE.LineSegments ||
+        obj instanceof THREE.Points
       ) {
         if (!sharedGeos.has(obj.geometry)) {
           obj.geometry.dispose()
@@ -996,11 +1095,22 @@ export class AstmoraWorldEngine {
 
   public updateSnapshot(snapshot: WorldSnapshot) {
     this.lastSnapshot = snapshot
+    // Celebrate workers who just completed a live turn or approval cleanly
+    for (const w of snapshot.workers) {
+      const prev = this.prevWorkerStatuses.get(w.key)
+      if ((prev === 'working' || prev === 'approval') && w.status === 'idle') {
+        this.sparkleRig.trigger(w.x, 1.55, w.z, 0x34d399)
+        this.behavior.triggerWorkerWave(w.key, 1.8)
+      }
+      this.prevWorkerStatuses.set(w.key, w.status)
+    }
+
     // Live mission board updates even when 3D geometry is unchanged.
     this.refreshWallScreen(snapshot)
     const key = JSON.stringify([snapshot.mode, snapshot.rooms, snapshot.racks, snapshot.links,
+      snapshot.telemetry.evolutionCommitted24h,
       snapshot.workers.map(w => [w.key, w.x, w.z, w.facingYaw, w.status, w.isHubCommander,
-        w.badge, w.accessory, w.shirtColor, w.hairColor, w.skinColor])])
+        w.badge, w.accessory, w.roleCategory, w.shirtColor, w.hairColor, w.skinColor])])
     if (key === this.geometryKey) return
     this.geometryKey = key
     const bounds = computeWorldBounds(snapshot)
@@ -1027,7 +1137,7 @@ export class AstmoraWorldEngine {
       snapshot.racks.map(r => [r.x, r.z, r.online])])
     if (this.interiorKey !== interiorKey) {
       this.clearGroupDisposables(this.interior)
-      buildInterior(this.interior, snapshot, bounds, this.theme.isLight)
+      buildInterior(this.interior, snapshot, bounds, this.theme.skyStyle)
       this.interiorKey = interiorKey
     }
     const pose = wallScreenPose(snapshot, bounds)
@@ -1040,7 +1150,47 @@ export class AstmoraWorldEngine {
     this.buildGrandPromenade(snapshot, bounds)
     this.buildRooms(snapshot.rooms)
     this.buildRacks(snapshot.racks)
+    this.socialHandles = buildSocialAlcoves(
+      this.socialGroup,
+      bounds,
+      snapshot,
+      this.theme,
+      this.contactShadowTex,
+      {
+        deskMat: this.matDesk,
+        goldMat: this.matShaniuGold,
+        frameMat: this.matFrame,
+      },
+    )
+    this.behavior.configure(bounds, snapshot, this.socialHandles)
+    this.behavior.syncWorkers(snapshot.workers, this.selectedKey)
     this.buildWorkers(snapshot.workers, hubRoomIds)
+    this.roboCatRig = buildRoboCat(this.theme, this.contactShadowTex, this.matShaniuGold)
+    const catPose = this.behavior.getCatPose()
+    this.roboCatRig.root.position.set(catPose.x, 0.01, catPose.z)
+    this.roboCatRig.root.rotation.y = catPose.yaw
+    this.petGroup.add(this.roboCatRig.root)
+
+    this.bossAvatarRig = buildBossAvatar(this.theme, this.contactShadowTex, this.matShaniuGold)
+    const bossPose = this.behavior.getBossPose()
+    this.bossAvatarRig.root.visible = bossPose.active
+    this.bossAvatarRig.root.position.set(bossPose.x, 0.01, bossPose.z)
+    this.bossAvatarRig.root.rotation.y = bossPose.yaw
+    this.bossGroup.add(this.bossAvatarRig.root)
+
+    // Collect interactive command-bell hitboxes built on Shaniu's desk
+    this.bellHitMeshes = []
+    this.workersGroup.traverse((obj) => {
+      if (obj.userData?.interactiveKind === 'command-bell') {
+        this.bellHitMeshes.push(obj)
+      }
+    })
+
+    this.weatherHandle = createWeatherSystem(bounds, this.theme)
+    if (this.weatherHandle) {
+      this.weatherGroup.add(this.weatherHandle.group)
+    }
+
     this.buildLinks(snapshot.links, hubRoomIds)
     this.syncSelectionAndHoverRings()
     this.projectWorkers()
@@ -1323,10 +1473,11 @@ export class AstmoraWorldEngine {
       rug.receiveShadow = true
       group.add(rug)
 
-      // Record front-center 2D overlay anchor for native crisp room captions (no duplicate 3D plaque)
+      // Record front-center 2D overlay anchor inside the room's own front rug margin
+      // so multi-row campuses never drape captions over the credenza of the row in front.
       this.roomAnchors.push({
         id: room.id,
-        pos: new THREE.Vector3(room.x, 0.08, room.z + room.depth / 2 + 0.16),
+        pos: new THREE.Vector3(room.x, 0.06, room.z + room.depth / 2 - 0.1),
       })
 
       // 2. Refined architectural hairline front status bar (silent when idle)
@@ -1401,6 +1552,15 @@ export class AstmoraWorldEngine {
       )
       labelMesh.position.set(0.06, 1.84, 0.386)
       group.add(labelMesh)
+
+      const rackHit = new THREE.Mesh(
+        new THREE.BoxGeometry(1.06, 2.15, 0.92),
+        this.matHit,
+      )
+      rackHit.position.set(0, 1.05, 0)
+      rackHit.userData.rackId = rack.id
+      group.add(rackHit)
+      this.rackHitMeshes.push(rackHit)
 
       this.racksGroup.add(group)
     }
@@ -1512,8 +1672,15 @@ export class AstmoraWorldEngine {
       }
 
       // Minimalist architectural brass desk lamp (present in both themes; warmly glowing at night)
+      // On the 3-monitor executive desk, mount on the outer-front corner of the right wing
+      // so the brass shade never clips into the angled right wing display.
       const lampGroup = new THREE.Group()
-      lampGroup.position.set(isCommander ? 0.66 : 0.64, 0.754, -0.36)
+      if (isCommander) {
+        lampGroup.position.set(1.12, 0.754, 0.25)
+        lampGroup.rotation.y = -0.82
+      } else {
+        lampGroup.position.set(0.64, 0.754, -0.36)
+      }
       const lBase = new THREE.Mesh(this.geoLampBase, this.matLampMetal)
       lBase.position.y = 0.009
       const lPole = new THREE.Mesh(this.geoLampPole, this.matLampMetal)
@@ -1528,7 +1695,44 @@ export class AstmoraWorldEngine {
       const lBulb = new THREE.Mesh(this.geoLampBulb, this.matLampBulb)
       lBulb.position.set(-0.17, 0.27, 0.07)
       lampGroup.add(lBase, lPole, lArm, lShade, lBulb)
+      if (t.lampGlowOpacity > 0.1) {
+        const coneMat = new THREE.MeshBasicMaterial({
+          color: t.deskLampEmissive,
+          transparent: true,
+          opacity: t.lampGlowOpacity,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.32, 16, 1, true), coneMat)
+        cone.position.set(-0.17, 0.12, 0.07)
+        lampGroup.add(cone)
+      }
       root.add(lampGroup)
+
+      // Soft architectural Contact AO grounding the desk & chair onto the rug/floor
+      const deskShadow = createContactShadowPlane(
+        isCommander ? 2.85 : 2.15,
+        1.75,
+        this.contactShadowTex,
+        t.isLight ? 0.56 : 0.78,
+      )
+      deskShadow.position.set(0, 0.004, 0.05)
+      root.add(deskShadow)
+
+      // Distinct occupational desk prop kit per agent category
+      const roleAnimated = attachRoleDeskProps(
+        root,
+        worker.roleCategory ?? (isCommander ? 'hub' : 'general'),
+        isCommander,
+        t,
+        {
+          frameMat: this.matFrame,
+          goldMat: this.matShaniuGold,
+          potMat: this.matPot,
+          leafMat: this.matLeaf,
+        },
+      )
+      this.animatedDeskProps.push(...roleAnimated)
 
       // 2. Ultra-thin architectural monitor(s) facing the seated worker (+Z)
       const screenMat =
@@ -1617,7 +1821,8 @@ export class AstmoraWorldEngine {
       notebook.rotation.y = 0.14
       root.add(kb, mouse, mug, notebook)
 
-      // 4. Refined ergonomic 5-star task chair facing the desk (-Z)
+      // 5. Articulated architectural character mounted on a world-space avatarRoot
+      // so idle workers can smoothly stand up, stroll to the coffee bar / wall screen, and return!
       const chairYaw = isCommander ? 0 : -0.14
       const chair = new THREE.Group()
       chair.position.set(charX, 0, 0.46)
@@ -1662,19 +1867,37 @@ export class AstmoraWorldEngine {
       chair.add(seat, cBack, spine, stem)
       root.add(chair)
 
-      // 5. Sculpted architectural character seated naturally FACING THE DESK & MONITOR (-Z)
+      const cosY = Math.cos(worker.facingYaw)
+      const sinY = Math.sin(worker.facingYaw)
+      const homeAvatarPos = new THREE.Vector3(
+        worker.x + charX * cosY + 0.43 * sinY,
+        deckY,
+        worker.z - charX * sinY + 0.43 * cosY,
+      )
+      const homeAvatarYaw = worker.facingYaw + Math.PI + chairYaw
+
+      const avatarRoot = new THREE.Group()
+      avatarRoot.position.copy(homeAvatarPos)
+      avatarRoot.rotation.y = homeAvatarYaw
+
+      const walkShadow = createContactShadowPlane(0.68, 0.68, this.contactShadowTex, t.isLight ? 0.5 : 0.72)
+      walkShadow.visible = false
+      avatarRoot.add(walkShadow)
+
       const charGroup = new THREE.Group()
-      charGroup.position.set(charX, 0.465, 0.43)
-      charGroup.rotation.y = Math.PI + chairYaw
+      charGroup.position.set(0, 0.465, 0)
       if (isCommander) {
         charGroup.scale.setScalar(1.08)
       }
 
-      const shirtMat = new THREE.MeshStandardMaterial({ color: worker.shirtColor, roughness: 0.72 })
+      const shirtMat = new THREE.MeshStandardMaterial({
+        color: isCommander ? (t.isLight ? '#e4dac9' : '#d2c6b4') : worker.shirtColor,
+        roughness: isCommander ? 0.88 : 0.72,
+      })
       const skinMat = new THREE.MeshStandardMaterial({ color: worker.skinColor, roughness: 0.62 })
       const hairMat = new THREE.MeshStandardMaterial({ color: worker.hairColor, roughness: 0.78 })
 
-      // Tailored upper body (tapered torso + smooth rounded shoulder yoke + collar)
+      // Tailored upper body (cozy knitted hoodie for Shaniu; tailored studio shirt for specialists)
       const torso = new THREE.Mesh(this.geoTorso, shirtMat)
       torso.position.set(0, 0.24, 0)
       torso.castShadow = true
@@ -1682,30 +1905,41 @@ export class AstmoraWorldEngine {
       shoulders.rotation.z = Math.PI / 2
       shoulders.position.set(0, 0.375, 0)
       shoulders.castShadow = true
-      const collar = new THREE.Mesh(this.geoCollar, this.matAccessoryDark)
+      const collar = new THREE.Mesh(
+        this.geoCollar,
+        isCommander ? shirtMat : this.matAccessoryDark,
+      )
       collar.position.set(0, 0.44, 0.005)
-      const neck = new THREE.Mesh(this.geoNeck, skinMat)
+      const neck = new THREE.Mesh(this.geoNeck, isCommander ? this.matAccessoryDark : skinMat)
       neck.position.set(0, 0.49, 0.01)
       charGroup.add(torso, shoulders, collar, neck)
 
-      // Seated legs tucked neatly beneath the desk (thighs + calves + shoes resting on deck)
-      for (const side of [-1, 1] as const) {
+      // Articulated hips & knees for seamless seated <-> walking transitions
+      const makeLeg = (side: -1 | 1) => {
+        const hipPivot = new THREE.Group()
+        hipPivot.position.set(side * 0.095, 0.035, 0.02)
+        hipPivot.rotation.x = -Math.PI / 2
         const thigh = new THREE.Mesh(this.geoThigh, this.matPants)
-        thigh.rotation.x = Math.PI / 2
-        thigh.position.set(side * 0.095, 0.035, 0.14)
+        thigh.position.set(0, -0.125, 0)
         thigh.castShadow = true
 
+        const kneePivot = new THREE.Group()
+        kneePivot.position.set(0, -0.25, 0)
+        kneePivot.rotation.x = Math.PI / 2
         const calf = new THREE.Mesh(this.geoCalf, this.matPants)
-        calf.position.set(side * 0.095, -0.18, 0.275)
-        calf.rotation.x = 0.06
+        calf.position.set(0, -0.175, 0)
         calf.castShadow = true
-
         const shoe = new THREE.Mesh(this.geoShoe, this.matShoe)
-        shoe.position.set(side * 0.095, -0.43, 0.31)
-        charGroup.add(thigh, calf, shoe)
+        shoe.position.set(0, -0.37, 0.04)
+        kneePivot.add(calf, shoe)
+        hipPivot.add(thigh, kneePivot)
+        charGroup.add(hipPivot)
+        return { hipPivot, kneePivot }
       }
+      const leftLeg = makeLeg(-1)
+      const rightLeg = makeLeg(1)
 
-      // Articulated arms: upper arm + elbow forearm pivot + sculpted hands reaching the keyboard!
+      // Articulated arms: upper arm + elbow forearm pivot + sculpted hands (plus hidden handheld mug)
       const leftArmPivot = new THREE.Group()
       leftArmPivot.position.set(-0.205, 0.375, 0.01)
       leftArmPivot.rotation.set(-0.56, 0.14, -0.06)
@@ -1718,7 +1952,7 @@ export class AstmoraWorldEngine {
       const leftForearm = new THREE.Mesh(this.geoForearm, shirtMat)
       leftForearm.position.y = -0.105
       leftForearm.castShadow = true
-      const leftHand = new THREE.Mesh(this.geoHand, skinMat)
+      const leftHand = new THREE.Mesh(this.geoHand, isCommander ? shirtMat : skinMat)
       leftHand.position.set(0, -0.22, 0)
       leftForearmPivot.add(leftForearm, leftHand)
       leftArmPivot.add(leftUpper, leftForearmPivot)
@@ -1735,47 +1969,69 @@ export class AstmoraWorldEngine {
       const rightForearm = new THREE.Mesh(this.geoForearm, shirtMat)
       rightForearm.position.y = -0.105
       rightForearm.castShadow = true
-      const rightHand = new THREE.Mesh(this.geoHand, skinMat)
+      const rightHand = new THREE.Mesh(this.geoHand, isCommander ? shirtMat : skinMat)
       rightHand.position.set(0, -0.22, 0)
-      rightForearmPivot.add(rightForearm, rightHand)
+      const coffeeMugInHand = new THREE.Mesh(this.geoMug, this.matMug)
+      coffeeMugInHand.scale.setScalar(0.85)
+      coffeeMugInHand.position.set(0, -0.24, 0.04)
+      coffeeMugInHand.visible = false
+      rightForearmPivot.add(rightForearm, rightHand, coffeeMugInHand)
       rightArmPivot.add(rightUpper, rightForearmPivot)
 
       charGroup.add(leftArmPivot, rightArmPivot)
 
-      // Sculpted organic head + layered hair silhouette
+      // Sculpted organic head (Shaniu gets signature Astmora knitted cat-ear hoodie IP head!)
       const headGroup = new THREE.Group()
       headGroup.position.set(0, 0.625, 0.025)
-      const headMesh = new THREE.Mesh(this.geoHead, skinMat)
-      headMesh.scale.set(0.94, 1.07, 1.0)
-      headMesh.castShadow = true
+      let leftEye: THREE.Mesh
+      let rightEye: THREE.Mesh
+      if (isCommander) {
+        const pair = buildShaniuIpHead(headGroup, this.matShaniuGold, t.isLight)
+        leftEye = pair.leftEye
+        rightEye = pair.rightEye
+      } else {
+        const headMesh = new THREE.Mesh(this.geoHead, skinMat)
+        headMesh.scale.set(0.94, 1.07, 1.0)
+        headMesh.castShadow = true
 
-      const hairDome = new THREE.Mesh(this.geoHairDome, hairMat)
-      hairDome.scale.set(0.98, 1.06, 1.02)
-      hairDome.position.set(0, 0.02, -0.012)
-      hairDome.castShadow = true
+        const hairDome = new THREE.Mesh(this.geoHairDome, hairMat)
+        hairDome.scale.set(0.98, 1.06, 1.02)
+        hairDome.position.set(0, 0.02, -0.012)
+        hairDome.castShadow = true
 
-      const hairBack = new THREE.Mesh(this.geoHairBack, hairMat)
-      hairBack.scale.set(0.92, 0.86, 0.72)
-      hairBack.position.set(0, -0.01, -0.048)
-      hairBack.castShadow = true
+        const hairBack = new THREE.Mesh(this.geoHairBack, hairMat)
+        hairBack.scale.set(0.92, 0.86, 0.72)
+        hairBack.position.set(0, -0.01, -0.048)
+        hairBack.castShadow = true
 
-      const leftEye = new THREE.Mesh(this.geoEye, this.matEye)
-      leftEye.position.set(-0.042, 0.01, 0.12)
-      const rightEye = new THREE.Mesh(this.geoEye, this.matEye)
-      rightEye.position.set(0.042, 0.01, 0.12)
+        leftEye = new THREE.Mesh(this.geoEye, this.matEye)
+        leftEye.position.set(-0.042, 0.01, 0.12)
+        rightEye = new THREE.Mesh(this.geoEye, this.matEye)
+        rightEye.position.set(0.042, 0.01, 0.12)
 
-      headGroup.add(headMesh, hairDome, hairBack, leftEye, rightEye)
-      this.buildAccessory(headGroup, worker)
+        headGroup.add(headMesh, hairDome, hairBack, leftEye, rightEye)
+        this.buildAccessory(headGroup, worker)
+      }
       charGroup.add(headGroup)
-      root.add(charGroup)
+      avatarRoot.add(charGroup)
 
-      // Subtle floating gold architectural halo above Shaniu's crown
+      // Roaming avatar hitbox so clicking a strolling worker anywhere selects them cleanly
+      const avatarHitMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.76, 1.65, 0.76),
+        this.matHit,
+      )
+      avatarHitMesh.position.set(0, 0.85, 0)
+      avatarHitMesh.userData.workerKey = worker.key
+      avatarRoot.add(avatarHitMesh)
+      this.workersGroup.add(avatarRoot)
+
+      // Subtle floating gold architectural halo above Shaniu's cat-ear hoodie
       if (isCommander) {
         const neuralHalo = new THREE.Mesh(
           new THREE.TorusGeometry(0.24, 0.011, 8, 40),
           this.matShaniuGold,
         )
-        neuralHalo.position.set(charX, 1.62, 0.43)
+        neuralHalo.position.set(charX, 1.68, 0.43)
         neuralHalo.rotation.x = Math.PI * 0.44
         root.add(neuralHalo)
         this.hubCommanderHalo = neuralHalo
@@ -1853,23 +2109,36 @@ export class AstmoraWorldEngine {
       this.workerRigs.push({
         worker,
         root,
+        avatarRoot,
         charGroup,
         headGroup,
+        leftEye,
+        rightEye,
         leftArmPivot,
         rightArmPivot,
         leftForearmPivot,
         rightForearmPivot,
+        leftHipPivot: leftLeg.hipPivot,
+        rightHipPivot: rightLeg.hipPivot,
+        leftKneePivot: leftLeg.kneePivot,
+        rightKneePivot: rightLeg.kneePivot,
+        coffeeMugInHand,
+        walkShadow,
+        homeAvatarPos,
+        homeAvatarYaw,
         diamondMesh,
         diamondRing,
         statusHalo,
         hoverRing,
         selectionRing,
         hitMesh,
+        avatarHitMesh,
         anchorLocal: new THREE.Vector3(
           charX,
-          isCommander ? (worker.status === 'approval' ? 2.18 : 1.92) : worker.status === 'approval' ? 1.88 : 1.54,
+          isCommander ? (worker.status === 'approval' ? 2.22 : 1.98) : worker.status === 'approval' ? 1.88 : 1.54,
           0.2,
         ),
+        avatarAnchorY: isCommander ? 1.98 : 1.66,
       })
     }
   }
@@ -1908,14 +2177,121 @@ export class AstmoraWorldEngine {
 
   private syncSelectionAndHoverRings() {
     for (const rig of this.workerRigs) {
-      rig.selectionRing.visible = rig.worker.key === this.selectedKey
+      const isSelected = rig.worker.key === this.selectedKey
+      const isDropTarget = rig.worker.key === this.dropTargetKey
+      rig.selectionRing.visible = isSelected || isDropTarget
       rig.hoverRing.visible =
-        rig.worker.key === this.hoveredKey && rig.worker.key !== this.selectedKey
+        rig.worker.key === this.hoveredKey && !isSelected && !isDropTarget
     }
+  }
+
+  public previewDropWorkerAtClientPoint(clientX: number, clientY: number): WorldWorker | null {
+    this.updatePointerNdc({ clientX, clientY })
+    const hitKey = this.pickWorkerKey()
+    if (hitKey !== this.dropTargetKey) {
+      this.dropTargetKey = hitKey
+      this.syncSelectionAndHoverRings()
+    }
+    if (!hitKey) return null
+    return this.workerRigs.find((r) => r.worker.key === hitKey)?.worker ?? null
+  }
+
+  public clearDropPreview() {
+    if (this.dropTargetKey === null) return
+    this.dropTargetKey = null
+    this.syncSelectionAndHoverRings()
+  }
+
+  public celebrateWorker(key: string, colorHex = 0xfbbf24) {
+    const rig = this.workerRigs.find((r) => r.worker.key === key)
+    if (!rig) return
+    this.sparkleRig.trigger(rig.worker.x, 1.55, rig.worker.z, colorHex)
+    this.floorRippleRig.trigger(rig.worker.x, 0.06, rig.worker.z, colorHex, 2.6)
+    this.behavior.triggerWorkerWave(key, 1.8)
+  }
+
+  public focusBonsai() {
+    const spot = this.socialHandles?.bonsaiPos
+    if (!spot) return
+    this.startFly(
+      new THREE.Vector3(spot.x - 1.5, 3.1, spot.z + 3.6),
+      new THREE.Vector3(spot.x, 1.15, spot.z - 0.65),
+      640,
+    )
+  }
+
+  public focusRack(rackId: string) {
+    const rack = this.lastSnapshot?.racks.find((r) => r.id === rackId)
+    if (!rack) return
+    this.floorRippleRig.trigger(rack.x, 0.04, rack.z, rack.online ? 0x10b981 : 0x64748b, 2.2)
+    this.startFly(
+      new THREE.Vector3(rack.x + (rack.x >= 0 ? -1.4 : 1.4), 2.75, rack.z + 4.1),
+      new THREE.Vector3(rack.x, 1.15, rack.z),
+      600,
+    )
+  }
+
+  public setBossMode(enabled: boolean) {
+    this.behavior.setBossActive(enabled)
+    if (this.bossAvatarRig) {
+      const pose = this.behavior.getBossPose()
+      this.bossAvatarRig.root.visible = enabled
+      this.bossAvatarRig.root.position.set(pose.x, 0.01, pose.z)
+      this.bossAvatarRig.root.rotation.y = pose.yaw
+    }
+    if (enabled) {
+      if (this.autoCruise) {
+        this.autoCruise = false
+        this.controls.autoRotate = false
+        this.callbacks.onDirectorChange?.(false)
+      }
+      const pose = this.behavior.getBossPose()
+      this.floorRippleRig.trigger(pose.x, 0.04, pose.z, 0xd9a441, 2.4)
+      this.startFly(
+        new THREE.Vector3(pose.x + 1.8, 5.2, pose.z + 6.8),
+        new THREE.Vector3(pose.x, 0.9, pose.z - 0.8),
+        620,
+      )
+    } else {
+      if (this.lastBossNearbySig) {
+        this.lastBossNearbySig = ''
+        this.callbacks.onBossNearbyChange?.(null)
+      }
+    }
+    this.scheduleFrame()
+  }
+
+  public toggleHuddle(): { active: boolean; gathered: number } {
+    const next = !this.behavior.isHuddleActive()
+    return this.setHuddleMode(next)
+  }
+
+  public setHuddleMode(active: boolean): { active: boolean; gathered: number } {
+    const workers = this.lastSnapshot?.workers ?? []
+    const gathered = this.behavior.setHuddleActive(active, workers, this.selectedKey)
+    const hub = workers.find((w) => w.isHubCommander)
+    const hx = hub?.x ?? 0
+    const hz = hub?.z ?? 0
+    if (active) {
+      this.floorRippleRig.trigger(hx, 0.44, hz, 0xfbbf24, 15)
+      this.sparkleRig.trigger(hx, 1.85, hz, 0xfbbf24)
+      if (hub) this.behavior.triggerWorkerWave(hub.key, 2.2)
+      this.startFly(
+        new THREE.Vector3(hx, 7.6, hz + 10.8),
+        new THREE.Vector3(hx, 1.0, hz + 1.2),
+        680,
+      )
+    }
+    this.callbacks.onBellRing?.(active, gathered)
+    this.scheduleFrame()
+    return { active, gathered }
   }
 
   public setSelectedWorker(key: string | null) {
     this.selectedKey = key
+    if (key) {
+      this.behavior.triggerWorkerWave(key, 1.5)
+    }
     this.syncSelectionAndHoverRings()
   }
 
@@ -1925,6 +2301,25 @@ export class AstmoraWorldEngine {
     const target = new THREE.Vector3(rig.worker.x, 0.92, rig.worker.z)
     const pos = new THREE.Vector3(rig.worker.x + 2.25, 3.65, rig.worker.z + 4.4)
     this.startFly(pos, target, 550)
+  }
+
+  public focusCoffeeBar() {
+    const spot = this.socialHandles?.coffeeBarPos
+    if (!spot) return
+    this.startFly(
+      new THREE.Vector3(spot.x + 1.8, 3.4, spot.z + 3.8),
+      new THREE.Vector3(spot.x, 0.9, spot.z - 0.5),
+      680,
+    )
+  }
+
+  public focusPet() {
+    const pose = this.behavior.getCatPose()
+    this.startFly(
+      new THREE.Vector3(pose.x + 1.6, 2.35, pose.z + 3.0),
+      new THREE.Vector3(pose.x, 0.35, pose.z),
+      620,
+    )
   }
   public focusRoom(roomId: string) {
     const room = this.lastSnapshot?.rooms.find((r) => r.id === roomId)
@@ -1991,9 +2386,54 @@ export class AstmoraWorldEngine {
   public setAutoCruise(enabled: boolean) {
     this.autoCruise = enabled
     this.controls.autoRotate = enabled
-    this.controls.autoRotateSpeed = 0.6
+    this.controls.autoRotateSpeed = 0.28
     this.lastUserInteractionAt = performance.now()
+    if (enabled) {
+      this.behavior.resetDirectorTimer()
+      const firstShot = this.behavior.pollDirectorShot(0, this.lastSnapshot, true)
+      if (firstShot) this.executeDirectorShot(firstShot)
+    }
     this.scheduleFrame()
+  }
+
+  private executeDirectorShot(shot: ReturnType<WorldBehaviorController['pollDirectorShot']>) {
+    if (!shot) return
+    if (shot.kind === 'worker') {
+      if (shot.priority === 'hub') {
+        this.focusHub()
+      } else {
+        this.focusWorker(shot.key)
+      }
+    } else if (shot.kind === 'wallscreen') {
+      this.focusWallScreen()
+    } else if (shot.kind === 'coffee') {
+      this.focusCoffeeBar()
+    } else if (shot.kind === 'pet') {
+      this.focusPet()
+    } else {
+      this.resetOverview()
+    }
+  }
+
+  public getCameraState(): SavedWorldCameraState {
+    return {
+      pos: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      target: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+      overviewActive: this.overviewActive,
+      mode: this.lastModeFramed,
+    }
+  }
+
+  public restoreCameraState(state: SavedWorldCameraState) {
+    this.flyAnim = null
+    this.camera.position.set(state.pos[0], state.pos[1], state.pos[2])
+    this.controls.target.set(state.target[0], state.target[1], state.target[2])
+    this.overviewActive = state.overviewActive
+    if (state.mode !== null) {
+      this.lastModeFramed = state.mode
+    }
+    this.controls.update()
+    this.projectWorkers()
   }
 
   public setActive(active: boolean) {
@@ -2046,8 +2486,12 @@ export class AstmoraWorldEngine {
 
   private onPointerMove = (event: PointerEvent) => {
     this.updatePointerNdc(event)
-    const hitKey = this.pickWorkerKey()
-    const hitWall = !hitKey && this.pickWallScreen()
+    const hitBell = this.pickCommandBell()
+    const hitKey = hitBell ? null : this.pickWorkerKey()
+    const hitPet = !hitBell && !hitKey && this.pickRoboCat()
+    const hitRack = !hitBell && !hitKey && !hitPet ? this.pickRackId() : null
+    const hitAlcove = !hitBell && !hitKey && !hitPet && !hitRack ? this.pickSocialAlcove() : null
+    const hitWall = !hitBell && !hitKey && !hitPet && !hitRack && !hitAlcove && this.pickWallScreen()
     if (hitWall !== this.wallScreenHovered) {
       this.wallScreenHovered = hitWall
       if (this.lastSnapshot) this.refreshWallScreen(this.lastSnapshot)
@@ -2057,7 +2501,12 @@ export class AstmoraWorldEngine {
       this.syncSelectionAndHoverRings()
       this.callbacks.onHoverWorker?.(hitKey)
     }
-    this.renderer.domElement.style.cursor = hitKey || hitWall ? 'pointer' : 'grab'
+    this.renderer.domElement.style.cursor =
+      hitBell || hitKey || hitWall || hitPet || hitRack || hitAlcove
+        ? 'pointer'
+        : this.behavior.isBossActive()
+          ? 'crosshair'
+          : 'grab'
   }
 
   private onPointerUp = (event: PointerEvent) => {
@@ -2069,16 +2518,71 @@ export class AstmoraWorldEngine {
     if (Math.hypot(dx, dy) > 6) return
 
     this.updatePointerNdc(event)
+    if (this.pickCommandBell()) {
+      this.toggleHuddle()
+      return
+    }
     const hitKey = this.pickWorkerKey()
     if (hitKey) {
       this.setSelectedWorker(hitKey)
       this.focusWorker(hitKey)
       this.callbacks.onSelectWorker?.(hitKey)
-    } else if (this.pickWallScreen()) {
-      this.setSelectedWorker(null)
-      this.callbacks.onSelectWorker?.(null)
-      this.focusWallScreen()
+    } else if (this.pickRoboCat()) {
+      this.behavior.triggerPetHop()
+      const pose = this.behavior.getCatPose()
+      this.sparkleRig.trigger(pose.x, 0.55, pose.z, 0xfbbf24)
+      const replies = [
+        '喵~ 巡逻一切正常，所有智能体都在认真守岗！',
+        '咪呜✨ 摸摸头收到！继续去咖啡角巡视啦~',
+        '嘀嘀喵！今天也要和傻妞一起把任务推进到底哦！',
+      ]
+      const msg = replies[this.petClickCount % replies.length]
+      this.petClickCount += 1
+      this.callbacks.onPetInteract?.('robo-cat', msg)
     } else {
+      const rackId = this.pickRackId()
+      if (rackId) {
+        const rack = this.lastSnapshot?.racks.find((r) => r.id === rackId)
+        if (rack) {
+          this.setSelectedWorker(null)
+          this.callbacks.onSelectWorker?.(null)
+          this.focusRack(rack.id)
+          this.callbacks.onSelectRack?.(rack)
+          return
+        }
+      }
+      const alcove = this.pickSocialAlcove()
+      if (alcove === 'evolution-bonsai') {
+        this.setSelectedWorker(null)
+        this.callbacks.onSelectWorker?.(null)
+        this.focusBonsai()
+        const spot = this.socialHandles?.bonsaiPos
+        if (spot) this.sparkleRig.trigger(spot.x, 1.8, spot.z - 0.96, 0xfbbf24)
+        this.callbacks.onSelectBonsai?.()
+        return
+      }
+      if (alcove === 'coffee-bar') {
+        this.focusCoffeeBar()
+        this.callbacks.onPetInteract?.('coffee-bar', '☕ 手冲耶加雪菲已萃好，待命智能体会轮流来小憩！')
+        return
+      }
+      if (this.pickWallScreen()) {
+        this.setSelectedWorker(null)
+        this.callbacks.onSelectWorker?.(null)
+        this.focusWallScreen()
+        this.callbacks.onSelectWallScreen?.()
+        return
+      }
+      // In Boss Patrol mode, clicking open floor sends the Boss Avatar walking straight there!
+      if (this.behavior.isBossActive()) {
+        const pt = this.pickFloorPoint()
+        if (pt) {
+          this.behavior.setBossMoveTarget(pt.x, pt.z)
+          this.floorRippleRig.trigger(pt.x, 0.03, pt.z, 0xd9a441, 1.9)
+          this.scheduleFrame()
+          return
+        }
+      }
       this.setSelectedWorker(null)
       this.callbacks.onSelectWorker?.(null)
     }
@@ -2095,7 +2599,18 @@ export class AstmoraWorldEngine {
   private onKeyDown = (event: KeyboardEvent) => {
     if (isEditableFocused()) return
     const key = event.key.toLowerCase()
-    if (key === 'w' || key === 'a' || key === 's' || key === 'd' || key === 'q' || key === 'e') {
+    if (
+      key === 'w' ||
+      key === 'a' ||
+      key === 's' ||
+      key === 'd' ||
+      key === 'q' ||
+      key === 'e' ||
+      key === 'arrowup' ||
+      key === 'arrowdown' ||
+      key === 'arrowleft' ||
+      key === 'arrowright'
+    ) {
       this.overviewActive = false
       this.keysPressed.add(key)
       this.lastUserInteractionAt = performance.now()
@@ -2105,6 +2620,17 @@ export class AstmoraWorldEngine {
 
   private onKeyUp = (event: KeyboardEvent) => {
     this.keysPressed.delete(event.key.toLowerCase())
+  }
+
+  private onWindowPointerUp = () => {
+    this.controls.mouseButtons.LEFT = THREE.MOUSE.PAN
+    this.pointerDownPos = null
+  }
+
+  private onWindowBlur = () => {
+    this.keysPressed.clear()
+    this.controls.mouseButtons.LEFT = THREE.MOUSE.PAN
+    this.pointerDownPos = null
   }
 
   private onVisibilityChange = () => {
@@ -2120,6 +2646,8 @@ export class AstmoraWorldEngine {
     dom.addEventListener('pointermove', this.onPointerMove)
     dom.addEventListener('pointerup', this.onPointerUp)
     dom.addEventListener('dblclick', this.onDoubleClick)
+    window.addEventListener('pointerup', this.onWindowPointerUp)
+    window.addEventListener('blur', this.onWindowBlur)
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
     document.addEventListener('visibilitychange', this.onVisibilityChange)
@@ -2135,13 +2663,54 @@ export class AstmoraWorldEngine {
   private pickWorkerKey(): string | null {
     if (this.workerRigs.length === 0) return null
     this.raycaster.setFromCamera(this.pointerNdc, this.camera)
-    const hits = this.raycaster.intersectObjects(
-      this.workerRigs.map((rig) => rig.hitMesh),
-      false,
-    )
+    const targets: THREE.Object3D[] = []
+    for (const rig of this.workerRigs) {
+      targets.push(rig.hitMesh, rig.avatarHitMesh)
+    }
+    const hits = this.raycaster.intersectObjects(targets, false)
     if (hits.length === 0) return null
     const key = hits[0].object.userData.workerKey
     return typeof key === 'string' ? key : null
+  }
+
+  private pickRoboCat(): boolean {
+    if (!this.roboCatRig) return false
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    return this.raycaster.intersectObject(this.roboCatRig.hitMesh, false).length > 0
+  }
+
+  private pickCommandBell(): boolean {
+    if (this.bellHitMeshes.length === 0) return false
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    return this.raycaster.intersectObjects(this.bellHitMeshes, false).length > 0
+  }
+
+  private pickRackId(): string | null {
+    if (this.rackHitMeshes.length === 0) return null
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    const hits = this.raycaster.intersectObjects(this.rackHitMeshes, false)
+    if (hits.length === 0) return null
+    const id = hits[0].object.userData.rackId
+    return typeof id === 'string' ? id : null
+  }
+
+  private pickSocialAlcove(): 'evolution-bonsai' | 'coffee-bar' | null {
+    if (!this.socialHandles) return null
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    const hits = this.raycaster.intersectObjects(
+      [this.socialHandles.bonsaiHitMesh, this.socialHandles.coffeeHitMesh],
+      false,
+    )
+    if (hits.length === 0) return null
+    const kind = hits[0].object.userData.interactiveKind
+    return kind === 'evolution-bonsai' || kind === 'coffee-bar' ? kind : null
+  }
+
+  private pickFloorPoint(): THREE.Vector3 | null {
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
+    const hit = new THREE.Vector3()
+    return this.raycaster.ray.intersectPlane(plane, hit) ? hit : null
   }
 
   private pickWallScreen(): boolean {
@@ -2152,22 +2721,33 @@ export class AstmoraWorldEngine {
 
   private applyKeyboardNavigation(dt: number) {
     if (this.keysPressed.size === 0 || isEditableFocused()) return
-    const moveSpeed = 12 * dt
     const up = new THREE.Vector3(0, 1, 0)
-    const forward = new THREE.Vector3()
-    this.camera.getWorldDirection(forward)
-    forward.y = 0
-    if (forward.lengthSq() > 1e-6) forward.normalize()
-    const right = new THREE.Vector3().crossVectors(forward, up).normalize()
+    // In Boss Patrol mode, WASD/Arrows steer the Boss Avatar cleanly while Q/E orbits
+    if (!this.behavior.isBossActive()) {
+      const moveSpeed = 12 * dt
+      const forward = new THREE.Vector3()
+      this.camera.getWorldDirection(forward)
+      forward.y = 0
+      if (forward.lengthSq() > 1e-6) forward.normalize()
+      const right = new THREE.Vector3().crossVectors(forward, up).normalize()
 
-    const delta = new THREE.Vector3()
-    if (this.keysPressed.has('w')) delta.addScaledVector(forward, moveSpeed)
-    if (this.keysPressed.has('s')) delta.addScaledVector(forward, -moveSpeed)
-    if (this.keysPressed.has('d')) delta.addScaledVector(right, moveSpeed)
-    if (this.keysPressed.has('a')) delta.addScaledVector(right, -moveSpeed)
-    if (delta.lengthSq() > 0) {
-      this.camera.position.add(delta)
-      this.controls.target.add(delta)
+      const delta = new THREE.Vector3()
+      if (this.keysPressed.has('w') || this.keysPressed.has('arrowup')) {
+        delta.addScaledVector(forward, moveSpeed)
+      }
+      if (this.keysPressed.has('s') || this.keysPressed.has('arrowdown')) {
+        delta.addScaledVector(forward, -moveSpeed)
+      }
+      if (this.keysPressed.has('d') || this.keysPressed.has('arrowright')) {
+        delta.addScaledVector(right, moveSpeed)
+      }
+      if (this.keysPressed.has('a') || this.keysPressed.has('arrowleft')) {
+        delta.addScaledVector(right, -moveSpeed)
+      }
+      if (delta.lengthSq() > 0) {
+        this.camera.position.add(delta)
+        this.controls.target.add(delta)
+      }
     }
 
     const yawStep = 1.45 * dt
@@ -2187,7 +2767,13 @@ export class AstmoraWorldEngine {
     if (this.callbacks.onProject) {
       const out: ProjectedWorkerOverlay[] = []
       for (const rig of this.workerRigs) {
-        this.projVec.copy(rig.anchorLocal).applyMatrix4(rig.root.matrixWorld)
+        const pose = this.behavior.getPose(rig.worker.key)
+        const roaming = Boolean(pose && pose.mode !== 'seated')
+        if (roaming) {
+          this.projVec.set(0, rig.avatarAnchorY, 0).applyMatrix4(rig.avatarRoot.matrixWorld)
+        } else {
+          this.projVec.copy(rig.anchorLocal).applyMatrix4(rig.root.matrixWorld)
+        }
         const distance = this.camera.position.distanceTo(this.projVec)
         this.projVec.project(this.camera)
         const visible =
@@ -2205,6 +2791,9 @@ export class AstmoraWorldEngine {
           y: sy,
           visible,
           distance,
+          roaming,
+          moodEmoji: pose?.moodEmoji || undefined,
+          moodLabel: pose?.moodLabel || undefined,
         })
       }
       this.callbacks.onProject(out)
@@ -2256,10 +2845,11 @@ export class AstmoraWorldEngine {
       this.keysPressed.size > 0 ||
       hasWorking ||
       hasApproval ||
+      this.theme.hasRain ||
       this.linkRigs.length > 0 ||
       now - this.lastUserInteractionAt < 1200
 
-    const minIntervalMs = activeMotion ? 15 : 32
+    const minIntervalMs = activeMotion ? 16 : 32
     if (this.lastRenderTs > 0 && now - this.lastRenderTs < minIntervalMs) {
       this.scheduleFrame()
       return
@@ -2268,6 +2858,11 @@ export class AstmoraWorldEngine {
     this.lastFrameTs = now
     this.lastRenderTs = now
     this.simTime += dt
+
+    if (this.autoCruise && !this.flyAnim) {
+      const nextShot = this.behavior.pollDirectorShot(dt, this.lastSnapshot)
+      if (nextShot) this.executeDirectorShot(nextShot)
+    }
 
     if (this.flyAnim) {
       const u = Math.min(1, (now - this.flyAnim.startedAt) / this.flyAnim.durationMs)
@@ -2280,6 +2875,74 @@ export class AstmoraWorldEngine {
     this.applyKeyboardNavigation(dt)
     this.controls.update()
 
+    if (this.lastSnapshot) {
+      this.behavior.step(dt, this.lastSnapshot.workers, this.selectedKey)
+
+      if (this.behavior.isBossActive() && this.bossAvatarRig) {
+        const prevX = this.behavior.getBossPose().x
+        const prevZ = this.behavior.getBossPose().z
+        let fwdInput = 0
+        let rightInput = 0
+        if (!isEditableFocused()) {
+          if (this.keysPressed.has('w') || this.keysPressed.has('arrowup')) fwdInput += 1
+          if (this.keysPressed.has('s') || this.keysPressed.has('arrowdown')) fwdInput -= 1
+          if (this.keysPressed.has('d') || this.keysPressed.has('arrowright')) rightInput += 1
+          if (this.keysPressed.has('a') || this.keysPressed.has('arrowleft')) rightInput -= 1
+        }
+        // Convert camera-relative input into world (right, forward) vector
+        const camForward = new THREE.Vector3()
+        this.camera.getWorldDirection(camForward)
+        camForward.y = 0
+        if (camForward.lengthSq() > 1e-6) camForward.normalize()
+        const camRight = new THREE.Vector3()
+          .crossVectors(camForward, new THREE.Vector3(0, 1, 0))
+          .normalize()
+        const worldDx = camForward.x * fwdInput + camRight.x * rightInput
+        const worldDz = camForward.z * fwdInput + camRight.z * rightInput
+
+        const nearby = this.behavior.stepBoss(
+          dt,
+          { forward: worldDz, right: worldDx },
+          this.lastSnapshot.workers,
+        )
+        const boss = this.behavior.getBossPose()
+        this.bossAvatarRig.root.visible = true
+        this.bossAvatarRig.root.position.set(boss.x, 0.01, boss.z)
+        this.bossAvatarRig.root.rotation.y = boss.yaw
+        if (boss.moving) {
+          const swing = Math.sin(boss.stridePhase)
+          this.bossAvatarRig.charGroup.position.y = 0.63 + Math.abs(swing) * 0.028
+          this.bossAvatarRig.leftLegPivot.rotation.x = swing * 0.48
+          this.bossAvatarRig.rightLegPivot.rotation.x = -swing * 0.48
+          this.bossAvatarRig.leftArmPivot.rotation.x = -swing * 0.42
+          this.bossAvatarRig.rightArmPivot.rotation.x = swing * 0.42
+          // Gently translate camera along with Boss when walking (preserves user's orbit angle)
+          const moveDx = boss.x - prevX
+          const moveDz = boss.z - prevZ
+          if (!this.flyAnim && (Math.abs(moveDx) > 1e-4 || Math.abs(moveDz) > 1e-4)) {
+            this.camera.position.x += moveDx
+            this.camera.position.z += moveDz
+            this.controls.target.x += moveDx
+            this.controls.target.z += moveDz
+          }
+        } else {
+          this.bossAvatarRig.charGroup.position.y = 0.63 + Math.sin(this.simTime * 1.8) * 0.005
+          this.bossAvatarRig.leftLegPivot.rotation.x *= 0.82
+          this.bossAvatarRig.rightLegPivot.rotation.x *= 0.82
+          this.bossAvatarRig.leftArmPivot.rotation.x *= 0.82
+          this.bossAvatarRig.rightArmPivot.rotation.x *= 0.82
+        }
+        const ringPulse = 1 + Math.sin(this.simTime * 3.2) * 0.06
+        this.bossAvatarRig.beaconRing.scale.set(ringPulse, ringPulse, 1)
+
+        const sig = nearby ? `${nearby.kind}:${nearby.kind === 'worker' ? nearby.key : nearby.name}` : ''
+        if (sig !== this.lastBossNearbySig) {
+          this.lastBossNearbySig = sig
+          this.callbacks.onBossNearbyChange?.(nearby)
+        }
+      }
+    }
+
     if (hasWorking && now - this.lastWorkingScreenDraw > 250) {
       this.lastWorkingScreenDraw = now
       this.redrawWorkingScreen(this.simTime)
@@ -2287,57 +2950,188 @@ export class AstmoraWorldEngine {
 
     if (this.hubCommanderHalo) {
       this.hubCommanderHalo.rotation.z = -this.simTime * 0.45
-      this.hubCommanderHalo.position.y = 1.62 + Math.sin(this.simTime * 2.0) * 0.025
+      this.hubCommanderHalo.position.y = 1.68 + Math.sin(this.simTime * 2.0) * 0.025
     }
 
-    // Animate articulated workers naturally at their desks
+    // Animate occupational holographic desk props (astrolabe / data crystals)
+    for (let i = 0; i < this.animatedDeskProps.length; i += 1) {
+      const obj = this.animatedDeskProps[i]
+      obj.rotation.y = this.simTime * 0.9 + i
+      obj.rotation.x = Math.sin(this.simTime * 0.6 + i) * 0.25
+    }
+
+    // Animate coffee bar rising steam wisps & golden Evolution Bonsai leaves
+    if (this.socialHandles) {
+      for (const puff of this.socialHandles.steamPuffs) {
+        const cycle = (this.simTime * 0.45 + puff.phase) % 1
+        puff.mesh.position.set(
+          puff.baseX + Math.sin(this.simTime * 1.4 + puff.phase) * 0.035,
+          puff.baseY + cycle * 0.46,
+          puff.baseZ + Math.cos(this.simTime * 1.1 + puff.phase) * 0.025,
+        )
+        puff.mesh.scale.setScalar(0.55 + cycle * 0.95)
+        const mat = puff.mesh.material as THREE.MeshBasicMaterial
+        mat.opacity = Math.sin(cycle * Math.PI) * 0.28
+      }
+      for (const leaf of this.socialHandles.evolutionLeaves) {
+        leaf.mesh.rotation.y = this.simTime * 0.75 + leaf.phase
+        leaf.mesh.position.y = leaf.baseY + Math.sin(this.simTime * 1.6 + leaf.phase) * 0.018
+      }
+    }
+
+    // Animate autonomous Robo-Cat companion
+    if (this.roboCatRig) {
+      const cat = this.behavior.getCatPose()
+      this.roboCatRig.root.position.set(cat.x, 0.01, cat.z)
+      this.roboCatRig.root.rotation.y = cat.yaw
+      this.roboCatRig.bodyGroup.position.y =
+        cat.hopHeight + (cat.moving ? Math.abs(Math.sin(cat.stridePhase)) * 0.022 : Math.sin(this.simTime * 2.1) * 0.006)
+      this.roboCatRig.headGroup.rotation.z = cat.curiousTilt
+      this.roboCatRig.headGroup.rotation.y = cat.moving ? 0 : Math.sin(this.simTime * 1.4) * 0.24
+      this.roboCatRig.tailPivot.rotation.z = Math.sin(this.simTime * (cat.hopHeight > 0 ? 14 : 4.2)) * 0.36
+      const catBlink = (this.simTime + 0.8) % 4.6 < 0.12 ? 0.14 : 1.15
+      this.roboCatRig.leftEye.scale.y = catBlink
+      this.roboCatRig.rightEye.scale.y = catBlink
+      for (let i = 0; i < this.roboCatRig.legs.length; i += 1) {
+        const sign = i === 0 || i === 3 ? 1 : -1
+        this.roboCatRig.legs[i].rotation.x = cat.moving ? Math.sin(cat.stridePhase) * 0.42 * sign : 0
+      }
+    }
+
+    // Animate rain / sunlit dust motes, floor ripples & celebration sparkles
+    this.weatherHandle?.update(dt, this.simTime)
+    this.sparkleRig.update(dt)
+    this.floorRippleRig.update(dt)
+
+    // Animate articulated workers (seated typing / waiting / greeting wave / strolling / blinking)
     for (let idx = 0; idx < this.workerRigs.length; idx += 1) {
       const rig = this.workerRigs[idx]
       const phase = this.simTime + idx * 1.17
-      if (rig.worker.status === 'working') {
-        rig.leftArmPivot.rotation.x = -0.58 + Math.sin(phase * 4.5) * 0.03
-        rig.rightArmPivot.rotation.x = -0.58 + Math.cos(phase * 4.5) * 0.03
-        rig.leftForearmPivot.rotation.x = -1.28 + Math.sin(phase * 13.5) * 0.1
-        rig.rightForearmPivot.rotation.x = -1.28 + Math.cos(phase * 13.5) * 0.1
-        rig.headGroup.rotation.x = -0.06 + Math.sin(phase * 1.8) * 0.04
-        rig.headGroup.rotation.y = Math.sin(phase * 1.1) * (rig.worker.isHubCommander ? 0.24 : 0.1)
-        rig.charGroup.position.y = 0.465 + Math.sin(phase * 4) * 0.004
-      } else if (rig.worker.status === 'approval') {
-        rig.leftArmPivot.rotation.x = -0.5
-        rig.rightArmPivot.rotation.x = -0.62 + Math.sin(phase * 2.0) * 0.04
-        rig.leftForearmPivot.rotation.x = -1.2
-        rig.rightForearmPivot.rotation.x = -1.42 + Math.sin(phase * 2.2) * 0.08
-        rig.headGroup.rotation.x = -0.02 + Math.sin(phase * 1.6) * 0.04
-        rig.headGroup.rotation.y = Math.sin(phase * 0.9) * 0.14
-        if (rig.diamondMesh) {
-          const baseY = rig.worker.isHubCommander ? 1.88 : 1.56
-          const yBob = baseY + Math.sin(phase * 3.0) * 0.065
-          rig.diamondMesh.rotation.y = phase * 1.8
-          rig.diamondMesh.position.y = yBob
-          if (rig.diamondRing) {
-            rig.diamondRing.position.y = yBob
-            rig.diamondRing.rotation.x = phase * 1.3
-            rig.diamondRing.rotation.y = phase * 0.85
+      const pose = this.behavior.getPose(rig.worker.key)
+      const isRoaming = Boolean(pose && pose.mode !== 'seated')
+
+      // Natural periodic eye blink (staggered per character)
+      const blinkCycle = (this.simTime + idx * 1.37) % 4.4
+      const eyeScaleY = blinkCycle < 0.11 ? 0.12 : rig.worker.isHubCommander ? 1.28 : 1.0
+      rig.leftEye.scale.y = eyeScaleY
+      rig.rightEye.scale.y = eyeScaleY
+
+      if (isRoaming && pose) {
+        rig.avatarRoot.position.set(pose.x, 0.02, pose.z)
+        rig.avatarRoot.rotation.y = pose.yaw
+        rig.walkShadow.visible = true
+        const walking = pose.mode === 'walking_to' || pose.mode === 'returning'
+        rig.coffeeMugInHand.visible = pose.destination === 'coffee' && pose.mode === 'lingering'
+
+        if (walking) {
+          const swing = Math.sin(pose.stridePhase)
+          rig.charGroup.position.y = 0.63 + Math.abs(swing) * 0.025
+          rig.leftHipPivot.rotation.x = swing * 0.44
+          rig.rightHipPivot.rotation.x = -swing * 0.44
+          rig.leftKneePivot.rotation.x = Math.max(0, -swing) * 0.36
+          rig.rightKneePivot.rotation.x = Math.max(0, swing) * 0.36
+          rig.leftArmPivot.rotation.set(-swing * 0.38, 0.06, -0.05)
+          rig.rightArmPivot.rotation.set(swing * 0.38, -0.06, 0.05)
+          rig.leftForearmPivot.rotation.x = -0.32
+          rig.rightForearmPivot.rotation.x = -0.32
+          rig.headGroup.rotation.set(0, Math.sin(phase * 1.2) * 0.08, 0)
+        } else {
+          // Cozy standing pose at Coffee Bar / Wall Screen / Evolution Bonsai
+          rig.charGroup.position.y = 0.63 + Math.sin(phase * 1.8) * 0.005
+          rig.leftHipPivot.rotation.x = 0
+          rig.rightHipPivot.rotation.x = 0
+          rig.leftKneePivot.rotation.x = 0
+          rig.rightKneePivot.rotation.x = 0
+          rig.leftArmPivot.rotation.set(-0.1, 0.06, -0.05)
+          rig.leftForearmPivot.rotation.x = -0.22
+          if (pose.destination === 'coffee') {
+            // Holding and sipping warm pour-over coffee
+            const sip = Math.max(0, Math.sin(phase * 1.1)) * 0.28
+            rig.rightArmPivot.rotation.set(-0.52 - sip * 0.4, -0.18, 0.06)
+            rig.rightForearmPivot.rotation.x = -1.15 - sip * 0.35
+          } else {
+            rig.rightArmPivot.rotation.set(-0.1, -0.06, 0.05)
+            rig.rightForearmPivot.rotation.x = -0.22
           }
-        }
-      } else if (rig.worker.status === 'error') {
-        rig.leftArmPivot.rotation.x = -0.52
-        rig.rightArmPivot.rotation.x = -0.52
-        rig.leftForearmPivot.rotation.x = -1.22
-        rig.rightForearmPivot.rotation.x = -1.22
-        rig.headGroup.rotation.z = Math.sin(phase * 3.8) * 0.04
-        if (rig.statusHalo) {
-          const errPulse = 1 + Math.sin(phase * 4.5) * 0.06
-          rig.statusHalo.scale.set(errPulse, errPulse, 1)
+          rig.headGroup.rotation.set(
+            pose.destination === 'wallscreen' ? -0.18 : 0.02,
+            Math.sin(phase * 0.9) * 0.22,
+            0,
+          )
         }
       } else {
-        rig.leftArmPivot.rotation.x = -0.52 + Math.sin(phase * 1.0) * 0.015
-        rig.rightArmPivot.rotation.x = -0.52 - Math.sin(phase * 1.0) * 0.015
-        rig.leftForearmPivot.rotation.x = -1.22 + Math.sin(phase * 1.0) * 0.02
-        rig.rightForearmPivot.rotation.x = -1.22 - Math.sin(phase * 1.0) * 0.02
-        rig.headGroup.rotation.x = -0.04 + Math.sin(phase * 0.8) * 0.025
-        rig.headGroup.rotation.y = Math.sin(phase * 0.35) * 0.12
-        rig.charGroup.position.y = 0.465 + Math.sin(phase * 1.4) * 0.003
+        // Seated naturally at desk
+        rig.avatarRoot.position.copy(rig.homeAvatarPos)
+        rig.avatarRoot.rotation.y = rig.homeAvatarYaw
+        rig.walkShadow.visible = false
+        rig.coffeeMugInHand.visible = false
+        rig.leftHipPivot.rotation.x = -Math.PI / 2
+        rig.rightHipPivot.rotation.x = -Math.PI / 2
+        rig.leftKneePivot.rotation.x = Math.PI / 2
+        rig.rightKneePivot.rotation.x = Math.PI / 2
+
+        const waving = Boolean(pose && pose.waveRemaining > 0)
+        if (waving) {
+          rig.leftArmPivot.rotation.set(-0.5, 0.14, -0.06)
+          rig.leftForearmPivot.rotation.x = -1.2
+          rig.rightArmPivot.rotation.set(-2.35, -0.12, 0.25 + Math.sin(this.simTime * 14) * 0.26)
+          rig.rightForearmPivot.rotation.x = -0.55 + Math.cos(this.simTime * 14) * 0.22
+          rig.headGroup.rotation.set(-0.04, Math.sin(this.simTime * 4) * 0.12, 0.06)
+          rig.charGroup.position.y = 0.47
+        } else if (rig.worker.status === 'working') {
+          rig.leftArmPivot.rotation.set(-0.58 + Math.sin(phase * 4.5) * 0.03, 0.14, -0.06)
+          rig.rightArmPivot.rotation.set(-0.58 + Math.cos(phase * 4.5) * 0.03, -0.14, 0.06)
+          rig.leftForearmPivot.rotation.x = -1.28 + Math.sin(phase * 13.5) * 0.1
+          rig.rightForearmPivot.rotation.x = -1.28 + Math.cos(phase * 13.5) * 0.1
+          rig.headGroup.rotation.set(
+            -0.06 + Math.sin(phase * 1.8) * 0.04,
+            Math.sin(phase * 1.1) * (rig.worker.isHubCommander ? 0.24 : 0.1),
+            0,
+          )
+          rig.charGroup.position.y = 0.465 + Math.sin(phase * 4) * 0.004
+        } else if (rig.worker.status === 'approval') {
+          rig.leftArmPivot.rotation.set(-0.5, 0.14, -0.06)
+          rig.rightArmPivot.rotation.set(-0.62 + Math.sin(phase * 2.0) * 0.04, -0.14, 0.06)
+          rig.leftForearmPivot.rotation.x = -1.2
+          rig.rightForearmPivot.rotation.x = -1.42 + Math.sin(phase * 2.2) * 0.08
+          rig.headGroup.rotation.set(
+            -0.02 + Math.sin(phase * 1.6) * 0.04,
+            Math.sin(phase * 0.9) * 0.14,
+            0,
+          )
+          if (rig.diamondMesh) {
+            const baseY = rig.worker.isHubCommander ? 1.88 : 1.56
+            const yBob = baseY + Math.sin(phase * 3.0) * 0.065
+            rig.diamondMesh.rotation.y = phase * 1.8
+            rig.diamondMesh.position.y = yBob
+            if (rig.diamondRing) {
+              rig.diamondRing.position.y = yBob
+              rig.diamondRing.rotation.x = phase * 1.3
+              rig.diamondRing.rotation.y = phase * 0.85
+            }
+          }
+        } else if (rig.worker.status === 'error') {
+          rig.leftArmPivot.rotation.set(-0.52, 0.14, -0.06)
+          rig.rightArmPivot.rotation.set(-0.52, -0.14, 0.06)
+          rig.leftForearmPivot.rotation.x = -1.22
+          rig.rightForearmPivot.rotation.x = -1.22
+          rig.headGroup.rotation.set(0, 0, Math.sin(phase * 3.8) * 0.04)
+          if (rig.statusHalo) {
+            const errPulse = 1 + Math.sin(phase * 4.5) * 0.06
+            rig.statusHalo.scale.set(errPulse, errPulse, 1)
+          }
+        } else {
+          rig.leftArmPivot.rotation.set(-0.52 + Math.sin(phase * 1.0) * 0.015, 0.14, -0.06)
+          rig.rightArmPivot.rotation.set(-0.52 - Math.sin(phase * 1.0) * 0.015, -0.14, 0.06)
+          rig.leftForearmPivot.rotation.x = -1.22 + Math.sin(phase * 1.0) * 0.02
+          rig.rightForearmPivot.rotation.x = -1.22 - Math.sin(phase * 1.0) * 0.02
+          rig.headGroup.rotation.set(
+            -0.04 + Math.sin(phase * 0.8) * 0.025,
+            Math.sin(phase * 0.35) * 0.12,
+            0,
+          )
+          rig.charGroup.position.y = 0.465 + Math.sin(phase * 1.4) * 0.003
+        }
       }
 
       if (rig.selectionRing.visible) {
@@ -2373,12 +3167,17 @@ export class AstmoraWorldEngine {
     dom.removeEventListener('pointermove', this.onPointerMove)
     dom.removeEventListener('pointerup', this.onPointerUp)
     dom.removeEventListener('dblclick', this.onDoubleClick)
+    window.removeEventListener('pointerup', this.onWindowPointerUp)
+    window.removeEventListener('blur', this.onWindowBlur)
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
 
     this.clearSceneGroups()
     this.clearGroupDisposables(this.interior)
+    this.clearGroupDisposables(this.sparkleRig.group)
+    this.clearGroupDisposables(this.floorRippleRig.group)
+    this.contactShadowTex.dispose()
 
     for (const mat of this.screenMaterials.values()) {
       mat.map?.dispose()

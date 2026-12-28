@@ -434,6 +434,7 @@ function LiveToolRow({
 
 export type WorldChatDrawerProps = {
   worker: WorldWorker
+  selectionSeq?: number
   agent?: Agent | null
   mode: 'live' | 'demo'
   isLight: boolean
@@ -461,6 +462,7 @@ export type WorldChatDrawerProps = {
 
 export function WorldChatDrawer({
   worker,
+  selectionSeq = 0,
   agent,
   mode,
   isLight,
@@ -502,13 +504,17 @@ export function WorldChatDrawer({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const nearBottomRef = useRef(true)
 
-  // Sync active session when clicking a different worker in the 3D scene
+  // Sync active session ONLY when the user switches to a different agent or explicitly clicks
+  // a worker in the 3D scene — never clobber an active new session when the same agent's
+  // backing snapshot worker key transitions between `main` and a running session.
+  const workerSessionIdRef = useRef(defaultSessionId)
+  workerSessionIdRef.current = defaultSessionId
   useEffect(() => {
-    setActiveSessionId(normalizeWorldSessionId(worker.agentId, worker.sessionId))
+    setActiveSessionId(workerSessionIdRef.current)
     setUploadError('')
     setSteerNotice('')
     setAttachments([])
-  }, [worker.agentId, worker.key, worker.sessionId])
+  }, [worker.agentId, selectionSeq])
 
   const targetKey = worldTurnKey(worker.agentId, activeSessionId)
   const activeTurn = mode === 'live' ? liveTurns[targetKey] : undefined
@@ -874,17 +880,34 @@ export function WorldChatDrawer({
               <h3 className="truncate text-[13.5px] font-semibold text-foreground">
                 {worker.name}
               </h3>
-              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {worker.badge}
-              </span>
+              {worker.badge && worker.badge !== worker.name && (
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {worker.badge}
+                </span>
+              )}
               <span className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground">
                 {isStreaming ? '回复中' : statusText(worker.status)}
               </span>
             </div>
-            <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-              {worker.roleLabel} · {worker.projectSlug}
-              {worker.model ? ` · ${worker.model}` : ''}
-            </p>
+            <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
+              <span className="shrink-0 font-mono text-[10.5px] text-foreground/75">
+                {worker.projectSlug}
+              </span>
+              {worker.model && (
+                <>
+                  <span className="shrink-0">·</span>
+                  <span className="shrink-0 font-mono text-[10.5px]">{worker.model}</span>
+                </>
+              )}
+              {worker.roleLabel && (
+                <>
+                  <span className="shrink-0">·</span>
+                  <span className="min-w-0 truncate" title={worker.roleLabel}>
+                    {worker.roleLabel}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
         </div>
 

@@ -376,7 +376,11 @@ export function AstmoraRobotAvatar({
           src={spec.src}
           alt="Astmora 智能中枢"
           draggable={false}
-          className="pointer-events-none h-full w-full object-contain drop-shadow-[0_12px_22px_rgba(3,7,18,0.52)]"
+          className={`pointer-events-none h-full w-full object-contain ${
+            noBackdrop && resolved === 'head'
+              ? 'drop-shadow-[0_1px_2px_rgba(15,23,42,0.16)]'
+              : 'drop-shadow-[0_12px_22px_rgba(3,7,18,0.52)]'
+          }`}
         />
 
         <svg

@@ -38,6 +38,43 @@ internal enum class LauncherSwipeDownAction(val key: String, val label: String) 
     }
 }
 
+internal enum class LauncherClockStyle(val key: String, val label: String) {
+    Editorial("editorial", "流光"),
+    Stacked("stacked", "海报"),
+    Flip("flip", "翻页"),
+    Minimal("minimal", "极简");
+
+    fun next(): LauncherClockStyle = when (this) {
+        Editorial -> Stacked
+        Stacked -> Flip
+        Flip -> Minimal
+        Minimal -> Editorial
+    }
+
+    companion object {
+        fun fromKey(raw: String?): LauncherClockStyle =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Editorial
+    }
+}
+
+internal enum class LauncherIconShape(val key: String, val label: String) {
+    Squircle("squircle", "方圆"),
+    Rounded("rounded", "微方"),
+    Circle("circle", "圆形"),
+    Pebble("pebble", "鹅卵石");
+
+    companion object {
+        fun fromKey(raw: String?): LauncherIconShape =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: Squircle
+    }
+}
+
+internal data class SmartOrganizePlan(
+    val folders: List<LauncherFolderEntry>,
+    val remainingLoosePackages: List<String>,
+    val groupedCount: Int,
+)
+
 internal enum class LauncherWidgetSize(val key: String, val label: String, val heightDp: Int, val spanColumns: Int = 2) {
     Compact("compact", "紧凑 4×1", 96, spanColumns = 2),
     HalfSquare("half_square", "半宽 2×2", 168, spanColumns = 1),
@@ -99,6 +136,10 @@ internal data class LauncherLayoutBackup(
     val backdropStyle: String = LauncherBackdropStyle.Balanced.key,
     val defaultHomePage: Int = 1,
     val showHomeClock: Boolean = true,
+    val clockStyle: String = LauncherClockStyle.Editorial.key,
+    val iconShape: String = LauncherIconShape.Squircle.key,
+    val showDesktopBuddy: Boolean = true,
+    val showFocusTimerCard: Boolean = true,
     val showHomeLabels: Boolean = true,
     val showDockLabels: Boolean = false,
     val showAstmoraMeshCard: Boolean = true,
@@ -123,6 +164,10 @@ internal data class LauncherConfig(
     val showDockLabels: Boolean = false,
     val showHomeLabels: Boolean = true,
     val showHomeClock: Boolean = true,
+    val clockStyle: LauncherClockStyle = LauncherClockStyle.Editorial,
+    val iconShape: LauncherIconShape = LauncherIconShape.Squircle,
+    val showDesktopBuddy: Boolean = true,
+    val showFocusTimerCard: Boolean = true,
     val showAstmoraMeshCard: Boolean = true,
     val gridColumns: Int = 4,
     val badgeStyle: LauncherBadgeStyle = LauncherBadgeStyle.Count,
@@ -147,6 +192,10 @@ internal object AstmoraLauncherPreferences {
     private const val KEY_SHOW_DOCK_LABELS = "show_dock_labels"
     private const val KEY_SHOW_HOME_LABELS = "show_home_labels"
     private const val KEY_SHOW_HOME_CLOCK = "show_home_clock"
+    private const val KEY_CLOCK_STYLE = "clock_style"
+    private const val KEY_ICON_SHAPE = "icon_shape"
+    private const val KEY_SHOW_DESKTOP_BUDDY = "show_desktop_buddy"
+    private const val KEY_SHOW_FOCUS_TIMER_CARD = "show_focus_timer_card"
     private const val KEY_SHOW_ASTMORA_MESH_CARD = "show_astmora_mesh_card"
     private const val KEY_GRID_COLUMNS = "grid_columns"
     private const val KEY_BADGE_STYLE = "badge_style"
@@ -195,6 +244,10 @@ internal object AstmoraLauncherPreferences {
             showDockLabels = sp.getBoolean(KEY_SHOW_DOCK_LABELS, false),
             showHomeLabels = sp.getBoolean(KEY_SHOW_HOME_LABELS, true),
             showHomeClock = sp.getBoolean(KEY_SHOW_HOME_CLOCK, true),
+            clockStyle = LauncherClockStyle.fromKey(sp.getString(KEY_CLOCK_STYLE, null)),
+            iconShape = LauncherIconShape.fromKey(sp.getString(KEY_ICON_SHAPE, null)),
+            showDesktopBuddy = sp.getBoolean(KEY_SHOW_DESKTOP_BUDDY, true),
+            showFocusTimerCard = sp.getBoolean(KEY_SHOW_FOCUS_TIMER_CARD, true),
             showAstmoraMeshCard = sp.getBoolean(KEY_SHOW_ASTMORA_MESH_CARD, true),
             gridColumns = sp.getInt(KEY_GRID_COLUMNS, 4).coerceIn(4, 5),
             badgeStyle = LauncherBadgeStyle.fromKey(sp.getString(KEY_BADGE_STYLE, null)),
@@ -259,8 +312,97 @@ internal object AstmoraLauncherPreferences {
         prefs(context).edit().putBoolean(KEY_SHOW_HOME_CLOCK, enabled).apply()
     }
 
+    fun setClockStyle(context: Context, style: LauncherClockStyle) {
+        prefs(context).edit().putString(KEY_CLOCK_STYLE, style.key).apply()
+    }
+
+    fun setIconShape(context: Context, shape: LauncherIconShape) {
+        prefs(context).edit().putString(KEY_ICON_SHAPE, shape.key).apply()
+    }
+
+    fun setShowDesktopBuddy(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_DESKTOP_BUDDY, enabled).apply()
+    }
+
+    fun setShowFocusTimerCard(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_FOCUS_TIMER_CARD, enabled).apply()
+    }
+
     fun setShowAstmoraMeshCard(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SHOW_ASTMORA_MESH_CARD, enabled).apply()
+    }
+
+    internal fun buildSmartAutoFolders(
+        looseApps: List<LauncherAppEntry>,
+        existingFolders: List<LauncherFolderEntry>,
+    ): SmartOrganizePlan {
+        val alreadyInFolder = existingFolders.flatMap { it.packages }.toSet()
+        val candidates = looseApps.filterNot { alreadyInFolder.contains(it.packageName) }
+        if (candidates.size < 2) {
+            return SmartOrganizePlan(
+                folders = existingFolders,
+                remainingLoosePackages = candidates.map { it.packageName },
+                groupedCount = 0,
+            )
+        }
+        val categoryFolderName = mapOf(
+            LauncherAppCategory.Social to "社交沟通",
+            LauncherAppCategory.Work to "办公效率",
+            LauncherAppCategory.Media to "影音娱乐",
+            LauncherAppCategory.Life to "生活出行",
+            LauncherAppCategory.Tools to "实用工具",
+        )
+        val groupedByCat = LinkedHashMap<LauncherAppCategory, MutableList<LauncherAppEntry>>()
+        candidates.forEach { app ->
+            val cat = LauncherAppClassifier.classify(app)
+            groupedByCat.getOrPut(cat) { ArrayList() }.add(app)
+        }
+        val updatedFolders = existingFolders.toMutableList()
+        val remainingLoose = ArrayList<String>()
+        var groupedCount = 0
+        for (cat in LauncherAppCategory.entries) {
+            val bucket = groupedByCat[cat].orEmpty()
+            if (bucket.isEmpty()) continue
+            val folderTitle = categoryFolderName[cat] ?: cat.label
+            val existingIdx = updatedFolders.indexOfFirst { it.name == folderTitle || it.name == cat.label }
+            if (existingIdx >= 0) {
+                val existing = updatedFolders[existingIdx]
+                val merged = (existing.packages + bucket.map { it.packageName }).distinct().take(16)
+                updatedFolders[existingIdx] = existing.copy(packages = merged)
+                groupedCount += bucket.size
+            } else if (bucket.size >= 2) {
+                updatedFolders.add(
+                    LauncherFolderEntry(
+                        id = "auto_${cat.name.lowercase()}",
+                        name = folderTitle,
+                        packages = bucket.map { it.packageName }.distinct().take(16),
+                    ),
+                )
+                groupedCount += bucket.size
+            } else {
+                remainingLoose.addAll(bucket.map { it.packageName })
+            }
+        }
+        return SmartOrganizePlan(
+            folders = updatedFolders.take(12),
+            remainingLoosePackages = remainingLoose.distinct(),
+            groupedCount = groupedCount,
+        )
+    }
+
+    fun applySmartAutoOrganize(
+        context: Context,
+        looseHomeApps: List<LauncherAppEntry>,
+        dockPinnedPackages: List<String>,
+    ): Int {
+        val current = read(context)
+        val plan = buildSmartAutoFolders(looseHomeApps, current.folders)
+        if (plan.groupedCount <= 0) return 0
+        // Auto-backup before modifying so user can 1-tap restore anytime
+        exportLayoutBackupJson(context, dockPinnedPackages)
+        saveFolders(context, plan.folders)
+        saveHomeApps(context, plan.remainingLoosePackages)
+        return plan.groupedCount
     }
 
     internal fun serializeLayoutBackup(
@@ -272,6 +414,10 @@ internal object AstmoraLauncherPreferences {
             backdropStyle = config.backdropStyle.key,
             defaultHomePage = config.defaultHomePage,
             showHomeClock = config.showHomeClock,
+            clockStyle = config.clockStyle.key,
+            iconShape = config.iconShape.key,
+            showDesktopBuddy = config.showDesktopBuddy,
+            showFocusTimerCard = config.showFocusTimerCard,
             showHomeLabels = config.showHomeLabels,
             showDockLabels = config.showDockLabels,
             showAstmoraMeshCard = config.showAstmoraMeshCard,
@@ -319,6 +465,10 @@ internal object AstmoraLauncherPreferences {
         setBackdropStyle(context, LauncherBackdropStyle.fromKey(parsed.backdropStyle))
         setDefaultHomePage(context, parsed.defaultHomePage)
         setShowHomeClock(context, parsed.showHomeClock)
+        setClockStyle(context, LauncherClockStyle.fromKey(parsed.clockStyle))
+        setIconShape(context, LauncherIconShape.fromKey(parsed.iconShape))
+        setShowDesktopBuddy(context, parsed.showDesktopBuddy)
+        setShowFocusTimerCard(context, parsed.showFocusTimerCard)
         setShowHomeLabels(context, parsed.showHomeLabels)
         setShowDockLabels(context, parsed.showDockLabels)
         setShowAstmoraMeshCard(context, parsed.showAstmoraMeshCard)
